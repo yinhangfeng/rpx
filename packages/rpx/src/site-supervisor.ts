@@ -65,7 +65,7 @@ export type SiteLauncher = (spec: {
   cwd: string
   env: Record<string, string>
   logPath: string
-}) => SiteProcessHandle
+}) => SiteProcessHandle | Promise<SiteProcessHandle>
 
 export type SiteRequestStatus = 
 | { kind: 'unknown' }
@@ -379,6 +379,33 @@ export class SiteSupervisor {
     return this.snapshotFor(state)
   }
 
+  /**
+   * Join a host's current startup flight without changing its lifecycle. This
+   * is used by API traffic that must keep its original request pending until
+   * the existing readiness loop has published a routable service.
+   */
+  async waitForHostReady(host: string, signal?: AbortSignal): Promise<SiteRequestStatus> {
+    const initial = await this.onRequest(host)
+    if (initial.kind === 'unknown')
+      throw new Error(`unknown service host: ${host}`)
+    const resolved = this.resolver.resolve(host)
+    const state = resolved ? this.stateForResolvedSite(resolved) : undefined
+    if (!state)
+      throw new Error(`service state disappeared for host: ${host}`)
+
+    await this.waitForStateReady(state, signal)
+    return { kind: 'ready', host }
+  }
+
+  /** Wait for a named service's current startup flight without extending it. */
+  async waitForUidReady(uid: ServiceUid, signal?: AbortSignal): Promise<SiteSnapshot> {
+    const state = this.sites.get(uid)
+    if (!state)
+      throw new Error(`unknown service uid: ${uid}`)
+    await this.waitForStateReady(state, signal)
+    return this.snapshotFor(state)
+  }
+
   async stopByUid(uid: ServiceUid, options: { explicit: boolean }): Promise<SiteSnapshot | null> {
     const state = this.sites.get(uid)
     if (!state)
@@ -544,7 +571,7 @@ export class SiteSupervisor {
     let handle: SiteProcessHandle | null = null
     if (!startError) {
       try {
-        handle = this.launch({ command: site.command, cwd: site.dir, env, logPath })
+        handle = await this.launch({ command: site.command, cwd: site.dir, env, logPath })
       }
       catch (err) {
         startError = `failed to spawn: ${(err as Error).message}`
@@ -722,6 +749,16 @@ export class SiteSupervisor {
 
   private isCurrentStartingState(state: SiteState): boolean {
     return !this.stopped && !state.intentionalStop && !state.exited && state.status === 'starting' && this.sites.get(state.site.uid) === state
+  }
+
+  private async waitForStateReady(state: SiteState, signal?: AbortSignal): Promise<void> {
+    // `state.ready` is settled by the one existing readiness loop. That loop
+    // owns the deadline based on this state's startedAt, so a new caller cannot
+    // extend it by arriving later. Race only this caller's wait with abort; do
+    // not cancel the shared readiness flight.
+    await withAbort(state.ready, signal)
+    if (state.status !== 'ready' || this.sites.get(state.site.uid) !== state)
+      throw new Error(state.error ?? 'service stopped before becoming ready')
   }
 
   /** Probe the ready gate, publish routes, and flip the site to `ready` (or `failed`). */
@@ -1131,6 +1168,29 @@ function delay(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
 
+function abortError(): Error {
+  return new DOMException('The operation was aborted', 'AbortError')
+}
+
+function withAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal?.aborted)
+    return Promise.reject(abortError())
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      signal?.removeEventListener('abort', abort)
+      reject(abortError())
+    }
+    promise.then(value => {
+      signal?.removeEventListener('abort', abort)
+      resolve(value)
+    }, error => {
+      signal?.removeEventListener('abort', abort)
+      reject(error)
+    })
+    signal?.addEventListener('abort', abort, { once: true })
+  })
+}
+
 /**
  * Default readiness probe: an HTTP GET to the port that resolves `true` on ANY
  * response (200, 404, 500 — we only care that the server is *fielding* requests,
@@ -1162,8 +1222,15 @@ async function defaultReadinessProbe(port: number): Promise<boolean> {
  */
 function makeDefaultLauncher(verbose: boolean): SiteLauncher {
   const drop = privilegeDrop()
-  return ({ command, cwd, env, logPath }) => {
+  return async ({ command, cwd, env, logPath }) => {
     const fd = openSync(logPath, 'a')
+    let fdOpen = true
+    const closeLog = () => {
+      if (!fdOpen)
+        return
+      fdOpen = false
+      closeSync(fd)
+    }
     try {
       const argv = Array.isArray(command) ? command : ['sh', '-c', command]
       const child = spawn(argv[0]!, argv.slice(1), {
@@ -1173,18 +1240,21 @@ function makeDefaultLauncher(verbose: boolean): SiteLauncher {
         stdio: ['ignore', fd, fd],
         ...(drop ? { uid: drop.uid, gid: drop.gid } : {}),
       })
-      const pid = child.pid
-      if (pid === undefined)
-        throw new Error('spawn returned no pid')
+      const pid = await new Promise<number>((resolve, reject) => {
+        const onError = (error: Error) => reject(error)
+        child.once('error', onError)
+        child.once('spawn', () => {
+          child.off('error', onError)
+          if (child.pid === undefined)
+            reject(new Error('spawn returned no pid'))
+          else
+            resolve(child.pid)
+        })
+      })
       const exited = new Promise<number | null>((resolve) => {
         child.once('exit', (code) => { resolve(code) })
         child.once('error', () => { resolve(null) })
-      }).finally(() => {
-        try {
-          closeSync(fd)
-        }
-        catch { /* already closed */ }
-      })
+      }).finally(closeLog)
       debugLog('sites', `spawned managed site pid ${pid} (cwd ${cwd})`, verbose)
       return {
         pid,
@@ -1205,10 +1275,7 @@ function makeDefaultLauncher(verbose: boolean): SiteLauncher {
       }
     }
     catch (err) {
-      try {
-        closeSync(fd)
-      }
-      catch { /* ignore */ }
+      closeLog()
       throw err
     }
   }

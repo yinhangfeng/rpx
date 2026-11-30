@@ -9,8 +9,31 @@
 set -euo pipefail
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+repo_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
 pkg_dir=$(CDPATH= cd -- "$script_dir/../packages/rpx" && pwd)
 cd "$pkg_dir" || exit 1
+
+tarball=''
+manifest_backup=''
+cleanup() {
+  [[ -n "$tarball" ]] && rm -f "$tarball"
+  if [[ -n "$manifest_backup" && -f "$manifest_backup" ]]; then
+    mv -f "$manifest_backup" "$pkg_dir/package.json"
+  fi
+}
+trap cleanup EXIT
+
+base_version=$(node -p "require('./package.json').version")
+commit_hash=$(git -C "$repo_dir" rev-parse --short=12 HEAD)
+local_version=$(LOCAL_VERSION_SOURCE="$script_dir/local-install-version.ts" bun -e "const { localInstallVersion } = await import(process.env.LOCAL_VERSION_SOURCE); console.log(localInstallVersion(process.argv[1], process.argv[2]))" "$base_version" "$commit_hash")
+manifest_backup=$(mktemp "$pkg_dir/.package.json.local-install.XXXXXX")
+cp package.json "$manifest_backup"
+node - "$local_version" <<'NODE'
+const fs = require('node:fs')
+const manifest = JSON.parse(fs.readFileSync('package.json', 'utf8'))
+manifest.version = process.argv[2]
+fs.writeFileSync('package.json', `${JSON.stringify(manifest, null, 2)}\n`)
+NODE
 
 case "$(uname -s)/$(uname -m)" in
   Linux/x86_64 | Linux/amd64)
@@ -54,11 +77,6 @@ tarball="$pkg_dir/${scope}-${unscoped}-${pkg_version}.tgz"
 printf 'Packing %s...\n' "$tarball"
 npm pack . --pack-destination "$pkg_dir" >/dev/null
 
-cleanup() {
-  rm -f "$tarball"
-}
-trap cleanup EXIT
-
 # Remove a previous symlink-style install first: npm can otherwise keep the
 # global @vuact/rpx symlink ("up to date") instead of replacing it with files.
 global_root=$(npm root -g)
@@ -67,7 +85,7 @@ if [[ -L "$global_root/@vuact/rpx" ]]; then
   rm -f "$global_root/@vuact/rpx"
 fi
 
-printf 'Installing %s globally (unpacked copy)...\n' "$pkg_name"
-npm install -g "$tarball"
+printf 'Installing local build %s (%s) globally (unpacked copy)...\n' "$pkg_version" "$commit_hash"
+npm install -g --force "$tarball"
 
 printf 'Done. Verify with: rpx --version\n'

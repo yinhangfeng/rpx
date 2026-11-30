@@ -139,10 +139,21 @@ rpx --version
 Service `start` and `register` commands use the daemon, sharing `:443` + `:80`
 for hostname routes or allocating dedicated listeners. The daemon holds the
 shared Root CA and hot-reloads persistent definitions under `~/.stacks/rpx/`.
-Commands start it when needed; `rpx daemon:start` spawns it as a detached
-background process with managed service control on by default (`--foreground`
-keeps it attached, `--no-on-demand` selects the legacy plain-proxy mode).
+On Linux, standard default-state commands start the enabled user service
+`rpx-daemon.service`; it is independent of the terminal, agent task, or
+unrelated user service that requested it. macOS and Windows use the detached
+background daemon. `--foreground` and explicit non-default daemon options keep
+direct process behavior; `--no-on-demand` selects the legacy plain-proxy mode.
 Library `startProxy`/`startProxies` remain available for direct proxy serving.
+
+`rpx daemon:stop` stops but does not disable the Linux service. Inspect it with
+`systemctl --user status rpx-daemon.service`. To explicitly remove persistence:
+
+```bash
+systemctl --user disable --now rpx-daemon.service
+rm ~/.config/systemd/user/rpx-daemon.service
+systemctl --user daemon-reload
+```
 
 > **Shared `:80`/`:443` gateway is off by default.** Binding those privileged
 > ports needs root, and if the `sudo` elevation can't complete (no

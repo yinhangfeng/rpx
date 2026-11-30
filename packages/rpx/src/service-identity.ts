@@ -1,3 +1,4 @@
+import type { ServiceType } from './types'
 import { randomBytes } from 'node:crypto'
 
 export type ServiceUid = string
@@ -33,6 +34,7 @@ export interface ManagedServiceDefinition {
   cwd: string
   cwdKey?: string | null
   command: string[]
+  serviceType?: ServiceType
   env?: Record<string, string>
   idleTimeoutMs?: number
   /** `undefined` inherits the daemon machine default (`daemon.checkCwdOnIdle`). */
@@ -82,6 +84,7 @@ export interface PersistentServiceRecord {
   auth?: import('./types').BasicAuthConfig
   loadBalancer?: import('./types').LoadBalancerConfig
   command?: string[]
+  serviceType?: ServiceType
   env?: Record<string, string>
   idleTimeoutMs?: number
   /** `undefined` inherits the daemon machine default (`daemon.checkCwdOnIdle`). */

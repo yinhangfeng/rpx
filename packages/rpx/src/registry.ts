@@ -1,5 +1,5 @@
 import type { PersistentServiceRecord, ServiceClaim, ServiceUid } from './service-identity'
-import type { BasicAuthConfig, ImgxOptions, LoadBalancerConfig, PathRewrite, ProxyFrom, ResolvedDependency, SelectorDependency, SiteRouteTemplate, StaticRouteConfig } from './types'
+import type { BasicAuthConfig, ImgxOptions, LoadBalancerConfig, PathRewrite, ProxyFrom, ResolvedDependency, SelectorDependency, ServiceType, SiteRouteTemplate, StaticRouteConfig } from './types'
 import * as fs from 'node:fs'
 import * as fsp from 'node:fs/promises'
 import * as path from 'node:path'
@@ -30,6 +30,7 @@ export interface RegistryEntry {
   auth?: BasicAuthConfig
   loadBalancer?: LoadBalancerConfig
   command?: string[]
+  serviceType?: ServiceType
   cwd?: string
   env?: Record<string, string>
   routes?: SiteRouteTemplate[]
@@ -309,6 +310,7 @@ function commonFieldValidation(value: Partial<PersistentServiceRecord> & Pick<Pa
   const sleepingSinceOk = value.sleepingSinceAt === undefined || typeof value.sleepingSinceAt === 'string'
   const routesOk = value.routes === undefined || (Array.isArray(value.routes) && value.routes.every(route => route && typeof route.portEnv === 'string'))
   const selfRegistersOk = value.selfRegisters === undefined || typeof value.selfRegisters === 'boolean'
+  const serviceTypeOk = value.serviceType === undefined || value.serviceType === 'web' || value.serviceType === 'api'
   const upstreamPortOk = value.upstreamPort === undefined
     || (typeof value.upstreamPort === 'number' && Number.isInteger(value.upstreamPort) && value.upstreamPort > 0 && value.upstreamPort <= 65535)
   const listenPortStartOk = value.listenPortStart === undefined
@@ -319,7 +321,7 @@ function commonFieldValidation(value: Partial<PersistentServiceRecord> & Pick<Pa
   const dependsOnSelectorOk = value.dependsOnSelector === undefined
     || (Array.isArray(value.dependsOnSelector) && value.dependsOnSelector.every(item => item && typeof item.selector === 'string'))
 
-  return pidOk && pathOk && envOk && idleOk && checkCwdOk && sleepingSinceOk && routesOk && selfRegistersOk && upstreamPortOk && listenPortStartOk && listenOk && dependsOnOk && dependsOnSelectorOk
+  return pidOk && pathOk && envOk && idleOk && checkCwdOk && sleepingSinceOk && routesOk && selfRegistersOk && serviceTypeOk && upstreamPortOk && listenPortStartOk && listenOk && dependsOnOk && dependsOnSelectorOk
 }
 
 function isValidEntry(value: unknown): value is RegistryEntry {
@@ -395,7 +397,7 @@ function isValidPersistentRecord(value: unknown): value is PersistentServiceReco
     )
   }
 
-  return hasUpstream(record) && hasRouteTarget(record)
+  return record.serviceType === undefined && hasUpstream(record) && hasRouteTarget(record)
 }
 
 export function isRoutableEntry(entry: RegistryEntry): boolean {
@@ -531,6 +533,7 @@ function sortRecords(records: PersistentServiceRecord[]): PersistentServiceRecor
 function registryEntryFromRecord(record: PersistentServiceRecord): RegistryEntry {
   return {
     ...record,
+    ...(record.kind === 'managed' ? { serviceType: record.serviceType ?? 'web' } : {}),
     // This is a legacy presentation field only. The uid record deliberately
     // has no source semantics.
     source: record.kind === 'managed' ? 'registry' : undefined,
@@ -557,6 +560,7 @@ function compatToPersistentRecord(entry: RegistryEntry, uid: ServiceUid): Persis
     auth: entry.auth,
     loadBalancer: entry.loadBalancer,
     command: entry.command,
+    ...(kind === 'managed' ? { serviceType: entry.serviceType ?? 'web' } : {}),
     cwd: entry.cwd,
     env: entry.env,
     routes: entry.routes,

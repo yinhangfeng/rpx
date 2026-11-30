@@ -39,9 +39,9 @@ export interface LocalCaPaths {
   keyPath: string
 }
 
-/** Where the CA and the leaf live inside `dir`. */
-export function localCaPaths(dir: string): LocalCaPaths {
-  const ca = getRootCAPaths(dir)
+/** Root CA lives in `rootCaDir`; the leaf remains in `dir`. */
+export function localCaPaths(dir: string, rootCaDir: string = dir): LocalCaPaths {
+  const ca = getRootCAPaths(rootCaDir)
   return {
     caCertPath: ca.caCertPath,
     caKeyPath: ca.caKeyPath,
@@ -52,6 +52,7 @@ export function localCaPaths(dir: string): LocalCaPaths {
 
 export interface ResolvedLocalCaConfig {
   dir: string
+  rootCaDir: string
   hosts: string[]
   ips: string[]
   installTrust: boolean
@@ -96,7 +97,8 @@ export function resolveLocalCaConfig(cfg: LocalCaConfig, onDemandTls?: OnDemandT
   if (!(renewBeforeDays >= 0) || renewBeforeDays >= validityDays)
     throw new Error('localCa.renewBeforeDays must be between 0 and localCa.validityDays')
 
-  return { dir: cfg.dir, hosts, ips, installTrust: cfg.installTrust === true, validityDays, renewBeforeDays }
+  const rootCaDir = cfg.rootCaDir?.trim() || cfg.dir
+  return { dir: cfg.dir, rootCaDir, hosts, ips, installTrust: cfg.installTrust === true, validityDays, renewBeforeDays }
 }
 
 /** Canonical form of an IP for SAN comparison (IPv6 zero-groups expanded, lowercase). */
@@ -256,9 +258,9 @@ export async function ensureLocalCa(cfg: LocalCaConfig, options: EnsureLocalCaOp
   const verbose = options.verbose
   const resolved = resolveLocalCaConfig(cfg, options.onDemandTls)
   const now = options.now ?? (() => new Date())
-  const paths = localCaPaths(resolved.dir)
+  const paths = localCaPaths(resolved.dir, resolved.rootCaDir)
 
-  const rootCA = await ensureRootCA(resolved.dir, {
+  const rootCA = await ensureRootCA(resolved.rootCaDir, {
     verbose,
     caOptions: { commonName: LOCAL_CA_COMMON_NAME, organization: 'rpx', verbose },
   })
@@ -281,6 +283,7 @@ export async function ensureLocalCa(cfg: LocalCaConfig, options: EnsureLocalCaOp
   }
   else {
     debugLog('local-ca', `minting leaf for ${[...resolved.hosts, ...resolved.ips].join(', ')} (${renewalReason})`, verbose)
+    await fs.mkdir(resolved.dir, { recursive: true })
     const leafOptions: CertificateOptions = {
       domain: resolved.hosts[0],
       domains: resolved.hosts,

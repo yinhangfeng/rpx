@@ -40,12 +40,26 @@ const STYLE = `
   }
   code { background: #16181d; padding: .1rem .35rem; border-radius: 4px }
   .meta { color: #9aa1ad; margin-top: .25rem }
+  .daemon-version { font-weight: 500 }
+  .site-header { display: inline-flex; align-items: center; gap: .75rem; margin: 0 0 12px }
+  .site-home-link {
+    display: inline-flex; align-items: center; min-height: 32px; padding: 0 12px;
+    border: 1px solid #334155; border-radius: 8px; color: #cbd5e1; text-decoration: none;
+  }
+  .site-home-link:hover { border-color: #64748b; color: #f8fafc }
+  .global-trust-link { margin-left: .5rem; font-size: .9em }
   .table-wrap { overflow-x: auto; border: 1px solid #23262d; border-radius: 8px }
   table { border-collapse: collapse; width: 100%; white-space: nowrap }
   th, td { text-align: left; padding: .45rem .7rem; border-bottom: 1px solid #1c1f26 }
   th { color: #9aa1ad; font-weight: 500; background: #101216; position: sticky; top: 0 }
   tr.service-row a { display: block; color: inherit; text-decoration: none }
   tr.service-row:hover { background: #12151b }
+  .cwd-path { display: inline-block; max-width: 34rem; overflow: hidden; vertical-align: bottom }
+  .open-service-button {
+    display: inline-flex !important; align-items: center; padding: .2rem .55rem;
+    border: 1px solid #323846; border-radius: 6px; color: #8ab4f8 !important;
+  }
+  .open-service-button:hover { border-color: #4a5264 }
   .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: .4rem }
   .dot.running, .dot.active { background: #4ade80 }
   .dot.sleeping { background: #6b7280 }
@@ -74,7 +88,8 @@ const STYLE = `
   .relationship-list { margin: .5rem 0; padding: 0; list-style: none }
   .relationship-row { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .65rem; padding: .4rem 0; border-bottom: 1px solid #1c1f26 }
   .relationship-row:last-child { border-bottom: 0 }
-  .relationship-state { color: #9aa1ad; font-size: .9em }
+  .relationship-state { display: inline-flex; align-items: center; color: #9aa1ad; font-size: .9em }
+  .relationship-state .dot { margin-right: .35rem }
   .relationship-actions { display: inline-flex; gap: .5rem; margin-left: auto }
   .relationship-unavailable { color: #6b7280; cursor: not-allowed }
   .hidden { display: none }
@@ -196,8 +211,26 @@ const APP_SCRIPT = `
   // is never blank (listener-only services previously only exposed the uid
   // through the Host column).
   function displayId(s) { return s.id || (s.uid ? s.uid.slice(0, 8) : '') }
+  function compactPath(value, max) {
+    value = String(value || '')
+    max = max || 56
+    if (value.length <= max) return value
+    var head = Math.floor((max - 1) * .4)
+    var tail = max - 1 - head
+    return value.slice(0, head) + '…' + value.slice(-tail)
+  }
+  function safePublicUrl(value) {
+    if (!value) return ''
+    try {
+      var url = new URL(value)
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') return ''
+      return url.href
+    } catch (_) {
+      return ''
+    }
+  }
   function publicUrlOf(s) {
-    if (s.publicUrl) return s.publicUrl
+    if (s.publicUrl) return safePublicUrl(s.publicUrl)
     return s.host && s.host !== s.uid ? 'https://' + s.host : ''
   }
 
@@ -209,44 +242,97 @@ const APP_SCRIPT = `
       : esc(text)
   }
   function serviceRowHtml(s) {
-    var dashboardAttr = s.dashboardUrl ? ' data-dashboard-url="' + esc(s.dashboardUrl) + '"' : ''
+    var dashboardAttr = ' data-dashboard-url="' + esc(s.dashboardUrl || '') + '"'
     var dot = '<span class="dot ' + esc(s.state) + '"></span>'
     var linkedDot = s.dashboardUrl
       ? '<a class="service-row-link" href="' + esc(s.dashboardUrl) + '">' + dot + '</a>'
       : dot
+    var publicUrl = safePublicUrl(s.publicUrl)
+    var cwd = s.cwd || ''
+    var open = publicUrl
+      ? '<a class="open-service-button" href="' + esc(publicUrl) + '" target="_blank" rel="noopener noreferrer">Open &#8599;</a>'
+      : '—'
     return '<tr class="service-row" data-uid="' + esc(s.uid) + '"' + dashboardAttr + '>'
       + '<td>' + linkedDot + '</td>'
       + '<td>' + (s.dashboardUrl ? '<a class="service-row-link" href="' + esc(s.dashboardUrl) + '"><code>' + esc(displayId(s)) + '</code></a>' : '<code>' + esc(displayId(s)) + '</code>') + '</td>'
       + '<td>' + globalCell(s, s.host) + '</td>'
+      + '<td>' + globalCell(s, publicUrl || '—') + '</td>'
+      + '<td>' + (s.dashboardUrl ? '<a class="service-row-link" href="' + esc(s.dashboardUrl) + '"><code class="cwd-path" title="' + esc(cwd) + '">' + esc(compactPath(cwd) || '—') + '</code></a>' : '<code class="cwd-path" title="' + esc(cwd) + '">' + esc(compactPath(cwd) || '—') + '</code>') + '</td>'
       + '<td>' + globalCell(s, s.kind) + '</td>'
       + '<td>' + globalCell(s, s.upstream || (s.listener && s.listener.resolvedPort) || '-') + '</td>'
       + '<td>' + globalCell(s, s.pid == null ? '-' : s.pid) + '</td>'
       + '<td>' + globalCell(s, fmtMs(s.uptimeMs)) + '</td>'
       + '<td>' + globalCell(s, idleLabel(s)) + '</td>'
       + '<td>' + globalCell(s, ((s.activity || {}).activeHttp || 0) + '/' + ((s.activity || {}).activeWebSockets || 0)) + '</td>'
+      + '<td>' + open + '</td>'
       + '</tr>'
+  }
+  function patchDashboardCell(cell, dashboardUrl) {
+    if (!cell) return
+    var link = cell.querySelector(':scope > .service-row-link')
+    if (dashboardUrl) {
+      if (!link) {
+        link = document.createElement('a')
+        link.className = 'service-row-link'
+        while (cell.firstChild) link.appendChild(cell.firstChild)
+        cell.appendChild(link)
+      }
+      link.setAttribute('href', dashboardUrl)
+    } else if (link) {
+      while (link.firstChild) cell.insertBefore(link.firstChild, link)
+      link.remove()
+    }
+  }
+  function globalCellNode(cell) {
+    return cell && (cell.querySelector(':scope > .service-row-link') || cell)
+  }
+  function patchOpenServiceCell(cell, publicUrl) {
+    if (!cell) return
+    var link = cell.querySelector('.open-service-button')
+    if (!publicUrl) {
+      if (link) link.remove()
+      setText(cell, '—')
+      return
+    }
+    if (!link) {
+      cell.textContent = ''
+      link = document.createElement('a')
+      link.className = 'open-service-button'
+      link.target = '_blank'
+      link.rel = 'noopener noreferrer'
+      link.textContent = 'Open ↗'
+      cell.appendChild(link)
+    }
+    link.setAttribute('href', publicUrl)
   }
   function updateServiceRow(row, s) {
     var cells = row.cells
-    if (row.dataset.dashboardUrl !== (s.dashboardUrl || '')) {
-      var holder = document.createElement('tbody')
-      holder.innerHTML = serviceRowHtml(s)
-      var next = holder.firstChild
-      row.replaceWith(next)
-      return next
+    var dashboardUrl = s.dashboardUrl || ''
+    if (row.dataset.dashboardUrl !== dashboardUrl) {
+      for (var index = 0; index < 11; index++)
+        patchDashboardCell(cells[index], dashboardUrl)
+      row.dataset.dashboardUrl = dashboardUrl
     }
     var dot = cells[0] && cells[0].querySelector('.dot')
     if (dot) dot.className = 'dot ' + s.state
     var idCell = cells[1] && cells[1].querySelector('code')
     setText(idCell || cells[1], displayId(s))
-    setText(cells[2], s.host)
-    setText(cells[3], s.kind)
-    setText(cells[4], s.upstream || (s.listener && s.listener.resolvedPort) || '-')
-    setText(cells[5], s.pid == null ? '-' : s.pid)
-    setText(cells[6], fmtMs(s.uptimeMs))
-    setText(cells[7], idleLabel(s))
+    setText(globalCellNode(cells[2]), s.host)
+    var safeUrl = safePublicUrl(s.publicUrl)
+    setText(globalCellNode(cells[3]), safeUrl || '—')
+    var cwd = cells[4] && cells[4].querySelector('.cwd-path')
+    if (cwd) {
+      setText(cwd, compactPath(s.cwd) || '—')
+      cwd.setAttribute('title', s.cwd || '')
+    }
+    setText(globalCellNode(cells[5]), s.kind)
+    setText(globalCellNode(cells[6]), s.upstream || (s.listener && s.listener.resolvedPort) || '-')
+    setText(globalCellNode(cells[7]), s.pid == null ? '-' : s.pid)
+    setText(globalCellNode(cells[8]), fmtMs(s.uptimeMs))
+    setText(globalCellNode(cells[9]), idleLabel(s))
     var a = s.activity || {}
-    setText(cells[8], (a.activeHttp || 0) + '/' + (a.activeWebSockets || 0))
+    setText(globalCellNode(cells[10]), (a.activeHttp || 0) + '/' + (a.activeWebSockets || 0))
+    patchOpenServiceCell(cells[11], safeUrl)
     return row
   }
   function patchServices(services) {
@@ -274,6 +360,7 @@ const APP_SCRIPT = `
     })
   }
   function patchGlobalMeta(status) {
+    setText(el('global-daemon-version'), status.daemon && status.daemon.version ? 'rpx v' + status.daemon.version + ' · ' : '')
     setText(el('global-status-meta'), (status.services || []).length + ' services · '
       + (status.sharedPorts || []).join(', '))
   }
@@ -313,7 +400,7 @@ const APP_SCRIPT = `
     var actions = '<span class="relationship-actions">' + siteAction + dashboardAction + '</span>'
     return '<li class="relationship-row"><code>' + esc(relationshipLabel(target)) + '</code>'
       + (target.alias ? '<span class="meta">as ' + esc(target.alias) + '</span>' : '')
-      + '<span class="relationship-state">' + esc(target.state) + '</span>' + actions + '</li>'
+      + '<span class="relationship-state"><span class="dot ' + esc(target.state) + '"></span>' + esc(target.state) + '</span>' + actions + '</li>'
   }
   function relationshipsRegionHtml(relationships) {
     if (!relationships) return ''
@@ -371,10 +458,10 @@ const APP_SCRIPT = `
       + '<dt>CWD</dt><dd><code data-field="cwd">' + esc(s.cwd || '-') + '</code></dd>'
       + '<dt data-boot-hide>Connections</dt><dd data-field="connections" data-boot-hide>HTTP ' + esc(a.activeHttp || 0) + ' · WS ' + esc(a.activeWebSockets || 0) + '</dd>'
       + '</dl>'
+      + '<div data-region="actions" data-sig="' + esc(actionsSig(s)) + '">' + actionsRegionHtml(s) + '</div>'
       + relationshipsRegionHtml(s.relationships)
       + '<h2 data-boot-hide>Environment</h2><div data-region="env" data-boot-hide>' + envRegionHtml(s) + '</div>'
       + registrationHtml(s)
-      + '<div data-region="actions" data-sig="' + esc(actionsSig(s)) + '">' + actionsRegionHtml(s) + '</div>'
       + (s.capabilities && s.capabilities.canTailLogs
         ? '<div data-region="log"><h2>Logs</h2><pre class="log" id="log-region"></pre></div>'
         : '')
@@ -625,23 +712,40 @@ export function renderDashboardHtml(options: RenderDashboardOptions): Response {
   // Boot mode only makes sense for a single site's panel.
   const bootMode = boot && scope === 'site'
   const statusLiteral = scope === 'global' ? '/status.json' : `${sitePath}/status.json`
-  const bootstrapWithMeta = { ...(bootstrap as Record<string, unknown>), scope, sitePath, boot: bootMode }
+  const bootstrapRecord = bootstrap as Record<string, unknown>
+  const managementUrl = typeof bootstrapRecord.managementUrl === 'string' && bootstrapRecord.managementUrl.length > 0
+    ? bootstrapRecord.managementUrl
+    : undefined
+  const daemonVersion = typeof bootstrapRecord.daemonVersion === 'string' && bootstrapRecord.daemonVersion.length > 0
+    ? bootstrapRecord.daemonVersion
+    : undefined
+  const bootstrapWithMeta = { ...bootstrapRecord, scope, sitePath, boot: bootMode }
   const bootBanner = bootMode
     ? `<div id="boot-banner" class="boot-banner starting"><span class="spinner" data-field="boot-icon"></span><p><strong data-field="boot-title">Starting…</strong><br><span id="boot-banner-sub" data-field="boot-sub"></span></p></div>`
     : ''
+  const siteHomeLink = scope === 'site' && !bootMode && managementUrl
+    ? `<a id="site-home-link" class="site-home-link" href="${escapeHtml(managementUrl)}">Home</a>`
+    : ''
+  const siteHeader = scope === 'site' && (siteHomeLink || daemonVersion)
+    ? `<div id="site-header" class="site-header" aria-label="Dashboard navigation">${siteHomeLink}${daemonVersion ? `<span id="site-daemon-version" class="daemon-version">rpx v${escapeHtml(daemonVersion)}</span>` : ''}</div>`
+    : ''
+  const globalDaemonVersion = scope === 'global'
+    && typeof (bootstrapRecord.status as { daemon?: { version?: unknown } } | undefined)?.daemon?.version === 'string'
+    ? (bootstrapRecord.status as { daemon: { version: string } }).daemon.version
+    : undefined
   const globalSection = scope === 'global'
   ? `
     <h1>rpx dashboard</h1>
-    <p class="meta" id="global-meta"><span id="global-status-meta"></span><span id="global-resources"> · -</span></p>
+    <p class="meta" id="global-meta"><span id="global-daemon-version" class="daemon-version">${globalDaemonVersion ? `rpx v${escapeHtml(globalDaemonVersion)} · ` : ''}</span><span id="global-status-meta"></span><span id="global-resources"> · -</span><a id="global-trust-link" class="global-trust-link" href="/trust">证书安装说明</a></p>
     <h2>Services</h2>
     <div class="table-wrap">
       <table id="services-table">
-        <thead><tr><th></th><th>ID</th><th>Host</th><th>Kind</th><th>Upstream / port</th><th>PID</th><th>Uptime</th><th>Idle</th><th>HTTP/WS</th></tr></thead>
+        <thead><tr><th></th><th>ID</th><th>Host</th><th>Public URL</th><th>CWD</th><th>Kind</th><th>Upstream / port</th><th>PID</th><th>Uptime</th><th>Idle</th><th>HTTP/WS</th><th>Actions</th></tr></thead>
         <tbody id="services-body"></tbody>
       </table>
     </div>
     `
-    : `${bootBanner}<div id="detail-container"></div>`
+    : `${siteHeader}${bootBanner}<div id="detail-container"></div>`
 
   const html = `<!doctype html>
 <html lang="en">

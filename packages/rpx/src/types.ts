@@ -3,6 +3,8 @@ import type { DashboardConfig } from './dashboard-config'
 import type { OriginGuardOptions } from './origin-guard'
 import type { RedirectRouteConfig } from './redirect'
 
+export type ServiceType = 'web' | 'api'
+
 export interface StartOptions {
   command: string
   cwd?: string
@@ -352,6 +354,8 @@ export interface SiteConfig {
   dir?: string
   /** Dev command to spawn (e.g. `'./buddy dev'` or `'bun run dev'`). */
   command: string | string[]
+  /** Response contract used while rpx starts this managed service. Defaults to `web`. */
+  serviceType?: ServiceType
   /** Extra env for the command, merged over `process.env` and the injected ports. */
   env?: Record<string, string>
   /**
@@ -430,11 +434,13 @@ export interface OnDemandSitesConfig {
  * `hosts` and `onDemandTls.allowedSuffixes` (that is a config error).
  */
 export interface LocalCaConfig {
-  /**
-   * Directory holding the CA (`rpx-root-ca.crt` / `.key`, key mode 0600) and
-   * the minted leaf (`rpx-local-host.crt` / `.key`).
-   */
+  /** Directory holding the minted leaf (`rpx-local-host.crt` / `.key`). */
   dir: string
+  /**
+   * Directory holding the Root CA (`rpx-root-ca.crt` / `.key`, key mode 0600).
+   * Defaults to {@link dir}, preserving standalone local-CA behavior.
+   */
+  rootCaDir?: string
   /** Hostnames the leaf must cover, e.g. `['pi-stacks.local']`. */
   hosts: string[]
   /** IP addresses the leaf must cover as iPAddress SANs, e.g. `['192.168.1.20']`. */

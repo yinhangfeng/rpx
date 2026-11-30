@@ -6,9 +6,10 @@ Configure discovery roots once for the daemon, then visit `myapp.localhost`. rpx
 
 ## Quick start
 
-Start the daemon once. `daemon:start` spawns a detached background daemon
-(on-demand service control is the default), waits until it is ready, and
-returns immediately:
+Start the daemon once. On Linux, standard default-state `daemon:start` creates
+or updates and enables the user service `rpx-daemon.service`; it survives the
+initiating terminal or agent task, waits until it is ready, and returns. macOS
+and Windows retain the detached background daemon:
 
 ```sh
 rpx daemon:start
@@ -17,7 +18,15 @@ rpx daemon:start
 Use `rpx daemon:start --foreground` to keep it attached to the current
 terminal (for example under a process supervisor); the daemon always appends
 to `~/.stacks/rpx/daemon.log`. `rpx daemon:stop` / `rpx daemon:status` manage
-the background process.
+the background process. On Linux, `daemon:stop` stops but does not disable
+`rpx-daemon.service`; inspect it with `systemctl --user status rpx-daemon.service`.
+To explicitly remove persistence:
+
+```sh
+systemctl --user disable --now rpx-daemon.service
+rm ~/.config/systemd/user/rpx-daemon.service
+systemctl --user daemon-reload
+```
 
 Enable convention discovery in `~/.stacks/rpx/config.json` first (or the
 `config.json` below a custom `--rpx-dir`):

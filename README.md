@@ -382,8 +382,8 @@ to the live app when it is ready. Idle services sleep and retain their identity
 and wake-up route.
 
 ```sh
-# daemon:start spawns a detached background daemon by default and waits until
-# it publishes its state; a second invocation reuses the running daemon.
+# On Linux this enables and starts rpx-daemon.service; it is independent of
+# the initiating terminal or agent task. macOS and Windows stay detached.
 rpx daemon:start
 rpx register --id myapp --to myapp.localhost --cwd ~/Code/myapp -- bun run dev
 
@@ -395,7 +395,20 @@ The daemon logs to `~/.stacks/rpx/daemon.log` (size-capped, rotated to
 `daemon.log.1` / `daemon.log.2`; tune with `RPX_DAEMON_LOG_MAX_BYTES` and
 `RPX_DAEMON_LOG_KEEP`, or disable with `RPX_DAEMON_LOG=0`). Run
 `rpx daemon:start --foreground` to keep it attached to the terminal; stop it
-with `rpx daemon:stop`, inspect it with `rpx daemon:status`.
+with `rpx daemon:stop`, inspect it with `rpx daemon:status`. On Linux, `daemon:stop` stops but does not
+disable `rpx-daemon.service`; inspect it with:
+
+```bash
+systemctl --user status rpx-daemon.service
+```
+
+To explicitly remove Linux user-service persistence:
+
+```bash
+systemctl --user disable --now rpx-daemon.service
+rm ~/.config/systemd/user/rpx-daemon.service
+systemctl --user daemon-reload
+```
 
 The managed daemon resolves registered uid services, not projects discovered
 from directory names. Config entries become services only when explicitly
@@ -485,7 +498,7 @@ root it binds `:443`/`:80` without re-executing through `sudo`:
 
 ```ini
 # /etc/systemd/system/rpx.service
-# daemon:start detaches by default; systemd owns the process, so run --foreground.
+# Explicit system service ownership requires foreground mode.
 [Service]
 ExecStart=/usr/local/bin/rpx daemon:start --foreground --certs-dir /etc/letsencrypt/rpx
 User=root

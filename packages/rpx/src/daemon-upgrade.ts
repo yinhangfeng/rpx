@@ -32,8 +32,7 @@ export function hasRunningManagedServices(status: DaemonRuntimeStatus): boolean 
 
 export interface DaemonUpgradeDependencies {
   status: (state: DaemonState) => Promise<DaemonRuntimeStatus>
-  stop: (state: DaemonState) => Promise<void>
-  start: () => Promise<DaemonState>
+  replace: (state: DaemonState) => Promise<DaemonState>
   debug?: (message: string) => void
 }
 
@@ -47,9 +46,11 @@ export async function maybeUpgradeIdleDaemon(
   state: DaemonState,
   cliVersion: string,
   deps: DaemonUpgradeDependencies,
+  cliBuildId?: string,
 ): Promise<DaemonUpgradeResult> {
   const disposition = compareDaemonVersion(state.version, cliVersion)
-  if (disposition === 'current' || disposition === 'newer' || disposition === 'invalid-cli') {
+  const localBuildChanged = disposition === 'current' && cliBuildId !== undefined && state.buildId !== cliBuildId
+  if ((!localBuildChanged && (disposition === 'current' || disposition === 'newer')) || disposition === 'invalid-cli') {
     if (disposition === 'invalid-cli')
       deps.debug?.(`daemon upgrade skipped: invalid CLI version ${cliVersion}`)
     return { state, upgraded: false }
@@ -70,14 +71,15 @@ export async function maybeUpgradeIdleDaemon(
     return { state, status, upgraded: false }
   }
 
-  await deps.stop(state)
-  const replacement = await deps.start()
+  const replacement = await deps.replace(state)
   if (replacement.pid === state.pid || replacement.instanceId === state.instanceId)
     throw new Error('daemon upgrade failed: replacement daemon identity did not change')
 
   const replacementDisposition = compareDaemonVersion(replacement.version, cliVersion)
   if (replacementDisposition === 'legacy' || replacementDisposition === 'outdated' || replacementDisposition === 'invalid-cli')
     throw new Error(`daemon upgrade failed: replacement version ${replacement.version ?? 'legacy'} is older than CLI ${cliVersion}`)
+  if (cliBuildId !== undefined && replacement.buildId !== cliBuildId)
+    throw new Error(`daemon upgrade failed: replacement build ID ${replacement.buildId ?? 'release'} does not match CLI build ID ${cliBuildId}`)
 
   deps.debug?.(`daemon upgraded: pid ${state.pid} -> ${replacement.pid}`)
   return { state: replacement, upgraded: true }

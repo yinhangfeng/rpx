@@ -31,6 +31,35 @@ const HOME = '/home/dev'
 const UID = '11111111111111111111111111111111' as ServiceUid
 
 describe('resolvedSiteFromRegistry', () => {
+  it('carries API type and defaults legacy registry records to web', () => {
+    const api = resolvedSiteFromRegistry({
+      uid: UID,
+      kind: 'managed',
+      persistence: 'persistent',
+      id: 'api',
+      to: 'api.localhost',
+      cwd: '/srv/api',
+      command: ['bun', 'run', 'dev'],
+      serviceType: 'api',
+      generation: 1,
+      createdAt: '2026-09-13T00:00:00.000Z',
+    })
+    const legacy = resolvedSiteFromRegistry({
+      uid: '2'.repeat(32),
+      kind: 'managed',
+      persistence: 'persistent',
+      id: 'web',
+      to: 'web.localhost',
+      cwd: '/srv/web',
+      command: ['bun', 'run', 'dev'],
+      generation: 1,
+      createdAt: '2026-09-13T00:00:00.000Z',
+    })
+
+    expect(api).toMatchObject({ serviceType: 'api', definition: { serviceType: 'api' } })
+    expect(legacy).toMatchObject({ serviceType: 'web', definition: { serviceType: 'web' } })
+  })
+
   it('preserves persistent uid identity and does not create a config projection', () => {
     const entry: ManagedRegistryEntry = {
       uid: UID,

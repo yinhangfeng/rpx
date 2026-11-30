@@ -281,6 +281,31 @@ describe('SiteSupervisor', () => {
     })])
   })
 
+  it('reports a missing executable as a site failure without crashing the daemon', async () => {
+    await mkdir()
+    const site = stacksSite({
+      id: 'missing-command',
+      command: ['rpx-test-command-that-does-not-exist'] as unknown as string,
+      source: 'registry' as ResolvedSite['source'],
+      generation: 3,
+    })
+    const sup = new SiteSupervisor({
+      resolver: resolverFor(site),
+      rpxDir,
+      registryDir: rpxDir,
+      pickPort: async preferred => preferred,
+      probePort: async () => false,
+      clearRuntimeAndRoutes: async () => undefined,
+    })
+    supervisors.push(sup)
+
+    expect(await sup.startById('missing-command')).toMatchObject({
+      kind: 'failed',
+      error: 'failed to spawn: Executable not found in $PATH: "rpx-test-command-that-does-not-exist"',
+    })
+    await new Promise(resolve => setTimeout(resolve, 10))
+  })
+
   it('stops a registry-owned site by id without deleting its definition', async () => {
     await mkdir()
     const proc = fakeProc(314)
@@ -1131,6 +1156,53 @@ describe('SiteSupervisor uid lifecycle', () => {
     resolveExit(null)
     await stopping
     expect(signals).toEqual(['SIGTERM', 'SIGKILL'])
+  })
+})
+
+describe('SiteSupervisor startup waiters', () => {
+  let rpxDir: string
+  const supervisors: SiteSupervisor[] = []
+
+  afterEach(async () => {
+    await Promise.all(supervisors.map(supervisor => supervisor.stopAll()))
+    supervisors.length = 0
+    if (rpxDir)
+      await fsp.rm(rpxDir, { recursive: true, force: true }).catch(() => {})
+  })
+
+  it('waits for a host readiness flight without extending it and lets one caller abort', async () => {
+    rpxDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'rpx-host-waiter-'))
+    const proc = fakeProc(1001)
+    let ready = false
+    const supervisor = new SiteSupervisor({
+      resolver: resolverFor(stacksSite()),
+      rpxDir,
+      registryDir: rpxDir,
+      launcher: () => proc.handle,
+      pickPort: async preferred => preferred,
+      probePort: async () => ready,
+      publishRuntime: async () => undefined,
+      clearRuntimeAndRoutes: async () => undefined,
+      pollIntervalMs: 5,
+    })
+    supervisors.push(supervisor)
+
+    const abort = new AbortController()
+    let pendingSettled = false
+    const pending = supervisor.waitForHostReady('myapp.localhost', abort.signal)
+      .finally(() => { pendingSettled = true })
+    const survivor = supervisor.waitForHostReady('myapp.localhost')
+
+    await Bun.sleep(20)
+    expect(pendingSettled).toBe(false)
+    expect(supervisor.list()[0]?.state).toBe('starting')
+    abort.abort()
+    await expect(pending).rejects.toThrow(/abort/i)
+    expect(supervisor.list()[0]?.state).toBe('starting')
+
+    ready = true
+    await expect(survivor).resolves.toMatchObject({ kind: 'ready' })
+    expect(supervisor.list()[0]?.state).toBe('running')
   })
 })
 

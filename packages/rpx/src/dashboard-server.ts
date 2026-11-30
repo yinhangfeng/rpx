@@ -144,6 +144,10 @@ export interface DashboardSiteDeps {
   mode: 'daemon' | 'single'
   /** Resolve the dashboard DTO for the host the request arrived on. */
   resolveSite: (host: string) => Promise<SiteStatusDto | null> | SiteStatusDto | null
+  /** Resolve the active global Dashboard URL at request time. */
+  managementUrl?: () => string | undefined
+  /** Version of the daemon rendering this site Dashboard. */
+  daemonVersion?: () => string | undefined
   /** Collect process-tree resources for a live managed service. */
   resources?: (uid: ServiceUid) => Promise<ProcessTreeResourceDto>
   /** Absolute log path for a uid; return undefined when the site has none. */
@@ -193,9 +197,15 @@ export function createDashboardSiteMiddleware(deps: DashboardSiteDeps): (req: Re
     // GET / or '' -> dashboard HTML
     if ((rest === '/' || rest === '') && req.method === 'GET') {
       const status = (await deps.resolveSite(hostOf(req))) ?? null
+      const managementUrl = deps.managementUrl?.()
+      const daemonVersion = deps.daemonVersion?.()
       return renderDashboardHtml({
         scope: 'site',
-        bootstrap: { status },
+        bootstrap: {
+          status,
+          ...(managementUrl ? { managementUrl } : {}),
+          ...(daemonVersion ? { daemonVersion } : {}),
+        },
         sitePath: prefix,
       })
     }

@@ -180,6 +180,16 @@ export type {
   StopDaemonResult,
 } from './daemon'
 
+export {
+  LINUX_USER_DAEMON_UNIT,
+  isLinuxUserDaemonManaged,
+  linuxUserDaemonUnitPath,
+  parseLinuxUserDaemonStatus,
+  renderLinuxUserDaemonUnit,
+} from './linux-user-systemd'
+
+export type { LinuxUserDaemonStatus } from './linux-user-systemd'
+
 export { applyImgxTransform, hasImgxParams, parseImgxParams, resolveImgx } from './imgx'
 export type { ImgxTransform, ResolvedImgxOptions } from './imgx'
 

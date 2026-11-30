@@ -96,28 +96,37 @@ When rpx generates certificates, it attempts to add them to your system's trust 
 
 If you encounter certificate warnings in your browser, you may need to manually trust the generated CA certificate. See [Advanced SSL Configuration](/advanced/ssl-configuration) for more details.
 
-## One CA for every rpx service
+## One CA for every rpx daemon service
 
-rpx does **not** issue a pile of unrelated self-signed certificates. It creates a single local **Root CA** once (persisted at `~/.stacks/ssl/rpx-root-ca.crt`, private key mode `0600`) and signs every per-service leaf certificate from it. Because the CA is a singleton, you only ever trust **one** file, and every current and future rpx HTTPS service is trusted automatically.
+A daemon-owned rpx installation persists one canonical **Root CA** at
+`~/.stacks/rpx/ca/rpx-root-ca.crt` (the adjacent private key is mode `0600`).
+The daemon signs separate leaf certificates for the shared gateway, dedicated
+listeners, and the Dashboard from that one Root CA. A remote client therefore
+installs one public file and can trust every daemon HTTPS endpoint whose leaf
+contains the opened hostname or IP as a SAN.
 
-The CA is created on the **first** run that needs HTTPS (`rpx start`, the daemon, or `rpx gateway`) and reused on every subsequent run — it is never regenerated unless you delete it.
+The daemon creates the canonical CA on its first HTTPS start and reuses it on
+every subsequent start. Leaf certificate files may remain under their own
+service directories; they are not trust anchors. Library callers that supply a
+custom TLS base directory continue to control their own CA unless they opt into
+the daemon canonical CA explicitly.
 
-Trust it once per machine:
+Trust the daemon CA once per client machine:
 
 ```bash
 # Linux (Debian/Ubuntu)
-sudo cp ~/.stacks/ssl/rpx-root-ca.crt /usr/local/share/ca-certificates/
+sudo cp ~/.stacks/rpx/ca/rpx-root-ca.crt /usr/local/share/ca-certificates/rpx-root-ca.crt
 sudo update-ca-certificates
 
 # Linux (Fedora/RHEL)
-sudo cp ~/.stacks/ssl/rpx-root-ca.crt /etc/pki/ca-trust/source/anchors/
+sudo cp ~/.stacks/rpx/ca/rpx-root-ca.crt /etc/pki/ca-trust/source/anchors/rpx-root-ca.crt
 sudo update-ca-trust extract
 
 # macOS
-sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ~/.stacks/ssl/rpx-root-ca.crt
+sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ~/.stacks/rpx/ca/rpx-root-ca.crt
 
 # Windows (Administrator)
-certutil -addstore -f "ROOT" %USERPROFILE%\.stacks\ssl\rpx-root-ca.crt
+certutil -addstore -f "ROOT" %USERPROFILE%\.stacks\rpx\ca\rpx-root-ca.crt
 ```
 
 > Firefox keeps its own trust store (NSS). Either import the CA in Firefox, or set `security.enterprise_roots.enabled` to `true` so it reads the system store.
@@ -131,3 +140,31 @@ When you reach a service by an IP literal (`https://127.0.0.1:8443`, `https://19
 2. **An IP-literal request sends no SNI.** With no server name, the TLS listener falls back to its default context; rpx serves a certificate that covers the IP, so the handshake still validates.
 
 For a dedicated, long-lived deployment (a Raspberry Pi, a LAN box that answers a fixed private IP and/or a `.local` name), use [`localCa`](/advanced/lan-gateway) to pin exactly the hosts and IPs you want on the leaf and optionally install trust automatically with `--install-trust`.
+
+## Remote clients: trust one daemon CA
+
+A daemon-owned RPX installation has one client-installable Root CA at
+`~/.stacks/rpx/ca/rpx-root-ca.crt`. Dedicated IP listeners, the Dashboard, and
+the shared development gateway use separate leaf certificates, but every leaf is
+signed by this same Root CA. The private sibling
+`~/.stacks/rpx/ca/rpx-root-ca.key` never leaves the development machine.
+
+After upgrading to unified CA support, restart the daemon so it reissues any
+existing leaves. Older CA files under `~/.stacks/ssl`, `dedicated-ca`, and
+`dashboard-ca` may remain on disk for rollback diagnosis, but they are not a
+remote-client trust source.
+
+On a Mac that opens a remote development machine, copy and install only the
+public canonical CA:
+
+```bash
+scp <user>@<dev-host>:~/.stacks/rpx/ca/rpx-root-ca.crt ~/Downloads/rpx-root-ca.crt
+sudo security add-trusted-cert -d -r trustRoot \
+  -k /Library/Keychains/System.keychain \
+  ~/Downloads/rpx-root-ca.crt
+```
+
+Restart the browser after import. A trusted CA makes a connection trusted only
+when the endpoint leaf is signed by that CA and its SAN contains the opened
+domain or IP. Certificate matching does **not** include a port, so an IP URL
+requires that IP as an `iPAddress` SAN regardless of the port number.

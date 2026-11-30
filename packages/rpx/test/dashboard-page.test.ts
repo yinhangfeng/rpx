@@ -80,6 +80,91 @@ describe('renderDashboardHtml', () => {
     expect(sitePage).toContain('id="detail-container"')
   })
 
+  it('renders a same-tab installation instructions link on the global dashboard', async () => {
+    const html = await htmlOf(renderDashboardHtml({
+      scope: 'global',
+      bootstrap: { scope: 'global', status: { services: [] } },
+      sitePath: '/__rpx__',
+    }))
+
+    expect(html).toContain('id="global-trust-link"')
+    expect(html).toContain('href="/trust"')
+    expect(html).toContain('>证书安装说明</a>')
+    expect(html).not.toContain('id="global-trust-link" target="_blank"')
+  })
+
+  it('renders daemon version on global and daemon-owned site Dashboards', async () => {
+    const globalHtml = await htmlOf(renderDashboardHtml({
+      scope: 'global',
+      bootstrap: { scope: 'global', status: { daemon: { version: '0.12.0-vuact.0' }, services: [], sharedPorts: [] } },
+      sitePath: '/__rpx__',
+    }))
+    const siteHtml = await htmlOf(renderDashboardHtml({
+      scope: 'site',
+      bootstrap: { ...siteBootstrap, daemonVersion: '0.12.0-vuact.0' },
+      sitePath: '/__rpx__',
+    }))
+
+    expect(globalHtml).toContain('<span id="global-daemon-version" class="daemon-version">rpx v0.12.0-vuact.0 · </span>')
+    expect(globalHtml).toContain("setText(el('global-daemon-version'), status.daemon && status.daemon.version ? 'rpx v' + status.daemon.version + ' · ' : '')")
+    expect(siteHtml).toContain('id="site-daemon-version"')
+    expect(siteHtml).toContain('rpx v0.12.0-vuact.0')
+  })
+
+  it('renders a same-tab Home link to the management dashboard on a normal site page', async () => {
+    const html = await htmlOf(renderDashboardHtml({
+      scope: 'site',
+      bootstrap: { ...siteBootstrap, managementUrl: 'https://127.0.0.1:7778/', daemonVersion: '0.12.0-vuact.0' },
+      sitePath: '/__rpx__',
+    }))
+
+    const headerStart = html.indexOf('id="site-header"')
+    const headerEnd = html.indexOf('</div>', headerStart)
+    const header = html.slice(headerStart, headerEnd)
+    expect(headerStart).toBeGreaterThanOrEqual(0)
+    expect(header.indexOf('id="site-home-link"')).toBeLessThan(header.indexOf('id="site-daemon-version"'))
+    expect(html).toContain('id="site-home-link"')
+    expect(html).toContain('href="https://127.0.0.1:7778/"')
+    expect(html).toContain('>Home</a>')
+    expect(html).toContain('id="site-daemon-version"')
+    expect(html).not.toContain('id="site-home-link" target="_blank"')
+  })
+
+  it('hides Home when no management URL is available', async () => {
+    const html = await htmlOf(renderDashboardHtml({
+      scope: 'site',
+      bootstrap: { ...siteBootstrap, daemonVersion: '0.12.0-vuact.0' },
+      sitePath: '/__rpx__',
+    }))
+
+    expect(html).toContain('id="site-header"')
+    expect(html).toContain('id="site-daemon-version"')
+    expect(html).not.toContain('id="site-home-link"')
+  })
+
+  it('hides Home in boot mode', async () => {
+    const html = await htmlOf(renderDashboardHtml({
+      scope: 'site',
+      bootstrap: { ...siteBootstrap, managementUrl: 'https://127.0.0.1:7778/', daemonVersion: '0.12.0-vuact.0' },
+      sitePath: '/__rpx__',
+      boot: true,
+    }))
+
+    expect(html).toContain('id="site-header"')
+    expect(html).toContain('id="site-daemon-version"')
+    expect(html).not.toContain('id="site-home-link"')
+  })
+
+  it('does not render site Home navigation on the global dashboard', async () => {
+    const html = await htmlOf(renderDashboardHtml({
+      scope: 'global',
+      bootstrap: { scope: 'global', status: { services: [] }, managementUrl: 'https://127.0.0.1:7778/' },
+      sitePath: '/__rpx__',
+    }))
+
+    expect(html).not.toContain('id="site-home-link"')
+  })
+
   it('renders a same-tab target Dashboard link for every linkable global row', async () => {
     const row = {
       ...siteBootstrap.status,
@@ -94,6 +179,32 @@ describe('renderDashboardHtml', () => {
     expect(html).toContain('class="service-row-link"')
     expect(html).not.toContain('fetch(statusUrl(_expandedUid))')
     expect(html).not.toContain('id="detail-container"')
+  })
+
+  it('renders public URL, compact CWD, and a safe open-service action in global rows', async () => {
+    const cwd = '/data00/home/dev/oneteam_workspaces/1234567890/workdir/apps/configuration'
+    const html = await htmlOf(renderDashboardHtml({
+      scope: 'global',
+      bootstrap: {
+        scope: 'global',
+        status: { services: [{ ...siteBootstrap.status, publicUrl: 'https://192.0.2.10:8215', cwd }] },
+      },
+      sitePath: '/__rpx__',
+    }))
+
+    expect(html).toContain('<th>Public URL</th><th>CWD</th>')
+    expect(html).toContain('<th>Actions</th>')
+    expect(html).toContain('function compactPath(value, max)')
+    expect(html).toContain('class="cwd-path" title="')
+    expect(html).toContain('class="open-service-button"')
+    expect(html).toContain('target="_blank" rel="noopener noreferrer"')
+    expect(html).toContain('function safePublicUrl(value)')
+    expect(html).toContain("url.protocol !== 'http:' && url.protocol !== 'https:'")
+    expect(html).toContain('patchOpenServiceCell(cells[11], safeUrl)')
+    expect(html).toContain('patchDashboardCell(cells[index], dashboardUrl)')
+    expect(html).not.toContain('row.replaceWith(next)')
+    expect(html).toContain('"publicUrl":"https://192.0.2.10:8215"')
+    expect(html).toContain(`"cwd":"${cwd}"`)
   })
 
   it('leaves a global row without a target Dashboard URL unlinked', async () => {
@@ -113,6 +224,23 @@ describe('renderDashboardHtml', () => {
       'https://api.localhost', 'https://api.localhost/__rpx__/',
     ])
       expect(html).toContain(expected)
+  })
+
+  it('renders resolved dependency status dots and actions before relationships', async () => {
+    const html = await htmlOf(renderDashboardHtml({ scope: 'site', bootstrap: siteBootstrap, sitePath: '/__rpx__' }))
+
+    expect(html).toContain("'<span class=\"relationship-state\"><span class=\"dot ' + esc(target.state) + '\"></span>' + esc(target.state) + '</span>' + actions + '</li>'")
+
+    const detailHtmlStart = html.indexOf('function detailHtml(s)')
+    const detailHtmlEnd = html.indexOf('function field(detail, name)', detailHtmlStart)
+    const detailHtml = html.slice(detailHtmlStart, detailHtmlEnd)
+    expect(detailHtml.indexOf('actionsRegionHtml(s)')).toBeLessThan(detailHtml.indexOf('relationshipsRegionHtml(s.relationships)'))
+
+    const unresolvedStart = html.indexOf('html += unresolved.map(function (dependency) {')
+    const unresolvedEnd = html.indexOf("}).join('') + '</ul>'", unresolvedStart)
+    const unresolvedHtml = html.slice(unresolvedStart, unresolvedEnd)
+    expect(unresolvedHtml).toContain("'<span class=\"relationship-state\">' + esc(dependency.state) + '</span></li>'")
+    expect(unresolvedHtml).not.toContain('class=\"dot ')
   })
 
   it('does not put relationships into a status bootstrap when they are absent', async () => {
@@ -140,7 +268,7 @@ describe('renderDashboardHtml', () => {
     expect(html).toContain('function idleLabel(s)')
     expect(html).toContain("return active ? 'active' : fmtMs(s.idleMs)")
     expect(html).toContain('globalCell(s, idleLabel(s))')
-    expect(html).toContain('setText(cells[7], idleLabel(s))')
+    expect(html).toContain('setText(globalCellNode(cells[9]), idleLabel(s))')
     expect(html).toContain("fmtMs(s.uptimeMs) + ' / ' + idleLabel(s)")
   })
 

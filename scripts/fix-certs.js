@@ -1,17 +1,11 @@
 #!/usr/bin/env bun
 
-/**
- * RPX Certificate Trust Helper
- * This script automates the process of trusting certificates for the RPX tool.
- * Run with: bun scripts/fix-certs.js
- */
-
-import { execSync } from 'node:child_process'
+/** Trust the one daemon-owned RPX Root CA; never resurrect legacy per-flow CAs. */
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
-import path from 'node:path'
+import { canonicalRpxRootCaPath, resolveRpxTrustAnchor } from './rpx-ca-paths'
 
-// Colors for terminal output
 const colors = {
   reset: '\x1B[0m',
   red: '\x1B[31m',
@@ -21,149 +15,60 @@ const colors = {
   cyan: '\x1B[36m',
   bold: '\x1B[1m',
 }
+const home = os.homedir()
+const anchor = resolveRpxTrustAnchor(home, fs.existsSync)
+const expected = canonicalRpxRootCaPath(home)
+
+function commandExists(command) {
+  try {
+    execFileSync('sh', ['-c', 'command -v "$1"', 'sh', command], { stdio: 'ignore' })
+    return true
+  }
+  catch {
+    return false
+  }
+}
 
 console.log(`${colors.blue}${colors.bold}===== RPX Certificate Trust Helper =====${colors.reset}`)
-console.log(`${colors.cyan}This utility will help you trust the RPX development certificates${colors.reset}`)
-
-// Find SSL directory and certificates
-const sslDir = path.join(os.homedir(), '.stacks', 'ssl')
-
-if (!fs.existsSync(sslDir)) {
-  console.error(`${colors.red}Error: SSL directory not found at ${sslDir}${colors.reset}`)
-  console.error(`${colors.yellow}Have you run 'rpx start' at least once to generate certificates?${colors.reset}`)
+if (!anchor) {
+  console.error(`${colors.red}Unified RPX Root CA not found: ${expected}${colors.reset}`)
+  console.error(`${colors.yellow}Start or restart the rpx daemon first; do not install legacy certificates from ~/.stacks/ssl.${colors.reset}`)
   process.exit(1)
 }
 
-// Find all certificate files
-const files = fs.readdirSync(sslDir)
-const caCerts = files.filter(file => file.endsWith('.ca.crt'))
-const serverCerts = files.filter(file => file.endsWith('.crt') && !file.endsWith('.ca.crt'))
-
-if (caCerts.length === 0 && serverCerts.length === 0) {
-  console.error(`${colors.red}No certificates found in ${sslDir}${colors.reset}`)
-  console.error(`${colors.yellow}Please run 'rpx start' first to generate certificates${colors.reset}`)
-  process.exit(1)
-}
-
-console.log(`${colors.green}Found these certificates:${colors.reset}`)
-console.log(`${colors.blue}CA Certificates:${colors.reset}`)
-caCerts.forEach(cert => console.log(`- ${colors.green}${cert}${colors.reset}`))
-console.log(`${colors.blue}Server Certificates:${colors.reset}`)
-serverCerts.forEach(cert => console.log(`- ${colors.green}${cert}${colors.reset}`))
-
-// Trust certificates based on platform
-const platform = os.platform()
-console.log(`\n${colors.blue}${colors.bold}Trusting certificates on ${platform}...${colors.reset}`)
+console.log(`${colors.cyan}Trusting the unified RPX Root CA: ${anchor}${colors.reset}`)
+console.log(`${colors.yellow}Never copy or install the adjacent rpx-root-ca.key private key.${colors.reset}`)
 
 try {
-  if (platform === 'darwin') {
-    // macOS
-    console.log(`${colors.yellow}This may prompt for your password...${colors.reset}`)
-
-    // Trust CA certificates
-    for (const cert of caCerts) {
-      const certPath = path.join(sslDir, cert)
-      console.log(`${colors.blue}Trusting CA certificate: ${cert}${colors.reset}`)
-
-      try {
-        // Add to system keychain (requires sudo)
-        execSync(`sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "${certPath}"`, { stdio: 'inherit' })
-
-        // Also add to login keychain (doesn't require sudo)
-        execSync(`security add-trusted-cert -d -r trustRoot -k ~/Library/Keychains/login.keychain-db "${certPath}"`)
-
-        console.log(`${colors.green}Successfully trusted CA certificate: ${cert}${colors.reset}`)
-      }
-      catch (error) {
-        console.error(`${colors.red}Failed to trust CA certificate: ${cert}${colors.reset}`)
-        console.error(error.message)
-      }
+  if (os.platform() === 'darwin') {
+    execFileSync('sudo', ['security', 'add-trusted-cert', '-d', '-r', 'trustRoot', '-k', '/Library/Keychains/System.keychain', anchor], { stdio: 'inherit' })
+  }
+  else if (os.platform() === 'linux') {
+    if (commandExists('update-ca-certificates')) {
+      const certDir = '/usr/local/share/ca-certificates/rpx'
+      execFileSync('sudo', ['mkdir', '-p', certDir], { stdio: 'inherit' })
+      execFileSync('sudo', ['cp', anchor, `${certDir}/rpx-root-ca.crt`], { stdio: 'inherit' })
+      execFileSync('sudo', ['update-ca-certificates'], { stdio: 'inherit' })
     }
-
-    // Trust server certificates in login keychain
-    for (const cert of serverCerts) {
-      const certPath = path.join(sslDir, cert)
-      console.log(`${colors.blue}Trusting server certificate: ${cert}${colors.reset}`)
-
-      try {
-        execSync(`security add-trusted-cert -d -r trustRoot -k ~/Library/Keychains/login.keychain-db "${certPath}"`)
-        console.log(`${colors.green}Successfully trusted server certificate: ${cert}${colors.reset}`)
-      }
-      catch (error) {
-        console.error(`${colors.red}Failed to trust server certificate: ${cert}${colors.reset}`)
-      }
+    else if (commandExists('update-ca-trust')) {
+      const certDir = '/etc/pki/ca-trust/source/anchors'
+      execFileSync('sudo', ['mkdir', '-p', certDir], { stdio: 'inherit' })
+      execFileSync('sudo', ['cp', anchor, `${certDir}/rpx-root-ca.crt`], { stdio: 'inherit' })
+      execFileSync('sudo', ['update-ca-trust', 'extract'], { stdio: 'inherit' })
+    }
+    else {
+      throw new Error('neither update-ca-certificates nor update-ca-trust is available')
     }
   }
-  else if (platform === 'linux') {
-    // Linux
-    console.log(`${colors.yellow}This may prompt for your password...${colors.reset}`)
-
-    // Create a directory for our certificates
-    const certDir = '/usr/local/share/ca-certificates/rpx'
-    execSync(`sudo mkdir -p "${certDir}"`)
-
-    // Copy all certificates
-    for (const cert of [...caCerts, ...serverCerts]) {
-      const certPath = path.join(sslDir, cert)
-      console.log(`${colors.blue}Installing certificate: ${cert}${colors.reset}`)
-      execSync(`sudo cp "${certPath}" "${certDir}/"`, { stdio: 'inherit' })
-    }
-
-    // Update CA certificates
-    console.log(`${colors.blue}Updating CA certificates...${colors.reset}`)
-    execSync('sudo update-ca-certificates', { stdio: 'inherit' })
-
-    console.log(`${colors.green}Successfully installed certificates${colors.reset}`)
-  }
-  else if (platform === 'win32') {
-    // Windows
-    console.log(`${colors.yellow}This requires administrator privileges...${colors.reset}`)
-
-    for (const cert of caCerts) {
-      const certPath = path.join(sslDir, cert)
-      console.log(`${colors.blue}Trusting CA certificate: ${cert}${colors.reset}`)
-
-      // Create a PowerShell script
-      const psScript = `
-$cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2("${certPath.replace(/\\/g, '\\\\')}")
-$store = New-Object System.Security.Cryptography.X509Certificates.X509Store("ROOT", "LocalMachine")
-$store.Open("ReadWrite")
-$store.Add($cert)
-$store.Close()
-Write-Host "Certificate trusted successfully!"
-`
-
-      const psPath = path.join(os.tmpdir(), 'rpx-trust.ps1')
-      fs.writeFileSync(psPath, psScript)
-
-      try {
-        execSync(`powershell -ExecutionPolicy Bypass -File "${psPath}"`, { stdio: 'inherit' })
-        console.log(`${colors.green}Successfully trusted CA certificate: ${cert}${colors.reset}`)
-      }
-      catch (error) {
-        console.error(`${colors.red}Failed to trust CA certificate: ${cert}${colors.reset}`)
-        console.error(error.message)
-      }
-
-      // Clean up
-      try { fs.unlinkSync(psPath) }
-      catch (e) { /* ignore */ }
-    }
+  else if (os.platform() === 'win32') {
+    execFileSync('certutil', ['-addstore', '-f', 'ROOT', anchor], { stdio: 'inherit' })
   }
   else {
-    console.log(`${colors.red}Automatic certificate trust is not supported on ${platform}${colors.reset}`)
-    console.log(`${colors.yellow}Please manually trust the certificates in ${sslDir}${colors.reset}`)
+    throw new Error(`automatic trust is unsupported on ${os.platform()}; install ${anchor} in your system trust store`)
   }
-
-  console.log(`\n${colors.blue}${colors.bold}===== Browser Instructions =====${colors.reset}`)
-  console.log(`${colors.yellow}After trusting certificates:${colors.reset}`)
-  console.log(`1. ${colors.green}Restart all browser instances${colors.reset}`)
-  console.log(`2. If you still see warnings in Chrome/Edge/Arc, type ${colors.green}thisisunsafe${colors.reset} on the warning page`)
-  console.log(`   (you won't see what you're typing, but it will bypass the warning)`)
-
-  console.log(`\n${colors.green}${colors.bold}Certificate trust process completed!${colors.reset}`)
+  console.log(`${colors.green}Unified RPX Root CA trusted. Restart the browser before retrying HTTPS.${colors.reset}`)
 }
 catch (error) {
-  console.error(`${colors.red}Error: ${error.message}${colors.reset}`)
+  console.error(`${colors.red}Failed to trust ${anchor}: ${error.message}${colors.reset}`)
   process.exit(1)
 }
