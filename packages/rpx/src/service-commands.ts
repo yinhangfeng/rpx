@@ -75,7 +75,7 @@ export interface ServiceCommandDeps {
 }
 
 const CHANGED_FIELDS = [
-  'kind', 'id', 'to', 'from', 'path', 'pathRewrites', 'cleanUrls', 'changeOrigin', 'imgx', 'static', 'auth', 'loadBalancer',
+  'kind', 'serviceType', 'id', 'to', 'from', 'path', 'pathRewrites', 'cleanUrls', 'changeOrigin', 'imgx', 'static', 'auth', 'loadBalancer',
   'cwd', 'cwdKey', 'command', 'env', 'idleTimeoutMs', 'checkCwdOnIdle', 'upstreamPort', 'routes', 'selfRegisters', 'listen',
   'dependsOn', 'dependsOnSelector',
 ] as const

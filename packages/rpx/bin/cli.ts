@@ -19,7 +19,22 @@ import {
   defaultDaemonSpawnCommand, defaultOnDemandDaemonSpawnCommand, ensureDaemonRunning, getDaemonPidPath, getDaemonRpxDir,
   isDaemonRunning, readDaemonPid, reconcileDevelopmentDnsOnIdle, runDaemon, stopDaemon,
 } from '../src/daemon'
-import { getRegistryDir, readAll, removePersistentService } from '../src/registry'
+import {
+  LINUX_USER_DAEMON_UNIT,
+  ensureLinuxUserDaemon,
+  isLinuxUserDaemonManaged,
+  readLinuxUserDaemonStatus,
+  restartLinuxUserDaemon,
+  stopLinuxUserDaemon,
+  type LinuxUserDaemonStatus,
+} from '../src/linux-user-systemd'
+import {
+  startExplicitLinuxUserDaemon,
+  startOrReuseLinuxUserDaemon,
+  shouldUseLinuxUserDaemon,
+  tryRestartLinuxUserDaemon,
+} from '../src/linux-user-daemon-lifecycle'
+import { getRegistryDir, isPidAlive, readAll, removePersistentService } from '../src/registry'
 import type { ListenerTarget } from '../src/registry'
 import { maybeUpgradeIdleDaemon, type DaemonUpgradeResult } from '../src/daemon-upgrade'
 import type { DefinitionCommand, DefinitionCommandResult, ServiceCommandDeps } from '../src/service-commands'
@@ -54,7 +69,7 @@ import type { ServiceSelector, ServiceView } from '../src/service-selector'
 import { mergeServiceViews, resolveServiceSelector } from '../src/service-selector'
 import { DEFAULT_GATEWAY_CERTS_DIR, DEFAULT_GATEWAY_SITES_DIR, startGateway } from '../src/gateway'
 import { isMultiProxyConfig } from '../src/utils'
-import { version } from '../src/version'
+import { localBuildId, version } from '../src/version'
 
 const cli = new CLI('rpx')
 const rawArgs = process.argv.slice(2)
@@ -68,6 +83,7 @@ interface ServiceOptions {
   to?: string
   cwd?: string
   cwdKey?: string | boolean
+  serviceType?: 'web' | 'api'
   listenPort?: string | number
   listenPortStart?: string | number
   listenProtocol?: 'http' | 'https'
@@ -185,6 +201,26 @@ function paths(opts: ServiceOptions) {
   return { rpxDir, registryDir: resolve(originalCwd, opts.registryDir ?? join(rpxDir, 'registry.d')) }
 }
 
+function rawOptionPresent(name: string): boolean {
+  return optionArgs.some(arg => arg === '--' + name || arg.startsWith('--' + name + '='))
+}
+
+function usesLinuxUserDaemon(opts: ServiceOptions & Partial<DaemonStartOptions>, daemonStart = false): boolean {
+  return shouldUseLinuxUserDaemon({
+    platform: process.platform,
+    foreground: daemonStart && (opts.foreground || process.env.RPX_DAEMON_FOREGROUND === '1'),
+    customRpxDir: rawOptionPresent('rpx-dir'),
+    customRegistryDir: rawOptionPresent('registry-dir'),
+    customHttpsPort: daemonStart && rawOptionPresent('https-port'),
+    customHttpPort: daemonStart && rawOptionPresent('http-port'),
+    customHostname: daemonStart && rawOptionPresent('hostname'),
+    customListenPortStart: daemonStart && rawOptionPresent('listen-port-start'),
+    customCertsDir: daemonStart && rawOptionPresent('certs-dir'),
+    customWorkers: daemonStart && rawOptionPresent('workers'),
+    noOnDemand: daemonStart && (opts.onDemand === false || rawOptionPresent('no-on-demand')),
+  })
+}
+
 async function registryRecords(registryDir: string): Promise<PersistentServiceRecord[]> {
   // readAll adds only a legacy presentation field; uid records are validated by the registry.
   return (await readAll(registryDir)).map(({ source: _source, ...entry }) => entry as PersistentServiceRecord)
@@ -203,7 +239,51 @@ async function waitForServiceDaemonState(rpxDir: string, pid: number): Promise<D
   throw new Error('timed out waiting for service daemon state')
 }
 
+async function waitForLinuxUserDaemonState(rpxDir: string, expectedPid?: number): Promise<DaemonState> {
+  const deadline = Date.now() + 15_000
+  do {
+    const state = await readDaemonState(rpxDir)
+    const pid = expectedPid ?? state?.pid
+    if (state?.onDemand && pid !== undefined && state.pid === pid && await isDaemonRunning(rpxDir))
+      return state
+    await Bun.sleep(25)
+  } while (Date.now() < deadline)
+  throw new Error('timed out waiting for Linux user service daemon state')
+}
+
+function linuxUserDaemonDeps(opts: ServiceOptions & Partial<DaemonStartOptions>) {
+  const { rpxDir } = paths(opts)
+  return {
+    daemonRunning: () => isDaemonRunning(rpxDir),
+    readDaemonPid: () => readDaemonPid(rpxDir),
+    readUnitStatus: () => readLinuxUserDaemonStatus(),
+    ensureUnit: () => ensureLinuxUserDaemon(),
+    restartUnit: () => restartLinuxUserDaemon(),
+    stopDirect: async () => { await stopDaemon({ rpxDir, verbose: opts.verbose }) },
+    waitForState: (pid?: number) => waitForLinuxUserDaemonState(rpxDir, pid),
+    beforeMigrate: () => console.log('migrating detached rpx daemon into Linux user service; managed services will stop during the one-time migration'),
+  }
+}
+
+async function readLinuxUserDaemonStatusSafely(): Promise<LinuxUserDaemonStatus> {
+  try {
+    return await readLinuxUserDaemonStatus()
+  }
+  catch (error) {
+    return {
+      name: LINUX_USER_DAEMON_UNIT,
+      installed: false,
+      enabled: null,
+      activeState: null,
+      mainPid: null,
+      error: error instanceof Error ? error.message : String(error),
+    }
+  }
+}
+
 async function startOrReuseServiceDaemon(opts: ServiceOptions): Promise<DaemonState> {
+  if (usesLinuxUserDaemon(opts))
+    return startOrReuseLinuxUserDaemon(linuxUserDaemonDeps(opts))
   const { rpxDir, registryDir } = paths(opts)
   const ensured = await ensureDaemonRunning({ rpxDir, spawnCommand: [...defaultOnDemandDaemonSpawnCommand(), '--rpx-dir', rpxDir, '--registry-dir', registryDir], spawnCwd: originalCwd, waitForState: true, startupTimeoutMs: 15_000, verbose: opts.verbose })
   return waitForServiceDaemonState(rpxDir, ensured.pid)
@@ -248,12 +328,28 @@ async function preflightServiceDaemon(opts: ServiceOptions, state: DaemonState, 
   const pending = daemonUpgradePreflights.get(key)
   if (pending) return pending
 
+  if (usesLinuxUserDaemon(opts)) {
+    const unit = await readLinuxUserDaemonStatusSafely()
+    if (unit.error)
+      return { state, upgraded: false }
+    if (!isLinuxUserDaemonManaged(unit, state.pid))
+      return { state, upgraded: false }
+  }
+
   const preflight = maybeUpgradeIdleDaemon(state, version, {
     status: current => daemonRuntimeStatus(rpxDir, current),
-    stop: async () => { await stopDaemon({ rpxDir, verbose: opts.verbose }) },
-    start,
+    replace: async () => {
+      if (usesLinuxUserDaemon(opts)) {
+        const replacement = await tryRestartLinuxUserDaemon(state.pid, linuxUserDaemonDeps(opts))
+        if (!replacement)
+          throw new Error('Linux user daemon stopped being systemd-managed before idle upgrade')
+        return replacement
+      }
+      await stopDaemon({ rpxDir, verbose: opts.verbose })
+      return start()
+    },
     debug: opts.verbose ? message => console.error(message) : undefined,
-  })
+  }, localBuildId)
   daemonUpgradePreflights.set(key, preflight)
   try {
     return await preflight
@@ -357,7 +453,7 @@ interface CommandJson {
   action?: string
   uid?: string | null
   id?: string | null
-  url?: string | null
+  publicUrl?: string | null
   state?: string | null
   pid?: number | null
   skipSpawn?: boolean
@@ -444,7 +540,7 @@ async function manage(verb: 'start' | 'stop' | 'restart' | 'logs' | 'unregister'
       verb,
       action: { start: 'started', stop: 'stopped', restart: 'restarted', unregister: 'unregistered' }[verb],
       uid: service.uid, id: service.id ?? null,
-      url: publicUrl(service) ?? null, state: service.state ?? null, pid: service.pid ?? null,
+      publicUrl: publicUrl(service) ?? null, state: service.state ?? null, pid: service.pid ?? null,
     } satisfies CommandJson)
     return
   }
@@ -474,9 +570,9 @@ async function define(verb: 'start' | 'register', token: string | undefined, opt
   cwdKey()
   if (cli.args.length > 1) throw new Error('only one selector is allowed')
   if (!opts.from && (opts.cleanUrls || opts.changeOrigin)) throw new Error('--clean-urls and --change-origin require static --from registration')
-  if (opts.from && (rawValues('env').length || opts.idleTimeout !== undefined || opts.upstreamPort !== undefined || checkCwdChoice() !== undefined)) throw new Error('managed process options are not valid for static registration')
+  if (opts.from && (rawValues('env').length || opts.idleTimeout !== undefined || opts.upstreamPort !== undefined || opts.serviceType !== undefined || checkCwdChoice() !== undefined)) throw new Error('managed process options are not valid for static registration')
   if (opts.config && separator >= 0) throw new Error('--config and a command after -- are mutually exclusive')
-  if (opts.config && (token || opts.uid || opts.id || opts.to || opts.cwd || cwdKey() !== undefined || opts.from || rawValues('env').length || rawValues('depends-on').length || opts.listenPort !== undefined || opts.listenPortStart !== undefined || opts.listenProtocol !== undefined || opts.listenAddress !== undefined || opts.listen === false || opts.idleTimeout !== undefined || opts.upstreamPort !== undefined || checkCwdChoice() !== undefined)) throw new Error('--config accepts only --force; register may additionally use --skip-spawn')
+  if (opts.config && (token || opts.uid || opts.id || opts.to || opts.cwd || cwdKey() !== undefined || opts.from || rawValues('env').length || rawValues('depends-on').length || opts.listenPort !== undefined || opts.listenPortStart !== undefined || opts.listenProtocol !== undefined || opts.listenAddress !== undefined || opts.listen === false || opts.idleTimeout !== undefined || opts.upstreamPort !== undefined || opts.serviceType !== undefined || checkCwdChoice() !== undefined)) throw new Error('--config accepts only --force; register may additionally use --skip-spawn')
   if (verb === 'start' && opts.config && opts.skipSpawn) throw new Error('start --config does not accept --skip-spawn')
   if (verb === 'start' && !opts.config && separator < 0 && !opts.from) return manage('start', token, opts)
   if (opts.from && (verb !== 'register' || separator >= 0 || !opts.to)) throw new Error('static registration requires --from and --to without command argv')
@@ -497,12 +593,12 @@ async function define(verb: 'start' | 'register', token: string | undefined, opt
     lastService = result.service
     return result.outcome === 'applied' ? { ok: true } : { ok: false, code: result.error?.code, message: result.error?.message }
   }
-  const buildRow = (result: DefinitionCommandResult, id?: string, url?: string): CommandJson => ({
+  const buildRow = (result: DefinitionCommandResult, id?: string, resolvedPublicUrl?: string): CommandJson => ({
     ok: result.ok,
     verb,
     action: verb === 'start' ? result.action === 'unchanged' ? 'already running' : result.ok ? 'started' : undefined : result.ok ? 'registered' : undefined,
     uid: (result.uid ?? lastService?.uid) ?? null, id: id ?? lastService?.id ?? null,
-    url: url ?? null, state: lastService?.state ?? null, pid: lastService?.pid ?? null,
+    publicUrl: resolvedPublicUrl ?? null, state: lastService?.state ?? null, pid: lastService?.pid ?? null,
     skipSpawn: opts.skipSpawn || undefined,
     restarted: result.restarted || undefined, changedFields: result.changedFields ?? null,
     code: result.code ?? null, message: result.message,
@@ -531,14 +627,14 @@ async function define(verb: 'start' | 'register', token: string | undefined, opt
       } while (Date.now() < deadline)
       if (!lastService || (!lastService.to && lastService.listen !== false && !publicUrl(lastService))) throw new Error(`timed out waiting for registered service ${resultUid}; logs: ${join(rpxDir, 'sites', `${resultUid}.log`)}`)
     }
-    let url = lastService ? publicUrl(lastService) : undefined
-    if (resultUid && !url && !opts.skipSpawn) {
+    let resolvedPublicUrl = lastService ? publicUrl(lastService) : undefined
+    if (resultUid && !resolvedPublicUrl && !opts.skipSpawn) {
       const current = await registryRecords(registryDir)
       const entry = current.find(record => record.uid === resultUid)
-      if (entry) url = publicUrl(entry)
+      if (entry) resolvedPublicUrl = publicUrl(entry)
     }
     if (opts.json) {
-      const row = buildRow(result, id, url)
+      const row = buildRow(result, id, resolvedPublicUrl)
       if (opts.config) { batchRows.push(row); lastService = undefined; return }
       emitJson(row)
       lastService = undefined
@@ -546,7 +642,7 @@ async function define(verb: 'start' | 'register', token: string | undefined, opt
     }
     if (result.changedFields?.length && !result.restarted) console.log(`changed fields: ${result.changedFields.join(', ')}`)
     const action = verb === 'start' ? result.action === 'unchanged' ? 'already running' : 'started' : 'registered'
-    console.log(`${action} ${resultUid?.slice(0, 8) ?? '-'}${id ? ` (${id})` : ''}${url ? ` ${url}` : ''}${opts.skipSpawn ? ' (daemon spawn skipped)' : ''}`)
+    console.log(`${action} ${resultUid?.slice(0, 8) ?? '-'}${id ? ` (${id})` : ''}${resolvedPublicUrl ? ` ${resolvedPublicUrl}` : ''}${opts.skipSpawn ? ' (daemon spawn skipped)' : ''}`)
     lastService = undefined
   }
   if (opts.config) {
@@ -614,7 +710,7 @@ async function define(verb: 'start' | 'register', token: string | undefined, opt
     const serviceListenPortStart = listenPortStart(opts.listenPortStart)
     if (upstreamPort !== undefined && typeof upstreamPort !== 'number') throw new Error('upstream port must be numeric')
     const dependencyRefs = await parseDependencyRefs(registryDir)
-    const input = await normalizeInput({ id: opts.id, to: opts.to, cwd: opts.cwd ?? originalCwd, cwdBase: originalCwd, cwdKey: cwdKey(), rawCwdKeys: rawValues('cwd-key', true), command: commandArgv, env: parseEnv(), idleTimeoutMs: duration(opts.idleTimeout), checkCwdOnIdle: checkCwdChoice(), upstreamPort, listen: listener(opts), listenPortStart: serviceListenPortStart, ...dependencyRefs })
+    const input = await normalizeInput({ id: opts.id, to: opts.to, cwd: opts.cwd ?? originalCwd, cwdBase: originalCwd, cwdKey: cwdKey(), rawCwdKeys: rawValues('cwd-key', true), command: commandArgv, serviceType: opts.serviceType, env: parseEnv(), idleTimeoutMs: duration(opts.idleTimeout), checkCwdOnIdle: checkCwdChoice(), upstreamPort, listen: listener(opts), listenPortStart: serviceListenPortStart, ...dependencyRefs })
     definition = { verb, uid, force: opts.force === true, input }
   }
   if (definition.input.to && !opts.skipSpawn) {
@@ -649,6 +745,7 @@ for (const verb of ['start', 'register'] as const) {
     .option('--force', 'Create or update using the highest-priority identity')
     .option('--config <path>', 'Read all managed service parameters from a config batch')
     .option('--from <upstream>', 'Static route upstream (register only)')
+    .option('--service-type <type>', 'Managed service type: web or api')
     .option('--listen-protocol <protocol>', 'Dedicated listener protocol: http or https')
     .option('--listen-address <address>', 'Dedicated listener address')
     .option('--listen-port-start <port>', 'Start automatic listener allocation at this port')
@@ -668,6 +765,9 @@ for (const verb of ['stop', 'restart', 'logs', 'unregister'] as const) {
   if (verb === 'logs') {
     command.option('-f, --follow', 'Follow log output after the last 15 lines')
     command.option('--lines <n>', 'Show the last N log lines')
+  }
+  else {
+    command.option('--json', 'Emit machine-readable JSON instead of a human summary')
   }
   command.action((token: string | undefined, opts: ServiceOptions) => manage(verb, token, opts))
 }
@@ -922,6 +1022,13 @@ cli.command('daemon:start', 'Start the rpx daemon as a background process (share
         process.exit(0)
       }
 
+      if (usesLinuxUserDaemon(opts, true)) {
+        const result = await startExplicitLinuxUserDaemon(linuxUserDaemonDeps(opts))
+        const checked = await preflightServiceDaemon(opts, result.state)
+        console.log('rpx daemon active (pid=' + checked.state.pid + ') — service: ' + LINUX_USER_DAEMON_UNIT + '; logs: ' + join(rpxDir, 'daemon.log'))
+        process.exit(0)
+      }
+
       // Detached: re-invoke THIS cli in foreground mode and let
       // ensureDaemonRunning supervise the spawn (detached + unref, pid/state
       // readiness, daemon.log-tail quoting on startup failure).
@@ -973,15 +1080,68 @@ cli.command('daemon:start', 'Start the rpx daemon as a background process (share
       process.exit(1)
     }
   })
+interface DaemonStopOptions extends ServiceOptions {
+  timeout?: number | string
+  force?: boolean
+}
+
+async function stopDaemonCommand(opts: DaemonStopOptions, report = true): Promise<void> {
+  const { rpxDir } = paths(opts)
+  if (usesLinuxUserDaemon(opts)) {
+    const unit = await readLinuxUserDaemonStatus()
+    if (unit.installed && unit.activeState === 'active') {
+      if (rawOptionPresent('timeout') || rawOptionPresent('no-force'))
+        throw new Error('--timeout and --no-force apply only to direct daemon processes, not rpx-daemon.service')
+      await stopLinuxUserDaemon()
+      if (report)
+        console.log('rpx-daemon.service stopped and remains enabled for future user sessions')
+      return
+    }
+  }
+  const result = await stopDaemon({ rpxDir, timeoutMs: opts.timeout === undefined ? undefined : Number.parseInt(String(opts.timeout), 10), forceAfterTimeout: opts.force !== false, verbose: opts.verbose })
+  if (!report)
+    return
+  if (!result.stopped) { console.log(result.pid === null ? 'rpx daemon is not running' : `rpx daemon pid=${result.pid} was already gone (cleaned stale lock)`); return }
+  console.log(`rpx daemon pid=${result.pid} stopped${result.forced ? ' (SIGKILL)' : ''}`)
+}
+
 cli.command('daemon:stop', 'Stop the running rpx daemon (SIGTERM, escalates to SIGKILL)')
   .option('--rpx-dir <path>', 'Override the rpx state dir (default ~/.stacks/rpx)')
   .option('--timeout <ms>', 'Max ms to wait for graceful shutdown', { default: 5000 })
   .option('--no-force', 'Do not escalate to SIGKILL after timeout')
   .option('--verbose', 'Enable verbose logging')
-  .action(async (opts: { rpxDir?: string, timeout?: number | string, force?: boolean, verbose?: boolean }) => {
-    const result = await stopDaemon({ rpxDir: opts.rpxDir, timeoutMs: opts.timeout === undefined ? undefined : Number.parseInt(String(opts.timeout), 10), forceAfterTimeout: opts.force !== false, verbose: opts.verbose })
-    if (!result.stopped) { console.log(result.pid === null ? 'rpx daemon is not running' : `rpx daemon pid=${result.pid} was already gone (cleaned stale lock)`); return }
-    console.log(`rpx daemon pid=${result.pid} stopped${result.forced ? ' (SIGKILL)' : ''}`)
+  .action(async (opts: DaemonStopOptions) => {
+    await stopDaemonCommand(opts)
+  })
+async function waitForStoppedDaemon(pid: number): Promise<void> {
+  const deadline = Date.now() + 5000
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid))
+      return
+    await Bun.sleep(25)
+  }
+  throw new Error(`rpx daemon pid=${pid} is still running after stop completed`)
+}
+
+async function startDaemonAfterStop(opts: ServiceOptions): Promise<DaemonState> {
+  if (usesLinuxUserDaemon(opts, true)) {
+    const result = await startExplicitLinuxUserDaemon(linuxUserDaemonDeps(opts))
+    return (await preflightServiceDaemon(opts, result.state)).state
+  }
+  return startOrReuseServiceDaemon(opts)
+}
+
+cli.command('daemon:restart', 'Stop and start the rpx daemon')
+  .option('--rpx-dir <path>', 'Override the rpx state dir (default ~/.stacks/rpx)')
+  .option('--registry-dir <path>', 'Override the registry dir (default <rpx-dir>/registry.d)')
+  .option('--verbose', 'Enable verbose logging')
+  .action(async (opts: ServiceOptions) => {
+    const previousPid = await readDaemonPid(paths(opts).rpxDir)
+    await stopDaemonCommand(opts, false)
+    if (previousPid !== null)
+      await waitForStoppedDaemon(previousPid)
+    const state = await startDaemonAfterStop(opts)
+    console.log(`rpx daemon restarted (pid=${state.pid})`)
   })
 cli.command('daemon:status', 'Print daemon state and currently registered hosts')
   .option('--rpx-dir <path>', 'Override the rpx state dir (default ~/.stacks/rpx)')
@@ -989,11 +1149,23 @@ cli.command('daemon:status', 'Print daemon state and currently registered hosts'
   .option('--json', 'Emit machine-readable JSON instead of a human summary')
   .action(async (opts: ServiceOptions & { json?: boolean }) => {
     const { rpxDir, registryDir } = paths(opts)
-    await maybeUpgradeExistingServiceDaemon(opts)
     const pid = await readDaemonPid(rpxDir)
     const running = await isDaemonRunning(rpxDir)
     const entries = await registryRecords(registryDir)
-    if (opts.json) { console.log(JSON.stringify({ running, pid, pidFile: getDaemonPidPath(rpxDir), rpxDir, registryDir, entries: entries.map(({ command: _command, env: _env, ...entry }) => entry) }, null, 2)); return }
+    const candidateService = usesLinuxUserDaemon(opts) ? await readLinuxUserDaemonStatusSafely() : undefined
+    const service = candidateService?.installed || candidateService?.error ? candidateService : undefined
+    if (opts.json) {
+      console.log(JSON.stringify({
+        running,
+        pid,
+        pidFile: getDaemonPidPath(rpxDir),
+        rpxDir,
+        registryDir,
+        ...(service ? { service } : {}),
+        entries: entries.map(({ command: _command, env: _env, ...entry }) => entry),
+      }, null, 2))
+      return
+    }
     if (!running) {
       console.log('rpx daemon: not running')
       if (pid !== null) console.log('(stale pid file at ' + getDaemonPidPath(rpxDir) + ' → pid ' + pid + ')')
@@ -1002,6 +1174,12 @@ cli.command('daemon:status', 'Print daemon state and currently registered hosts'
       console.log('rpx daemon: running (pid=' + pid + ')')
       console.log('pid file: ' + getDaemonPidPath(rpxDir))
       console.log('log file: ' + join(rpxDir, 'daemon.log'))
+    }
+    if (service) {
+      if (service.error)
+        console.log('Linux user service: unavailable (' + service.error + ')')
+      else
+        console.log('Linux user service: ' + service.name + ' enabled=' + (service.enabled === null ? 'unknown' : service.enabled) + ' active=' + (service.activeState ?? 'unknown') + ' mainPid=' + (service.mainPid ?? '-'))
     }
     console.log('registry: ' + registryDir)
     if (!entries.length) { console.log('no registered hosts'); return }
@@ -1080,7 +1258,7 @@ cli.run().catch((error: unknown) => {
   const message = error instanceof Error ? error.message : String(error)
   if (rawArgs.includes('--json')) {
     const verb = ['start', 'register', 'stop', 'restart', 'unregister'].includes(rawArgs[0] ?? '') ? rawArgs[0] as CommandJson['verb'] : undefined
-    console.log(JSON.stringify({ ok: false, ...(verb ? { verb } : {}), code: (error as { code?: string })?.code ?? null, message }, null, 2))
+    console.log(JSON.stringify({ ok: false, ...(verb ? { verb, publicUrl: null } : {}), code: (error as { code?: string })?.code ?? null, message }, null, 2))
     process.exit(1)
   }
   console.error(message)

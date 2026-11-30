@@ -196,6 +196,40 @@ describe('persistent registry transactions', () => {
     } as PersistentServiceRecord, { dir: registryDir })).rejects.toThrow(/invalid persistent/i)
   })
 
+  it('projects legacy managed records as web and ignores invalid service types', async () => {
+    const apiUid = '1'.repeat(32)
+    const legacyUid = '2'.repeat(32)
+    const invalidUid = '3'.repeat(32)
+    await createPersistentService({
+      ...persistentRecord(apiUid),
+      serviceType: 'api',
+    } as PersistentServiceRecord, { dir: registryDir })
+    await fsp.mkdir(registryDir, { recursive: true })
+    await fsp.writeFile(registryFile(legacyUid), JSON.stringify(persistentRecord(legacyUid)))
+    await fsp.writeFile(registryFile(invalidUid), JSON.stringify({
+      ...persistentRecord(invalidUid),
+      serviceType: 'worker',
+    }))
+
+    const records = await readAll(registryDir)
+    expect(records.find(record => record.uid === apiUid)).toMatchObject({ serviceType: 'api' })
+    expect(records.find(record => record.uid === legacyUid)).toMatchObject({ serviceType: 'web' })
+    expect(records.find(record => record.uid === invalidUid)).toBeUndefined()
+  })
+
+  it('rejects service type on static records', async () => {
+    await expect(createPersistentService({
+      uid: '4'.repeat(32),
+      kind: 'static',
+      persistence: 'persistent',
+      to: 'static.localhost',
+      from: '127.0.0.1:3000',
+      serviceType: 'api',
+      generation: 1,
+      createdAt: '2026-09-13T00:00:00.000Z',
+    }, { dir: registryDir })).rejects.toThrow(/invalid persistent/i)
+  })
+
   it('ignores legacy id-keyed files without deleting them', async () => {
     const legacyPath = path.join(registryDir, 'legacy-id.json')
     const legacyBody = JSON.stringify({

@@ -37,16 +37,19 @@ beforeEach(async () => {
 })
 
 describe('daemon state', () => {
-  it('round-trips daemon version while accepting legacy state without it', async () => {
+  it('round-trips daemon version and local build ID while accepting legacy state without either', async () => {
     const current = await writeDaemonState({
       rpxDir: tmpDir,
       instanceId: 'current',
       pid: process.pid,
       onDemand: true,
       version: '0.12.0-vuact.0',
+      buildId: '846995832fce',
     })
     expect(current.version).toBe('0.12.0-vuact.0')
+    expect(current.buildId).toBe('846995832fce')
     expect((await readDaemonState(tmpDir))?.version).toBe('0.12.0-vuact.0')
+    expect((await readDaemonState(tmpDir))?.buildId).toBe('846995832fce')
 
     await fsp.writeFile(daemonStatePath(tmpDir), JSON.stringify({
       instanceId: 'legacy',
@@ -57,6 +60,7 @@ describe('daemon state', () => {
     const legacy = await readDaemonState(tmpDir)
     expect(legacy).toMatchObject({ instanceId: 'legacy' })
     expect(legacy?.version).toBeUndefined()
+    expect(legacy?.buildId).toBeUndefined()
 
     await fsp.writeFile(daemonStatePath(tmpDir), JSON.stringify({
       instanceId: 'invalid-version',
@@ -68,6 +72,16 @@ describe('daemon state', () => {
     const invalidVersion = await readDaemonState(tmpDir)
     expect(invalidVersion).toMatchObject({ instanceId: 'invalid-version' })
     expect(invalidVersion?.version).toBeUndefined()
+
+    await fsp.writeFile(daemonStatePath(tmpDir), JSON.stringify({
+      instanceId: 'invalid-build',
+      pid: process.pid,
+      version: '0.12.0-vuact.0',
+      buildId: 'not-a-build-id',
+      onDemand: true,
+      createdAt: '2026-09-21T00:00:00.000Z',
+    }))
+    expect((await readDaemonState(tmpDir))?.buildId).toBeUndefined()
   })
 })
 
@@ -90,6 +104,26 @@ describe('versioned control requests', () => {
 
     expect(await readControlRequest(request.requestId, tmpDir)).toMatchObject({
       action: 'create-ephemeral', definition: ephemeralDefinition,
+    })
+  })
+
+  it('round-trips an API service type on an ephemeral control definition', async () => {
+    const definition = await normalizeManagedServiceInput({
+      cwd: '/work/api',
+      command: ['bun', 'dev'],
+      serviceType: 'api',
+    })
+    const request = await writeControlRequest({
+      controlDir: tmpDir,
+      daemonInstanceId: 'daemon-1',
+      action: 'create-ephemeral',
+      definition,
+      requestId: () => 'req-api-service-type',
+    })
+
+    const stored = await readControlRequest(request.requestId, tmpDir)
+    expect(stored && stored.action === 'create-ephemeral' ? stored.definition : undefined).toMatchObject({
+      serviceType: 'api',
     })
   })
 

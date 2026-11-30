@@ -100,12 +100,23 @@ An optional `id` is a globally unique, explicit alias, not something derived
 from the hostname, listener, cwd, command, or uid. Aliases use 1–128 characters
 from `a-z`, `A-Z`, `0-9`, `.`, `_`, and `-`.
 
-Service commands start the daemon when necessary. `rpx daemon:start` spawns a
-detached background daemon with on-demand service control by default (run it
-once after boot, or any time after the daemon dies; a second invocation reuses
-the running one). The legacy plain-proxy daemon is `rpx daemon:start
---no-on-demand`, and `--foreground` keeps the daemon attached for debugging or
-a process supervisor. From a project with a working `pnpm dev` server:
+Service commands start the daemon when necessary. On Linux, standard
+default-state `rpx daemon:start` creates or updates and enables the user unit
+`rpx-daemon.service`; it survives the initiating terminal, agent task, and
+unrelated user-service restarts. macOS and Windows retain the detached daemon.
+The legacy plain-proxy daemon is `rpx daemon:start --no-on-demand`, and
+`--foreground` keeps the daemon attached for debugging or an explicitly
+operator-owned process supervisor. `rpx daemon:stop` stops but does not disable
+the Linux user service; inspect it with `systemctl --user status rpx-daemon.service`.
+To explicitly remove Linux user-service persistence:
+
+```bash
+systemctl --user disable --now rpx-daemon.service
+rm ~/.config/systemd/user/rpx-daemon.service
+systemctl --user daemon-reload
+```
+
+From a project with a working `pnpm dev` server:
 
 ```bash
 rpx register --id web --to web.localhost -- pnpm dev
@@ -257,6 +268,13 @@ Tables normally show eight-character uids, extending them on collision.
 starting/running managed services and active static routes. When the daemon is
 unavailable, persistent definitions still list, runtime fields are unavailable
 (null in JSON), and a warning explains that ephemeral services are omitted.
+
+Lifecycle commands `register`, `start`, `stop`, `restart`, and `unregister`
+use `publicUrl` for the client-facing rpx address in `--json` output. Config
+batch rows use the same field. `publicUrl` is `null` when no public address is
+known. The former command-result field `url` has been removed; this does not
+change `sites --json.publicUrl`, dependency templates such as `${api.url}`, or
+upstream target objects.
 
 Config items are equivalent parameter sets with the same lifecycle and claims,
 not a special service kind or ownership relationship. See

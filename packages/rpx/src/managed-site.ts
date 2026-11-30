@@ -1,5 +1,5 @@
 import type { ListenerTarget } from './registry'
-import type { ConfigManagedSiteInput, ProjectSitesConfig, SiteConfig, SiteRouteTemplate } from './types'
+import type { ConfigManagedSiteInput, ProjectSitesConfig, ServiceType, SiteConfig, SiteRouteTemplate } from './types'
 import { realpath as defaultRealpath } from 'node:fs/promises'
 import { dirname, isAbsolute, resolve } from 'node:path'
 import { tryLoadConfig as defaultTryLoadConfig } from 'bunfig'
@@ -16,6 +16,7 @@ export interface ManagedServiceInput {
   cwdKey?: string | null
   rawCwdKeys?: Array<string | null>
   command: string | string[]
+  serviceType?: ServiceType
   env?: Record<string, string>
   idleTimeoutMs?: number
   checkCwdOnIdle?: boolean
@@ -34,6 +35,8 @@ export interface NormalizedManagedServiceInput {
   cwd: string
   cwdKey?: string | null
   command: string[]
+  /** Normalizer supplies `web`; optional for existing programmatic normalized inputs. */
+  serviceType?: ServiceType
   env?: Record<string, string>
   idleTimeoutMs: number
   /** `undefined` inherits the daemon machine default (`daemon.checkCwdOnIdle`). */
@@ -76,6 +79,14 @@ function normalizeManagedCommand(command: string | string[]): string[] {
   return normalized
 }
 
+function normalizeServiceType(value: ServiceType | undefined): ServiceType {
+  if (value === undefined || value === 'web')
+    return 'web'
+  if (value === 'api')
+    return 'api'
+  throw new Error(`invalid managed service type: ${String(value)}`)
+}
+
 function resolveManagedCwd(cwd: string, cwdBase?: string): string {
   if (isAbsolute(cwd) || !cwdBase)
     return cwd
@@ -116,6 +127,7 @@ function managedSiteToInput(site: ConfigManagedSiteInput | SiteConfig, cwdBase?:
     cwdBase,
     cwdKey: site.cwdKey,
     command: site.command,
+    serviceType: site.serviceType,
     env: site.env,
     idleTimeoutMs: site.idleTimeoutMs,
     checkCwdOnIdle: site.checkCwdOnIdle,
@@ -134,6 +146,7 @@ function normalizedInputToSiteConfig(input: NormalizedManagedServiceInput): Site
     cwd: input.cwd,
     cwdKey: input.cwdKey,
     command: input.command,
+    serviceType: input.serviceType,
     env: input.env,
     idleTimeoutMs: input.idleTimeoutMs,
     checkCwdOnIdle: input.checkCwdOnIdle,
@@ -226,6 +239,7 @@ export async function normalizeManagedServiceInput(
     cwd: finalCwd,
     cwdKey: input.cwdKey,
     command: normalizeManagedCommand(input.command),
+    serviceType: normalizeServiceType(input.serviceType),
     env: input.env,
     idleTimeoutMs,
     checkCwdOnIdle: input.checkCwdOnIdle,

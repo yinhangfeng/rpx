@@ -1,4 +1,4 @@
-import type { CAOptions } from '@stacksjs/tlsx'
+import type { CAOptions, TlsOption } from '@stacksjs/tlsx'
 import type { ProxyConfigs, ProxyOption, ProxyOptions, SingleProxyConfig, SSLConfig, TlsConfig } from './types'
 import fs from 'node:fs/promises'
 import * as os from 'node:os'
@@ -7,6 +7,7 @@ import * as path from 'node:path'
 import { join } from 'node:path'
 import * as process from 'node:process'
 import { execSync } from 'node:child_process'
+import { X509Certificate } from 'node:crypto'
 import { addCertToSystemTrustStoreAndSaveCert, createRootCA, generateCertificate as generateCert } from '@stacksjs/tlsx'
 import { config } from './config'
 import { log } from './logger'
@@ -39,6 +40,50 @@ export {
 import { readCertCommonName, readCertSha256Fingerprint } from './cert-inspect'
 
 let cachedSSLConfig: { key: string, cert: string, ca?: string } | null = null
+let cachedSSLConfigKey: string | null = null
+type RpxTlsOption = TlsOption & { rootCaDir?: string }
+
+/** Canonical Root CA directory for one daemon installation. */
+export function canonicalRpxCaDir(rpxDir: string): string {
+  return join(rpxDir, 'ca')
+}
+
+function configuredRootCaDir(options: ProxyOptions, fallback: string): string {
+  const https = options.https as RpxTlsOption | boolean
+  return typeof https === 'object' && typeof https.rootCaDir === 'string' && https.rootCaDir.trim()
+    ? https.rootCaDir
+    : fallback
+}
+
+function leafIsSignedByCa(cert: string, ca: string): boolean {
+  try {
+    return new X509Certificate(cert).verify(new X509Certificate(ca).publicKey)
+  }
+  catch {
+    return false
+  }
+}
+
+function sslCacheKey(sslConfig: TlsConfig, rootCaDir: string): string {
+  return [sslConfig.certPath, sslConfig.keyPath, sslConfig.caCertPath, rootCaDir].join('\0')
+}
+
+async function cachedLeafMatchesRootCa(cacheKey: string, rootCaPath: string): Promise<boolean> {
+  if (!cachedSSLConfig || cachedSSLConfigKey !== cacheKey)
+    return false
+  try {
+    return leafIsSignedByCa(cachedSSLConfig.cert, await fs.readFile(rootCaPath, 'utf8'))
+  }
+  catch {
+    return false
+  }
+}
+
+function setCachedSSLConfig(cacheKey: string, config: { key: string, cert: string, ca?: string }): void {
+  cachedSSLConfig = config
+  cachedSSLConfigKey = cacheKey
+}
+
 
 /** Shared dev host cert path used by the rpx daemon and `./buddy dev`. */
 export const SHARED_DEV_HOST_CERT_PATH: string = join(homedir(), '.stacks', 'ssl', 'rpx.localhost.crt')
@@ -108,23 +153,25 @@ export function buildRegistryTlsProxyOptions(
   registryHosts: string[],
   primary: string,
   verbose?: boolean,
+  rootCaDir?: string,
 ): ProxyOptions {
   const sslDir = join(homedir(), '.stacks', 'ssl')
   const hostnames = [...new Set([primary, ...registryHosts, 'rpx.localhost'])]
+  const https: RpxTlsOption = {
+    certPath: SHARED_DEV_HOST_CERT_PATH,
+    keyPath: join(sslDir, 'rpx.localhost.key'),
+    caCertPath: join(sslDir, 'rpx.localhost.ca.crt'),
+    commonName: primary,
+    // Cover every local/LAN IP so IP-literal URLs are trusted after the Root CA is installed.
+    altNameIPs: localMachineIps(),
+    ...(rootCaDir ? { rootCaDir } : {}),
+  }
   return {
-    https: {
-      certPath: SHARED_DEV_HOST_CERT_PATH,
-      keyPath: join(sslDir, 'rpx.localhost.key'),
-      caCertPath: join(sslDir, 'rpx.localhost.ca.crt'),
-      commonName: primary,
-      // Cover every local/LAN IP so `https://<ip>:port` is trusted with no
-      // per-IP config — the common shape when services are addressed by IP.
-      altNameIPs: localMachineIps(),
-    },
+    https,
     verbose,
     regenerateUntrustedCerts: true,
     proxies: hostnames.map(to => ({ from: 'localhost:1', to, cleanUrls: false })),
-  }
+  } as ProxyOptions
 }
 
 // Canonical filenames for the shared Root CA. The CA is a singleton across all
@@ -476,11 +523,7 @@ async function forceTrustCertificateMacOS(
 }
 
 export async function generateCertificate(options: ProxyOptions): Promise<void> {
-  if (cachedSSLConfig && !(options as { forceRegenerate?: boolean }).forceRegenerate) {
-    debugLog('ssl', 'Using cached SSL configuration', options.verbose)
-    return
-  }
-  clearSslConfigCache()
+  const forceRegenerate = (options as { forceRegenerate?: boolean }).forceRegenerate === true
 
   // Get all unique domains from the configuration
   const domains: string[] = isMultiProxyOptions(options)
@@ -491,13 +534,20 @@ export async function generateCertificate(options: ProxyOptions): Promise<void> 
 
   const hostConfig = httpsConfig(options, options.verbose)
   const sslDir = hostConfig.basePath || join(homedir(), '.stacks', 'ssl')
+  const rootCaDir = configuredRootCaDir(options, sslDir)
+  const rootCAPaths = getRootCAPaths(rootCaDir)
+  const cacheKey = sslCacheKey(hostConfig, rootCaDir)
+  if (!forceRegenerate && await cachedLeafMatchesRootCa(cacheKey, rootCAPaths.caCertPath)) {
+    debugLog('ssl', 'Using cached SSL configuration', options.verbose)
+    return
+  }
+  clearSslConfigCache()
 
   // Reuse the persisted Root CA when present so the user only has to trust it
   // once. A fresh CA gets created (and persisted) on first run.
-  const rootCA = await ensureRootCA(sslDir, { caOptions: hostConfig, verbose: options.verbose })
+  const rootCA = await ensureRootCA(rootCaDir, { caOptions: hostConfig, verbose: options.verbose })
   const caCert = { certificate: rootCA.certificate, privateKey: rootCA.privateKey }
   const caIsNew = rootCA.created
-  const rootCAPaths = rootCA.paths
 
   // Issue the host cert with all SANs from the (possibly reused) CA.
   if (options.verbose)
@@ -514,6 +564,11 @@ export async function generateCertificate(options: ProxyOptions): Promise<void> 
   // Persist host cert + key. Also write a copy of the CA cert at the per-domain
   // `caCertPath` for back-compat with anything that still reads from there.
   try {
+    await Promise.all([
+      fs.mkdir(path.dirname(hostConfig.certPath), { recursive: true }),
+      fs.mkdir(path.dirname(hostConfig.keyPath), { recursive: true }),
+      fs.mkdir(path.dirname(hostConfig.caCertPath), { recursive: true }),
+    ])
     await Promise.all([
       fs.writeFile(hostConfig.certPath, hostCert.certificate),
       fs.writeFile(hostConfig.keyPath, hostCert.privateKey),
@@ -540,11 +595,11 @@ export async function generateCertificate(options: ProxyOptions): Promise<void> 
     if (options.verbose)
       log.success('Root CA is already trusted in system trust store')
 
-    cachedSSLConfig = {
+    setCachedSSLConfig(cacheKey, {
       key: hostCert.privateKey,
       cert: hostCert.certificate,
       ca: caCert.certificate,
-    }
+    })
 
     if (options.verbose)
       log.success(`Certificate generated successfully for ${domains.length} domain${domains.length > 1 ? 's' : ''}`)
@@ -697,11 +752,11 @@ Write-Host "Root CA trusted successfully!"
   }
 
   // Cache the SSL config for reuse
-  cachedSSLConfig = {
+  setCachedSSLConfig(cacheKey, {
     key: hostCert.privateKey,
     cert: hostCert.certificate,
     ca: caCert.certificate,
-  }
+  })
 
   if (options.verbose)
     log.success(`Certificate generated successfully for ${domains.length} domain${domains.length > 1 ? 's' : ''}`)
@@ -720,6 +775,7 @@ export function getSSLConfig(): { key: string, cert: string, ca?: string } | nul
 /** Clear in-process TLS cache so the next generate/load picks up new files on disk. */
 export function clearSslConfigCache(): void {
   cachedSSLConfig = null
+  cachedSSLConfigKey = null
 }
 
 // needs to accept the options
@@ -727,10 +783,8 @@ export async function checkExistingCertificates(options?: ProxyOptions): Promise
   if (!options)
     return null
 
-  if (cachedSSLConfig)
-    return cachedSSLConfig
-
-  // Use httpsConfig to get the path configuration
+  // Always inspect on-disk certs here: a daemon can be restarted in the same
+  // process with another rpxDir or a rotated Root CA.
   const sslConfig = httpsConfig(options)
 
   try {
@@ -754,7 +808,9 @@ export async function checkExistingCertificates(options?: ProxyOptions): Promise
     debugLog('ssl', `Trust check: hasFlag=${hasFlag}, flagValue=${flagValue}, shouldCheckTrust=${shouldCheckTrust}`, options.verbose)
     // Trust anchor is the shared Root CA — host certs are not installed individually.
     const sslDir = sslConfig.basePath || join(homedir(), '.stacks', 'ssl')
-    const rootCAPaths = getRootCAPaths(sslDir)
+    const rootCaDir = configuredRootCaDir(options, sslDir)
+    const rootCAPaths = getRootCAPaths(rootCaDir)
+    const cacheKey = sslCacheKey(sslConfig, rootCaDir)
     const caIsTrusted = shouldCheckTrust
       ? await isCertTrusted(rootCAPaths.caCertPath, options)
       : true
@@ -766,16 +822,21 @@ export async function checkExistingCertificates(options?: ProxyOptions): Promise
       return null
     }
 
-    // Load the certificates
-    const [key, cert, ca] = await Promise.all([
+    // Load the leaf and the canonical trust anchor. The per-leaf CA copy is
+    // compatibility material only; it must never decide which CA signs this leaf.
+    const [key, cert, ca, canonicalCa] = await Promise.all([
       fs.readFile(sslConfig.keyPath, 'utf8'),
       fs.readFile(sslConfig.certPath, 'utf8'),
       caExists && sslConfig.caCertPath ? fs.readFile(sslConfig.caCertPath, 'utf8') : Promise.resolve(undefined),
+      fs.readFile(rootCAPaths.caCertPath, 'utf8'),
     ])
 
-    // Validate root CA PEM content if present
+    if (!canonicalCa.includes('-----BEGIN CERTIFICATE-----') || !leafIsSignedByCa(cert, canonicalCa)) {
+      debugLog('ssl', 'Leaf is not signed by the configured Root CA, will regenerate', options.verbose)
+      return null
+    }
     if (ca && !ca.includes('-----BEGIN CERTIFICATE-----')) {
-      debugLog('ssl', 'Invalid root CA certificate content, will regenerate', options.verbose)
+      debugLog('ssl', 'Invalid compatibility CA certificate content, will regenerate', options.verbose)
       return null
     }
 
@@ -799,9 +860,10 @@ export async function checkExistingCertificates(options?: ProxyOptions): Promise
 
     debugLog('ssl', 'Successfully loaded existing certificates', options.verbose)
 
-    // Cache the result
-    cachedSSLConfig = { key, cert, ca }
-    return cachedSSLConfig
+    // Cache by leaf paths plus the signing Root CA directory.
+    const loaded = { key, cert, ca }
+    setCachedSSLConfig(cacheKey, loaded)
+    return loaded
   }
   catch (err) {
     debugLog('ssl', `Error checking existing certificates: ${err}`, options.verbose)

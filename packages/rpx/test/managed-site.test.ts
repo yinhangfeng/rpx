@@ -52,6 +52,32 @@ describe('normalizeManagedServiceInput', () => {
     expect(normalized.checkCwdOnIdle).toBeUndefined()
   })
 
+  it('defaults service type to web and retains api from project config', async () => {
+    const defaulted = await normalizeManagedServiceInput({
+      cwd: '/repo/web',
+      command: ['bun', 'dev'],
+    }, {
+      realpath: async value => value,
+    })
+    const configured = await expandConfigServiceInputs('/repo/rpx.config.ts', {
+      config: {
+        sites: [{ id: 'api', cwd: './api', command: ['bun', 'dev'], serviceType: 'api' }],
+      },
+      realpath: async value => value,
+    })
+
+    expect(defaulted.serviceType).toBe('web')
+    expect(configured[0]?.serviceType).toBe('api')
+  })
+
+  it('rejects an unsupported service type', async () => {
+    await expect(normalizeManagedServiceInput({
+      cwd: '/repo/api',
+      command: ['bun', 'dev'],
+      serviceType: 'worker' as never,
+    })).rejects.toThrow(/service type/i)
+  })
+
   it('normalizes relative cwd against cwdBase and defaults listener identity for identity-free inputs', async () => {
     const normalized = await normalizeManagedServiceInput({
       cwd: './apps/demo',

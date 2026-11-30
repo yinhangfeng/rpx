@@ -1,18 +1,115 @@
-import type { SingleProxyConfig } from '../src/types'
+import type { ProxyOptions, SingleProxyConfig } from '../src/types'
 import { beforeEach, describe, expect, it, mock } from 'bun:test'
+import { X509Certificate } from 'node:crypto'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { mergeDaemonTlsOptions } from '../src/daemon'
 import {
   buildRegistryTlsProxyOptions,
+  canonicalRpxCaDir,
+  checkExistingCertificates,
+  clearSslConfigCache,
+  generateCertificate,
+  ensureRootCA,
   generateSSLPaths,
   generateWildcardPatterns,
   httpsConfig,
   localMachineIps,
 } from '../src/https'
+function sharedOptions(sslDir: string, rootCaDir?: string): ProxyOptions {
+  return {
+    from: 'localhost:5173',
+    to: 'app.localhost',
+    cleanUrls: false,
+    vitePluginUsage: false,
+    verbose: false,
+    cleanup: false,
+    regenerateUntrustedCerts: false,
+    https: {
+      basePath: sslDir,
+      certPath: path.join(sslDir, 'rpx.localhost.crt'),
+      keyPath: path.join(sslDir, 'rpx.localhost.key'),
+      caCertPath: path.join(sslDir, 'rpx.localhost.ca.crt'),
+      ...(rootCaDir ? { rootCaDir } : {}),
+    } as any,
+  }
+}
 
 describe('https', () => {
   beforeEach(() => {
     // Reset mocks and spies
     mock.restore()
+  })
+
+  it('keeps the shared leaf in sslDir but signs it from an explicit canonical Root CA', async () => {
+    const d = await mkdtemp(path.join(tmpdir(), 'rpx-shared-ca-'))
+    try {
+      const sslDir = path.join(d, 'ssl')
+      const rootCaDir = canonicalRpxCaDir(path.join(d, 'rpx'))
+      const options = sharedOptions(sslDir, rootCaDir)
+
+      await generateCertificate({ ...options, forceRegenerate: true } as ProxyOptions & { forceRegenerate: true })
+      const leaf = new X509Certificate(await readFile(path.join(sslDir, 'rpx.localhost.crt'), 'utf8'))
+      const ca = new X509Certificate(await readFile(path.join(rootCaDir, 'rpx-root-ca.crt'), 'utf8'))
+
+      expect(leaf.verify(ca.publicKey)).toBe(true)
+      expect(await readFile(path.join(sslDir, 'rpx.localhost.ca.crt'), 'utf8')).toBe(await readFile(path.join(rootCaDir, 'rpx-root-ca.crt'), 'utf8'))
+    } finally {
+      clearSslConfigCache()
+      await rm(d, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects a shared leaf from a prior Root CA after rootCaDir changes', async () => {
+    const d = await mkdtemp(path.join(tmpdir(), 'rpx-shared-ca-'))
+    try {
+      const sslDir = path.join(d, 'ssl')
+      const legacy = sharedOptions(sslDir)
+      await generateCertificate({ ...legacy, forceRegenerate: true } as ProxyOptions & { forceRegenerate: true })
+      clearSslConfigCache()
+      const rootCaDir = canonicalRpxCaDir(path.join(d, 'rpx'))
+      await ensureRootCA(rootCaDir)
+
+      expect(await checkExistingCertificates(sharedOptions(sslDir, rootCaDir))).toBeNull()
+    } finally {
+      clearSslConfigCache()
+      await rm(d, { recursive: true, force: true })
+    }
+  })
+
+  it('does not accept a cached shared leaf under a different canonical Root CA', async () => {
+    const d = await mkdtemp(path.join(tmpdir(), 'rpx-shared-ca-'))
+    try {
+      const sslDir = path.join(d, 'ssl')
+      await generateCertificate({ ...sharedOptions(sslDir), forceRegenerate: true } as ProxyOptions & { forceRegenerate: true })
+      const rootCaDir = canonicalRpxCaDir(path.join(d, 'rpx'))
+      await ensureRootCA(rootCaDir)
+
+      expect(await checkExistingCertificates(sharedOptions(sslDir, rootCaDir))).toBeNull()
+    } finally {
+      clearSslConfigCache()
+      await rm(d, { recursive: true, force: true })
+    }
+  })
+
+  it('does not let daemon TLS options replace its canonical Root CA directory', async () => {
+    const d = await mkdtemp(path.join(tmpdir(), 'rpx-shared-ca-'))
+    try {
+      const sslDir = path.join(d, 'ssl')
+      const canonicalDir = canonicalRpxCaDir(path.join(d, 'rpx'))
+      const overriddenDir = path.join(d, 'other-ca')
+      const options = sharedOptions(sslDir, canonicalDir)
+      const daemonHttps = mergeDaemonTlsOptions(
+        options.https as object,
+        { ...options.https as object, rootCaDir: overriddenDir } as any,
+        canonicalDir,
+      )
+
+      expect((daemonHttps as { rootCaDir?: string }).rootCaDir).toBe(canonicalDir)
+    } finally {
+      await rm(d, { recursive: true, force: true })
+    }
   })
 
   describe('generateWildcardPatterns', () => {

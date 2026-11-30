@@ -2,12 +2,16 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import * as fsp from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { X509Certificate } from 'node:crypto'
 import * as process from 'node:process'
 import { createWorkerDashboardGuard, runDaemon } from '../src/daemon'
 import type { DaemonHandle } from '../src/daemon'
 import { defaultDashboardOptions } from '../src/dashboard-config'
 import { readDaemonState, waitForControlResult, writeControlRequest } from '../src/daemon-control'
 import { createPersistentService, readEntry, writeEntry } from '../src/registry'
+import type { ListenerTarget } from '../src/registry'
+import type { ProxyFetchHandler } from '../src/proxy-handler'
+import { version } from '../src/version'
 
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0'
 
@@ -152,6 +156,144 @@ describe('daemon dashboard site prefix', () => {
     }
   })
 
+  it('serves process resources through a dedicated listener Dashboard', async () => {
+    const registryDir = path.join(rpxDir, 'registry.d')
+    const uid = 'e'.repeat(32)
+    const upstreamPort = await freePort()
+    const appDir = path.join(rpxDir, 'dedicated-resource-app')
+    const fixture = path.join(appDir, 'server.ts')
+    await fsp.mkdir(appDir, { recursive: true })
+    await fsp.writeFile(fixture, `Bun.serve({ hostname: '127.0.0.1', port: ${upstreamPort}, fetch: () => new Response('ok') })`)
+    let dashboardFetch: ((request: Request) => Promise<Response | undefined>) | undefined
+    let sampledPid: number | undefined
+    await createPersistentService({
+      uid,
+      kind: 'managed',
+      persistence: 'persistent',
+      command: [process.execPath, fixture],
+      cwd: appDir,
+      upstreamPort,
+      idleTimeoutMs: 0,
+      listen: { protocol: 'https', address: '127.0.0.1', port: 'auto', resolvedAddress: '127.0.0.1', resolvedPort: 8443 },
+      generation: 1,
+      createdAt: new Date().toISOString(),
+    }, { dir: registryDir })
+
+    const daemon = await startPlainDaemon({
+      onDemand: true,
+      processResourceOptions: {
+        sample: async (rootPid: number) => {
+          sampledPid = rootPid
+          return { rootPid, cpuPercent: 12.5, rssBytes: 1024, processCount: 1, sampledAt: 1, sampleWindowMs: 500 }
+        },
+      },
+      listenerFactory: async (_uid: string, target: ListenerTarget, fetch: ProxyFetchHandler) => {
+        dashboardFetch = request => fetch(request, {} as never)
+        return { target, close: () => {} }
+      },
+    })
+    try {
+      const start = await dashboardFetch!(new Request('https://127.0.0.1:8443/__rpx__/action/start', {
+        method: 'POST',
+        headers: { 'X-RPX-Action': '1' },
+      }))
+      expect(start?.status).toBe(200)
+      let running = false
+      for (let attempt = 0; attempt < 100; attempt++) {
+        const status = await dashboardFetch!(new Request('https://127.0.0.1:8443/__rpx__/status.json'))
+        if ((await status?.json() as { state?: string } | undefined)?.state === 'running') {
+          running = true
+          break
+        }
+        await Bun.sleep(100)
+      }
+      expect(running).toBe(true)
+      const page = await dashboardFetch!(new Request('https://127.0.0.1:8443/__rpx__/'))
+      const pageHtml = await page?.text()
+      expect(page?.status).toBe(200)
+      expect(pageHtml).toContain('id="site-daemon-version"')
+      expect(pageHtml).toContain(`"daemonVersion":"${version}"`)
+      const response = await dashboardFetch!(new Request('https://127.0.0.1:8443/__rpx__/resources.json'))
+      expect(response?.status).toBe(200)
+      expect(await response?.json()).toEqual({ rootPid: sampledPid, cpuPercent: 12.5, rssBytes: 1024, processCount: 1, sampledAt: 1, sampleWindowMs: 500 })
+    }
+    finally {
+      await daemon.stop()
+    }
+  })
+
+  it('holds dedicated API traffic pending and preserves its Dashboard endpoint', async () => {
+    const registryDir = path.join(rpxDir, 'registry.d')
+    const uid = 'd'.repeat(32)
+    let dedicatedFetch: ((request: Request) => Promise<Response | undefined>) | undefined
+    let gateOpen = false
+    let upstreamCalls = 0
+    const upstream = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch: async request => {
+        upstreamCalls++
+        return new Response(`${request.method} ${await request.text()}`)
+      },
+    })
+    let exit!: (code: number) => void
+    const exited = new Promise<number>(resolve => { exit = resolve })
+    await createPersistentService({
+      uid,
+      kind: 'managed',
+      persistence: 'persistent',
+      id: 'dedicated-api',
+      cwd: rpxDir,
+      command: ['bun', 'dev'],
+      serviceType: 'api',
+      upstreamPort: upstream.port,
+      idleTimeoutMs: 0,
+      listen: { protocol: 'http', address: '127.0.0.1', port: 8443, resolvedAddress: '127.0.0.1', resolvedPort: 8443 },
+      generation: 1,
+      createdAt: new Date().toISOString(),
+    }, { dir: registryDir })
+
+    const daemon = await startPlainDaemon({
+      onDemand: true,
+      supervisorOptions: {
+        launcher: () => ({ pid: process.pid, exited, stop: () => exit(0) }),
+        pickPort: async () => upstream.port,
+        probePort: async () => gateOpen,
+      },
+      listenerFactory: async (_uid: string, _target: ListenerTarget, fetch: ProxyFetchHandler) => {
+        dedicatedFetch = request => fetch(request, {} as never)
+        return { target: _target, close: () => {} }
+      },
+    })
+    try {
+      let settled = false
+      const pending = dedicatedFetch!(new Request('http://127.0.0.1:8443/health', {
+        method: 'POST',
+        body: 'payload',
+        headers: { 'content-type': 'text/plain' },
+      })).then(response => {
+        settled = true
+        return response
+      })
+      await Bun.sleep(20)
+      expect(settled).toBe(false)
+      expect(upstreamCalls).toBe(0)
+      gateOpen = true
+      const startup = await pending
+      expect(startup?.status).toBe(200)
+      expect(await startup?.text()).toBe('POST payload')
+      expect(upstreamCalls).toBe(1)
+
+      const dashboard = await dedicatedFetch!(new Request('http://127.0.0.1:8443/__rpx__/'))
+      expect(dashboard?.status).toBe(200)
+      expect(await dashboard?.text()).toContain('rpx dashboard')
+    }
+    finally {
+      await daemon.stop()
+      upstream.stop(true)
+    }
+  })
+
   it('serves status.json for a sleeping service without waking it', async () => {
     await seedSleeping()
     const daemon = await startPlainDaemon()
@@ -288,7 +430,10 @@ describe('daemon dashboard site prefix', () => {
       })
       expect(res.status).toBe(200)
       expect(res.headers.get('content-type')).toContain('text/html')
-      expect(await res.text()).toContain('rpx dashboard')
+      const html = await res.text()
+      expect(html).toContain('rpx dashboard')
+      expect(html).toContain('id="site-daemon-version"')
+      expect(html).toContain(`rpx v${version}`)
     }
     finally {
       await daemon.stop()
@@ -438,6 +583,7 @@ describe('daemon dashboard site prefix', () => {
       // Starting banner title is filled client-side from the bootstrap DTO.
       expect(panelHtml).toContain('boot-banner starting')
       expect(panelHtml).toContain('"host":"booting.localhost"')
+      expect(panelHtml).toContain(`"daemonVersion":"${version}"`)
       expect(panelHtml).toContain('Starting…')
 
       // The panel's own data endpoints resolve the booting site even though it
@@ -480,6 +626,172 @@ describe('daemon dashboard site prefix', () => {
       upstream.stop(true)
     }
   }, 30_000)
+
+  it('holds an API request pending and proxies its original body once ready', async () => {
+    let gateOpen = false
+    let upstreamCalls = 0
+    const upstream = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch: async request => {
+        upstreamCalls++
+        return new Response(`${request.method} ${new URL(request.url).pathname} ${await request.text()}`)
+      },
+    })
+    await createPersistentService({
+      uid: 'f'.repeat(32),
+      kind: 'managed',
+      persistence: 'persistent',
+      id: 'api',
+      to: 'api.localhost',
+      cwd: rpxDir,
+      command: ['bun', 'dev'],
+      serviceType: 'api',
+      upstreamPort: upstream.port,
+      generation: 1,
+      createdAt: new Date().toISOString(),
+    }, { dir: path.join(rpxDir, 'registry.d') })
+    let exit!: (code: number) => void
+    const exited = new Promise<number>(resolve => { exit = resolve })
+    const daemon = await startPlainDaemon({
+      onDemand: true,
+      supervisorOptions: {
+        launcher: () => ({ pid: process.pid, exited, stop: () => exit(0) }),
+        pickPort: async () => upstream.port,
+        probePort: async () => gateOpen,
+      },
+    })
+    try {
+      let settled = false
+      const pending = fetch(`http://127.0.0.1:${daemon.httpPort}/health`, {
+        method: 'POST',
+        body: 'payload',
+        headers: { host: 'api.localhost', 'content-type': 'text/plain' },
+      }).finally(() => {
+        settled = true
+      })
+      await Bun.sleep(20)
+      expect(settled).toBe(false)
+      expect(upstreamCalls).toBe(0)
+
+      gateOpen = true
+      const response = await pending
+      expect(response.status).toBe(200)
+      expect(await response.text()).toBe('POST /health payload')
+      expect(upstreamCalls).toBe(1)
+    }
+    finally {
+      await daemon.stop()
+      upstream.stop(true)
+    }
+  }, 30_000)
+
+  it('does not hold an API WebSocket upgrade pending during startup', async () => {
+    await createPersistentService({
+      uid: '3'.repeat(32),
+      kind: 'managed',
+      persistence: 'persistent',
+      id: 'api-websocket',
+      to: 'api-websocket.localhost',
+      cwd: rpxDir,
+      command: ['bun', 'dev'],
+      serviceType: 'api',
+      generation: 1,
+      createdAt: new Date().toISOString(),
+    }, { dir: path.join(rpxDir, 'registry.d') })
+    let exit!: (code: number) => void
+    const exited = new Promise<number>(resolve => { exit = resolve })
+    const daemon = await startPlainDaemon({
+      onDemand: true,
+      supervisorOptions: {
+        launcher: () => ({ pid: process.pid, exited, stop: () => exit(0) }),
+        pickPort: async () => await freePort(),
+        probePort: async () => false,
+      },
+    })
+    try {
+      const response = await fetch(`http://127.0.0.1:${daemon.httpPort}/socket`, {
+        headers: { host: 'api-websocket.localhost', Upgrade: 'websocket' },
+      })
+      expect(response.status).toBe(503)
+      expect(await response.text()).not.toContain('rpx dashboard')
+    }
+    finally {
+      await daemon.stop()
+    }
+  })
+
+  it('returns startup failure JSON with a full Dashboard URL for API traffic', async () => {
+    await createPersistentService({
+      uid: '1'.repeat(32),
+      kind: 'managed',
+      persistence: 'persistent',
+      id: 'api-fail',
+      to: 'api-fail.localhost',
+      cwd: rpxDir,
+      command: ['bun', 'dev'],
+      serviceType: 'api',
+      generation: 1,
+      createdAt: new Date().toISOString(),
+    }, { dir: path.join(rpxDir, 'registry.d') })
+    const daemon = await startPlainDaemon({
+      onDemand: true,
+      supervisorOptions: {
+        launcher: () => { throw new Error('fixture spawn failure') },
+      },
+    })
+    try {
+      const response = await fetch(`http://127.0.0.1:${daemon.httpPort}/health`, {
+        headers: { host: 'api-fail.localhost' },
+      })
+      const payload = await response.json() as { error: string, message: string, dashboardUrl?: string }
+      expect(response.status).toBe(502)
+      expect(response.headers.get('content-type')).toContain('application/json')
+      expect(response.headers.get('cache-control')).toBe('no-store')
+      expect(payload.error).toBe('service_startup_failed')
+      expect(payload.message).toContain('fixture spawn failure')
+      expect(payload.dashboardUrl).toBe(`http://api-fail.localhost/__rpx__/`)
+      expect(payload.message).toContain(payload.dashboardUrl!)
+    }
+    finally {
+      await daemon.stop()
+    }
+  })
+
+  it('omits Dashboard information from API startup failures when Dashboard is disabled', async () => {
+    await createPersistentService({
+      uid: '2'.repeat(32),
+      kind: 'managed',
+      persistence: 'persistent',
+      id: 'api-no-dashboard',
+      to: 'api-no-dashboard.localhost',
+      cwd: rpxDir,
+      command: ['bun', 'dev'],
+      serviceType: 'api',
+      generation: 1,
+      createdAt: new Date().toISOString(),
+    }, { dir: path.join(rpxDir, 'registry.d') })
+    const daemon = await startPlainDaemon({
+      dashboard: false,
+      onDemand: true,
+      supervisorOptions: {
+        launcher: () => { throw new Error('dashboard disabled spawn failure') },
+      },
+    })
+    try {
+      const response = await fetch(`http://127.0.0.1:${daemon.httpPort}/health`, {
+        headers: { host: 'api-no-dashboard.localhost' },
+      })
+      const payload = await response.json() as { error: string, message: string, dashboardUrl?: string }
+      expect(response.status).toBe(502)
+      expect(payload.error).toBe('service_startup_failed')
+      expect(payload.dashboardUrl).toBeUndefined()
+      expect(payload.message).not.toContain('__rpx__')
+    }
+    finally {
+      await daemon.stop()
+    }
+  })
 })
 
 describe('daemon management console publication', () => {
@@ -517,6 +829,49 @@ describe('daemon management console publication', () => {
       await daemon.stop()
     }
     expect(await fsp.access(path.join(rpxDir, 'dashboard.json')).then(() => true).catch(() => false)).toBe(false)
+  }, 15_000)
+})
+
+
+describe('daemon unified Root CA', () => {
+  it('signs dedicated and Dashboard leaves from the canonical daemon Root CA', async () => {
+    const registryDir = path.join(rpxDir, 'registry.d')
+    const upstream = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('dedicated') })
+    const dedicatedPort = await freePort()
+    const dashboardPort = await freePort()
+    await createPersistentService({
+      uid: 'f'.repeat(32),
+      kind: 'static',
+      persistence: 'persistent',
+      from: '127.0.0.1:' + upstream.port,
+      listen: { protocol: 'https', address: '127.0.0.1', port: dedicatedPort },
+      generation: 1,
+      createdAt: new Date().toISOString(),
+    }, { dir: registryDir })
+    const daemon = await startPlainDaemon({
+      onDemand: true,
+      dashboard: {
+        ...defaultDashboardOptions(),
+        management: { enabled: true, host: '127.0.0.1', port: dashboardPort },
+      },
+    })
+    try {
+      const canonicalPath = path.join(rpxDir, 'ca', 'rpx-root-ca.crt')
+      const canonical = await fsp.readFile(canonicalPath, 'utf8')
+      const ca = new X509Certificate(canonical)
+      const dedicated = new X509Certificate(await fsp.readFile(path.join(rpxDir, 'dedicated-ca', 'rpx-local-host.crt'), 'utf8'))
+      const dashboard = new X509Certificate(await fsp.readFile(path.join(rpxDir, 'dashboard-ca', 'rpx-local-host.crt'), 'utf8'))
+
+      expect(dedicated.verify(ca.publicKey)).toBe(true)
+      expect(dashboard.verify(ca.publicKey)).toBe(true)
+      expect(dedicated.subjectAltName).toContain('DNS:rpx.localhost')
+      expect(dashboard.subjectAltName).toContain('DNS:rpx-dashboard.localhost')
+      const downloaded = await fetch('https://127.0.0.1:' + dashboardPort + '/ca.crt')
+      expect(await downloaded.text()).toBe(canonical)
+    } finally {
+      await daemon.stop()
+      upstream.stop(true)
+    }
   }, 15_000)
 })
 

@@ -69,6 +69,23 @@ describe('createDashboardSiteMiddleware', () => {
     expect(resolvedHost).toBe('demo.localhost')
   })
 
+  it('adds the current management URL to site dashboard bootstrap data', async () => {
+    let managementUrl = 'https://127.0.0.1:7777/'
+    const mw = createDashboardSiteMiddleware({
+      config,
+      mode: 'daemon',
+      resolveSite: () => site,
+      managementUrl: () => managementUrl,
+    })
+
+    const first = await (await mw(req('GET', 'https://demo.localhost/__rpx__/')))!.text()
+    expect(first).toContain('\"managementUrl\":\"https://127.0.0.1:7777/\"')
+
+    managementUrl = 'https://127.0.0.1:7778/'
+    const second = await (await mw(req('GET', 'https://demo.localhost/__rpx__/')))!.text()
+    expect(second).toContain('\"managementUrl\":\"https://127.0.0.1:7778/\"')
+  })
+
   it('serves status.json for the requested host and 404 for unknown hosts', async () => {
     const mw = createDashboardSiteMiddleware({
       config, mode: 'daemon',

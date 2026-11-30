@@ -20,7 +20,7 @@
 import type { NormalizedManagedServiceInput } from './managed-site'
 import type { ListenerTarget, ManagedRegistryEntry, RegistryEntry } from './registry'
 import type { PersistentServiceRecord, ServicePersistence, ServiceUid } from './service-identity'
-import type { OnDemandSitesConfig, SiteConfig, SiteRouteTemplate } from './types'
+import type { OnDemandSitesConfig, ServiceType, SiteConfig, SiteRouteTemplate } from './types'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
@@ -44,6 +44,8 @@ export interface ResolvedSite {
   host: string
   /** Stable base id for registry entries, derived from {@link host}. */
   id?: string
+  /** Startup response contract; absent only for older programmatic resolver fixtures. */
+  serviceType?: ServiceType
   /** Absolute project directory the command runs in. */
   dir: string
   /** Dev command to spawn. */
@@ -370,6 +372,7 @@ export function createSiteResolver(config: OnDemandSitesConfig, deps: SiteResolv
     return {
       host,
       id: site.id ?? siteIdForHost(host),
+      serviceType: site.serviceType ?? 'web',
       dir,
       command: site.command,
       env,
@@ -392,7 +395,7 @@ export function createSiteResolver(config: OnDemandSitesConfig, deps: SiteResolv
     if (!selfRegisters && routes.length === 0)
       routes = [{ path: '/', portEnv: 'PORT', defaultPort: site.upstreamPort ?? 3000, readyGate: true }]
     return {
-      host, id: site.id ?? siteIdForHost(host), dir, command: site.command, env: { ...(site.env ?? {}) }, routes,
+      host, id: site.id ?? siteIdForHost(host), serviceType: site.serviceType ?? 'web', dir, command: site.command, env: { ...(site.env ?? {}) }, routes,
       selfRegisters, idleTimeoutMs: idleFor(site), source: 'config',
       checkCwdOnIdle: site.checkCwdOnIdle, upstreamPort: site.upstreamPort, listen: site.listen,
     }
@@ -418,6 +421,7 @@ export function createSiteResolver(config: OnDemandSitesConfig, deps: SiteResolv
       return {
         host,
         id: siteIdForHost(host),
+        serviceType: 'web',
         dir,
         command: preset.command,
         env: withUrlEnv({ ...(preset.env ?? {}) }, preset.urlEnv, host),
@@ -468,6 +472,7 @@ export function resolvedSiteFromRegistry(entry: ManagedRegistryEntry): ResolvedS
       to: entry.to,
       cwd: entry.cwd,
       command: entry.command,
+      serviceType: entry.serviceType ?? 'web',
       env: entry.env,
       idleTimeoutMs: entry.idleTimeoutMs,
       checkCwdOnIdle: entry.checkCwdOnIdle,
@@ -483,6 +488,7 @@ export function resolvedSiteFromRegistry(entry: ManagedRegistryEntry): ResolvedS
     publicEntry: { id: entry.id, to: entry.to, listen: entry.listen },
     host,
     id: entry.id,
+    serviceType: entry.serviceType ?? 'web',
     dir: entry.cwd,
     command: entry.command,
     env: { ...(entry.env ?? {}) },

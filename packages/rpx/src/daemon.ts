@@ -54,7 +54,7 @@ import { reconcileStaleDevelopmentDns, syncDevelopmentDnsFromRegistry, tearDownD
 import { chownToInvokingUser } from './file-owner'
 import { buildHostRoutes, matchHostList, matchHostRoute, normalizePathPrefix } from './host-routes'
 import { removeStaleRpxHosts } from './hosts'
-import { buildRegistryTlsProxyOptions, certIncludesSanHostnames, certIncludesSanIps, checkExistingCertificates, clearSslConfigCache, devSslToSniEntries, generateCertificate, SHARED_DEV_HOST_CERT_PATH } from './https'
+import { buildRegistryTlsProxyOptions, canonicalRpxCaDir, certIncludesSanHostnames, certIncludesSanIps, checkExistingCertificates, clearSslConfigCache, devSslToSniEntries, generateCertificate, SHARED_DEV_HOST_CERT_PATH } from './https'
 import { resolveImgx } from './imgx'
 import { createUpstreamPool, primaryUpstreamUrl, resolveUpstreamUrls, startHealthChecks, stopHealthChecks } from './load-balancer'
 import { ensureLocalCa, resolveLocalCaConfig } from './local-ca'
@@ -72,7 +72,7 @@ import { SiteSupervisor } from './site-supervisor'
 import { buildListenerTls, buildSniTlsConfig, capTlsContexts, withLowMemoryTls } from './sni'
 import { resolveStaticRoute } from './static-files'
 import { debugLog, execSudoSync, shouldReusePort } from './utils'
-import { version } from './version'
+import { localBuildId, version } from './version'
 
 export interface DaemonOptions {
   verbose?: boolean
@@ -368,7 +368,15 @@ function pickPrimaryRegistryHost(hosts: string[]): string {
   return appHost ?? hosts[0] ?? 'rpx.localhost'
 }
 
-async function bootstrapTls(opts: DaemonOptions, registryDir: string, extraHosts: string[] = [], force = false): Promise<SSLConfig> {
+/**
+ * Daemon TLS options may customize leaf paths and SANs, but the Root CA is a
+ * daemon-wide trust boundary and must always remain under this daemon's rpxDir.
+ */
+export function mergeDaemonTlsOptions(base: TlsOption, override: TlsOption | undefined, rootCaDir: string): TlsOption & { rootCaDir: string } {
+  return { ...base, ...override, rootCaDir }
+}
+
+async function bootstrapTls(opts: DaemonOptions, registryDir: string, rpxDir: string, extraHosts: string[] = [], force = false): Promise<SSLConfig> {
   const entries = await readAll(registryDir, opts.verbose)
   // `extraHosts` covers on-demand sites that are booting but haven't published a
   // registry route yet — so their "starting…" splash is served with a cert that
@@ -377,9 +385,10 @@ async function bootstrapTls(opts: DaemonOptions, registryDir: string, extraHosts
   const primary = pickPrimaryRegistryHost(registryHosts)
   const hostnames = [...new Set([primary, ...registryHosts, 'rpx.localhost'])]
 
-  const proxyOpts = buildRegistryTlsProxyOptions(registryHosts, primary, opts.verbose)
+  const rootCaDir = canonicalRpxCaDir(rpxDir)
+  const proxyOpts = buildRegistryTlsProxyOptions(registryHosts, primary, opts.verbose, rootCaDir)
   if (typeof opts.https === 'object' && typeof proxyOpts.https === 'object')
-    proxyOpts.https = { ...proxyOpts.https, ...opts.https }
+    proxyOpts.https = mergeDaemonTlsOptions(proxyOpts.https, opts.https, rootCaDir)
   // The IPs the leaf must answer for (every local/LAN address), so
   // `https://<ip>:port` is trusted without per-IP config. Read back from the
   // resolved options in case an `opts.https` override changed them, and keep
@@ -594,6 +603,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   const verbose = opts.verbose ?? false
   const rpxDir = opts.rpxDir ?? getDaemonRpxDir()
   const registryDir = opts.registryDir ?? path.join(rpxDir, 'registry.d')
+  const rootCaDir = canonicalRpxCaDir(rpxDir)
   // Every daemon process (solo, cluster coordinator — workers take the
   // RPX_DAEMON_WORKER early return and install their own) appends to
   // <rpxDir>/daemon.log. The tee keeps the original console, so a foreground
@@ -830,8 +840,9 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     // app's own API calls) keep the plain 503/502 splash so they never
     // mistake the interstitial for a successful app response. When the
     // dashboard is disabled (`dashboard: false`) everyone gets the splash.
-    const isBrowserNavigation = (req: Request): boolean =>
+    const canRenderBootPanel = (req: Request, serviceType: 'web' | 'api' | undefined): boolean =>
     dashOpts !== null
+      && serviceType !== 'api'
       && (req.headers.get('accept') ?? '').split(',').map(part => part.trim().split(';')[0]).includes('text/html')
 
     /** The boot panel for the URL the visitor originally asked for. */
@@ -849,29 +860,42 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       catch { /* default */ }
       return renderDashboardHtml({
         scope: 'site',
-        bootstrap: { status, returnTo },
+        bootstrap: { status, returnTo, daemonVersion: version },
         sitePath: dashOpts?.sitePath ?? '/__rpx__',
         boot: true,
       })
     }
 
-    onNoRoute = async (host, _pathname, req) => {
+    onNoRoute = async (host, pathname, req) => {
       const site = resolver.resolve(host)
       if (site?.uid && blocked.has(site.uid)) {
-        return isBrowserNavigation(req)
+        return canRenderBootPanel(req, site.serviceType)
           ? bootPanel(req, host, () => renderStartingPage({ host, sinceMs: 0, logTail: '' }))
           : renderStartingPage({ host, sinceMs: 0, logTail: '' })
       }
       const status = await serialize(() => supervisor!.onRequest(host))
+      if (site?.serviceType === 'api' && req.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
+        try {
+          await supervisor!.waitForHostReady(host, req.signal)
+          if (!getRoute(host, pathname))
+            return apiStartupFailure(req, 'service became ready but no route is available for this request')
+          return { retry: true }
+        }
+        catch (error) {
+          if (req.signal.aborted)
+            return undefined
+          return apiStartupFailure(req, error)
+        }
+      }
       switch (status.kind) {
         case 'ready':
         return { retry: true }
         case 'starting':
-        return isBrowserNavigation(req)
+        return canRenderBootPanel(req, site?.serviceType)
           ? bootPanel(req, host, () => renderStartingPage({ host: status.host, sinceMs: status.sinceMs, logTail: status.logTail }))
           : renderStartingPage({ host: status.host, sinceMs: status.sinceMs, logTail: status.logTail })
         case 'failed':
-        return isBrowserNavigation(req)
+        return canRenderBootPanel(req, site?.serviceType)
           ? bootPanel(req, host, () => renderFailedPage({ host: status.host, error: status.error, logTail: status.logTail }))
           : renderFailedPage({ host: status.host, error: status.error, logTail: status.logTail })
         case 'unknown':
@@ -895,6 +919,29 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   const dashOpts: DashboardOptions | null = dashboardConfig === false ? null : dashboardConfig
   const processResources = createProcessResourceCoordinator(opts.processResourceOptions)
   let managementListener: ManagementListenerHandle | null = null
+
+  function apiStartupFailure(req: Request, error: unknown): Response {
+    const message = error instanceof Error ? error.message : String(error)
+    const payload: { error: string, message: string, dashboardUrl?: string } = {
+      error: 'service_startup_failed',
+      message,
+    }
+    if (dashOpts) {
+      const dashboardUrl = new URL(req.url)
+      dashboardUrl.pathname = `${dashOpts.sitePath.replace(/\/$/, '')}/`
+      dashboardUrl.search = ''
+      dashboardUrl.hash = ''
+      payload.dashboardUrl = dashboardUrl.href
+      payload.message = `${message}. Inspect service status and logs at ${dashboardUrl.href}`
+    }
+    return new Response(JSON.stringify(payload), {
+      status: 502,
+      headers: {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+      },
+    })
+  }
 
   function daemonResources(): Promise<ProcessTreeResourceDto> {
     return processResources.get(`daemon:${process.pid}`, process.pid)
@@ -1131,6 +1178,8 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     config: dashOpts,
     mode: 'daemon',
     resolveSite: (host) => siteDtoForHost(host),
+    managementUrl: () => managementListener?.urls[0],
+    daemonVersion: () => version,
     resources: siteResources,
     logPathFor: siteLogPath,
     action: runDashboardAction,
@@ -1158,7 +1207,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     if (!material) {
       dedicatedTlsIps.add(address)
       const dir = path.join(rpxDir, 'dedicated-ca')
-      const local = await ensureLocalCa({ dir, hosts: ['rpx.localhost'], ips: [...dedicatedTlsIps] }, { verbose })
+      const local = await ensureLocalCa({ dir, rootCaDir, hosts: ['rpx.localhost'], ips: [...dedicatedTlsIps] }, { verbose })
       material = { cert: local.cert, key: local.key }
       dedicatedTls.set(address, material)
     }
@@ -1285,7 +1334,21 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       const status = await serialize(() => supervisor!.startByUid(uid))
       if (status.state === 'running') return { retry: true }
       const acceptsHtml = (req.headers.get('accept') ?? '').split(',').map(part => part.trim().split(';')[0]).includes('text/html')
-      if (acceptsHtml && dashOpts) {
+      const isApiService = entryForUid(uid)?.serviceType === 'api'
+      if (isApiService && req.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
+        try {
+          await supervisor!.waitForUidReady(uid, req.signal)
+          if (!dedicatedRoutes.get(uid))
+            return apiStartupFailure(req, 'service became ready but no route is available for this request')
+          return { retry: true }
+        }
+        catch (error) {
+          if (req.signal.aborted)
+            return undefined
+          return apiStartupFailure(req, error)
+        }
+      }
+      if (acceptsHtml && dashOpts && !isApiService) {
         const dto = siteDtoForUid(uid)
         if (dto) {
           let returnTo = '/'
@@ -1296,7 +1359,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
           catch { /* default */ }
           return renderDashboardHtml({
             scope: 'site',
-            bootstrap: { status: dto, returnTo },
+            bootstrap: { status: dto, returnTo, daemonVersion: version },
             sitePath: dashOpts.sitePath,
             boot: true,
           })
@@ -1313,6 +1376,9 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       config: dashOpts,
       mode: 'daemon',
       resolveSite: () => siteDtoForUid(uid),
+      managementUrl: () => managementListener?.urls[0],
+      daemonVersion: () => version,
+      resources: siteResources,
       logPathFor: siteLogPath,
       action: runDashboardAction,
     })      : null
@@ -1470,7 +1536,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   // dedicated listeners mint their own certs on demand.
   let devSslConfig: SSLConfig | null = null
   if (!plainHttp && sharedGatewayAvailable && sniTls.length === 0)
-    devSslConfig = await bootstrapTls(opts, registryDir)
+    devSslConfig = await bootstrapTls(opts, registryDir, rpxDir)
 
   // On-demand TLS manager (opt-in). Holds the live SNI set; lazily issues real
   // certs for approved unknown hosts via ACME http-01 served from our :80
@@ -1734,7 +1800,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       }
     }
     const local = await ensureLocalCa(
-      { dir: path.join(rpxDir, 'dashboard-ca'), hosts: ['localhost', 'rpx-dashboard.localhost'], ips: [...ips] },
+      { dir: path.join(rpxDir, 'dashboard-ca'), rootCaDir, hosts: ['localhost', 'rpx-dashboard.localhost'], ips: [...ips] },
       { verbose },
     )
     managementListener = await startManagementListener({
@@ -1782,7 +1848,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     if (stopped || sniTls.length > 0 || onDemand || !devSslConfig)
       return
     try {
-      const refreshed = await bootstrapTls(opts, registryDir, [...onDemandCertHosts])
+      const refreshed = await bootstrapTls(opts, registryDir, rpxDir, [...onDemandCertHosts])
       devSslConfig = refreshed
       await rebuildTls(devTlsEntries(entries))
     }
@@ -1807,7 +1873,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       // Force regeneration so the host gets an EXPLICIT SAN (the cert's
       // `*.localhost` wildcard would otherwise satisfy the coverage check while
       // Chrome still rejects it).
-      devSslConfig = await bootstrapTls(opts, registryDir, [...onDemandCertHosts], true)
+      devSslConfig = await bootstrapTls(opts, registryDir, rpxDir, [...onDemandCertHosts], true)
       const entries = await readAll(registryDir, verbose)
       await rebuildTls(devTlsEntries(entries))
     }
@@ -1839,7 +1905,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     await recoverControlRequestsForOtherDaemonInstances(controlDir, daemonInstanceId)
     await withRegistryTransaction({ dir: registryDir }, async () => {
       await snapshotClaims()
-      await writeDaemonState({ rpxDir, instanceId: daemonInstanceId, pid: process.pid, version, onDemand: true, sharedPorts: [httpsServer?.port, httpServer?.port].filter((port): port is number => typeof port === 'number'), sharedGatewayPort: gatewayServer && typeof gatewayServer.port === 'number' ? gatewayServer.port : null, startupTimeoutMs: machineConfig.daemon.startupTimeoutMs, listenPortStart: daemonListenPortStart })
+      await writeDaemonState({ rpxDir, instanceId: daemonInstanceId, pid: process.pid, version, ...(localBuildId ? { buildId: localBuildId } : {}), onDemand: true, sharedPorts: [httpsServer?.port, httpServer?.port].filter((port): port is number => typeof port === 'number'), sharedGatewayPort: gatewayServer && typeof gatewayServer.port === 'number' ? gatewayServer.port : null, startupTimeoutMs: machineConfig.daemon.startupTimeoutMs, listenPortStart: daemonListenPortStart })
     })
   }
 
@@ -2358,7 +2424,7 @@ async function runDaemonCoordinator(opts: DaemonOptions, ctx: CoordinatorCtx): P
   }
   let devSslConfig: SSLConfig | null = null
   if (sniTls.length === 0)
-    devSslConfig = await bootstrapTls(opts, registryDir)
+    devSslConfig = await bootstrapTls(opts, registryDir, rpxDir)
   const dev: ClusterSni['dev'] = devSslConfig
     ? { key: devSslConfig.key, cert: devSslConfig.cert, ca: Array.isArray(devSslConfig.ca) ? devSslConfig.ca.join('\n') : devSslConfig.ca }
     : null

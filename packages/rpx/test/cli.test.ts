@@ -86,6 +86,16 @@ const command = ['--', 'bun', 'dev']
     expect((await records())[0]).toMatchObject({ id: 'web', listenPortStart: 9000 })
   })
 
+  it('persists an API service type and rejects an invalid value before mutation', async () => {
+    const api = run(['register', '--id', 'api', '--service-type', 'api', '--skip-spawn', ...command])
+    expect(api.exitCode).toBe(0)
+    expect((await records()).find(record => record.id === 'api')).toMatchObject({ serviceType: 'api' })
+
+    const invalid = run(['register', '--id', 'invalid', '--service-type', 'worker', '--skip-spawn', ...command])
+    expect(invalid.exitCode).not.toBe(0)
+    expect((await records()).find(record => record.id === 'invalid')).toBeUndefined()
+  })
+
   it('rejects combining a fixed listener port with an automatic start port', async () => {
     const result = run(['register', '--id', 'web', '--listen-port', '8443', '--listen-port-start', '9000', '--skip-spawn', ...command])
     expect(result.exitCode).not.toBe(0)
@@ -276,9 +286,9 @@ describe('definition command json output', () => {
     const result = run(['register', '--id', 'web', '--to', 'web.localhost', '--skip-spawn', '--json', ...command])
     expect(result.exitCode, result.stderr).toBe(0)
     const row = JSON.parse(result.stdout)
-    expect(row).toMatchObject({ ok: true, verb: 'register', action: 'registered', id: 'web', skipSpawn: true })
+    expect(row).toMatchObject({ ok: true, verb: 'register', action: 'registered', id: 'web', publicUrl: null, skipSpawn: true })
     expect(row.uid).toMatch(/^[a-f0-9]{32}$/)
-    expect(row.url).toBeNull()
+    expect(row).not.toHaveProperty('url')
   })
 
   it('emits a JSON array for register --config --json', async () => {
@@ -290,12 +300,24 @@ describe('definition command json output', () => {
     expect(rows).toBeArrayOfSize(2)
     expect(rows.map((row: { id: string }) => row.id).sort()).toEqual(['other', 'web'])
     expect(rows.every((row: { ok: boolean, verb: string }) => row.ok && row.verb === 'register')).toBe(true)
+    expect(rows.every((row: { publicUrl: string | null }) => row.publicUrl === null)).toBe(true)
+    expect(rows.every((row: Record<string, unknown>) => !Object.hasOwn(row, 'url'))).toBe(true)
   })
 
   it('emits an error JSON record with nonzero exit on failure', () => {
     const result = run(['register', '--skip-spawn', '--json', ...command])
     expect(result.exitCode).toBe(1)
-    expect(JSON.parse(result.stdout)).toMatchObject({ ok: false, verb: 'register', code: 'persistent_identity_required' })
+    const row = JSON.parse(result.stdout)
+    expect(row).toMatchObject({ ok: false, verb: 'register', publicUrl: null, code: 'persistent_identity_required' })
+    expect(row).not.toHaveProperty('url')
+  })
+
+  it('emits publicUrl on lifecycle selector errors', () => {
+    const result = run(['restart', 'missing', '--json'])
+    expect(result.exitCode).toBe(1)
+    const row = JSON.parse(result.stdout)
+    expect(row).toMatchObject({ ok: false, verb: 'restart', publicUrl: null })
+    expect(row).not.toHaveProperty('url')
   })
 })
 
@@ -632,6 +654,24 @@ describe('rpx skill command', () => {
     expect(standalone.status).toBe(0)
     expect(standalone.stderr).toBe('')
     expect(standalone.stdout).toBe(expected)
+  })
+})
+
+describe('Linux user daemon documentation', () => {
+  it('documents Linux user-service lifecycle and direct-mode exceptions', async () => {
+    const docs = await Promise.all([
+      'packages/rpx/README.md',
+      'README.md',
+      'docs/usage.md',
+      'docs/features/on-demand-sites.md',
+      'skills/rpx/SKILL.md',
+    ].map(file => fsp.readFile(path.resolve(import.meta.dir, '..', '..', '..', file), 'utf8')))
+
+    for (const doc of docs) {
+      expect(doc).toContain('rpx-daemon.service')
+      expect(doc).toContain('systemctl --user status rpx-daemon.service')
+      expect(doc).toContain('--foreground')
+    }
   })
 })
 

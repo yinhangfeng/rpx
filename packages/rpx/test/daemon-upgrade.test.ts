@@ -66,6 +66,75 @@ function replacementState(version = '0.12.0-vuact.0'): DaemonState {
 }
 
 describe('maybeUpgradeIdleDaemon', () => {
+  test('upgrades an idle same-version daemon when a local build ID changes', async () => {
+    const calls: string[] = []
+    const state = { ...daemonState('0.12.0-vuact.0'), buildId: 'aaaaaaaaaaaa' }
+    const replacement = { ...replacementState('0.12.0-vuact.0'), buildId: 'bbbbbbbbbbbb' }
+    const result = await maybeUpgradeIdleDaemon(state, '0.12.0-vuact.0', {
+      status: async () => { calls.push('status'); return status([]) },
+      replace: async () => { calls.push('replace'); return replacement },
+    }, 'bbbbbbbbbbbb')
+    expect(result).toEqual({ state: replacement, upgraded: true })
+    expect(calls).toEqual(['status', 'replace'])
+  })
+
+  test('reuses a same-version daemon when the local build ID matches', async () => {
+    const calls: string[] = []
+    const state = { ...daemonState('0.12.0-vuact.0'), buildId: 'bbbbbbbbbbbb' }
+    const result = await maybeUpgradeIdleDaemon(state, '0.12.0-vuact.0', {
+      status: async () => { calls.push('status'); return status([]) },
+      replace: async () => { calls.push('replace'); return replacementState() },
+    }, 'bbbbbbbbbbbb')
+    expect(result).toEqual({ state, upgraded: false })
+    expect(calls).toEqual([])
+  })
+
+  test('upgrades an idle release daemon for a same-version local build', async () => {
+    const calls: string[] = []
+    const state = daemonState('0.12.0-vuact.0')
+    const replacement = { ...replacementState('0.12.0-vuact.0'), buildId: 'bbbbbbbbbbbb' }
+    const result = await maybeUpgradeIdleDaemon(state, '0.12.0-vuact.0', {
+      status: async () => { calls.push('status'); return status([]) },
+      replace: async () => { calls.push('replace'); return replacement },
+    }, 'bbbbbbbbbbbb')
+    expect(result).toEqual({ state: replacement, upgraded: true })
+    expect(calls).toEqual(['status', 'replace'])
+  })
+
+  test('keeps a same-version local build daemon when managed services are busy', async () => {
+    const calls: string[] = []
+    const state = { ...daemonState('0.12.0-vuact.0'), buildId: 'aaaaaaaaaaaa' }
+    const result = await maybeUpgradeIdleDaemon(state, '0.12.0-vuact.0', {
+      status: async () => { calls.push('status'); return status(['running']) },
+      replace: async () => { calls.push('replace'); return replacementState() },
+    }, 'bbbbbbbbbbbb')
+    expect(result).toMatchObject({ state, upgraded: false })
+    expect(calls).toEqual(['status'])
+  })
+
+  test('does not replace an equal-version daemon for a release CLI', async () => {
+    const calls: string[] = []
+    const state = { ...daemonState('0.12.0-vuact.0'), buildId: 'aaaaaaaaaaaa' }
+    const result = await maybeUpgradeIdleDaemon(state, '0.12.0-vuact.0', {
+      status: async () => { calls.push('status'); return status([]) },
+      replace: async () => { calls.push('replace'); return replacementState() },
+    })
+    expect(result).toEqual({ state, upgraded: false })
+    expect(calls).toEqual([])
+  })
+
+  test('rejects an idle local build replacement with an unexpected build ID', async () => {
+    await expect(maybeUpgradeIdleDaemon(
+      { ...daemonState('0.12.0-vuact.0'), buildId: 'aaaaaaaaaaaa' },
+      '0.12.0-vuact.0',
+      {
+        status: async () => status([]),
+        replace: async () => ({ ...replacementState('0.12.0-vuact.0'), buildId: 'cccccccccccc' }),
+      },
+      'bbbbbbbbbbbb',
+    )).rejects.toThrow('build ID')
+  })
+
   test.each([
     ['0.12.0-vuact.0', '0.12.0-vuact.0'],
     ['0.12.0-vuact.0', '0.12.0-vuact.0'],
@@ -75,8 +144,7 @@ describe('maybeUpgradeIdleDaemon', () => {
     const state = daemonState(daemonVersion)
     const result = await maybeUpgradeIdleDaemon(state, cliVersion, {
       status: async () => { calls.push('status'); return status([]) },
-      stop: async () => { calls.push('stop') },
-      start: async () => { calls.push('start'); return replacementState() },
+      replace: async () => { calls.push('replace'); return replacementState() },
     })
     expect(result).toEqual({ state, upgraded: false })
     expect(calls).toEqual([])
@@ -88,8 +156,7 @@ describe('maybeUpgradeIdleDaemon', () => {
     const runtime = status(['running'])
     const result = await maybeUpgradeIdleDaemon(state, '0.12.0-vuact.0', {
       status: async () => { calls.push('status'); return runtime },
-      stop: async () => { calls.push('stop') },
-      start: async () => { calls.push('start'); return replacementState() },
+      replace: async () => { calls.push('replace'); return replacementState() },
     })
     expect(result).toEqual({ state, status: runtime, upgraded: false })
     expect(calls).toEqual(['status'])
@@ -99,11 +166,10 @@ describe('maybeUpgradeIdleDaemon', () => {
     const calls: string[] = []
     const result = await maybeUpgradeIdleDaemon(daemonState(), '0.12.0-vuact.0', {
       status: async () => { calls.push('status'); return status(['sleeping', 'failed']) },
-      stop: async () => { calls.push('stop') },
-      start: async () => { calls.push('start'); return replacementState() },
+      replace: async () => { calls.push('replace'); return replacementState() },
     })
     expect(result).toEqual({ state: replacementState(), upgraded: true })
-    expect(calls).toEqual(['status', 'stop', 'start'])
+    expect(calls).toEqual(['status', 'replace'])
   })
 
   test('skips upgrade when status is unavailable', async () => {
@@ -111,8 +177,7 @@ describe('maybeUpgradeIdleDaemon', () => {
     const state = daemonState('0.12.0-vuact.0')
     const result = await maybeUpgradeIdleDaemon(state, '0.12.0-vuact.0', {
       status: async () => { calls.push('status'); throw new Error('timeout') },
-      stop: async () => { calls.push('stop') },
-      start: async () => { calls.push('start'); return replacementState() },
+      replace: async () => { calls.push('replace'); return replacementState() },
     })
     expect(result).toEqual({ state, upgraded: false })
     expect(calls).toEqual(['status'])
@@ -121,28 +186,25 @@ describe('maybeUpgradeIdleDaemon', () => {
   test('propagates stop and start failures', async () => {
     await expect(maybeUpgradeIdleDaemon(daemonState('0.0.1'), '0.12.0-vuact.0', {
       status: async () => status([]),
-      stop: async () => { throw new Error('stop failed') },
-      start: async () => replacementState(),
-    })).rejects.toThrow('stop failed')
+      replace: async () => { throw new Error('replace failed') },
+    })).rejects.toThrow('replace failed')
 
     await expect(maybeUpgradeIdleDaemon(daemonState('0.0.1'), '0.12.0-vuact.0', {
       status: async () => status([]),
-      stop: async () => {},
-      start: async () => { throw new Error('start failed') },
-    })).rejects.toThrow('start failed')
+      replace: async () => { throw new Error('replace failed') },
+    })).rejects.toThrow('replace failed')
   })
 
   test('rejects a replacement with stale identity or version', async () => {
     const deps = {
       status: async () => status([]),
-      stop: async () => {},
-      start: async () => daemonState('0.12.0-vuact.0'),
+      replace: async () => daemonState('0.12.0-vuact.0'),
     }
     await expect(maybeUpgradeIdleDaemon(daemonState('0.0.1'), '0.12.0-vuact.0', deps)).rejects.toThrow('identity did not change')
 
     await expect(maybeUpgradeIdleDaemon(daemonState('0.0.1'), '0.12.0-vuact.0', {
       ...deps,
-      start: async () => replacementState('0.0.2'),
+      replace: async () => replacementState('0.0.2'),
     })).rejects.toThrow('older than CLI')
   })
 
@@ -150,8 +212,7 @@ describe('maybeUpgradeIdleDaemon', () => {
     const replacement = replacementState('0.12.0-vuact.0')
     const result = await maybeUpgradeIdleDaemon(daemonState('0.0.1'), '0.12.0-vuact.0', {
       status: async () => status([]),
-      stop: async () => {},
-      start: async () => replacement,
+      replace: async () => replacement,
     })
     expect(result).toEqual({ state: replacement, upgraded: true })
   })

@@ -63,6 +63,7 @@ export interface DaemonState {
   instanceId: string
   pid: number
   version?: string
+  buildId?: string
   onDemand: boolean
   sharedPorts?: number[]
   /**
@@ -305,7 +306,7 @@ function isLoadBalancer(value: unknown): boolean {
     && (value.healthCheck === undefined || isHealthCheck(value.healthCheck))
 }
 
-const SERVICE_VIEW_KEYS = ['uid', 'kind', 'persistence', 'id', 'to', 'cwd', 'cwdKey', 'from', 'path', 'pathRewrites', 'cleanUrls', 'changeOrigin', 'imgx', 'static', 'auth', 'loadBalancer', 'command', 'env', 'idleTimeoutMs', 'checkCwdOnIdle', 'upstreamPort', 'routes', 'selfRegisters', 'listen', 'listenPortStart', 'dependsOn', 'dependsOnSelector', 'pid', 'sleepingSinceAt', 'generation', 'createdAt', 'state', 'publicUrl'] as const
+const SERVICE_VIEW_KEYS = ['uid', 'kind', 'persistence', 'id', 'to', 'cwd', 'cwdKey', 'from', 'path', 'pathRewrites', 'cleanUrls', 'changeOrigin', 'imgx', 'static', 'auth', 'loadBalancer', 'command', 'serviceType', 'env', 'idleTimeoutMs', 'checkCwdOnIdle', 'upstreamPort', 'routes', 'selfRegisters', 'listen', 'listenPortStart', 'dependsOn', 'dependsOnSelector', 'pid', 'sleepingSinceAt', 'generation', 'createdAt', 'state', 'publicUrl'] as const
 
 function isServiceView(value: unknown): value is ServiceView {
   if (!isPlainObject(value) || !hasOnlyKeys(value, SERVICE_VIEW_KEYS))
@@ -333,6 +334,7 @@ function isServiceView(value: unknown): value is ServiceView {
     && (value.command === undefined || (Array.isArray(value.command) && value.command.length > 0
     && typeof value.command[0] === 'string' && value.command[0].length > 0
     && value.command.every(item => typeof item === 'string')))
+    && (value.serviceType === undefined || value.serviceType === 'web' || value.serviceType === 'api')
     && (value.env === undefined || isRecordOfStrings(value.env))
     && (value.idleTimeoutMs === undefined || isNonNegativeFiniteNumber(value.idleTimeoutMs))
     && (value.checkCwdOnIdle === undefined || typeof value.checkCwdOnIdle === 'boolean')
@@ -364,7 +366,7 @@ function isAutoDedicatedListener(value: unknown): boolean {
 }
 
 function isNormalizedDefinition(value: unknown): value is NormalizedManagedServiceInput {
-  if (!isPlainObject(value) || !hasOnlyKeys(value, ['id', 'to', 'cwdKey', 'upstreamPort', 'listenPortStart', 'cwd', 'command', 'env', 'idleTimeoutMs', 'checkCwdOnIdle', 'routes', 'selfRegisters', 'listen']) || typeof value.cwd !== 'string' || value.cwd.length === 0 || !Array.isArray(value.command) || value.command.length === 0 || typeof value.command[0] !== 'string' || value.command[0].length === 0 || !value.command.every(item => typeof item === 'string'))
+  if (!isPlainObject(value) || !hasOnlyKeys(value, ['id', 'to', 'cwdKey', 'upstreamPort', 'listenPortStart', 'cwd', 'command', 'serviceType', 'env', 'idleTimeoutMs', 'checkCwdOnIdle', 'routes', 'selfRegisters', 'listen']) || typeof value.cwd !== 'string' || value.cwd.length === 0 || !Array.isArray(value.command) || value.command.length === 0 || typeof value.command[0] !== 'string' || value.command[0].length === 0 || !value.command.every(item => typeof item === 'string'))
     return false
   if (value.id !== undefined || value.to !== undefined || value.cwdKey !== undefined || value.listen === false)
     return false
@@ -373,6 +375,7 @@ function isNormalizedDefinition(value: unknown): value is NormalizedManagedServi
   if (!isAutoDedicatedListener(value.listen))
     return false
   return typeof value.idleTimeoutMs === 'number' && Number.isFinite(value.idleTimeoutMs) && value.idleTimeoutMs >= 0
+    && (value.serviceType === undefined || value.serviceType === 'web' || value.serviceType === 'api')
     && (value.checkCwdOnIdle === undefined || typeof value.checkCwdOnIdle === 'boolean')
     && (value.upstreamPort === undefined || isPort(value.upstreamPort))
     && (value.listenPortStart === undefined || (typeof value.listenPortStart === 'number' && Number.isInteger(value.listenPortStart) && value.listenPortStart >= 1024 && value.listenPortStart <= 65535))
@@ -550,6 +553,7 @@ function isHostnameEphemeralDefinition(value: unknown): value is NormalizedManag
   return typeof value.cwd === 'string' && value.cwd.length > 0
     && Array.isArray(value.command) && value.command.length > 0 && typeof value.command[0] === 'string'
     && typeof value.idleTimeoutMs === 'number' && Number.isFinite(value.idleTimeoutMs) && value.idleTimeoutMs >= 0
+    && (value.serviceType === undefined || value.serviceType === 'web' || value.serviceType === 'api')
     && (value.checkCwdOnIdle === undefined || typeof value.checkCwdOnIdle === 'boolean')
     && (value.env === undefined || isRecordOfStrings(value.env))
 }
@@ -737,7 +741,7 @@ export async function waitForControlResult(
 export function daemonStatePath(rpxDir: string): string { return join(rpxDir, 'daemon.state.json') }
 
 export async function writeDaemonState(input: Omit<DaemonState, 'createdAt'> & { createdAt?: string, rpxDir: string }): Promise<DaemonState> {
-  const state: DaemonState = { instanceId: input.instanceId, pid: input.pid, ...(input.version !== undefined ? { version: input.version } : {}), onDemand: input.onDemand, sharedPorts: input.sharedPorts, ...(input.sharedGatewayPort !== undefined ? { sharedGatewayPort: input.sharedGatewayPort } : {}), startupTimeoutMs: input.startupTimeoutMs, listenPortStart: input.listenPortStart, createdAt: input.createdAt ?? new Date().toISOString() }
+  const state: DaemonState = { instanceId: input.instanceId, pid: input.pid, ...(input.version !== undefined ? { version: input.version } : {}), ...(input.buildId !== undefined ? { buildId: input.buildId } : {}), onDemand: input.onDemand, sharedPorts: input.sharedPorts, ...(input.sharedGatewayPort !== undefined ? { sharedGatewayPort: input.sharedGatewayPort } : {}), startupTimeoutMs: input.startupTimeoutMs, listenPortStart: input.listenPortStart, createdAt: input.createdAt ?? new Date().toISOString() }
   await writeJsonFile(daemonStatePath(input.rpxDir), state)
   return state
 }
@@ -749,8 +753,8 @@ export async function readDaemonState(rpxDir: string): Promise<DaemonState | nul
     && (raw.sharedHttpsPort === undefined || raw.sharedHttpsPort === null || isPort(raw.sharedHttpsPort))
     && (raw.listenPortStart === undefined || (typeof raw.listenPortStart === 'number' && Number.isInteger(raw.listenPortStart) && raw.listenPortStart >= 1024 && raw.listenPortStart <= 65535))
     && typeof raw.createdAt === 'string')) return null
-  const { version, ...state } = raw
-  return { ...state, ...(typeof version === 'string' ? { version } : {}) } as unknown as DaemonState
+  const { version, buildId, ...state } = raw
+  return { ...state, ...(typeof version === 'string' ? { version } : {}), ...(typeof buildId === 'string' && /^[0-9a-f]{12}$/.test(buildId) ? { buildId } : {}) } as unknown as DaemonState
 }
 
 export async function removeDaemonState(rpxDir: string): Promise<void> {

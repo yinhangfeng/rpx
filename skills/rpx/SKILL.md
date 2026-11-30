@@ -54,7 +54,7 @@ rpx register --cwd ./ --cwd-key worker -- pnpm worker
 
 ## daemon 生命周期
 
-daemon 默认以后台进程运行（detach；绑定 :443 + :80），开机或 daemon 挂掉后在任意目录执行一次即可，命令会等待 daemon 就绪（发布 `daemon.state.json`）再返回：
+daemon 默认以后台方式运行。Linux 的标准默认状态会创建或更新并启用用户级 `rpx-daemon.service`，因此独立于启动它的终端、agent task 或其它 user service；macOS、Windows 和显式非默认参数仍使用 detach。命令会等待 daemon 就绪（发布 `daemon.state.json`）再返回：
 
 ```bash
 rpx daemon:start
@@ -63,7 +63,13 @@ rpx daemon:start
 - 默认就是 **on-demand 受管服务控制**模式；重复执行幂等（daemon 存活时只报 already running，不会重复拉起）。
 - `--foreground` 以前台方式运行（日志留在终端），用于调试或 systemd/pm2/k8s 等**进程管理器**——管理器场景必须显式带 `--foreground`，否则它会认为进程立即退出。
 - `--no-on-demand` 选择遗留纯代理模式（无控制通道、无站点监管），并对本次启动禁用目录自动发现；它不修改机器配置。`--workers <n>` 多核集群（n>1）必须与 `--no-on-demand` 组合。
-- rpx 没有 `daemon:install`/`daemon:uninstall`，也不会安装 systemd/launchd 单元；只有用户明确要求开机/登录自启时，才使用外部服务管理器（ExecStart 用 `rpx daemon:start --foreground`）。
+- rpx 没有 `daemon:install`/`daemon:uninstall` 子命令；但 Linux 标准默认启动会管理 `rpx-daemon.service`。`rpx daemon:stop` 仅停止、不 disable 它；检查：`systemctl --user status rpx-daemon.service`。非 Linux 或显式外部进程管理器场景继续使用 `rpx daemon:start --foreground`。 显式移除持久化：
+
+```bash
+systemctl --user disable --now rpx-daemon.service
+rm ~/.config/systemd/user/rpx-daemon.service
+systemctl --user daemon-reload
+```
 - 服务命令会在需要时自动拉起 daemon；如果已有 daemon 是遗留模式（不支持服务控制），用 `rpx daemon:stop && rpx daemon:start` 重启。
 
 目录自动发现是共享的机器级策略，配置在 `<rpx-dir>/config.json`（默认 `~/.stacks/rpx/config.json`）的 `daemon.onDemand`：对象存在即开启，`roots` 必填，缺省时不扫描未知主机。示例：
@@ -86,7 +92,7 @@ root 目录暂不存在不是错误，只是不发现项目；修改该文件后
 ```bash
 rpx daemon:status          # pid、pid 文件、daemon.log 路径、已注册主机
 rpx daemon:status --json
-rpx daemon:stop            # SIGTERM，超时升级 SIGKILL
+rpx daemon:stop            # Linux user service 时由 systemd 停止；direct/detach 时 SIGTERM，超时升级 SIGKILL
 ```
 
 ### daemon 日志
@@ -212,28 +218,53 @@ rpx start --force --config ./rpx.config.ts
 ```ts
 export default {
   sites: [
-    { ref: 'api', id: 'project-api', to: 'api.localhost', cwd: './apps/api', command: ['pnpm', 'dev'] },
     {
-      ref: 'web', id: 'project-web', cwd: './apps/web',
-      dependsOn: ['ref:api', 'auth=id:shared-auth'],
-      env: { API_BASE: '${api.url}', AUTH_BASE: '${auth.url}' },
+      ref: 'api',
+      id: 'project-api',
+      to: 'api.localhost',
+      cwd: './apps/api',
+      command: ['pnpm', 'dev'],
+    },
+    {
+      ref: 'web',
+      id: 'project-web',
+      cwd: './apps/web',
+      dependsOn: ['ref:api'],
+      env: { API_BASE: '${api.url}' },
       command: ['pnpm', 'dev'],
     },
   ],
 }
 ```
 
-`ref` 是当前配置文件内唯一的临时标签，不写入注册表。`ref:api` 只指向同文件
-的 `ref: 'api'`，并自动使用 `api` 作为依赖 alias，因此 `${api.url}` 可用于
-环境变量。普通 `id:`、`host:`、`cwd:`、uid/port selector 仍按现有语义工作，且
-可以命中同批 site；它们与 `ref:` 共用 alias 命名空间。
+配置输入只写 `dependsOn: string[]`；`dependsOnSelector` 是 rpx 的内部持久化字段，
+不要写入配置。依赖项支持以下形式：
 
-rpx 在写入前会验证整个批次的 ref、claims、selector、依赖环，失败时没有任何
-定义写入、daemon control 或进程启动。成功后持久化定义在一个事务内提交；
-`start` 按依赖拓扑顺序启动，独立项保留声明顺序。启动阶段失败不会回滚已提交
-定义或停止已启动前置依赖，可用普通 selector 命令重试。
+- `ref:api` — 指向同文件唯一的 `ref: 'api'`。`ref` 不写入注册表，自动以 `api`
+  作为 alias；不要写成 `api=ref:api`。
+- `auth=id:shared-auth` — 普通 `alias=selector`。selector 可用 `id:`、`host:`、
+  `cwd:`、`cwd:<path>#<key>`、`port:`、完整 uid 或至少 4 位的 uid 前缀；相对
+  `cwd:` 以配置文件目录为基准。
+- alias 在单个 site 内必须唯一，并与 `ref:` 自动产生的 alias 共用命名空间；
+  `dep` 是保留名。只有一个依赖时，环境模板也可用 `${dep.url}`。
 
-完整字段表见 [configuration](../../docs/config.md#service-parameters)。
+环境模板支持 `${alias.url}`、`${alias.host}` 和 `${alias.port}`，且只能引用已声明
+依赖。`id:`、`host:`、`cwd:` 未匹配时可作为 dangling selector 保存，并在目标
+出现后自动解析；uid 或 `port:` 必须立即唯一命中。dangling 依赖可用于后续排序，
+但环境模板引用尚未解析的依赖时，dependent 启动会失败；任何 selector 多匹配都
+会使配置预检失败。
+
+参与依赖关系的 site 必须具有 `id`、`to`、固定监听端口或 `cwdKey` 之一，成为
+persistent 服务。identity-free site 只能作为 `start --config` 中无依赖且不被依赖
+的独立 ephemeral 项，`register --config` 会拒绝它。
+
+rpx 在写入前验证整个批次的 ref、claims、selector 和依赖环；失败时不写注册表、
+不控制 daemon，也不启动进程。成功后持久化定义在一个事务内提交；`start` 按依赖
+拓扑顺序触发启动，独立项保留声明顺序。该顺序是弱启动保证：不等待依赖 ready，
+依赖启动失败也不阻止 dependent 尝试启动。后续启动失败不会回滚已提交定义或停止
+已启动前置依赖，可用普通 selector 命令重试。
+
+完整字段表和配置边界见 [configuration](../../docs/config.md#service-parameters)。
 
 ## 选择器(selector)
 
@@ -279,6 +310,11 @@ rpx sites --uid a3f0b2c1 --json
 
 不带 selector 的 `sites` 仍列出全部，且绝不隐式收窄到当前目录。`--running` 不能与 selector 组合；未知或歧义的 selector 退出非 0。
 
+解析机器输出时按字段语义区分：`register/start/stop/restart/unregister --json`
+以及配置批次的每一行都用 `publicUrl` 表示调用方通过 rpx 访问服务的地址；地址
+尚不可用时为 `null`。不要读取已移除的命令结果字段 `url`。依赖模板
+`${alias.url}` 的 `.url` 是另一套 helper，保持不变。
+
 按需 daemon 可用时，`sites` 会请求实时快照，报告生命周期状态、开发进程 PID、上游、公共 URL、idle 超时和活跃连接数。daemon 不可用时，注册表/配置定义按离线处理；会以警告提示运行时不可用，并省略 ephemeral 服务。不要仅因为存在专用公共监听器配置就推断进程正在运行。
 
 公开生命周期状态：`sleeping`、`starting`、`running`、`failed`，以及静态路由的 `active`。内部的 `ready` 会归一化为 `running`，不是公开状态。failed 的受管定义仍可用 `start <selector>` 重试。
@@ -305,7 +341,7 @@ rpx dashboard --open     # 同时打开浏览器
 rpx dashboard --json     # 机器可读输出
 ```
 
-- 每站点面板：`https://<host>/__rpx__/`（前缀可配），展示状态/PID/上游/命令/cwd/env/活跃连接和实时日志，managed 服务可启动/重启/停止；打开面板**不会**唤醒 sleeping 服务。
+- 每站点面板：`https://<host>/**rpx**/`（前缀可配），展示状态/PID/上游/命令/cwd/env/活跃连接和实时日志，managed 服务可启动/重启/停止；打开面板**不会**唤醒 sleeping 服务。
 - 全局控制台：独立 HTTPS 管理监听器，默认 `0.0.0.0:7777`（端口占用自动顺延），高密度服务表格 + 行展开同一详情视图，另提供 `/ca.crt` 和 `/trust` 证书信任指引。
 - 机器级配置在 `<rpx-dir>/config.json`（默认 `~/.stacks/rpx/config.json`）的 `dashboard` 段：`sitePath`、`management.{enabled,host,port}`、`tailLines`；`"dashboard": false` 全关，未知键直接报错。daemon 实际绑定的 URL 发布在 `<rpx-dir>/dashboard.json`。
 - 单代理/库模式（`startProxy`）只有只读站点面板；gateway 模式对该前缀一律 404。

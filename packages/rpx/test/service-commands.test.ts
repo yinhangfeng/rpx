@@ -38,6 +38,24 @@ beforeEach(async () => {
 })
 
 describe('service commands', () => {
+  it('updates a managed definition when its service type changes', async () => {
+    await createPersistentService(record(), { dir: registryDir })
+
+    const result = await executeDefinitionCommand({
+      verb: 'register',
+      uid,
+      force: true,
+      input: input({ serviceType: 'api' }),
+    }, deps())
+
+    expect(result).toMatchObject({
+      ok: true,
+      action: 'updated',
+      changedFields: ['serviceType'],
+    })
+    expect((await readAll(registryDir))[0]).toMatchObject({ generation: 2, serviceType: 'api' })
+  })
+
   it('atomically commits a new managed record and a forced replacement', async () => {
     const existing = record()
     await createPersistentService(existing, { dir: registryDir })
@@ -280,7 +298,7 @@ describe('service commands', () => {
       }
       finally { release(); await pending }
       expect(await readAll(registryDir)).toHaveLength(1)
-      expect((await readAll(registryDir))[0]).toEqual({ ...JSON.parse(JSON.stringify(old)), generation: 3, source: 'registry' })
+      expect((await readAll(registryDir))[0]).toEqual({ ...JSON.parse(JSON.stringify(old)), generation: 3, serviceType: 'web', source: 'registry' })
     })
   }
 

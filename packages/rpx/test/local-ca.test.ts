@@ -113,6 +113,48 @@ describe('ensureLocalCa', () => {
     expect(await fsp.readFile(paths.caCertPath, 'utf8')).toBe(first.caCert)
   })
 
+  it('uses one explicit Root CA for leaves held in separate directories', async () => {
+    const d = await freshDir()
+    const rootCaDir = path.join(d, 'ca')
+    const dedicated = await ensureLocalCa({
+      dir: path.join(d, 'dedicated-ca'),
+      rootCaDir,
+      hosts: ['rpx.localhost'],
+      ips: [IP],
+    })
+    const dashboard = await ensureLocalCa({
+      dir: path.join(d, 'dashboard-ca'),
+      rootCaDir,
+      hosts: ['localhost', 'rpx-dashboard.localhost'],
+      ips: [IP],
+    })
+
+    expect(dedicated.paths.certPath).toContain('dedicated-ca')
+    expect(dashboard.paths.certPath).toContain('dashboard-ca')
+    expect(dedicated.paths.caCertPath).toBe(path.join(rootCaDir, 'rpx-root-ca.crt'))
+    expect(dashboard.paths.caCertPath).toBe(path.join(rootCaDir, 'rpx-root-ca.crt'))
+    expect(dedicated.caCert).toBe(dashboard.caCert)
+    expect(new X509Certificate(dedicated.cert).verify(new X509Certificate(dashboard.caCert).publicKey)).toBe(true)
+    expect(new X509Certificate(dashboard.cert).verify(new X509Certificate(dedicated.caCert).publicKey)).toBe(true)
+  })
+
+  it('re-mints an old leaf when rootCaDir changes while preserving its leaf path', async () => {
+    const d = await freshDir()
+    const leafDir = path.join(d, 'dedicated-ca')
+    const old = await ensureLocalCa({ dir: leafDir, hosts: ['rpx.localhost'], ips: [IP] })
+    const migrated = await ensureLocalCa({
+      dir: leafDir,
+      rootCaDir: path.join(d, 'ca'),
+      hosts: ['rpx.localhost'],
+      ips: [IP],
+    })
+
+    expect(migrated.leafMinted).toBe(true)
+    expect(migrated.renewalReason).toBe('not issued by the current Root CA')
+    expect(migrated.cert).not.toBe(old.cert)
+    expect(migrated.paths.certPath).toBe(path.join(leafDir, LOCAL_CA_LEAF_CERT_FILENAME))
+  })
+
   it('mints ONE leaf with a dNSName SAN per host and the IP as an iPAddress (type 7) SAN, signed by the CA', async () => {
     const d = await freshDir()
     const material = await ensureLocalCa({ dir: d, hosts: HOSTS, ips: [IP] })
