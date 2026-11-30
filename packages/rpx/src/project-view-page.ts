@@ -77,9 +77,13 @@ export function renderProjectViewPage(input: ProjectPageBootstrap): Response {
   const apiBase = `${assetBase}${apiUrl.search}`
   const locale = input.locale === 'en' ? 'en' : 'zh'
   const theme = input.theme === 'dark' || input.theme === 'system' ? input.theme : 'light'
+  // 跳转入口只接受同源路径；调用方没给或给了别的东西都退回默认 /open。
+  const requestedOpen = input.openPath
+  const openPath = typeof requestedOpen === 'string' && requestedOpen.startsWith('/') && !requestedOpen.startsWith('//')
+    && !/[\u0000-\u0020\\#?]/.test(requestedOpen) ? requestedOpen : '/open'
   // Explicit allowlist is intentional, even when a caller structurally supplies extra fields.
   const bootstrap: ProjectPageBootstrap = {
-    apiBase, managementUrl: managementLink(input.managementUrl), name: input.name,
+    apiBase, openPath, managementUrl: managementLink(input.managementUrl), name: input.name,
     branch: input.branch, embed: input.embed === true, theme, locale, expiresAt: input.expiresAt,
   }
   const context = {

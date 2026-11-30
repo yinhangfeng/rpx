@@ -292,6 +292,11 @@ export function compressResponseForClient(request: Request, response: Response):
   return response
 
   const contentType = response.headers.get('content-type')?.toLowerCase() ?? ''
+  // Event streams must deliver small frames while the response stays open.
+  // CompressionStream buffers them until its block fills or the stream ends,
+  // hiding heartbeats and leaving an otherwise healthy connection idle.
+  if (contentType.split(';', 1)[0]?.trim() === 'text/event-stream')
+    return response
   if (!COMPRESSIBLE_RESPONSE_TYPES.some(type => contentType.startsWith(type)))
     return response
 
@@ -583,6 +588,9 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
             headers,
             body: req.body,
             redirect: 'manual',
+            // Forward the encoded wire body with its Content-Encoding header.
+            // Bun otherwise decodes it here and the client tries to decode it again.
+            decompress: false,
           })
           if (pool)
             markSuccess(pool, upstream)

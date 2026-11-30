@@ -328,3 +328,114 @@ describe('OnDemandCertManager.ensureCert', () => {
     expect(calls.length).toBe(0)
   })
 })
+
+describe('OnDemandCertManager with a wildcard certificate', () => {
+  let dir: string
+  beforeEach(async () => {
+    dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'rpx-ondemand-wildcard-'))
+  })
+  afterEach(async () => {
+    await fsp.rm(dir, { recursive: true, force: true })
+  })
+
+  const wildcard: SniTlsEntry = { serverName: '*.example.com', cert: 'cert:*', key: 'key:*' }
+
+  it('never issues a name the wildcard already serves', async () => {
+    const { issuer, calls } = fakeIssuer()
+    const m = new OnDemandCertManager({ config: { enabled: true, allowedSuffixes: ['example.com'] }, certsDir: dir, issuer, initial: [wildcard] })
+    expect(m.hasCert('chris.example.com')).toBe(true)
+    expect(await m.ensureCert('chris.example.com')).toBe(true)
+    expect(await m.ensureCert('made-up-name.example.com')).toBe(true)
+    expect(calls).toEqual([])
+  })
+
+  it('still issues what a wildcard does not cover: the apex, and deeper names', async () => {
+    const { issuer, calls } = fakeIssuer()
+    const m = new OnDemandCertManager({ config: { enabled: true, allowedSuffixes: ['example.com'] }, certsDir: dir, issuer, initial: [wildcard] })
+    expect(m.hasCert('example.com')).toBe(false)
+    expect(m.hasCert('a.b.example.com')).toBe(false)
+    expect(await m.ensureCert('example.com')).toBe(true)
+    expect(await m.ensureCert('a.b.example.com')).toBe(true)
+    expect(calls).toEqual([['example.com'], ['a.b.example.com']])
+  })
+})
+
+describe('reactiveIssuanceAllowed', () => {
+  // Imported here so this block stays self-contained in the file.
+  const load = async () => (await import('../src/start')).reactiveIssuanceAllowed
+  const routes = new Set(['example.com', '*.example.com', '*.other.com'])
+  const loaded = new Set(['*.example.com'])
+  const has = (name: string) => loaded.has(name)
+
+  it('allows an exact route', async () => {
+    expect((await load())('example.com', routes, has)).toBe(true)
+  })
+
+  it('refuses names under a wildcard route that has a wildcard certificate, at any depth', async () => {
+    const allowed = await load()
+    expect(allowed('made-up.example.com', routes, has)).toBe(false)
+    expect(allowed('a.b.example.com', routes, has)).toBe(false)
+  })
+
+  it('uses the most-specific route for overlapping wildcards regardless of insertion order', async () => {
+    const allowed = await load()
+    const broad = '*.example.com'
+    const closest = '*.team.example.com'
+    const host = 'a.b.team.example.com'
+    for (const patterns of [[broad, closest], [closest, broad]]) {
+      const overlapping = new Set(patterns)
+      expect(allowed(host, overlapping, name => name === closest)).toBe(false)
+      // A loaded parent must not disable issuance for a more-specific route
+      // without its own certificate. The actual route winner decides.
+      expect(allowed(host, overlapping, name => name === broad)).toBe(true)
+      expect(allowed('sibling.example.com', overlapping, name => name === closest)).toBe(true)
+      overlapping.add(host)
+      expect(allowed(host, overlapping, name => name === closest)).toBe(true)
+    }
+  })
+
+  it('keeps reactive issuance for a wildcard route without one', async () => {
+    expect((await load())('tenant.other.com', routes, has)).toBe(true)
+  })
+
+  it('refuses a host the gateway does not route', async () => {
+    expect((await load())('evil.test', routes, has)).toBe(false)
+  })
+})
+
+describe('daemon reactive issuance gate', () => {
+  const routes = new Set(['example.com', '*.example.com', '*.other.com'])
+  const loaded = new Set(['*.example.com'])
+  const has = (name: string) => loaded.has(name)
+
+  it('matches the gateway gate', async () => {
+    const { daemonReactiveIssuanceAllowed } = await import('../src/daemon')
+    expect(daemonReactiveIssuanceAllowed('example.com', routes, has)).toBe(true)
+    expect(daemonReactiveIssuanceAllowed('made-up.example.com', routes, has)).toBe(false)
+    expect(daemonReactiveIssuanceAllowed('a.b.example.com', routes, has)).toBe(false)
+    expect(daemonReactiveIssuanceAllowed('tenant.other.com', routes, has)).toBe(true)
+    expect(daemonReactiveIssuanceAllowed('evil.test', routes, has)).toBe(false)
+  })
+
+  it('with on-demand sites keeps an unrouted host eligible, but not one a wildcard covers', async () => {
+    const { daemonReactiveIssuanceAllowed } = await import('../src/daemon')
+    expect(daemonReactiveIssuanceAllowed('booting.test', routes, has, true)).toBe(true)
+    expect(daemonReactiveIssuanceAllowed('a.b.example.com', routes, has, true)).toBe(false)
+  })
+
+  it('handleHttpRedirect only starts issuance the gate allows', async () => {
+    const { handleHttpRedirect } = await import('../src/daemon')
+    const asked: string[] = []
+    const onDemand = {
+      challengeStore: { handlePath: () => undefined },
+      hasCert: () => false,
+      ensureCert: async (host: string) => { asked.push(host); return true },
+    } as unknown as OnDemandCertManager
+    const gate = (host: string) => host === 'example.com'
+    expect(handleHttpRedirect(new Request('http://a.b.example.com/'), onDemand, undefined, gate).status).toBe(301)
+    expect(handleHttpRedirect(new Request('http://example.com/'), onDemand, undefined, gate).status).toBe(301)
+    // No gate: the old behaviour, every uncovered host is tried.
+    handleHttpRedirect(new Request('http://other.test/'), onDemand)
+    expect(asked).toEqual(['example.com', 'other.test'])
+  })
+})

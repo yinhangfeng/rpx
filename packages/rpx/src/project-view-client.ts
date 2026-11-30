@@ -58,7 +58,7 @@ const messages = {
     start: '启动', stop: '停止', restart: '重启', starting: '启动中', stopping: '停止中', restarting: '重启中',
     unregistered: '未登记', unknown: '未知', sleeping: '休眠', running: '运行中', failed: '失败', active: '可访问', stopped: '已停止',
     refresh: '刷新', refreshing: '刷新中', loading: '正在加载服务…', empty: '此项目还没有服务，请检查项目配置后刷新。',
-    synced: '实时更新', connecting: '连接中', count: '个服务', preview: '预览服务', panel: '服务面板',
+    synced: '实时更新', connecting: '连接中', count: '个服务', preview: '预览服务', panel: '服务面板', open: '固定链接',
     confirmStop: '停止此服务？', confirmRestart: '重启此服务？', cancel: '取消',
     expired: '项目链接已过期，请从项目重新打开。', unavailable: '暂时无法获取状态，将自动重试。',
     config: '项目配置读取失败，当前显示已有状态。请检查配置后刷新。',
@@ -70,7 +70,7 @@ const messages = {
     start: 'Start', stop: 'Stop', restart: 'Restart', starting: 'Starting', stopping: 'Stopping', restarting: 'Restarting',
     unregistered: 'Unregistered', unknown: 'Unknown', sleeping: 'Sleeping', running: 'Running', failed: 'Failed', active: 'Available', stopped: 'Stopped',
     refresh: 'Refresh', refreshing: 'Refreshing', loading: 'Loading services…', empty: 'No project services. Check project configuration, then refresh.',
-    synced: 'Live updates', connecting: 'Connecting', count: 'services', preview: 'Preview service', panel: 'Service panel',
+    synced: 'Live updates', connecting: 'Connecting', count: 'services', preview: 'Preview service', panel: 'Service panel', open: 'Stable link',
     confirmStop: 'Stop this service?', confirmRestart: 'Restart this service?', cancel: 'Cancel',
     expired: 'This project link has expired. Open it again from the project.', unavailable: 'State is unavailable. Retrying automatically.',
     config: 'Project configuration could not be loaded. Showing known state. Check configuration, then refresh.',
@@ -102,6 +102,21 @@ export interface ProjectViewSessionOptions {
 /** Keep config refs stable when an action registers a service and returns its new uid. */
 export function projectRowIdentity(row: ProjectViewRow): string {
   return row.ref !== null ? `ref:${row.ref}` : `key:${row.key}`
+}
+
+/**
+ * 同源跳转入口：登记这个配置站点后 302 到它的公开地址，因此链接在服务未启动、
+ * 甚至未登记时也成立。只接受同源路径和合法的 ref，避免把页面变成跳板。
+ */
+export function projectOpenLink(openPath: string, configPath: string, ref: string): string | null {
+  if (!openPath.startsWith('/') || openPath.startsWith('//') || /[\u0000-\u0020\\#?]/.test(openPath))
+    return null
+  if (!configPath.startsWith('/') || configPath.startsWith('//') || !ref || /[\u0000-\u0020\\#?]/.test(ref))
+    return null
+  const url = new URL(openPath, 'http://rpx.invalid')
+  url.searchParams.set('path', configPath)
+  url.searchParams.set('ref', ref)
+  return `${url.pathname}${url.search}`
 }
 
 export function safeProjectLink(value: string | null): string | null {
@@ -351,6 +366,7 @@ function errorText(reason: ProjectViewErrorCode, text: Copy): string {
 
 const previewIcon = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M14 4h6v6M20 4l-9 9"/><path d="M10 4H4v16h16v-6"/></svg>'
 const panelIcon = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M9 9v11"/></svg>'
+const openIcon = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1 1"/><path d="M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1-1"/></svg>'
 
 /** All project text enters DOM through textContent/attributes, never through HTML templates. */
 export function mountProjectView(root: ProjectElement, bootstrap: ProjectPageBootstrap): () => void {
@@ -487,10 +503,15 @@ export function mountProjectView(root: ProjectElement, bootstrap: ProjectPageBoo
         setText(query('[data-confirm]'), text[confirmation])
       }
       const links = query('.service-links')
-      for (const [kind, value, label, icon] of [
-        ['preview', row.publicUrl, text.preview, previewIcon], ['panel', row.dashboardUrl, text.panel, panelIcon],
+      // 固定链接按 config + ref 生成，所以未登记、未启动的行也有；启动交给落地后的隐式唤醒。
+      const openLink = row.ref !== null && snapshot.state !== null
+        ? projectOpenLink(bootstrap.openPath ?? '/open', snapshot.state.project.config, row.ref)
+        : null
+      for (const [kind, href, label, icon] of [
+        ['preview', safeProjectLink(row.publicUrl), text.preview, previewIcon],
+        ['panel', safeProjectLink(row.dashboardUrl), text.panel, panelIcon],
+        ['open', openLink, text.open, openIcon],
       ] as const) {
-        const href = safeProjectLink(value)
         let link = links.querySelector<ProjectAnchorElement>(`[data-link="${kind}"]`)
         if (!href) {
           if (link?.contains(doc.activeElement)) element.focus({ preventScroll: true })

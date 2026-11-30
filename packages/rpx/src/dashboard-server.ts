@@ -287,6 +287,8 @@ export interface ManagementListenerDeps {
   caCertPem: string
   /** 可选的受限项目视图，只在独立管理监听器下提供，不进入代理唤醒路径。 */
   projectView?: (request: Request) => Promise<Response | null>
+  /** 可选的项目跳转入口：登记配置站点后 302 到它的公开地址。 */
+  projectOpen?: (request: Request) => Promise<Response | null>
   /** Bind attempts starting at the configured port. */
   maxPortAttempts?: number
 }
@@ -336,6 +338,8 @@ export async function startManagementListener(deps: ManagementListenerDeps): Pro
     const { pathname } = url
     const project = await deps.projectView?.(req)
     if (project) return project
+    const open = await deps.projectOpen?.(req)
+    if (open) return open
 
     if (pathname === '/' && req.method === 'GET') {
       const status = await deps.globalStatus()

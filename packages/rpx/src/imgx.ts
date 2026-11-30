@@ -21,6 +21,8 @@
  *    installed (transforms just pass through, with a one-time warning).
  */
 import type { ImgxOptions } from './types'
+import { promisify } from 'node:util'
+import { brotliDecompress, gunzip, inflate } from 'node:zlib'
 import { debugLog } from './utils'
 
 /** Query params that trigger a transform (as opposed to only modifying one). */
@@ -533,6 +535,36 @@ function transformKey(t: ImgxTransform, outputFormat: OutputFormat, quality: num
   ].join('|')
 }
 
+const gunzipImage = promisify(gunzip)
+const inflateImage = promisify(inflate)
+const brotliImage = promisify(brotliDecompress)
+
+/** Decode the HTTP representation only when an image transform needs it.
+ * Keep every intermediate output bounded; callers retain the original wire
+ * bytes for pass-through on unsupported, malformed, or oversized encodings. */
+async function decodeImageContentEncoding(wire: Uint8Array, contentEncoding: string | null, maxInputBytes: number): Promise<Uint8Array> {
+  let bytes = wire
+  for (const encoding of (contentEncoding ?? '').toLowerCase().split(',').reverse()) {
+    switch (encoding.trim()) {
+      case '':
+      case 'identity':
+        break
+      case 'gzip':
+        bytes = await gunzipImage(bytes, { maxOutputLength: maxInputBytes })
+        break
+      case 'deflate':
+        bytes = await inflateImage(bytes, { maxOutputLength: maxInputBytes })
+        break
+      case 'br':
+        bytes = await brotliImage(bytes, { maxOutputLength: maxInputBytes })
+        break
+      default:
+        throw new Error(`unsupported image content encoding: ${encoding}`)
+    }
+  }
+  return bytes
+}
+
 /**
  * Post-upstream hook: given the request context and the upstream response,
  * return either the transformed image response or the original response
@@ -583,14 +615,15 @@ export async function applyImgxTransform(
     return passthrough()
 
   try {
-    const sourceFormat = await mod.getMetadata(bytes).then(meta => meta.format)
+    const imageBytes = await decodeImageContentEncoding(bytes, res.headers.get('content-encoding'), imgx.maxInputBytes)
+    const sourceFormat = await mod.getMetadata(imageBytes).then(meta => meta.format)
       .catch(() => contentType ? contentType.slice('image/'.length) : '')
     if (!sourceFormat)
       return passthrough()
 
     const outputFormat = resolveOutputFormat(transform, sourceFormat, req.headers.get('accept'))
     const quality = transform.quality ?? imgx.quality
-    const cacheKey = `${pathname}|${transformKey(transform, outputFormat, quality)}|${Bun.hash(bytes).toString(36)}`
+    const cacheKey = `${pathname}|${transformKey(transform, outputFormat, quality)}|${Bun.hash(imageBytes).toString(36)}`
 
     const cached = imgx.cache?.get(cacheKey)
     if (cached) {
@@ -598,7 +631,7 @@ export async function applyImgxTransform(
       return buildResponse(res, cached.bytes, cached.contentType, transform, 'hit')
     }
 
-    let img = await mod.decode(bytes)
+    let img = await mod.decode(imageBytes)
 
     if (transform.rotate)
       img = mod.rotate(img, transform.rotate, transform.background ? { background: transform.background } : {})
@@ -642,7 +675,7 @@ export async function applyImgxTransform(
     const outContentType = FORMAT_CONTENT_TYPES[outputFormat]
 
     imgx.cache?.set(cacheKey, { bytes: outBytes, contentType: outContentType })
-    debugLog('imgx', `transformed ${pathname} (${bytes.byteLength}B ${sourceFormat} → ${outBytes.byteLength}B ${outputFormat})`, verbose)
+    debugLog('imgx', `transformed ${pathname} (${imageBytes.byteLength}B ${sourceFormat} → ${outBytes.byteLength}B ${outputFormat})`, verbose)
     return buildResponse(res, outBytes, outContentType, transform, 'miss')
   }
   catch (err) {

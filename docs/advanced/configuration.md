@@ -141,7 +141,7 @@ has a safe default.
 | `RPX_DAEMON_LOG` | on | Set `0` to disable `<rpxDir>/daemon.log` (foreground logs still reach the terminal). |
 | `RPX_DAEMON_LOG_MAX_BYTES` | `5242880` (5 MiB) | Size cap per daemon log generation; the daemon rotates right after crossing it. |
 | `RPX_DAEMON_LOG_KEEP` | `2` | Rotated generations kept (`daemon.log.1`, `daemon.log.2`); the oldest is overwritten. |
-| `RPX_UPSTREAM_TIMEOUT` | off | Seconds of upstream inactivity before a request answers `504`; resets on every byte. |
+| `RPX_UPSTREAM_TIMEOUT` | off | Seconds a request may go without hearing from the upstream: the wait for the response headers (→ `504`) or any silent gap in the body (→ the response is cut off). Counted per request from when it is sent, reset by every upstream byte, never by how long the pooled connection has been open. |
 | `RPX_MAX_UPSTREAM_CONNS` | `256` | Cap on pooled keep-alive connections per upstream host. |
 | `RPX_MAX_QUEUED` / `RPX_QUEUE_WAIT_MS` | pool defaults | Depth and wait bound of the per-upstream request queue. |
 | `RPX_MAX_WS_PENDING_BYTES` | pool default | Backpressure limit for a proxied WebSocket. |

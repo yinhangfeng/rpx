@@ -1,8 +1,30 @@
 import type { MultiProxyConfig, ProxyOption, SingleProxyConfig } from '../src/types'
-import { describe, expect, it, spyOn } from 'bun:test'
+import { afterEach, describe, expect, it, spyOn } from 'bun:test'
 import * as utils from '../src/utils'
 
 describe('utils', () => {
+  describe('proxyMaxRequestBodySize', () => {
+    it('defaults to a bounded 512 MiB and validates operator overrides', () => {
+      const original = process.env.RPX_MAX_REQUEST_BODY_SIZE
+      try {
+        delete process.env.RPX_MAX_REQUEST_BODY_SIZE
+        expect(utils.proxyMaxRequestBodySize()).toBe(512 * 1024 * 1024)
+        process.env.RPX_MAX_REQUEST_BODY_SIZE = '301989888'
+        expect(utils.proxyMaxRequestBodySize()).toBe(301989888)
+        for (const value of ['0', '-1', 'NaN', 'Infinity', '1.5', '9007199254740992']) {
+          process.env.RPX_MAX_REQUEST_BODY_SIZE = value
+          expect(() => utils.proxyMaxRequestBodySize()).toThrow('positive safe integer')
+        }
+      }
+      finally {
+        if (original === undefined)
+          delete process.env.RPX_MAX_REQUEST_BODY_SIZE
+        else
+          process.env.RPX_MAX_REQUEST_BODY_SIZE = original
+      }
+    })
+  })
+
   describe('authorizeSystemAccess', () => {
     it('accepts cached sudo credentials without prompting', () => {
       const commands: string[] = []
@@ -78,6 +100,34 @@ describe('utils', () => {
       process.env.RPX_REUSE_PORT = '0'
       expect(utils.shouldReusePort()).toBe(false)
       restore()
+    })
+  })
+
+  describe('proxyIdleTimeout', () => {
+    const original = process.env.RPX_IDLE_TIMEOUT
+    const restore = () => {
+      if (original === undefined)
+        delete process.env.RPX_IDLE_TIMEOUT
+      else
+        process.env.RPX_IDLE_TIMEOUT = original
+    }
+
+    afterEach(restore)
+
+    it('gives an upstream two minutes to answer, not Bun\'s ten seconds', () => {
+      delete process.env.RPX_IDLE_TIMEOUT
+      expect(utils.proxyIdleTimeout()).toBe(120)
+    })
+
+    it('takes RPX_IDLE_TIMEOUT, within what Bun accepts', () => {
+      process.env.RPX_IDLE_TIMEOUT = '30'
+      expect(utils.proxyIdleTimeout()).toBe(30)
+      process.env.RPX_IDLE_TIMEOUT = '0'
+      expect(utils.proxyIdleTimeout()).toBe(0)
+      process.env.RPX_IDLE_TIMEOUT = '900'
+      expect(utils.proxyIdleTimeout()).toBe(255)
+      process.env.RPX_IDLE_TIMEOUT = 'soon'
+      expect(utils.proxyIdleTimeout()).toBe(120)
     })
   })
 

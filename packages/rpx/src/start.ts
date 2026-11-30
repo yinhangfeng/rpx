@@ -21,7 +21,7 @@ import { runViaDaemon } from './daemon-runner'
 import { defaultDashboardOptions } from './dashboard-config'
 import { createDashboardSiteMiddleware } from './dashboard-server'
 import { buildSingleProxyStatus } from './dashboard-status'
-import { isWildcardPattern, matchesWildcard } from './host-match'
+import { isWildcardPattern, reactiveIssuanceAllowed } from './host-match'
 import { buildHostRoutes, matchHostRoute, normalizePathPrefix } from './host-routes'
 import { addHosts, checkHosts, removeHosts } from './hosts'
 import { checkExistingCertificates, cleanupCertificates, generateCertificate, httpsConfig } from './https'
@@ -35,9 +35,9 @@ import { DefaultPortManager, isPortInUse } from './port-manager'
 import { ProcessManager } from './process-manager'
 import { createProxyFetchHandler, createProxyWebSocketHandler } from './proxy-handler'
 import { resolveRedirect } from './redirect'
-import { buildListenerTls, buildSniTlsConfig, withLowMemoryTls } from './sni'
+import { buildListenerTls, buildSniTlsConfig, fallbackTlsContext, withLowMemoryTls } from './sni'
 import { resolveStaticRoute } from './static-files'
-import { debugLog, getSudoPassword, safeStringify, shouldReusePort } from './utils'
+import { debugLog, getSudoPassword, proxyIdleTimeout, proxyMaxRequestBodySize, safeStringify, shouldReusePort } from './utils'
 import { version } from './version'
 
 const processManager = new ProcessManager()
@@ -351,6 +351,7 @@ async function testConnection(hostname: string, port: number, verbose?: boolean,
 }
 
 export async function startServer(options: SingleProxyConfig): Promise<void> {
+  proxyMaxRequestBodySize()
   debugLog('server', `Starting server with options: ${safeStringify(options)}`, options.verbose)
 
   // Parse URLs early to get the hostnames. `from` may be a load-balanced pool
@@ -543,6 +544,7 @@ async function createProxyServer(
 }
 
 export async function setupProxy(options: ProxySetupOptions): Promise<void> {
+  proxyMaxRequestBodySize()
   debugLog('setup', `Setting up reverse proxy: ${safeStringify(options)}`, options.verbose)
 
   const { from, originalFrom, to, sourceUrl, ssl, verbose, cleanup: cleanupOptions, vitePluginUsage, changeOrigin, cleanUrls } = options
@@ -652,6 +654,9 @@ export async function setupProxy(options: ProxySetupOptions): Promise<void> {
   }
 }
 
+// Moved to host-match so the daemon applies the same gate; kept exported here.
+export { reactiveIssuanceAllowed }
+
 export function startHttpRedirectServer(
   verbose?: boolean,
   httpPort = 80,
@@ -719,6 +724,7 @@ export function startHttpRedirectServer(
 }
 
 export function startProxy(options: ProxyOption): void {
+  proxyMaxRequestBodySize()
   const mergedOptions = {
     ...config,
     ...options,
@@ -850,6 +856,7 @@ function isHostsManagementEnabled(options: ProxyOptions): boolean {
 // same false positive documented on runDaemon in daemon.ts.
 // eslint-disable-next-line pickier/no-unused-vars
 export async function startProxies(options?: ProxyOptions): Promise<void> {
+  proxyMaxRequestBodySize()
   // Allow re-using a previous SSL config between multiple startProxies calls
   // This is particularly important for the Vite plugin
   let mergedOptions = {
@@ -1031,8 +1038,8 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
 
   let productionTlsConfig: SniTlsEntry[] = []
   // The cert presented when a client sends no SNI (IP-literal URL) or an
-  // unknown name. Only the LAN local-CA leaf sets one; Bun otherwise falls
-  // back to the first SNI entry.
+  // unknown name: the LAN local-CA leaf, or for real certs a neutral one (Bun
+  // would otherwise fall back to the first SNI entry, another tenant's).
   let defaultTls: DefaultTlsContext | null = null
 
   if (mergedOptions.productionCerts && !httpsDisabled) {
@@ -1062,6 +1069,12 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
       verbose,
     )
   }
+
+  // A real-cert listener answers a name it holds no certificate for (a
+  // made-up name, or one deeper than a wildcard covers) with a neutral
+  // certificate, never with whichever tenant's certificate was read first.
+  if (!defaultTls && !httpsDisabled && (productionTlsConfig.length > 0 || mergedOptions.onDemandTls?.enabled))
+    defaultTls = await fallbackTlsContext(verbose)
 
   // Resolve SSL configuration if HTTPS is enabled and no production SNI set was
   // provided. Production gateways must not fall back to dev-local certificates
@@ -1316,8 +1329,7 @@ if (useSharedHttps && sslConfig) {
   if (!isHttpPortBusy) {
     const routeHosts = new Set(routeEntries.map(entry => entry.host))
     const shouldEnsureCert = (hostname: string): boolean =>
-    routeHosts.has(hostname)
-      || [...routeHosts].some(pattern => matchesWildcard(hostname, pattern))
+      reactiveIssuanceAllowed(hostname, routeHosts, name => !!onDemand?.hasServerName(name))
     startHttpRedirectServer(verbose, httpPort, httpsPort, mergedOptions.acmeChallengeWebroot, onDemand, shouldEnsureCert)
   }
 
@@ -1576,6 +1588,7 @@ export function createSharedProxyServer(opts: {
   /** Paths answered 404 here instead of being proxied (gateway hardening). */
   blockReservedPaths?: string[]
 }): ReturnType<typeof Bun.serve> | null {
+  const maxRequestBodySize = proxyMaxRequestBodySize()
   const { routeEntries, listenPort, sslConfig, defaultTls, maxTlsContexts, originGuard, verbose } = opts
   const routingTable = buildHostRoutes(routeEntries)
   const baseFetchHandler = createProxyFetchHandler(
@@ -1613,6 +1626,7 @@ export function createSharedProxyServer(opts: {
 
   try {
     const bunServer = Bun.serve({
+      maxRequestBodySize,
       port: listenPort,
       /*
        * Dual-stack. `0.0.0.0` is IPv4 only, so every site behind this listener
@@ -1625,6 +1639,8 @@ export function createSharedProxyServer(opts: {
       // Opt-in (RPX_REUSE_PORT): lets multiple rpx instances share the port for
       // multi-core scaling on Linux. Off by default — see shouldReusePort().
       reusePort: shouldReusePort(),
+      // Time for the upstream to answer, not Bun's 10 seconds: see proxyIdleTimeout().
+      idleTimeout: proxyIdleTimeout(),
       ...(sslConfig
         ? {
         tls: Array.isArray(sslConfig)
