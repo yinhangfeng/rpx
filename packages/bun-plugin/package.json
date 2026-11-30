@@ -5,10 +5,10 @@
   "description": "A modern and smart reverse proxy. Bun plugin.",
   "author": "Chris Breuer <chris@stacksjs.org>",
   "license": "MIT",
-  "homepage": "https://github.com/yinhangfeng/rpx",
+  "homepage": "https://github.com/stacksjs/rpx",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/yinhangfeng/rpx.git"
+    "url": "git+https://github.com/stacksjs/rpx.git"
   },
   "bugs": {
     "url": "https://github.com/stacksjs/rpx/issues"

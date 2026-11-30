@@ -9,7 +9,7 @@ describe('validateRelease', () => {
     })
   })
 
-  test('accepts an vuact prerelease as latest', () => {
+  test('accepts a vuact prerelease as latest', () => {
     expect(validateRelease('v1.2.3-vuact.0', '1.2.3-vuact.0')).toEqual({
       version: '1.2.3-vuact.0',
       distTag: 'latest',

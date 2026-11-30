@@ -3,10 +3,10 @@
   "version": "0.12.0-vuact.0",
   "description": "Prebuilt rpx CLI for darwin-arm64. Installed automatically by @vuact/rpx.",
   "license": "MIT",
-  "homepage": "https://github.com/yinhangfeng/rpx",
+  "homepage": "https://github.com/stacksjs/rpx",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/yinhangfeng/rpx.git"
+    "url": "git+https://github.com/stacksjs/rpx.git"
   },
   "os": [
     "darwin"

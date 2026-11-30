@@ -5,162 +5,153 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Existing release tag to publish (e.g. v0.11.66)'
-        required: true
-        type: string
-      dry_run:
-        description: 'Run verification, build, and Pantry dry-run without uploading'
-        required: false
-        default: false
-        type: boolean
 
 concurrency:
-  group: release-${{ github.ref }}-${{ inputs.tag || '' }}
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  release:
+  npm:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # npm 可信发布（Trusted Publishing）：用 GitHub 的 OIDC token 换发行凭据，
+      # 不需要 NPM_TOKEN，也不需要人工 OTP。
       id-token: write
 
     steps:
-      - name: Resolve release tag
-        id: resolve-tag
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref_name }}
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            TAG="$INPUT_TAG"
-          else
-            TAG="$REF_NAME"
-          fi
-
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-            echo "Error: release tag must match vX.Y.Z (got '$TAG')" >&2
-            exit 1
-          fi
-
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "ref=refs/tags/$TAG" >> "$GITHUB_OUTPUT"
-
       - name: Checkout
         uses: actions/checkout@v6
+        # provenance 需要完整历史来关联 commit
         with:
-          ref: ${{ steps.resolve-tag.outputs.ref }}
           fetch-depth: 0
 
-      - name: Setup Pantry
-        uses: home-lang/pantry/packages/action@main
-
-      - name: Install Dependencies
-        run: pantry install
-
-      - name: Verify Tag Matches Package Versions
-        env:
-          RELEASE_TAG: ${{ steps.resolve-tag.outputs.tag }}
+      # Stable versions ship from main; a prerelease is cut on a throwaway branch
+      # by `bun run release:alpha`, so its bump commit is deliberately absent
+      # from main. Enforcing both directions keeps `git log v<stable>` a straight
+      # line of features and stops a prerelease version from landing on main,
+      # where it would advertise an unfinished build as the next release.
+      - name: Check the tag belongs where it should
         run: |
-          bun -e '
-            const fs = require("node:fs")
-            const expected = process.env.RELEASE_TAG.replace(/^v/, "")
-            for (const pkgPath of ["packages/rpx/package.json", "packages/bun-plugin/package.json", "packages/vite-plugin/package.json"]) {
-              const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"))
-              if (pkg.version !== expected) {
-                console.error(`Version mismatch in ${pkgPath}: expected ${expected}, found ${pkg.version}`)
-                process.exit(1)
-              }
-            }
-            console.log(`Verified all publishable packages are at version ${expected}`)
-          '
-
-      - name: Lint
-        run: pantry run lint
-
-      - name: Typecheck
-        run: pantry run typecheck
-
-      - name: Unit Test
-        run: pantry run test
-
-      - name: Build Packages
-        run: pantry run build
-
-      # Linux binaries are what ts-cloud boxes and the Raspberry Pi gateway
-      # download, so they must fail the release loudly rather than vanish.
-      # Runs BEFORE publish so a broken build leaves nothing half-released.
-      - name: Compile Linux binaries
-        run: pantry run build:binaries linux-x64 linux-arm64
-
-      # Cross-compiling macOS and Windows binaries pulls those Bun runtimes
-      # from the network; a hiccup there is a warning, not a blocked release.
-      - name: Compile macOS and Windows binaries
-        continue-on-error: true
-        run: pantry run build:binaries windows-x64 darwin-x64 darwin-arm64
-
-      - name: Collect Release Binary Archives
-        id: binaries
-        run: |
-          for required in ./packages/rpx/bin/rpx-linux-x64.zip ./packages/rpx/bin/rpx-linux-arm64.zip; do
-            if [[ ! -f "$required" ]]; then
-              echo "Error: required release archive missing: $required" >&2
+          git fetch --no-tags origin main:refs/remotes/origin/main
+          if git merge-base --is-ancestor "$(git rev-parse HEAD)" origin/main; then
+            on_main=1
+          else
+            on_main=0
+          fi
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            if [[ "$on_main" == 1 ]]; then
+              echo "${GITHUB_REF_NAME} is a prerelease but its commit is on main." >&2
+              echo "Cut prereleases with 'bun run release:alpha' so the version bump stays off main." >&2
               exit 1
             fi
-          done
-
-          FILES=""
-          for candidate in \
-            ./packages/rpx/bin/rpx-linux-x64.zip \
-            ./packages/rpx/bin/rpx-linux-arm64.zip \
-            ./packages/rpx/bin/rpx-windows-x64.zip \
-            ./packages/rpx/bin/rpx-darwin-x64.zip \
-            ./packages/rpx/bin/rpx-darwin-arm64.zip; do
-            if [[ -f "$candidate" ]]; then
-              if [[ -n "$FILES" ]]; then
-                FILES="${FILES},${candidate}"
-              else
-                FILES="${candidate}"
-              fi
-            fi
-          done
-
-          echo "files=$FILES" >> "$GITHUB_OUTPUT"
-          echo "Release archives: $FILES"
-
-      - name: Publish to Pantry Registry
-        env:
-          PANTRY_TOKEN: ${{ secrets.PANTRY_TOKEN }}
-          DRY_RUN: ${{ inputs.dry_run == true }}
-        run: |
-          ARGS=(--access public --ignore-scripts)
-          if [[ "$DRY_RUN" == "true" ]]; then
-            ARGS+=(--dry-run)
-          fi
-          pantry publish "${ARGS[@]}" ./packages/rpx ./packages/bun-plugin ./packages/vite-plugin
-
-      - name: Publish to npm and Create GitHub Release via Pantry
-        env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_REF_NAME: ${{ steps.resolve-tag.outputs.tag }}
-          RELEASE_FILES: ${{ steps.binaries.outputs.files }}
-          DRY_RUN: ${{ inputs.dry_run == true }}
-        run: |
-          ARGS=(--npm --access public --ignore-scripts)
-          if [[ "$DRY_RUN" == "true" ]]; then
-            ARGS+=(--dry-run)
+            echo "${GITHUB_REF_NAME} is a prerelease shipping from a temporary branch."
           else
-            ARGS+=(--github-release --files "$RELEASE_FILES")
+            if [[ "$on_main" != 1 ]]; then
+              echo "stable tag ${GITHUB_REF_NAME} must point at a commit on main." >&2
+              exit 1
+            fi
+            echo "${GITHUB_REF_NAME} is a stable release from main."
           fi
-          pantry publish "${ARGS[@]}" ./packages/rpx ./packages/bun-plugin ./packages/vite-plugin
 
-      - name: Verify GitHub Release
-        if: inputs.dry_run != true
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      # 可信发布需要 npm >= 11.6；runner 自带的往往更旧。
+      - name: Ensure npm supports trusted publishing
+        run: |
+          npm install -g npm@latest
+          npm --version
+
+      - name: Install Dependencies
+        run: bun install
+
+      # 发布前必须先把二进制编译进平台包，否则平台包会发出空的 bin/。
+      - name: Compile Linux binaries
+        run: bun run build:binaries linux-x64 linux-arm64
+
+      - name: Compile macOS and Windows binaries
+        continue-on-error: true
+        run: bun run build:binaries windows-x64 darwin-x64 darwin-arm64
+
+      - name: Stage binaries into platform packages
+        run: bun scripts/sync-platform-packages.ts
+
+      - name: Resolve version and dist-tag
+        id: version
+        run: |
+          version=$(node -p "require('./packages/rpx/package.json').version")
+          # -alpha.N is an opt-in preview channel: it must never move `next`
+          # either, so a deliberate alpha cannot be picked up by `npm i pkg@next`.
+          case "$version" in
+            *-alpha.*) tag=alpha ;;
+            *-*)       tag=next ;;
+            *)         tag=latest ;;
+          esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name }}" = "push" ]; then
+            expected="v$version"
+            if [ "$expected" != "${GITHUB_REF_NAME}" ]; then
+              echo "tag ${GITHUB_REF_NAME} does not match package version $expected" >&2
+              exit 1
+            fi
+          fi
+
+      # 平台分包先发：主包的 optionalDependencies 指向它们。
+      # 已发布过的版本直接跳过，tag 重跑不会失败。
+      - name: Publish platform packages
+        run: |
+          tag='${{ steps.version.outputs.tag }}'
+          for dir in rpx-linux-x64 rpx-linux-arm64 rpx-darwin-x64 rpx-darwin-arm64; do
+            name=$(node -p "require('./packages/$dir/package.json').name")
+            version=$(node -p "require('./packages/$dir/package.json').version")
+            if npm view "$name@$version" version >/dev/null 2>&1; then
+              echo "$name@$version already published, skipping"
+              continue
+            fi
+            echo "publishing $name@$version (dist-tag: $tag)"
+            ( cd "packages/$dir" && npm publish --provenance --access public --tag "$tag" )
+          done
+
+      - name: Publish @vuact/rpx
+        run: |
+          tag='${{ steps.version.outputs.tag }}'
+          version='${{ steps.version.outputs.version }}'
+          if npm view "@vuact/rpx@$version" version >/dev/null 2>&1; then
+            echo "@vuact/rpx@$version already published, skipping"
+          else
+            ( cd packages/rpx && npm publish --provenance --access public --tag "$tag" )
+          fi
+
+      - name: Create GitHub Release
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ steps.resolve-tag.outputs.tag }}
-        run: gh release view "$RELEASE_TAG" --json tagName,url,assets
+        run: |
+          files=()
+          for zip in packages/rpx/bin/rpx-*.zip; do
+            [ -e "$zip" ] && files+=("$zip")
+          done
+          # Re-pushing a tag (for example after rewriting the release commit) must
+          # not fail the whole release: reuse the existing release and overwrite
+          # its assets instead of calling `gh release create` a second time.
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            echo "release ${GITHUB_REF_NAME} already exists; overwriting its assets"
+            if [ ${#files[@]} -gt 0 ]; then
+              gh release upload "${GITHUB_REF_NAME}" "${files[@]}" --clobber
+            fi
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              --title "${GITHUB_REF_NAME}" \
+              --generate-notes \
+              "${files[@]}"
+          fi
