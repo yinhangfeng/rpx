@@ -11,7 +11,7 @@ SSL termination means rpx handles the encryption and decryption of HTTPS traffic
 HTTPS is enabled by default:
 
 ```ts
-import { startProxy } from '@stacksjs/rpx'
+import { startProxy } from '@vuact/rpx'
 
 // HTTPS enabled automatically
 await startProxy({

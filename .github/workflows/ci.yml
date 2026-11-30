@@ -154,4 +154,4 @@ jobs:
           pantry publish:commit --compact ./packages/bun-plugin
           pantry publish:commit --compact ./packages/vite-plugin
         env:
-          PANTRY_TOKEN: ${{ secrets.PANTRY_TOKEN }}
+          PANTRY_REGISTRY_TOKEN: ${{ secrets.PANTRY_TOKEN }}

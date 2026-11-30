@@ -77,7 +77,7 @@ rpx injects a free port per `portEnv`, runs `command`, and routes each `path` to
 Configure on-demand sites in `rpx.config.ts` under `onDemand`. The `--on-demand` flag turns it on; the config supplies the details.
 
 ```ts
-import type { OnDemandSitesConfig } from '@stacksjs/rpx'
+import type { OnDemandSitesConfig } from '@vuact/rpx'
 
 const onDemand: OnDemandSitesConfig = {
   enabled: true,

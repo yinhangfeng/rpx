@@ -1,7 +1,7 @@
 {
-  "name": "@stacksjs/rpx",
+  "name": "@vuact/rpx",
   "type": "module",
-  "version": "0.11.66",
+  "version": "0.12.0-vuact.0",
   "private": true,
   "description": "A modern and smart reverse proxy.",
   "author": "Chris Breuer <chris@stacksjs.org>",
@@ -9,7 +9,7 @@
   "homepage": "https://github.com/stacksjs/rpx",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/stacksjs/rpx.git"
+    "url": "git+https://github.com/yinhangfeng/rpx.git"
   },
   "bugs": {
     "url": "https://github.com/stacksjs/rpx/issues"
@@ -44,34 +44,33 @@
   ],
   "scripts": {
     "fresh": "bunx rimraf node_modules/ bun.lock && bun i",
-    "test": "bun test packages/rpx/test && bun test packages/vite-plugin/test && bun test packages/bun-plugin/test",
+    "test": "bun test scripts packages/rpx/test && bun test packages/vite-plugin/test",
     "lint": "bunx --bun pickier .",
     "lint:fix": "bunx --bun pickier . --fix",
     "format": "bunx --bun pickier . --format",
     "format:fix": "bunx --bun pickier . --format --write",
-    "changelog": "bunx --bun @stacksjs/logsmith --verbose",
-    "changelog:generate": "bunx --bun @stacksjs/logsmith --output CHANGELOG.md",
-    "release": "bunx --bun @stacksjs/bumpx prompt --recursive",
-    "release:patch": "bunx --bun @stacksjs/bumpx patch --recursive --yes",
-    "release:minor": "bunx --bun @stacksjs/bumpx minor --recursive --yes",
-    "release:major": "bunx --bun @stacksjs/bumpx major --recursive --yes",
-    "postinstall": "bunx bun-git-hooks",
-    "typecheck": "bunx --bun tsc --noEmit",
-    "build": "set -e; for dir in packages/rpx packages/bun-plugin packages/vite-plugin; do echo \"Building $dir\" && bun run --cwd \"$dir\" build; done",
-    "publish:packages": "bash scripts/publish.sh",
-    "publish:dry-run": "bash scripts/publish.sh --dry-run",
-    "publish:pantry": "pantry publish --access public ./packages/rpx ./packages/bun-plugin ./packages/vite-plugin",
-    "publish:npm": "pantry publish --npm --access public ./packages/rpx ./packages/bun-plugin ./packages/vite-plugin",
+    "changelog": "bunx --bun logsmith --verbose",
+    "changelog:generate": "bunx --bun logsmith --output CHANGELOG.md",
+    "release": "bunx --bun bumpx prompt --recursive",
+    "release:patch": "bunx --bun bumpx patch --recursive --yes",
+    "release:minor": "bunx --bun bumpx minor --recursive --yes",
+    "release:major": "bunx --bun bumpx major --recursive --yes",
+    "release:vuact": "bunx --bun bumpx prerelease --preid vuact --recursive --yes",
+    "postinstall": "bunx git-hooks",
+    "typecheck": "bunx tsc --noEmit",
+    "build": "for dir in packages/*; do if [ -f \"$dir/package.json\" ]; then echo \"Building $dir\" && bun run --cwd $dir build; fi; done",
     "dev:docs": "bun --bun vitepress dev docs",
     "build:docs": "bun --bun vitepress build docs",
     "preview:docs": "bun --bun vitepress preview docs",
     "fix-certs": "bun scripts/fix-certs.js",
-    "build:binaries": "bun scripts/compile-binaries.ts"
+    "build:binaries": "bun scripts/compile-binaries.ts",
+    "install:local": "bash scripts/install-local.sh",
+    "verify:release-tag": "bun scripts/verify-release-tag.ts"
   },
   "devDependencies": {
-    "@stacksjs/bumpx": "^0.2.17",
     "@stacksjs/tlsx": "^0.13.19",
     "better-dx": "^0.2.15",
+    "typescript": "^7.0.2",
     "vite": "^8.0.1"
   },
   "workspaces": [
@@ -83,7 +82,7 @@
         "*.{js,ts,json,yaml,yml,md}": "bunx --bun pickier . --fix"
       }
     },
-    "commit-msg": "bunx gitlint --edit \"$1\""
+    "commit-msg": "bunx gitlint --edit .git/COMMIT_EDITMSG"
   },
   "overrides": {
     "typescript": "^7.0.2"

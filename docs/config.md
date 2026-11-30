@@ -1,12 +1,100 @@
 # Configuration
 
-The Reverse Proxy can be configured using a `rpx.config.ts` _(or `rpx.config.js`)_ file and it will be automatically loaded when running the `reverse-proxy` command.
+Library proxy options can be supplied in a `rpx.config.ts` _(or `rpx.config.js`)_ file and passed to `startProxy` or `startProxies`. Service CLI configuration is loaded only with explicit `--config`; it reads `onDemand.sites`, not the library `proxies` array.
 
-## Library/CLI Configuration
+## Service parameters
+
+`rpx register --config file` and `rpx start --config file` read managed service
+items from `onDemand.sites`. Each item is an equivalent parameter set for the
+same CLI command, not a special service kind, identity or owner. The file must
+be named explicitly; service commands do not search cwd or parent directories.
+The config path only provides the base for relative values such as `cwd`.
+
+```ts
+export default {
+  onDemand: {
+    sites: [
+      { id: 'web', to: 'web.localhost', cwd: '.', command: ['pnpm', 'dev'] },
+      { cwd: './worker', cwdKey: 'worker', command: ['pnpm', 'dev'], listen: { port: 8443 } },
+      { cwd: './preview', command: ['pnpm', 'dev'] },
+    ],
+  },
+}
+```
+
+```bash
+rpx register --config ./rpx.config.ts --id web
+rpx start --force --config ./rpx.config.ts --id web
+```
+
+The first command persists `web` as `sleeping`; the second ensures the same uid
+is running. `--id` with config filters explicitly named items, not a definition
+override. Missing ids fail. Apart from `--force` and that filter, definition
+overrides and command argv cannot be combined with `--config`.
+
+| Config field | Equivalent service parameter |
+| --- | --- |
+| `id` | Optional explicit `--id` alias |
+| `to` | `--to` normalized whole hostname |
+| `cwd` | `--cwd`, resolved relative to the config file (`dir` is a deprecated alias) |
+| `cwdKey: null` / `cwdKey: 'worker'` | Bare `--cwd-key` / `--cwd-key worker` |
+| `command: ['pnpm', 'dev']` | Command argv after `--` |
+| `env` | Repeated `--env KEY=VALUE` |
+| `idleTimeoutMs` | `--idle-timeout`, expressed in milliseconds; default 1800000 |
+| `checkCwdOnIdle: false` | `--no-check-cwd` |
+| `upstreamPort` | `--upstream-port`, including identity-free ephemeral starts |
+| `listen: { protocol, address, port }` | Dedicated `--listen-protocol`, `--listen-address`, `--listen-port` |
+| `listenPortStart` | `--listen-port-start`, where to begin automatic port allocation |
+
+A string `command` runs through `sh -c`; use an array for the same literal argv
+as CLI `--`. Without `to`, the default dedicated listener is HTTPS on
+`127.0.0.1:auto`. Hostname and listener settings are mutually exclusive. `listenPortStart` applies only to `port: 'auto'`; a fixed listener port and start port cannot be combined.
+Process-only `listen: false` and `--no-listen` are not supported. This collection
+contains managed command items; static routes use `register --from ... --to ...`
+or the library proxy configuration, not `onDemand.sites`.
+
+An explicit id, hostname, fixed listener port or cwd key makes an item
+persistent. Plain cwd and an automatic listener do not. Thus the identity-free
+`preview` item is ephemeral under `start` and rejected under `register`.
+Identity-free ephemeral services may use `upstreamPort`, including through
+config, to avoid automatic upstream discovery. Without it, discovery depends on
+the process and host environment and does not guarantee readiness.
+
+Items execute in declaration order, stopping at the first failure. Each reached
+item reports its result; earlier successes remain and the command exits non-zero
+on failure. A launch failure retains the failed persistent definition for retry.
+Resulting persistent services can be updated or unregistered through ordinary
+selectors, independently of the config file. Merely passing a file to
+`daemon:start --on-demand --config file` does not register its service items;
+use `register --config` or `start --config`.
+
+Every service gets an immutable random uid; `id` is only an optional explicit
+alias. Alias, hostname, fixed/resolved socket and canonical cwd-key claims must
+be unique. Cwd is otherwise non-unique. A bare cwd key claims the directory;
+a marker claims that marker within the directory. Markers follow the id grammar
+(`a-z`, `A-Z`, digits, `.`, `_`, `-`, 1–128 characters).
+
+Create-only is the default. Force uses the highest supplied locator only: uid,
+id, hostname/fixed listener, then cwd key. Lower fields describe the new
+definition, never fallback targets. `--force --id new --to existing.localhost`
+fails if another service owns the hostname rather than retargeting it. Renaming
+requires an explicit existing uid in an inline forced definition command; config
+`--id` filtering cannot rename. Force replaces the definition, not just supplied
+fields. A changed running managed service restarts; sleeping registration stays
+sleeping. See [selectors and lifecycle](/usage#uid-service-workflow).
+
+Persistent records use `registry.d/<uid>.json`; ephemeral services exist only in
+daemon memory, survive idle sleep, and disappear on explicit stop or daemon
+shutdown. Public states are `sleeping`, `starting`, `running`, `failed`, and
+static-route `active`. The removed `--replace`/`--unique-by` flags and `uniqueBy`
+config field have no compatibility aliases. Old `<id>.json` files are ignored
+with a warning, not migrated; no migration command exists.
+
+## Library Configuration
 
 ```ts
 // rpx.config.{ts,js}
-import type { ReverseProxyOptions } from '@stacksjs/rpx'
+import type { ReverseProxyOptions } from '@vuact/rpx'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -82,8 +170,11 @@ export default config
 
 Then run:
 
-```bash
-./rpx start
+```ts
+import { startProxy } from '@vuact/rpx'
+import config from './rpx.config'
+
+await startProxy(config)
 ```
 
 ### `changeOrigin`
@@ -105,7 +196,7 @@ const config: ReverseProxyOptions = {
 From the CLI:
 
 ```bash
-rpx start --from localhost:5173 --to my-app.localhost --change-origin
+rpx register --from localhost:5173 --to my-app.localhost --change-origin
 ```
 
 In a multi-proxy config, `changeOrigin` can be set once as a shared default and
@@ -143,10 +234,10 @@ const config: MultiProxyConfig = {
 }
 ```
 
-From the CLI:
+From the library:
 
-```bash
-rpx start --single-port-mode --https-port 8443
+```ts
+await startProxies({ ...config, singlePortMode: true, httpsPort: 8443 })
 ```
 
 > Note: when HTTPS is enabled and more than one proxy is configured, rpx already
@@ -331,7 +422,7 @@ than rejecting all of its own traffic.
 The same entry point is a function, and takes the flags above as options:
 
 ```ts
-import { startGateway } from '@stacksjs/rpx'
+import { startGateway } from '@vuact/rpx'
 
 await startGateway({
   sitesDir: '/etc/rpx/sites.d',
@@ -407,3 +498,82 @@ The plugin will automatically:
 4. Clean up when the server is stopped
 
 Within the next section of the documentation, the Showcase section, you will find a list of examples of how to use the Reverse Proxy in different scenarios.
+
+## Machine configuration
+
+Daemon-global settings live in a small strict JSON file under the rpx state
+directory, `<rpx-dir>/config.json` (default `~/.stacks/rpx/config.json`,
+overridable with `--rpx-dir`). Unlike the project-level `rpx.config.ts`, this
+file belongs to the machine's daemon and does not execute TypeScript. A
+missing file means built-in defaults.
+
+### `dashboard`
+
+Controls the built-in web dashboard. Omit the whole key for defaults
+(dashboard enabled). Set to `false` to disable every surface.
+
+```json
+{
+  "dashboard": {
+    "sitePath": "/__rpx__",
+    "management": { "enabled": true, "host": "0.0.0.0", "port": 7777 },
+    "tailLines": 200
+  }
+}
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `dashboard` | enabled | `false` disables the site prefix, management listener, and publication |
+| `sitePath` | `/__rpx__` | Reserved prefix on every proxied host; `/`-prefixed, no trailing slash |
+| `management.enabled` | `true` | Bind the separate global console |
+| `management.host` | `0.0.0.0` | Bind address for the console |
+| `management.port` | `7777` | First port tried; a busy port falls forward to the next free one |
+| `tailLines` | `200` | Initial log lines sent before SSE follow events (0–10000) |
+
+Notes:
+
+- Unknown keys make the daemon fail to start with a validation error.
+- The daemon publishes the bound console URL(s) to `<rpx-dir>/dashboard.json`
+  for `rpx dashboard`; the file is removed on graceful stop.
+- Library/single-proxy mode does not read this file. It accepts a `dashboard`
+  option on its proxy config and only serves the read-only site panel.
+- The production gateway ignores this file: it disables the dashboard and
+  answers the reserved prefix itself with 404.
+- The dashboard assumes a trusted network: it shows full environment
+  variables and argv and allows start/restart/stop without authentication.
+
+### `daemon`
+
+Controls the shared gateway ports and the default dedicated-listener range.
+Useful on a machine where `:80`/`:443` are already taken (e.g. by system
+nginx) and every service is reached through its own `https://<ip>:<port>`
+listener instead of a hostname.
+
+```json
+{
+  "daemon": {
+    "httpPort": 0,
+    "httpsPort": 0,
+    "listenPortStart": 8200
+  }
+}
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `httpPort` | `80` | Shared HTTP redirect/ACME port. `0` disables the listener. |
+| `httpsPort` | `443` | Shared hostname/SNI gateway port. `0` disables the listener. |
+| `listenPortStart` | — | First port for automatic dedicated listeners (1024–65535) |
+
+Notes:
+
+- A bind failure on either shared port no longer kills the daemon: it logs a
+  warning and continues with dedicated listeners only.
+- With both ports set to `0` the daemon needs no root/sudo — every bound port
+  is unprivileged.
+- `--to` hostname registrations require the shared HTTPS listener. When it is
+  disabled or failed to bind, `register --to` is rejected; drop `--to` for
+  IP:port access.
+- CLI flags (`--http-port`, `--https-port`, `--listen-port-start`) override
+  this file; unknown keys fail daemon start with a validation error.

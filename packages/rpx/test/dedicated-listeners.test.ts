@@ -1,0 +1,217 @@
+import type { ListenerTarget, RegistryEntry } from '../src/registry'
+import { afterEach, describe, expect, it } from 'bun:test'
+import * as fsp from 'node:fs/promises'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { assertNoDedicatedListenerConflicts, assertSameNumberUpstreamIsLoopback, DedicatedListenerRegistry, normalizeListenerTarget, selectLanIPv4 } from '../src/dedicated-listeners'
+
+const roots: string[] = []
+afterEach(async () => { await Promise.all(roots.splice(0).map(root => fsp.rm(root, { recursive: true, force: true }))) })
+
+async function procFixture(addressHex: string): Promise<string> {
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'rpx-proc-'))
+  roots.push(root)
+  await fsp.mkdir(path.join(root, '100', 'fd'), { recursive: true })
+  await fsp.mkdir(path.join(root, '100', 'task', '100'), { recursive: true })
+  await fsp.mkdir(path.join(root, '101', 'fd'), { recursive: true })
+  await fsp.mkdir(path.join(root, '101', 'task', '101'), { recursive: true })
+  await fsp.mkdir(path.join(root, 'net'), { recursive: true })
+  await fsp.writeFile(path.join(root, '100', 'task', '100', 'children'), '101\n')
+  await fsp.writeFile(path.join(root, '101', 'task', '101', 'children'), '')
+  await fsp.symlink('socket:[9001]', path.join(root, '101', 'fd', '3'))
+  const line = `  0: ${addressHex}:20FB 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 9001 1`
+  await fsp.writeFile(path.join(root, 'net', 'tcp'), `sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n${line}\n`)
+  await fsp.writeFile(path.join(root, 'net', 'tcp6'), 'sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n')
+  return root
+}
+
+const entry = (overrides: Partial<RegistryEntry> = {}): RegistryEntry => ({
+  id: 'demo', command: ['pnpm', 'dev'], cwd: '/work/demo', generation: 1, createdAt: new Date().toISOString(),
+  ...overrides,
+})
+
+describe('normalizeListenerTarget', () => {
+  it('honors an explicit auto-address HTTPS listener with a stable free port', async () => {
+    expect(await normalizeListenerTarget(entry({ listen: { address: 'auto' } }), {
+      selectAddress: () => '10.0.0.2', pickPort: async () => 8443,
+    })).toEqual({ protocol: 'https', address: 'auto', port: 'auto', resolvedAddress: '10.0.0.2', resolvedPort: 8443 })
+  })
+
+  it('uses the service listener start port before the daemon default', async () => {
+    const preferred: number[] = []
+    expect(await normalizeListenerTarget(entry({
+      listen: { address: '127.0.0.1', port: 'auto' },
+      listenPortStart: 9000,
+    }), {
+      listenPortStart: 8000,
+      pickPort: async startPort => {
+        preferred.push(startPort)
+        return startPort
+      },
+    })).toMatchObject({ resolvedPort: 9000 })
+    expect(preferred).toEqual([9000])
+  })
+
+  it('falls back to the daemon listener start port when the service has no preference', async () => {
+    const preferred: number[] = []
+    await normalizeListenerTarget(entry({ listen: { port: 'auto' } }), {
+      listenPortStart: 8000,
+      pickPort: async startPort => {
+        preferred.push(startPort)
+        return startPort
+      },
+    })
+    expect(preferred).toEqual([8000])
+  })
+
+  it('defaults ordinary listeners to loopback without selecting a LAN address', async () => {
+    let selected = false
+    expect(await normalizeListenerTarget(entry({ listen: {} }), {
+      selectAddress: () => { selected = true; return '10.0.0.2' },
+      pickPort: async () => 8443,
+    })).toEqual({ protocol: 'https', address: '127.0.0.1', port: 'auto', resolvedAddress: '127.0.0.1', resolvedPort: 8443 })
+    expect(selected).toBe(false)
+  })
+
+  it('uses automatic LAN selection only for same-number mode unless address is explicit', async () => {
+    expect(await normalizeListenerTarget(entry({ upstreamPort: 8443, listen: { port: 'upstream' } }), {
+      selectAddress: () => '10.0.0.2',
+    })).toEqual({ protocol: 'https', address: 'auto', port: 'upstream', resolvedAddress: '10.0.0.2', resolvedPort: 8443 })
+
+    expect(await normalizeListenerTarget(entry({ upstreamPort: 8443, listen: { address: '127.0.0.2', port: 'upstream' } }), {
+      selectAddress: () => '10.0.0.2',
+    })).toEqual({ protocol: 'https', address: '127.0.0.2', port: 'upstream', resolvedAddress: '127.0.0.2', resolvedPort: 8443 })
+  })
+
+  it('requires upstreamPort for same-number mode', async () => {
+    await expect(normalizeListenerTarget(entry({ listen: { port: 'upstream' } }), {
+      selectAddress: () => '10.0.0.2', pickPort: async () => 8443,
+    })).rejects.toThrow(/upstreamPort/)
+  })
+})
+
+describe('selectLanIPv4', () => {
+  it('rejects ambiguous non-virtual candidates', () => {
+    const candidate = (address: string) => ({ address, family: 'IPv4' as const, internal: false, netmask: '255.255.255.0', mac: '00:00:00:00:00:00', cidr: `${address}/24` })
+    expect(() => selectLanIPv4({ eth0: [candidate('10.0.0.2')], wlan0: [candidate('192.168.1.2')] })).toThrow(/ambiguous/)
+  })
+})
+
+describe('assertSameNumberUpstreamIsLoopback', () => {
+  it('accepts a descendant listener bound to loopback', async () => {
+    const procRoot = await procFixture('0100007F')
+    await expect(assertSameNumberUpstreamIsLoopback(100, 8443, '10.0.0.2', procRoot)).resolves.toBeUndefined()
+  })
+
+  it('rejects descendant wildcard and selected-LAN binds', async () => {
+    const wildcard = await procFixture('00000000')
+    await expect(assertSameNumberUpstreamIsLoopback(100, 8443, '10.0.0.2', wildcard)).rejects.toThrow(/loopback/i)
+
+    const lan = await procFixture('0200000A')
+    await expect(assertSameNumberUpstreamIsLoopback(100, 8443, '10.0.0.2', lan)).rejects.toThrow(/loopback/i)
+  })
+})
+
+describe('assertNoDedicatedListenerConflicts', () => {
+  it('detects collisions for anonymous uid records across protocols', () => {
+    expect(() => assertNoDedicatedListenerConflicts([
+      entry({ id: undefined, uid: 'a'.repeat(32), listen: { protocol: 'http', address: '127.0.0.1', port: 8443 } }),
+      entry({ id: undefined, uid: 'b'.repeat(32), listen: { protocol: 'https', address: '127.0.0.1', port: 8443 } }),
+    ])).toThrow(/conflict/)
+  })
+
+  it('rejects resolved listener collisions across config and registry sites', () => {
+    expect(() => assertNoDedicatedListenerConflicts([
+      entry({ id: 'config', source: 'config', listen: { address: 'auto', port: 'auto', resolvedAddress: '10.0.0.2', resolvedPort: 8443 } }),
+      entry({ id: 'registry', source: 'registry', listen: { address: '10.0.0.2', port: 8443 } }),
+    ])).toThrow(/conflict/i)
+  })
+})
+
+describe('DedicatedListenerRegistry replacement', () => {
+  const uid = 'a'.repeat(32)
+  const auto: ListenerTarget = { protocol: 'http', address: '127.0.0.1', port: 'auto', resolvedAddress: '127.0.0.1', resolvedPort: 8443 }
+
+  for (const [name, old, requested, port, binds] of [
+    ['unchanged auto', auto, { protocol: 'http', address: '127.0.0.1', port: 'auto' }, 8443, 0],
+    ['fixed to auto', { ...auto, port: 8443 }, { protocol: 'http', address: '127.0.0.1', port: 'auto' }, 9443, 1],
+    ['auto to fixed', auto, { protocol: 'http', address: '127.0.0.1', port: 9444 }, 9444, 1],
+    ['protocol change', auto, { protocol: 'https', address: '127.0.0.1', port: 'auto' }, 9443, 1],
+    ['address change', auto, { protocol: 'http', address: '127.0.0.2', port: 'auto' }, 9443, 1],
+  ] as Array<[string, ListenerTarget, ListenerTarget, number, number]>) {
+    it(`applies ${name} without prematurely closing the old handle`, async () => {
+      const events: string[] = []
+      const registry = new DedicatedListenerRegistry()
+      registry.set(uid, { target: old, close: () => { events.push('old-close') } })
+      const prepared = await registry.prepare(uid, { listen: requested }, async target => {
+        events.push('bind')
+        return { target, close: () => { events.push('candidate-close') } }
+      }, { pickPort: async () => 9443 })
+      expect(prepared.target?.resolvedPort).toBe(port)
+      expect(events).toEqual(binds ? ['bind'] : [])
+      prepared.commit()
+      expect(registry.get(uid)?.target.resolvedPort).toBe(port)
+      expect(events).toEqual(binds ? ['bind', 'old-close'] : [])
+      registry.closeAll()
+    })
+  }
+
+  for (const sameSocket of [false, true]) {
+    it(`restores the old handle after ${sameSocket ? 'same-socket' : 'coexisting'} bind failure`, async () => {
+      const events: string[] = []
+      const registry = new DedicatedListenerRegistry()
+      registry.set(uid, { target: { ...auto, port: 8443 }, close: () => { events.push('old-close') } })
+      await expect(registry.prepare(uid, { listen: { protocol: 'https', address: '127.0.0.1', port: sameSocket ? 8443 : 9443 } }, async target => {
+        events.push(`bind:${target.protocol}`)
+        if (target.protocol === 'https') throw new Error('injected bind failure')
+        return { target, close() {} }
+      })).rejects.toThrow('injected bind failure')
+      expect(registry.get(uid)?.target.protocol).toBe('http')
+      expect(events).toEqual(sameSocket ? ['old-close', 'bind:https', 'bind:http'] : ['bind:https'])
+      registry.closeAll()
+    })
+  }
+
+  it('rolls back a prepared candidate and restores a quiesced same socket', async () => {
+    const registry = new DedicatedListenerRegistry()
+    const events: string[] = []
+    registry.set(uid, { target: { ...auto, port: 8443 }, close: () => { events.push('old-close') } })
+    const prepared = await registry.prepare(uid, { listen: { ...auto, protocol: 'https', port: 8443 } }, async target => {
+      events.push(`bind:${target.protocol}`)
+      return { target, close: () => { events.push(`close:${target.protocol}`) } }
+    })
+    await prepared.rollback()
+    expect(events).toEqual(['old-close', 'bind:https', 'close:https', 'bind:http'])
+    expect(registry.get(uid)?.target.protocol).toBe('http')
+    registry.closeAll()
+  })
+
+  it('defers listener removal until commit', async () => {
+    const registry = new DedicatedListenerRegistry()
+    let closed = false
+    registry.set(uid, { target: auto, close: () => { closed = true } })
+    const prepared = await registry.prepare(uid, { listen: false }, async () => { throw new Error('unexpected bind') })
+    expect(closed).toBe(false)
+    await prepared.rollback()
+    expect(registry.get(uid)).toBeDefined()
+    const removal = await registry.prepare(uid, { listen: false }, async () => { throw new Error('unexpected bind') })
+    removal.commit()
+    expect(closed).toBe(true)
+    expect(registry.get(uid)).toBeUndefined()
+  })
+})
+
+describe('DedicatedListenerRegistry', () => {
+  it('returns a service-keyed snapshot of listeners that are currently bound', () => {
+    const registry = new DedicatedListenerRegistry()
+    registry.set('sleeping-web', {
+      target: { protocol: 'https', address: '127.0.0.1', port: 'auto', resolvedAddress: '127.0.0.1', resolvedPort: 8443 },
+      close() {},
+    })
+
+    expect(registry.list()).toEqual([{
+      uid: 'sleeping-web',
+      target: { protocol: 'https', address: '127.0.0.1', port: 'auto', resolvedAddress: '127.0.0.1', resolvedPort: 8443 },
+    }])
+  })
+})

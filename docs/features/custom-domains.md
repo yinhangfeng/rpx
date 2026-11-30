@@ -41,7 +41,7 @@ rpx --from localhost:3000 --to myapp.test
 ### Library
 
 ```ts
-import { startProxy } from '@stacksjs/rpx'
+import { startProxy } from '@vuact/rpx'
 
 startProxy({
   from: 'localhost:3000',

@@ -7,8 +7,8 @@ There are three ways of using this reverse proxy: _as a library, as a CLI, or as
 Given the npm package is installed:
 
 ```ts
-import type { TlsConfig } from '@stacksjs/rpx'
-import { startProxy } from '@stacksjs/rpx'
+import type { TlsConfig } from '@vuact/rpx'
+import { startProxy } from '@vuact/rpx'
 
 export interface CleanupConfig {
   hosts: boolean // clean up /etc/hosts, defaults to false
@@ -39,7 +39,7 @@ In case you are trying to start multiple proxies, you may use this configuration
 
 ```ts
 // rpx.config.{ts,js}
-import type { ReverseProxyOptions } from '@stacksjs/rpx'
+import type { ReverseProxyOptions } from '@vuact/rpx'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -76,9 +76,9 @@ export default config
 ## CLI
 
 ```bash
-rpx --from localhost:3000 --to my-project.localhost
-rpx --from localhost:8080 --to my-project.test --keyPath ./key.pem --certPath ./cert.pem
-rpx --from localhost:5173 --to my-project.localhost --change-origin
+rpx register --from localhost:3000 --to my-project.localhost
+rpx register --from localhost:8080 --to my-project.test
+rpx register --from localhost:5173 --to origin-demo.localhost --change-origin
 rpx --help
 rpx --version
 ```
@@ -92,6 +92,180 @@ walks through a box on a private network.
 Use `--change-origin` to rewrite the `Origin` header to the upstream target —
 handy when your dev server enforces CORS or same-origin checks. See
 [Configuration](/config#changeorigin) for details.
+
+## Uid service workflow
+
+Each service has a random, immutable 32-character lowercase hexadecimal `uid`.
+An optional `id` is a globally unique, explicit alias, not something derived
+from the hostname, listener, cwd, command, or uid. Aliases use 1–128 characters
+from `a-z`, `A-Z`, `0-9`, `.`, `_`, and `-`.
+
+Service commands start the daemon when necessary. If a daemon is already running
+without service control, restart it with `rpx daemon:start --on-demand`. From a
+project with a working `pnpm dev` server:
+
+```bash
+rpx register --id web --to web.localhost -- pnpm dev
+rpx start --force --id web --to new.localhost -- pnpm dev
+rpx start -- pnpm dev
+rpx sites --json
+rpx sites web --json
+rpx logs --uid a3f0b2c1
+rpx stop --uid a3f0b2c1
+```
+
+1. `register` creates a persistent managed definition in `sleeping`, without
+   launching its upstream. A dedicated listener, when used, remains available
+   for request-driven wake-up.
+2. The forced start retains the `web` uid, changes its hostname to
+   `new.localhost`, and launches it: `sleeping` → `starting` → `running` when
+   ready. If it was already running, a definition change restarts it.
+3. The identity-free start creates a different, ephemeral service with an
+   automatic dedicated listener and returns its uid and public URL. It also
+   transitions through `starting` to `running` after readiness.
+4. `sites --json` lists full uids and normalized status. Substitute a real unique
+   prefix from this output for the illustrative `a3f0b2c1` in the last commands.
+   `sites [selector]` narrows to a single service using the same locators as
+   `logs`/`stop` (a bare `uid`/`id`/`hostname`/`listen-port` token, or `--uid` /
+   `--id` / `--to` / `--listen-port` / `--cwd` / `--cwd-key`); with `--json` it
+   prints one object instead of an array. A bare `sites` with no selector still
+   lists everything and never implicitly narrows to the current directory.
+   `--running` cannot be combined with a selector, and an unknown or ambiguous
+   selector exits non-zero.
+5. `logs` reads `~/.stacks/rpx/sites/<uid>.log` without changing state. Add `-f`/`--follow` to print the last 15 lines and continue streaming appends; `--lines N` changes the initial count while `Ctrl-C` exits.
+6. `stop` removes the live route and stops the process. A persistent service
+   remains `sleeping` with its definition and listener; an ephemeral service is
+   deleted from memory, its listener closes, and its uid becomes invalid.
+
+Automatic upstream discovery exists but depends on the process and host
+environment. These examples reach `running` only when the upstream can be found
+and passes readiness. Persistent and ephemeral start acknowledgements wait for
+`running`; launch/readiness failure exits non-zero and retains a failed definition
+for retry. CLI startup waits use the daemon startup budget plus 10 seconds for
+control and cleanup; timeouts report the request id and never imply success.
+Use `upstreamPort`/`--upstream-port` to pin an ephemeral upstream and bypass
+automatic discovery when the process does not expose a discoverable socket.
+
+### Claims and create-or-update
+
+A persistent managed definition requires at least one explicit id, hostname,
+fixed listener port, or cwd key. `register` rejects identity-free input; `start`
+with command argv and no persistent identity is ephemeral. Every creation gets
+a new uid; users cannot choose one.
+
+- A normalized lowercase hostname is a whole-service claim. Different paths on
+  one hostname cannot belong to separate services.
+- A dedicated socket claims its protocol, resolved address and port. A fixed
+  `--listen-port` is persistent identity; an automatic allocation is only a
+  runtime claim and management selector. With no hostname, the default is HTTPS
+  on `127.0.0.1:auto`. Hostname and listener options cannot be combined.
+  `--listen-port-start 9000` chooses the first free automatic port from 9000; it is not a claim and cannot be combined with fixed `--listen-port`.
+- Cwd is an attribute, not unique by default. `--cwd-key` claims the canonical
+  cwd; `--cwd-key worker` claims `(canonical cwd, worker)`. Markers use the alias
+  grammar. Repeated keys, invalid markers and unresolvable keyed cwd paths fail.
+  `--cwd` overrides PWD, and realpath-equivalent directories share a claim.
+
+`register` and definition-form `start` are create-only, even for identical
+input. `--force` uses the highest-priority supplied locator only:
+
+1. Explicit uid (`--uid` or positional uid); it must exist and requires force.
+2. Explicit id.
+3. Hostname or fixed listener.
+4. Cwd key in the canonical cwd.
+
+A missing non-uid locator prepares a create; lower-priority fields are validated
+as the requested definition, never tried as fallback locators.
+`--force --id new --to existing.localhost` fails if the hostname is already owned
+by another service rather than retargeting that service. Renaming requires an
+explicit uid, for example:
+
+```bash
+rpx start --force --uid a3f0b2c1 --id renamed --to new.localhost -- pnpm dev
+```
+
+Supply the full desired definition, not a patch. Positional uid and `--uid`
+must agree. An identical running definition is a no-op; an identical sleeping
+one starts. Changing argv (any token), environment or other definition fields
+creates a new generation. A running managed service restarts, including with
+`register --force`; a sleeping forced registration stays sleeping. Changed
+fields are printed before a forced restart. A failed relaunch retains the new
+persistent definition in `failed`; `start <selector>` retries it.
+
+An allocated automatic listener port is preserved only when both definitions
+request auto with unchanged protocol/address. Fixed/auto or protocol/address
+changes require the corresponding new bind. On replacement bind failure, the
+old definition, generation, listener, route and process are restored. Rollback
+checks the replacement generation and never overwrites a newer concurrent update.
+This applies only to listener preparation/bind failures, not failed process launches.
+
+### Selectors and lifetime
+
+`start <selector>` without command argv, `stop`, `restart`, `logs`, and
+`unregister` use the same resolver. Bare tokens try uid prefix (at least four
+hex characters), exact id, normalized hostname, numeric public port, then cwd
+marker. The first tier with matches wins. Ambiguity returns candidates and
+fails in TTY and non-TTY use; there is no interactive selection or fallback.
+
+```bash
+rpx logs --id web
+rpx logs --to new.localhost
+rpx logs --listen-port 8443
+rpx logs --cwd ./apps/web
+rpx logs --cwd ./apps/web --cwd-key worker
+rpx logs web --follow --lines 50
+```
+
+Explicit selectors are AND-ed and must identify the same uid. Use `--id` for a
+hex-shaped alias when a uid prefix matches: bare tokens fall back to exact id
+only when the uid tier is empty. `--cwd` alone requires one
+service in that canonical directory; `--cwd-key worker` never widens to cwd-only.
+Numeric ports may be ambiguous across addresses or shared hostname ports 80/443.
+Not-found and conflicting selectors fail without changing anything.
+
+Persistent definitions are stored in `registry.d/<uid>.json` and survive daemon
+restarts. Idle sleep and explicit stop preserve a managed definition and its
+listener for wake-up. The stop acknowledgement follows route removal and
+runtime clearing, with SIGTERM and eventual SIGKILL for a process that will not
+exit. `restart` uses the stored definition; it accepts no definition overrides.
+
+Ephemeral definitions exist only in daemon memory. Idle sleep retains their
+listener and uid for wake-up; explicit stop deletes them. Daemon shutdown drops
+them all. `unregister` is for persistent definitions: it detaches routes, stops
+a managed process, closes its listener and deletes the record. Static routes
+created with `register --from <upstream> --to <host>` have no managed process and
+reject `start`, `stop`, and `restart`; remove them with `unregister`. Forced
+managed/static conversion preserves uid.
+
+### Status and breaking changes
+
+| Public state | Meaning |
+| --- | --- |
+| `sleeping` | Managed definition retained; no upstream process |
+| `starting` | Upstream launched, not yet ready |
+| `running` | Upstream ready and routable |
+| `failed` | Launch failed; definition remains retryable |
+| `active` | Static route installed; no managed process |
+
+`ready` is internal, and `stopped` is command prose, not another public state.
+Tables normally show eight-character uids, extending them on collision.
+`sites --long` and `sites --json` show full uids; JSON includes `id`, `cwdKey`,
+`kind`, `persistence`, `state`, `cwd`, `to`, `listen`, `upstream`, `publicUrl`,
+`pid`, `idleTimeoutMs`, and `activeConnections`. `sites --running` includes only
+starting/running managed services and active static routes. When the daemon is
+unavailable, persistent definitions still list, runtime fields are unavailable
+(null in JSON), and a warning explains that ephemeral services are omitted.
+
+Config items are equivalent parameter sets with the same lifecycle and claims,
+not a special service kind or ownership relationship. See
+[service parameters](/config#service-parameters) for ordered config execution.
+
+The old `--replace` and `--unique-by` flags and implicit ids have been removed,
+without aliases. Old `<id>.json` registry files are ignored with a warning and
+left untouched; there is no migration command. `runViaDaemon()` no longer
+derives ids and returns `Promise<DaemonRunnerService[]>` with `{ uid, id?, to }`
+records instead of id strings. Use the returned uid for lifecycle operations.
+Its attached mode waits until a signal; `detached: true` returns after
+registration. This library static-proxy path is not an ephemeral managed start.
 
 ## Bun Plugin
 

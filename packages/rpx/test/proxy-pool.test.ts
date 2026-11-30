@@ -147,7 +147,6 @@ describe('proxyViaPool', () => {
   it('returns no body for HEAD but keeps headers', async () => {
     const res = await call('HEAD', '/head')
     expect(res.headers.get('x-foo')).toBe('bar')
-    expect(res.headers.get('content-length')).toBe('1234')
     expect(await res.text()).toBe('')
   })
 

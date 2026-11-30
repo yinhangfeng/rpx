@@ -17,6 +17,10 @@
  * Pure + dependency-injected (fs probes, the detector, `$HOME`) so the whole
  * matrix is unit-testable without a real filesystem.
  */
+import type { NormalizedManagedServiceInput } from './managed-site'
+import type { RegistryEntry } from './registry'
+import type { ListenerTarget, ManagedRegistryEntry } from './registry'
+import type { PersistentServiceRecord, ServicePersistence, ServiceUid } from './service-identity'
 import type { OnDemandSitesConfig, SiteConfig, SiteRouteTemplate } from './types'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -29,14 +33,22 @@ const DEFAULT_IDLE_TIMEOUT_MS = 30 * 60_000
 
 /** A fully-resolved site, ready for the supervisor to boot and route. */
 export interface ResolvedSite {
+  /** Persistent registry-owned identity, absent for config parameter collections. */
+  uid?: ServiceUid
+  /** Persistence only applies to registry-owned definitions. */
+  persistence?: ServicePersistence
+  /** Canonical persisted definition, absent for config parameter collections. */
+  definition?: NormalizedManagedServiceInput | PersistentServiceRecord
+  /** Public registry projection, absent when no public registry entry exists. */
+  publicEntry?: Pick<RegistryEntry, 'id' | 'to' | 'listen'>
   /** The public host this site answers (the concrete request host). */
   host: string
   /** Stable base id for registry entries, derived from {@link host}. */
-  id: string
+  id?: string
   /** Absolute project directory the command runs in. */
   dir: string
   /** Dev command to spawn. */
-  command: string
+  command: string | string[]
   /**
    * Env merged over `process.env` (the supervisor still injects per-route ports
    * on top). Includes any preset {@link SitePreset.urlEnv} vars resolved to the
@@ -50,7 +62,17 @@ export interface ResolvedSite {
   /** Idle timeout (ms) before the site is stopped. `0` disables. */
   idleTimeoutMs: number
   /** How the site was resolved — for logging / the splash page. */
-  source: 'config' | 'discovered'
+  source: 'config' | 'discovered' | 'registry'
+  /** Registry definition generation, when registry-owned. */
+  generation?: number
+  /** Remove the definition after its CWD disappears. */
+  checkCwdOnIdle?: boolean
+  /** Fixed upstream requested by a registry definition. */
+  upstreamPort?: number
+  /** Optional dedicated public listener. */
+  listen?: false | ListenerTarget
+  /** Starting port for automatic listener allocation; not a claim or selector. */
+  listenPortStart?: number
 }
 
 /**
@@ -152,32 +174,24 @@ const defaultProbes: ResolverProbes = {
   },
 }
 
-/** Expand a leading `~`, `~/…`, or `~\…` to the resolved home directory. */
+/** Expand a leading `~` (or `~/…`) to the resolved home directory. */
 export function expandHome(p: string, home: string): string {
   if (p === '~')
     return home
-  if (p.startsWith('~/') || p.startsWith('~\\'))
+  if (p.startsWith('~/'))
     return join(home, p.slice(2))
   return p
 }
 
-/** Strip the port from a Host header value (`a.localhost:443` → `a.localhost`, `[::1]:443` → `[::1]`). */
+/** Strip the port from a Host header value (`a.localhost:443` → `a.localhost`). */
 function hostOnly(host: string): string {
-  const trimmed = host.trim()
-  if (trimmed.startsWith('[')) {
-    const endBracket = trimmed.indexOf(']')
-    return (endBracket === -1 ? trimmed : trimmed.slice(0, endBracket + 1)).toLowerCase()
-  }
-  const colon = trimmed.indexOf(':')
-  return (colon === -1 ? trimmed : trimmed.slice(0, colon)).toLowerCase()
+  const colon = host.indexOf(':')
+  return (colon === -1 ? host : host.slice(0, colon)).toLowerCase()
 }
 
-/** A registry-safe id derived from a host (`a.localhost` → `a.localhost`), capped at 128 chars. */
+/** A discovery/display id derived from a host; never use it as managed identity. */
 export function siteIdForHost(host: string): string {
-  const sanitized = host.replace(/[^a-z0-9._-]/gi, '-').replace(/^[-.]+|[-.]+$/g, '')
-  if (!sanitized)
-    return 'site'
-  return sanitized.length > 128 ? sanitized.slice(0, 128).replace(/[-.]+$/, '') || 'site' : sanitized
+  return host.replace(/[^a-z0-9._-]/gi, '-').replace(/^[-.]+|[-.]+$/g, '') || 'site'
 }
 
 /**
@@ -198,72 +212,6 @@ export function projectNameFromHost(host: string, tlds: string[]): string | null
   return null
 }
 
-function sanitizeManifest(raw: unknown): SiteManifest | null {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw))
-    return null
-  const obj = raw as Record<string, unknown>
-  const out: SiteManifest = {}
-
-  if (obj.command !== undefined) {
-    if (typeof obj.command !== 'string' || obj.command.trim().length === 0)
-      return null
-    out.command = obj.command
-  }
-
-  if (obj.env !== undefined) {
-    if (!obj.env || typeof obj.env !== 'object' || Array.isArray(obj.env))
-      return null
-    const env: Record<string, string> = {}
-    for (const [k, v] of Object.entries(obj.env as Record<string, unknown>)) {
-      if (typeof v !== 'string')
-        return null
-      env[k] = v
-    }
-    out.env = env
-  }
-
-  if (obj.selfRegisters !== undefined) {
-    if (typeof obj.selfRegisters !== 'boolean')
-      return null
-    out.selfRegisters = obj.selfRegisters
-  }
-
-  if (obj.urlEnv !== undefined) {
-    if (!Array.isArray(obj.urlEnv) || !obj.urlEnv.every(x => typeof x === 'string'))
-      return null
-    out.urlEnv = obj.urlEnv
-  }
-
-  if (obj.routes !== undefined) {
-    if (!Array.isArray(obj.routes))
-      return null
-    const routes: SiteRouteTemplate[] = []
-    for (const item of obj.routes) {
-      if (!item || typeof item !== 'object' || Array.isArray(item))
-        return null
-      const r = item as Record<string, unknown>
-      if (typeof r.path !== 'string' || typeof r.portEnv !== 'string' || r.portEnv.length === 0)
-        return null
-      if (r.defaultPort !== undefined && (typeof r.defaultPort !== 'number' || !Number.isInteger(r.defaultPort) || r.defaultPort < 1 || r.defaultPort > 65535))
-        return null
-      if (r.stripPrefix !== undefined && typeof r.stripPrefix !== 'boolean')
-        return null
-      if (r.readyGate !== undefined && typeof r.readyGate !== 'boolean')
-        return null
-      routes.push({
-        path: r.path,
-        portEnv: r.portEnv,
-        defaultPort: r.defaultPort as number | undefined,
-        stripPrefix: r.stripPrefix as boolean | undefined,
-        readyGate: r.readyGate as boolean | undefined,
-      })
-    }
-    out.routes = routes
-  }
-
-  return out
-}
-
 /**
  * Read a per-project {@link SiteManifest} so users can define the dev startup
  * manually. Checked sources, in order: a `rpx.site.json` file in the project,
@@ -274,9 +222,9 @@ export function readSiteManifest(dir: string, deps: ResolverProbes): SiteManifes
   const fileRaw = deps.readText(join(dir, 'rpx.site.json'))
   if (fileRaw) {
     try {
-      const sanitized = sanitizeManifest(JSON.parse(fileRaw))
-      if (sanitized)
-        return sanitized
+      const parsed = JSON.parse(fileRaw)
+      if (parsed && typeof parsed === 'object')
+        return parsed as SiteManifest
     }
     catch {
       // fall through to the package.json key
@@ -285,10 +233,9 @@ export function readSiteManifest(dir: string, deps: ResolverProbes): SiteManifes
   const pkgRaw = deps.readText(join(dir, 'package.json'))
   if (pkgRaw) {
     try {
-      const pkg = JSON.parse(pkgRaw) as { rpx?: unknown }
-      const sanitized = sanitizeManifest(pkg?.rpx)
-      if (sanitized)
-        return sanitized
+      const pkg = JSON.parse(pkgRaw) as { rpx?: SiteManifest }
+      if (pkg.rpx && typeof pkg.rpx === 'object')
+        return pkg.rpx
     }
     catch {
       // malformed package.json — treated as no manifest
@@ -324,25 +271,10 @@ function presetFromManifest(manifest: SiteManifest): SitePreset {
  * - Otherwise `null`.
  */
 export function detectProjectPreset(dir: string, deps: ResolverProbes): SitePreset | null {
-  // A hand-written manifest with `command` takes precedence over auto-detection.
-  // A partial manifest without `command` merges its overrides (env, routes, urlEnv,
-  // selfRegisters) on top of the auto-detected preset.
+  // A hand-written manifest takes precedence over auto-detection.
   const manifest = readSiteManifest(dir, deps)
   if (manifest?.command)
     return presetFromManifest(manifest)
-
-  const mergeManifest = (base: SitePreset): SitePreset => {
-    if (!manifest)
-      return base
-    const selfRegisters = manifest.selfRegisters ?? base.selfRegisters
-    return {
-      command: base.command,
-      env: manifest.env ? { ...(base.env ?? {}), ...manifest.env } : base.env,
-      urlEnv: manifest.urlEnv ?? base.urlEnv,
-      selfRegisters,
-      routes: manifest.routes ?? (selfRegisters ? undefined : base.routes),
-    }
-  }
 
   const hasBuddy = deps.fileExists(join(dir, 'buddy'))
   const pkgRaw = deps.readText(join(dir, 'package.json'))
@@ -360,7 +292,7 @@ export function detectProjectPreset(dir: string, deps: ResolverProbes): SitePres
   const isStacks = hasBuddy || Object.keys(deplist).some(name => name === 'stacks' || name.startsWith('@stacksjs/'))
 
   if (isStacks) {
-    return mergeManifest({
+    return {
       command: hasBuddy ? './buddy dev' : 'bun run dev',
       env: { STACKS_PROXY_MANAGED: '1' },
       urlEnv: ['APP_URL'],
@@ -369,14 +301,14 @@ export function detectProjectPreset(dir: string, deps: ResolverProbes): SitePres
         { path: '/api', portEnv: 'PORT_API', defaultPort: 3008, stripPrefix: false, readyGate: false },
         { path: '/docs', portEnv: 'PORT_DOCS', defaultPort: 3006, stripPrefix: true, readyGate: false },
       ],
-    })
+    }
   }
 
   if (pkg?.scripts?.dev) {
-    return mergeManifest({
+    return {
       command: 'bun run dev',
       routes: [{ path: '/', portEnv: 'PORT', defaultPort: 3000, readyGate: true }],
-    })
+    }
   }
 
   return null
@@ -385,6 +317,8 @@ export function detectProjectPreset(dir: string, deps: ResolverProbes): SitePres
 /** Resolve a host to a site (or `null`). Construct once, call per request. */
 export interface SiteResolver {
   resolve: (host: string) => ResolvedSite | null
+  resolveId?: (id: string) => ResolvedSite | null
+  list?: () => ResolvedSite[]
 }
 
 /**
@@ -399,37 +333,42 @@ export function createSiteResolver(config: OnDemandSitesConfig, deps: SiteResolv
     readText: deps.readText ?? defaultProbes.readText,
   }
   const detect = deps.detect ?? detectProjectPreset
-  const readdir = deps.readdir ?? defaultReaddir
   const home = deps.homeDir ?? homedir()
-  const tlds = (config.tlds ?? DEFAULT_TLDS)
-    .map(t => t.trim().replace(/^\.+/, '').toLowerCase())
-    .filter(Boolean)
+  const tlds = config.tlds ?? DEFAULT_TLDS
   const roots = (config.roots ?? DEFAULT_ROOTS).map(r => expandHome(r, home))
   const defaultIdle = config.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS
+  const byId = new Map<string, ResolvedSite>()
 
-  // Explicit sites keyed by lowercase `to` for case-insensitive exact/wildcard lookup.
+  // Explicit sites keyed by `to` for fast exact/wildcard lookup.
   const explicit = new Map<string, SiteConfig>()
-  for (const site of config.sites ?? [])
-    explicit.set(site.to.toLowerCase(), site)
+  for (const site of config.sites ?? []) {
+    if (site.to)
+      explicit.set(site.to, site)
+  }
 
   const idleFor = (site: SiteConfig): number => site.idleTimeoutMs ?? defaultIdle
+  const siteDir = (site: SiteConfig): string => {
+    const dir = site.cwd ?? site.dir
+    if (!dir) throw new Error('on-demand site requires cwd')
+    return dir
+  }
 
   function fromExplicit(host: string): ResolvedSite | null {
     const site = matchHost(explicit, host)
     if (!site)
       return null
-    const dir = isAbsolute(site.dir) ? site.dir : expandHome(site.dir, home)
+    const requestedDir = siteDir(site)
+    const dir = isAbsolute(requestedDir) ? requestedDir : expandHome(requestedDir, home)
     const selfRegisters = site.selfRegisters ?? false
     let routes = site.routes ?? []
-    let preset: SitePreset | null = null
     if (!selfRegisters && routes.length === 0) {
-      preset = detect(dir, probes)
+      const preset = detect(dir, probes)
       routes = preset?.routes ?? [{ path: '/', portEnv: 'PORT', defaultPort: 3000, readyGate: true }]
     }
-    const env = withUrlEnv({ ...(preset?.env ?? {}), ...(site.env ?? {}) }, preset?.urlEnv, host)
+    const env = withUrlEnv({ ...(site.env ?? {}) }, undefined, host)
     return {
       host,
-      id: siteIdForHost(host),
+      id: site.id ?? siteIdForHost(host),
       dir,
       command: site.command,
       env,
@@ -437,23 +376,30 @@ export function createSiteResolver(config: OnDemandSitesConfig, deps: SiteResolv
       selfRegisters,
       idleTimeoutMs: idleFor(site),
       source: 'config',
+      checkCwdOnIdle: site.checkCwdOnIdle,
+      upstreamPort: site.upstreamPort,
+      listen: site.listen,
     }
   }
 
-  function findDirCaseInsensitive(root: string, name: string): string | null {
-    const exact = join(root, name)
-    if (probes.dirExists(exact))
-      return exact
-    // Support mixed-case directory names on case-sensitive filesystems (Linux).
-    const lower = name.toLowerCase()
-    for (const entry of readdir(root)) {
-      if (entry.toLowerCase() === lower) {
-        const candidate = join(root, entry)
-        if (probes.dirExists(candidate))
-          return candidate
-      }
+  function fromExplicitById(site: SiteConfig): ResolvedSite {
+    const host = site.to ?? site.id ?? 'site'
+    const requestedDir = siteDir(site)
+    const dir = isAbsolute(requestedDir) ? requestedDir : expandHome(requestedDir, home)
+    const selfRegisters = site.selfRegisters ?? false
+    let routes = site.routes ?? []
+    if (!selfRegisters && routes.length === 0)
+      routes = [{ path: '/', portEnv: 'PORT', defaultPort: site.upstreamPort ?? 3000, readyGate: true }]
+    return {
+      host, id: site.id ?? siteIdForHost(host), dir, command: site.command, env: { ...(site.env ?? {}) }, routes,
+      selfRegisters, idleTimeoutMs: idleFor(site), source: 'config',
+      checkCwdOnIdle: site.checkCwdOnIdle, upstreamPort: site.upstreamPort, listen: site.listen,
     }
-    return null
+  }
+  for (const site of config.sites ?? []) {
+    const resolved = fromExplicitById(site)
+    if (resolved.id)
+      byId.set(resolved.id, resolved)
   }
 
   function fromDiscovery(host: string): ResolvedSite | null {
@@ -461,8 +407,8 @@ export function createSiteResolver(config: OnDemandSitesConfig, deps: SiteResolv
     if (!name)
       return null
     for (const root of roots) {
-      const dir = findDirCaseInsensitive(root, name)
-      if (!dir)
+      const dir = join(root, name)
+      if (!probes.dirExists(dir))
         continue
       const preset = detect(dir, probes)
       if (!preset)
@@ -490,14 +436,103 @@ export function createSiteResolver(config: OnDemandSitesConfig, deps: SiteResolv
         return null
       return fromExplicit(host) ?? fromDiscovery(host)
     },
+    resolveId(id: string): ResolvedSite | null {
+      return byId.get(id) ?? null
+    },
+    list: () => {
+      const discovered = listDiscoverableSites(config, deps)
+      return [...byId.values(), ...discovered.filter(site => !site.id || !byId.has(site.id))]
+    },
   }
 }
 
-/** Default `readdir`: immediate subdirectory names (including symlinked dirs) of `dir`, or `[]` on error. */
+/** Convert a persisted managed definition into the supervisor's runtime model. */
+export function resolvedSiteFromRegistry(entry: ManagedRegistryEntry): ResolvedSite {
+  const uid = entry.uid ?? entry.id
+  if (!uid)
+    throw new Error('managed registry entry requires uid or id')
+  const host = entry.to ?? entry.id ?? uid
+  const selfRegisters = entry.listen === false || entry.selfRegisters === true
+  const routes: SiteRouteTemplate[] = selfRegisters
+    ? []
+    : entry.routes ?? [{ path: '/', portEnv: 'PORT', defaultPort: entry.upstreamPort ?? 3000, readyGate: true }]
+  return {
+    uid,
+    persistence: entry.persistence ?? 'persistent',
+    definition: {
+      uid,
+      kind: 'managed',
+      persistence: entry.persistence ?? 'persistent',
+      id: entry.id,
+      to: entry.to,
+      cwd: entry.cwd,
+      command: entry.command,
+      env: entry.env,
+      idleTimeoutMs: entry.idleTimeoutMs,
+      checkCwdOnIdle: entry.checkCwdOnIdle,
+      upstreamPort: entry.upstreamPort,
+      listenPortStart: entry.listenPortStart,
+      routes: entry.routes,
+      selfRegisters: entry.selfRegisters,
+      listen: entry.listen,
+      generation: entry.generation,
+      createdAt: entry.createdAt,
+    },
+    publicEntry: { id: entry.id, to: entry.to, listen: entry.listen },
+    host,
+    id: entry.id,
+    dir: entry.cwd,
+    command: entry.command,
+    env: { ...(entry.env ?? {}) },
+    routes,
+    selfRegisters,
+    idleTimeoutMs: entry.listen === false ? 0 : (entry.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS),
+    source: 'registry',
+    generation: entry.generation,
+    checkCwdOnIdle: entry.checkCwdOnIdle ?? true,
+    upstreamPort: entry.upstreamPort,
+    listen: entry.listen,
+  }
+}
+
+/** Mutable registry resolver used by the daemon watcher without rebuilding the supervisor. */
+export interface ManagedSiteResolver extends SiteResolver {
+  replace: (entries: RegistryEntry[]) => void
+}
+
+export function createManagedSiteResolver(initial: RegistryEntry[] = []): ManagedSiteResolver {
+  let byUid = new Map<string, ResolvedSite>()
+  let byId = new Map<string, ResolvedSite>()
+  let byHost = new Map<string, ResolvedSite>()
+  const replace = (entries: RegistryEntry[]) => {
+    byUid = new Map()
+    byId = new Map()
+    byHost = new Map()
+    for (const entry of entries) {
+      if (!entry.command?.length || !entry.cwd || !entry.generation)
+        continue
+      const site = resolvedSiteFromRegistry(entry as ManagedRegistryEntry)
+      byUid.set(site.uid!, site)
+      if (site.id)
+        byId.set(site.id, site)
+      if (entry.to)
+        byHost.set(entry.to.toLowerCase(), site)
+    }
+  }
+  replace(initial)
+  return {
+    resolve: host => byHost.get(hostOnly(host)) ?? null,
+    resolveId: id => byId.get(id) ?? null,
+    list: () => [...byUid.values()],
+    replace,
+  }
+}
+
+/** Default `readdir`: immediate subdirectory names of `dir`, or `[]` on error. */
 function defaultReaddir(dir: string): string[] {
   try {
     return readdirSync(dir, { withFileTypes: true })
-      .filter(e => e.isDirectory() || (e.isSymbolicLink() && defaultProbes.dirExists(join(dir, e.name))))
+      .filter(e => e.isDirectory())
       .map(e => e.name)
   }
   catch {
@@ -513,9 +548,7 @@ function defaultReaddir(dir: string): string[] {
  */
 export function listDiscoverableSites(config: OnDemandSitesConfig, deps: SiteResolverDeps = {}): ResolvedSite[] {
   const home = deps.homeDir ?? homedir()
-  const tlds = (config.tlds ?? DEFAULT_TLDS)
-    .map(t => t.trim().replace(/^\.+/, '').toLowerCase())
-    .filter(Boolean)
+  const tlds = config.tlds ?? DEFAULT_TLDS
   const roots = (config.roots ?? DEFAULT_ROOTS).map(r => expandHome(r, home))
   const readdir = deps.readdir ?? defaultReaddir
   const resolver = createSiteResolver(config, deps)
@@ -531,7 +564,7 @@ export function listDiscoverableSites(config: OnDemandSitesConfig, deps: SiteRes
 
   // Explicit, concrete (non-wildcard) sites — wildcards can't be enumerated.
   for (const site of config.sites ?? []) {
-    if (!site.to.includes('*'))
+    if (site.to && !site.to.includes('*'))
       add(resolver.resolve(site.to))
   }
 

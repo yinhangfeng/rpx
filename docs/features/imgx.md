@@ -13,7 +13,7 @@ The upstream never sees anything but the original request — any dev server, st
 ## Enabling
 
 ```ts
-import { startProxy } from '@stacksjs/rpx'
+import { startProxy } from '@vuact/rpx'
 
 await startProxy({
   from: 'localhost:5173',

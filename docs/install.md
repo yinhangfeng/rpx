@@ -4,64 +4,15 @@ Installing `rpx` is easy. Simply pull it in via your package manager of choice, 
 
 ## Package Managers
 
-Choose your package manager of choice:
+Install the standalone CLI from npm:
 
-::: code-group
-
-```sh [npm]
-npm install --save-dev @stacksjs/rpx
-# npm i -d @stacksjs/rpx
-
-# or, install globally via
-npm i -g @stacksjs/rpx
-
-# for the Bun plugin
-npm install --save-dev bun-plugin-rpx
+```sh
+npm install --global @vuact/rpx
 ```
 
-```sh [bun]
-bun install --dev @stacksjs/rpx
-# bun add --dev @stacksjs/rpx
-# bun i -d @stacksjs/rpx
-
-# or, install globally via
-bun add --global @stacksjs/rpx
-
-# for the Bun plugin
-bun install --dev bun-plugin-rpx
-```
-
-```sh [pnpm]
-pnpm add --save-dev @stacksjs/rpx
-# pnpm i -d @stacksjs/rpx
-
-# or, install globally via
-pnpm add --global @stacksjs/rpx
-
-# for the Bun plugin
-pnpm add --save-dev bun-plugin-rpx
-```
-
-```sh [yarn]
-yarn add --dev @stacksjs/rpx
-# yarn i -d @stacksjs/rpx
-
-# or, install globally via
-yarn global add @stacksjs/rpx
-
-# for the Bun plugin
-yarn add --dev bun-plugin-rpx
-```
-
-```sh [brew]
-brew install rpx # coming soon
-```
-
-```sh [pkgx]
-pkgx rpx # coming soon
-```
-
-:::
+The package-manager installation uses a bundled standalone CLI binary on
+Linux and macOS (x64 and arm64), so Bun is not required to run `rpx`. Importing
+`@vuact/rpx` as a JavaScript library still requires the Bun runtime.
 
 Read more about how to use it in the [Usage](/usage) section of the documentation or check out the [Bun Plugin](/features/bun-plugin) documentation.
 

@@ -13,7 +13,7 @@ Load balancing distributes incoming requests across multiple server instances, s
 Distribute requests evenly across servers:
 
 ```ts
-import { startProxy } from '@stacksjs/rpx'
+import { startProxy } from '@vuact/rpx'
 
 await startProxy({
   from: ['localhost:3000', 'localhost:3001', 'localhost:3002'],

@@ -28,8 +28,12 @@
 ## Install
 
 ```bash
-bun install -d @stacksjs/rpx
+npm install --global @vuact/rpx
 ```
+
+The installed `rpx` CLI uses a bundled standalone binary on Linux and macOS
+(x64 and arm64), so Bun is not required to run the CLI. Using `@vuact/rpx` as a
+JavaScript library still requires the Bun runtime.
 
 <!-- _Alternatively, you can install:_
 
@@ -47,8 +51,8 @@ There are two ways of using this reverse proxy: _as a library or as a CLI._
 Given the npm package is installed:
 
 ```ts
-import type { TlsConfig } from '@stacksjs/rpx'
-import { startProxy } from '@stacksjs/rpx'
+import type { TlsConfig } from '@vuact/rpx'
+import { startProxy } from '@vuact/rpx'
 
 export interface CleanupConfig {
   hosts: boolean // clean up /etc/hosts, defaults to false
@@ -84,7 +88,7 @@ In case you are trying to start multiple proxies, you may use this configuration
 
 ```ts
 // rpx.config.{ts,js}
-import type { ProxyOptions } from '@stacksjs/rpx'
+import type { ProxyOptions } from '@vuact/rpx'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -128,19 +132,19 @@ export default config
 ### CLI
 
 ```bash
-rpx --from localhost:3000 --to my-project.localhost
-rpx --from localhost:8080 --to my-project.test --keyPath ./key.pem --certPath ./cert.pem
+rpx register --from localhost:3000 --to my-project.localhost
+rpx register --from localhost:8080 --to my-project.test
 rpx --help
 rpx --version
 ```
 
 ## Configuration
 
-The Reverse Proxy can be configured using a `rpx.config.ts` _(or `rpx.config.js`)_ file and it will be automatically loaded when running the `reverse-proxy` command.
+Library proxy options can be supplied in a `rpx.config.ts` _(or `rpx.config.js`)_ file and passed to `startProxy` or `startProxies`. Service CLI configuration is loaded only with explicit `--config`; it reads `onDemand.sites`, not the library `proxies` array.
 
 ```ts
 // rpx.config.{ts,js}
-import type { ProxyOptions } from '@stacksjs/rpx'
+import type { ProxyOptions } from '@vuact/rpx'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -173,8 +177,11 @@ export default config
 
 ### Usage
 
-```bash
-./rpx start
+```ts
+import { startProxy } from '@vuact/rpx'
+import config from './rpx.config'
+
+await startProxy(config)
 ```
 
 ### Single-port mode
@@ -198,8 +205,8 @@ const config: MultiProxyConfig = {
 }
 ```
 
-```bash
-rpx start --single-port-mode --https-port 8443
+```ts
+await startProxies({ ...config, singlePortMode: true, httpsPort: 8443 })
 ```
 
 > When HTTPS is enabled and more than one proxy is configured, rpx already shares
@@ -217,7 +224,7 @@ const config: ProxyOptions = { from: 'localhost:5173', to: 'my-app.localhost', c
 ```
 
 ```bash
-rpx start --from localhost:5173 --to my-app.localhost --change-origin
+rpx register --from localhost:5173 --to my-app.localhost --change-origin
 ```
 
 To learn more, head over to the [documentation](https://reverse-proxy.sh/).
@@ -306,7 +313,7 @@ rpx daemon:start --certs-dir /etc/letsencrypt/rpx
 Programmatically (or via an explicit map):
 
 ```ts
-import { runDaemon } from '@stacksjs/rpx'
+import { runDaemon } from '@vuact/rpx'
 
 await runDaemon({
   productionCerts: {
@@ -332,7 +339,7 @@ subdomain ahead of time. Issuance is **gated** by an `ask` callback and/or an
 arbitrary hostnames.
 
 ```ts
-import { runDaemon } from '@stacksjs/rpx'
+import { runDaemon } from '@vuact/rpx'
 
 const daemon = await runDaemon({
   // Seed the SNI set from any certs already on disk.
@@ -392,57 +399,76 @@ unaffected.
 
 ### On-demand sites (lazy dev servers, Valet-style)
 
-Stop running dev servers by hand. rpx can boot a project's dev server the **first
-time you open its URL** — visit `myapp.localhost` and rpx finds `~/Code/myapp`,
-runs its dev command (frontend + API + docs), shows a "starting…" page that
-reloads itself, and switches to the live app the moment it's ready. After the
-site goes idle it's stopped again, so a machine can "have" dozens of sites but
-only run the ones you're using.
+Register a managed service and rpx can boot its dev server the **first time you
+open its URL**. While it starts, the browser shows a "starting…" page and switches
+to the live app when it is ready. Idle services sleep and retain their identity
+and wake-up route.
 
 ```sh
-# Start the daemon once in on-demand mode (reads `onDemand` from rpx.config.ts)
-# then just open https://<project>.localhost in the browser
 rpx daemon:start --on-demand
+rpx register --id myapp --to myapp.localhost --cwd ~/Code/myapp -- bun run dev
 
-# See everything rpx can boot (and what's currently live)
+# Open https://myapp.localhost to wake it; inspect its current state
 rpx sites
 ```
 
-A host resolves to a project two ways: an explicit `onDemand.sites` entry (exact
-host, then `_.suffix` wildcard), or by convention — `<name>.<tld>` →
-`<root>/<name>` for each root (default `~/Code`) and dev TLD (`localhost`,
-`test`). A Stacks app (a `./buddy` launcher or `@stacksjs/_` dependency) boots
-frontend/`/api`/`/docs`; any project with a `dev` script boots `bun run dev`.
+The managed daemon resolves registered uid services, not projects discovered
+from directory names. Config entries become services only when explicitly
+submitted with `register --config` or `start --config`; loading daemon options
+alone does not register them.
 
 ```ts
 // rpx.config.ts
-import type { OnDemandSitesConfig } from '@stacksjs/rpx'
-
-const onDemand: OnDemandSitesConfig = {
-  enabled: true,
-  roots: ['~/Code', '~/work'],     // where to look for <name>.localhost projects
-  idleTimeoutMs: 30 _ 60_000,      // stop a site after 30 min idle
-  sites: [
-    // Explicit site for a project outside the roots / with a custom command.
-    { to: 'api.localhost', dir: '~/services/api', command: 'bun run start', routes: [{ path: '/', portEnv: 'PORT', defaultPort: 4000 }] },
-  ],
+export default {
+  onDemand: {
+    sites: [
+      { id: 'api', to: 'api.localhost', cwd: './services/api', command: ['bun', 'run', 'start'], upstreamPort: 4000 },
+    ],
+  },
 }
-
-export default { onDemand }
 ```
 
-rpx picks a free port per backend, injects it into the command's env
-(`PORT`/`PORT_API`/`PORT_DOCS`), waits for the ready-gate ports to answer, then
-publishes the routes. Failed boots render a `502` with the site's log tail; a
-browser refresh retries. A booting host is added to the dev cert's SAN before
-its splash is served, so it's trusted HTTPS from the first hit. On-demand sites
-are opt-in for raw rpx (`--on-demand`) and run on the single-process daemon only
-(ignored with `--workers > 1`) — but **on by default in Stacks projects**.
+Apply those parameters with `rpx register --config ./rpx.config.ts`. The command
+must serve the configured upstream port; without `upstreamPort`, automatic
+upstream discovery is available but environment-sensitive. The supervisor waits
+for readiness before publishing routes. See [the uid service workflow](#uid-service-lifecycle)
+and [service configuration](./docs/config.md#service-parameters) for lifecycle
+and parameter details.
 
-Define a project's startup by hand with a `rpx.site.json` (or a `"rpx"` key in
-its `package.json`) — `command`, `env`, and `routes` — which wins over
-auto-detection. See [the on-demand sites guide](./docs/features/on-demand-sites.md)
-for the full reference.
+### Web dashboard
+
+The daemon serves a built-in dashboard — no extra process:
+
+- **Per-site panel**: open `https://<any proxied host>/__rpx__/` to see that
+  service's state, PID, upstream, command, working directory, environment,
+  active HTTP/WS connections, and a live log. Start/restart/stop buttons act
+  on managed services. Visiting the panel never wakes a sleeping site.
+- **Global console**: a separate HTTPS management listener, default
+  `https://<this-machine>:7777`, shows every service, dedicated listener and
+  shared port in a dense table, with the same per-site detail and actions.
+  It also serves `/ca.crt` and `/trust` for trusting rpx's local CA on a phone
+  or another laptop.
+
+```sh
+rpx dashboard           # print console URL(s), per-site links, and a QR code
+rpx dashboard --open    # ...and open the console
+rpx dashboard --json    # machine-readable
+```
+
+The console binds `0.0.0.0:7777` (falls forward to the next free port) using
+a local CA whose leaf covers the machine's LAN IP; trust it via `/trust`.
+
+> **Security:** the dashboard has no login. Anyone who can reach the listener
+> sees process information including full environment variables and argv, and
+> can start/restart/stop managed services. Run it only on trusted networks;
+> disable with `"dashboard": false` in `<rpx-dir>/config.json` (see
+> [machine configuration](./docs/config.md#machine-configuration)). Mutating
+> requests additionally require an `X-RPX-Action: 1` header (set by the built-in
+> UI) so a cross-site HTML form cannot trigger them.
+
+Single-proxy/library mode (`startProxy`/`startProxies`) serves the read-only
+per-site panel only — no management listener, no actions, no logs. The
+production gateway answers `/__rpx__` with 404.
 
 ### Running on a real server (hosts management off + systemd)
 
@@ -576,9 +602,8 @@ churn. The payoff is staying flat under load where a `fetch` proxy falls over:
 (At 400 concurrent the pool held **10** `TIME_WAIT` sockets vs fetch's ~11,000.)
 The pool declines what it can't cleanly handle — streaming/large uploads,
 `Expect:`, protocol upgrades — falling back to `fetch()` transparently. Optional
-`RPX_UPSTREAM_TIMEOUT=<seconds>` (default off) bounds a stalled upstream → `504`.
-It is counted per request and reset by every upstream byte, so it never severs a
-live stream (SSE/HMR/long-poll) or a busy reused connection.
+`RPX_UPSTREAM_TIMEOUT=<seconds>` (default off) bounds a stalled upstream → `504`,
+resetting on every byte so it never severs a live stream (SSE/HMR/long-poll).
 
 See [`bench/README.md`](./packages/rpx/bench/README.md) and
 [`bench/FINDINGS.md`](./packages/rpx/bench/FINDINGS.md) for methodology, the
@@ -605,7 +630,7 @@ to reload. Crashed workers are respawned; `SIGTERM` drains them all.
 > cluster falls back to effectively one active worker (correct, just not
 > parallel) — clustering is a Linux production feature.
 
-For a hand-rolled setup (or non-daemon `rpx start`), `RPX_REUSE_PORT=1` lets you
+For a hand-rolled library proxy setup, `RPX_REUSE_PORT=1` lets you
 run several independent instances behind your own supervisor (systemd / pm2 / a
 container replica set) sharing `:443`. It's **off by default** so a stray second
 instance still fails loudly with "port in use" rather than silently co-binding.
@@ -696,14 +721,111 @@ The MIT License (MIT). Please see [LICENSE](https://github.com/stacksjs/stacks/t
 Made with 💙
 
 <!-- Badges -->
-[npm-version-src]: https://img.shields.io/npm/v/@stacksjs/rpx?style=flat-square
-[npm-version-href]: https://npmjs.com/package/@stacksjs/rpx
+[npm-version-src]: https://img.shields.io/npm/v/@vuact/rpx?style=flat-square
+[npm-version-href]: https://npmjs.com/package/@vuact/rpx
 [github-actions-src]: https://img.shields.io/github/actions/workflow/status/stacksjs/rpx/ci.yml?style=flat-square&branch=main
 [github-actions-href]: https://github.com/stacksjs/rpx/actions?query=workflow%3Aci
 
 <!-- [codecov-src]: https://img.shields.io/codecov/c/gh/stacksjs/rpx/main?style=flat-square
 [codecov-href]: https://codecov.io/gh/stacksjs/rpx -->
 
-### Upload transport ceiling
+## Uid service lifecycle
 
-Proxy listeners accept request bodies up to 512 MiB by default, including multipart framing. Applications must still validate and authorize files. Set `RPX_MAX_REQUEST_BODY_SIZE` to a positive safe integer of bytes to change the listener ceiling. Invalid values fail startup.
+Every service has a random, immutable 32-character hexadecimal `uid`. An `id`
+is an optional, explicit alias, never derived from a hostname, listener, cwd,
+command, or uid. Persistent definitions and boot logs use `registry.d/<uid>.json`
+and `sites/<uid>.log` under `~/.stacks/rpx/`.
+
+Service commands start a managed-service daemon when needed. An existing daemon
+must support service control (`rpx daemon:start --on-demand`). In a project with
+a working `pnpm dev` server:
+
+```bash
+rpx register --id web --to web.localhost -- pnpm dev
+rpx start --force --id web --to new.localhost -- pnpm dev
+rpx start -- pnpm dev
+rpx sites --json
+rpx logs --uid a3f0b2c1
+rpx stop --uid a3f0b2c1
+```
+
+The first command creates a persistent managed definition in `sleeping`, without
+launching its upstream. The second keeps its uid, changes the hostname and starts
+it (`starting` then `running` after readiness). The third creates a separate
+in-memory ephemeral service with an automatic dedicated listener; its uid and
+public URL are returned. Automatic upstream discovery may depend on the process
+and host environment. Persistent and ephemeral starts acknowledge success only
+once running; launch or readiness failure exits non-zero with a retryable failed definition.
+Identity-free ephemeral starts may use `--upstream-port` to bypass discovery.
+
+`sites --json` lists full uids; replace `a3f0b2c1` with a unique prefix from that
+output. `sites [selector]` narrows to one service using the same locators as
+`logs`/`stop` (a bare `uid`/`id`/`hostname`/`listen-port` token, or `--uid` /
+`--id` / `--to` / `--listen-port` / `--cwd` / `--cwd-key`); `--json` then prints
+a single object. A selector-less `sites` still lists everything and never
+implicitly narrows to the current directory, and `--running` cannot be combined
+with a selector. `logs` reads its uid-named log without changing state; `logs --follow` or `-f` starts with the last 15 lines and streams new appends. `stop` leaves a
+persistent service `sleeping`, retaining its definition and listener; stopping
+an ephemeral service deletes its in-memory definition and listener and makes
+its uid invalid. Idle sleep retains either kind for wake-up, but ephemeral
+services never survive daemon shutdown. Use `unregister` to delete a persistent
+service; ephemeral services must use `stop`.
+
+### Identity and explicit updates
+
+`register` and definition-form `start` are create-only unless `--force` is given.
+Aliases, whole normalized hostnames, fixed/resolved listener sockets, and
+`--cwd-key [marker]` claims must be unique. Cwd alone is just an attribute;
+multiple services can share it. A bare cwd key claims the canonical cwd, while
+a marker claims that marker within the canonical cwd.
+
+Force uses only the highest-priority supplied locator: uid, then explicit id,
+then hostname or fixed listener, then cwd key. Lower-priority fields are the new
+definition, never fallback targets. `--force --id new --to existing.localhost`
+fails if that hostname belongs to another service rather than retargeting it.
+A missing explicit uid fails; another unmatched locator may create a service.
+Renaming requires `--force --uid <existing-uid> --id new` with the full requested
+definition. An unchanged running definition is a no-op; a changed running
+managed definition restarts, including with `register --force`.
+
+Without a hostname, the default listener is HTTPS on `127.0.0.1:auto`; `--listen-port-start 9000` starts automatic allocation at 9000. Its
+allocated socket is selectable but is not a persistent create/force identity.
+Use an explicit id, hostname, fixed listener port, or cwd key for persistence.
+Dedicated LAN listeners are for trusted networks; TLS does not authenticate
+clients. Every managed service has a hostname or dedicated listener;
+`--no-listen` and `listen: false` are not supported.
+
+Listener replacement failures restore the old persisted definition/generation,
+route, listener and process without overwriting a newer concurrent generation.
+Launch failures instead retain the new definition in `failed`.
+
+### Selectors, status and compatibility
+
+`start <selector>`, `stop`, `restart`, `logs`, and `unregister` share selectors:
+uid prefix (at least four hex characters), exact id, normalized hostname,
+numeric public port, then cwd marker. The first matching tier wins; ambiguity
+fails with candidates, never prompts or falls through. Explicit `--uid`, `--id`,
+`--to`, `--listen-port`, `--cwd`, and `--cwd-key` selectors must agree. Use `--id`
+to explicitly select a hex-shaped alias when a uid prefix matches; bare tokens
+fall back to exact id only when the uid tier has no matches.
+Cwd-only selection must be unique.
+
+Public states are `sleeping`, `starting`, `running`, `failed`, and static-route
+`active`; internal `ready` is not a public state. `sites --running` includes
+`starting`/`running` managed services and `active` static routes. Tables normally
+use eight-character uids (longer on collision); `--long` and `--json` use full
+uids. Offline listing warns that runtime is unavailable and omits ephemeral
+services. Failed managed definitions remain retryable with `start <selector>`.
+Static routes reject process actions and are removed with `unregister`.
+
+Config items are equivalent parameter sets, not a separate kind or owner:
+`start --config ./rpx.config.ts` and `register --config ./rpx.config.ts` read
+`onDemand.sites`, with optional `--id` filtering. Identity-free items are
+ephemeral under `start` and rejected under `register`. Configuration is explicit;
+there is no cwd/parent search. See [configuration](./docs/config.md#service-parameters).
+
+This breaks the old workflow: `--replace`, `--unique-by`, and implicit ids have
+been removed. Old `<id>.json` registry files are ignored with a warning and left
+untouched; there is no migration command. `runViaDaemon()` no longer derives ids
+and returns `Promise<DaemonRunnerService[]>` (`{ uid, id?, to }` records), not
+id strings; callers must use the returned uid. See [usage](./docs/usage.md#uid-service-workflow).

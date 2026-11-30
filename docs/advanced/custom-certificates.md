@@ -16,7 +16,7 @@ Custom certificates are useful when:
 To use existing certificates with rpx, specify the paths in your configuration:
 
 ```ts
-import { startProxy } from '@stacksjs/rpx'
+import { startProxy } from '@vuact/rpx'
 
 startProxy({
   from: 'localhost:3000',

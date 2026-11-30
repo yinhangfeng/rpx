@@ -17,7 +17,7 @@ You can configure cleanup behavior in several ways:
 ### Library Configuration
 
 ```ts
-import { startProxy } from '@stacksjs/rpx'
+import { startProxy } from '@vuact/rpx'
 
 startProxy({
   from: 'localhost:3000',
@@ -76,7 +76,7 @@ When these signals are received, rpx will:
 You can manually clean up resources:
 
 ```ts
-import { cleanup } from '@stacksjs/rpx'
+import { cleanup } from '@vuact/rpx'
 
 // Clean up everything
 cleanup({

@@ -1,12 +1,14 @@
 /* eslint-disable no-console */
 import type { BaseProxyConfig, CleanupOptions, ImgxOptions, LoadBalancerConfig, ProxyConfig, ProxyFrom, ProxyOption, ProxyOptions, ProxySetupOptions, ResolvedProxyOptions, SingleProxyConfig, SSLConfig, StartOptions } from './types'
-import { execFileSync } from 'node:child_process'
+import { exec, execSync } from 'node:child_process'
+import * as fs from 'node:fs'
 import * as http from 'node:http'
-import type * as https from 'node:https'
+import * as https from 'node:https'
 import * as net from 'node:net'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import * as process from 'node:process'
+import * as tls from 'node:tls'
 import { log } from './logger'
 import { colors } from './colors'
 import { config } from './config'
@@ -14,11 +16,10 @@ import { runViaDaemon } from './daemon-runner'
 import { addHosts, checkHosts, removeHosts } from './hosts'
 import { checkExistingCertificates, cleanupCertificates, generateCertificate, httpsConfig, loadSSLConfig } from './https'
 import { resolveImgx } from './imgx'
-import { resolveScan } from './scan'
 import { createUpstreamPool, primaryUpstreamUrl, startHealthChecks, stopHealthChecks } from './load-balancer'
 import type { UpstreamPool } from './load-balancer'
 import { DefaultPortManager, findAvailablePort, isPortInUse } from './port-manager'
-import { processManager } from './process-manager'
+import { ProcessManager } from './process-manager'
 import { createOriginGuard } from './origin-guard'
 import { createProxyFetchHandler, createProxyWebSocketHandler } from './proxy-handler'
 import type { ProxyRoute, ProxyServer as ProxyServerLike } from './proxy-handler'
@@ -26,37 +27,24 @@ import { resolveRedirect } from './redirect'
 import { readAcmeChallenge } from './acme-challenge'
 import { resolveAuth } from './auth'
 import type { ResolvedAuth } from './auth'
-import { isWildcardPattern, reactiveIssuanceAllowed } from './host-match'
+import { isWildcardPattern, matchesWildcard } from './host-match'
 import { buildHostRoutes, matchHostRoute, normalizePathPrefix } from './host-routes'
-import { buildListenerTls, buildSniTlsConfig, fallbackTlsContext, withLowMemoryTls } from './sni'
+import { buildListenerTls, buildSniTlsConfig, withLowMemoryTls } from './sni'
 import type { DefaultTlsContext, SniTlsEntry } from './sni'
 import { ensureLocalCa, resolveLocalCaConfig } from './local-ca'
 import { OnDemandCertManager, resolveCertificateReloadStrategy } from './on-demand'
 import { resolveStaticRoute } from './static-files'
-import { debugLog, getSudoPassword, http2ServeOptions, proxyMaxRequestBodySize, proxyIdleTimeout, safeStringify, shouldReusePort } from './utils'
+import { defaultDashboardOptions } from './dashboard-config'
+import type { DashboardConfig } from './dashboard-config'
+import { createDashboardSiteMiddleware } from './dashboard-server'
+import { buildSingleProxyStatus } from './dashboard-status'
+import { debugLog, getSudoPassword, safeStringify, shouldReusePort } from './utils'
 import { version } from './version'
 
+const processManager = new ProcessManager()
 // Create a global port manager for coordinating port usage
 const globalPortManager = new DefaultPortManager('0.0.0.0')
 
-// Active signal listeners registered by startProxies/startProxy so cleanup()
-// can detach them cleanly and importing @stacksjs/rpx never mutates host
-// process signal or crash handlers at module load time.
-const activeSignalListeners: Set<{ event: NodeJS.Signals, handler: (...args: any[]) => void }> = new Set()
-
-function registerSignalListener(event: NodeJS.Signals, handler: (...args: any[]) => void): void {
-  process.on(event, handler)
-  activeSignalListeners.add({ event, handler })
-}
-
-function detachAllSignalListeners(): void {
-  const remove = (process as Partial<NodeJS.Process>).removeListener ?? (process as Partial<NodeJS.Process>).off
-  for (const entry of activeSignalListeners) {
-    if (typeof remove === 'function')
-      remove.call(process, entry.event, entry.handler)
-  }
-  activeSignalListeners.clear()
-}
 // Keep track of all running servers for cleanup
 const activeServers: Set<http.Server | https.Server> = new Set()
 // Upstream pools with active-health-check timers, so `cleanup()` can stop them
@@ -65,7 +53,6 @@ const activeUpstreamPools: Set<UpstreamPool> = new Set()
 type SharedTlsConfig = SSLConfig | SniTlsEntry[]
 
 let isCleaningUp = false
-let cleanupGeneration = 0
 let cleanupPromiseResolve: (() => void) | null = null
 let cleanupPromise: Promise<void> | null = null
 
@@ -77,7 +64,6 @@ export async function cleanup(options?: CleanupOptions): Promise<void> {
   }
 
   isCleaningUp = true
-  cleanupGeneration++
   debugLog('cleanup', 'Starting cleanup process', options?.verbose)
 
   // Create a new cleanup promise that can be returned to all callers
@@ -86,9 +72,6 @@ export async function cleanup(options?: CleanupOptions): Promise<void> {
   })
 
   try {
-    // Detach any signal listeners registered by startProxies/startProxy.
-    detachAllSignalListeners()
-
     // Stop all watched processes first
     await processManager.stopAll(options?.verbose)
 
@@ -111,13 +94,9 @@ export async function cleanup(options?: CleanupOptions): Promise<void> {
         }
         try {
           if (typeof s.stop === 'function') {
-            Promise.resolve(s.stop(true)).then(() => {
-              debugLog('cleanup', 'Bun server stopped', options?.verbose)
-              resolve()
-            }).catch((err) => {
-              debugLog('cleanup', `Error stopping Bun server: ${err}`, options?.verbose)
-              resolve()
-            })
+            s.stop(true)
+            debugLog('cleanup', 'Bun server stopped', options?.verbose)
+            resolve()
           }
           else if (typeof s.close === 'function') {
             s.close(() => {
@@ -136,9 +115,8 @@ export async function cleanup(options?: CleanupOptions): Promise<void> {
       }),
     )
     cleanupPromises.push(...serverClosePromises)
-    // Drop references and clear reserved ports so repeated start/stop cycles start fresh.
+    // Drop references so a subsequent cleanup() doesn't try to stop them again.
     activeServers.clear()
-    globalPortManager.clear()
 
     // Stop any active-health-check timers so they don't keep firing (or
     // leak) after the servers they belong to are gone.
@@ -226,19 +204,52 @@ export async function cleanup(options?: CleanupOptions): Promise<void> {
   return cleanupPromise
 }
 
+// Register cleanup handlers
+let isHandlingSignal = false
+
+function signalHandler(signal: string) {
+  if (isHandlingSignal) {
+    // Force exit if we get a second signal
+    debugLog('signal', `Received second ${signal} signal, forcing exit`, true)
+    process.exit(1)
+    return
+  }
+
+  isHandlingSignal = true
+  debugLog('signal', `Received ${signal} signal, initiating cleanup`, true)
+
+  cleanup()
+    .catch((err) => {
+      debugLog('signal', `Cleanup failed after ${signal}: ${err}`, true)
+      process.exit(1)
+    })
+    .finally(() => {
+      isHandlingSignal = false
+    })
+}
+
+// Use a unified approach to handle signals
+process.once('SIGINT', () => signalHandler('SIGINT'))
+process.once('SIGTERM', () => signalHandler('SIGTERM'))
+// A reverse proxy must outlive a single bad request: log uncaught errors /
+// rejections and keep serving rather than tearing every route down. Clean
+// shutdown still happens on SIGINT/SIGTERM above; only those exit the process.
+process.on('uncaughtException', (err) => {
+  log.error('Uncaught exception (continuing):', err)
+})
+process.on('unhandledRejection', (reason) => {
+  log.error('Unhandled rejection (continuing):', reason)
+})
+
 /**
- * Test connection to a server with a single overall deadline preserved across
- * retries.
+ * Test connection to a server
  */
-async function testConnection(
-  hostname: string,
-  port: number,
-  verbose?: boolean,
-  retries = 5,
-  deadline = Date.now() + 15000,
-  maxRetries = retries,
-): Promise<void> {
+async function testConnection(hostname: string, port: number, verbose?: boolean, retries = 5): Promise<void> {
   debugLog('connection', `Testing connection to ${hostname}:${port} (retries left: ${retries})`, verbose)
+
+  // Add a maximum retry timeout to prevent hanging indefinitely
+  const maxTestDuration = 15000 // 15 seconds maximum for the entire test process
+  const startTime = Date.now()
 
   // Check if we should bypass the connection test (for special cases)
   if (process.env.RPX_BYPASS_CONNECTION_TEST === 'true') {
@@ -277,9 +288,9 @@ async function testConnection(
   }
   catch (err: unknown) {
     const e = err as NodeJS.ErrnoException
-    // Check if we've exceeded the overall test deadline
-    if (Date.now() >= deadline) {
-      debugLog('connection', `Connection test timed out after 15000ms, but continuing anyway`, verbose)
+    // Check if we've exceeded the maximum test duration
+    if (Date.now() - startTime > maxTestDuration) {
+      debugLog('connection', `Connection test timed out after ${maxTestDuration}ms, but continuing anyway`, verbose)
       log.warn(`Connection test to ${hostname}:${port} timed out, but RPX will try to proceed anyway.`)
       return // Continue with setup despite timeout
     }
@@ -287,8 +298,8 @@ async function testConnection(
     // If we're dealing with a server that takes time to start up
     if (e.code === 'ECONNREFUSED' && retries > 0) {
       debugLog('connection', `Connection refused, server might be starting up. Retrying in 2 seconds... (${retries} retries left)`, verbose)
-      await new Promise(resolve => setTimeout(resolve, Math.min(2000, Math.max(0, deadline - Date.now()))))
-      return testConnection(hostname, port, verbose, retries - 1, deadline, maxRetries)
+      await new Promise(resolve => setTimeout(resolve, 2000))
+      return testConnection(hostname, port, verbose, retries - 1)
     }
 
     // For other errors, retry with a different approach
@@ -302,15 +313,14 @@ async function testConnection(
             port,
             path: '/',
             method: 'HEAD',
-            timeout: Math.min(5000, Math.max(100, deadline - Date.now())),
+            timeout: 5000,
           }, (res) => {
-            // Drain response stream so the socket is released immediately.
-            res.resume()
+            // Any response is considered success (even 404, 500, etc)
             debugLog('connection', `Received HTTP response with status: ${res.statusCode}`, verbose)
             resolve()
           })
 
-          req.on('error', reqErr => reject(reqErr))
+          req.on('error', e => reject(e))
           req.on('timeout', () => {
             req.destroy()
             reject(new Error('HTTP request timed out'))
@@ -325,21 +335,16 @@ async function testConnection(
       catch (httpErr) {
         debugLog('connection', `HTTP request to ${hostname}:${port} failed: ${httpErr}`, verbose)
 
-        if (Date.now() >= deadline) {
-          log.warn(`Connection test to ${hostname}:${port} timed out, but RPX will try to proceed anyway.`)
-          return
-        }
-
         // Still retry the regular socket connection approach
         debugLog('connection', `Retrying socket connection in 2 seconds... (${retries} retries left)`, verbose)
-        await new Promise(resolve => setTimeout(resolve, Math.min(2000, Math.max(0, deadline - Date.now()))))
-        return testConnection(hostname, port, verbose, retries - 1, deadline, maxRetries)
+        await new Promise(resolve => setTimeout(resolve, 2000))
+        return testConnection(hostname, port, verbose, retries - 1)
       }
     }
 
     // For production environments, we might want to be more strict
     // But for typical usage, let's be permissive and just warn
-    const errorMessage = `Failed to connect to ${hostname}:${port} after ${maxRetries - retries + 1} attempts: ${e.message}`
+    const errorMessage = `Failed to connect to ${hostname}:${port} after ${5 - retries} attempts: ${e.message}`
     debugLog('connection', `${errorMessage}. To bypass this check set RPX_BYPASS_CONNECTION_TEST=true`, verbose)
     log.warn(errorMessage)
     log.warn(`RPX will try to continue anyway. If you're sure this is correct, you can set RPX_BYPASS_CONNECTION_TEST=true to skip this check.`)
@@ -355,10 +360,9 @@ export async function startServer(options: SingleProxyConfig): Promise<void> {
   // (with all upstreams) is still passed through to `setupProxy` untouched for
   // the actual pool construction downstream.
   const primaryFrom = primaryUpstreamUrl(options.from)
-  const fromUrl = new URL(/^https?:\/\//i.test(primaryFrom) ? primaryFrom : `http://${primaryFrom}`)
-  const rawTo = options.to || 'rpx.localhost'
-  const toUrl = new URL(/^https?:\/\//i.test(rawTo) ? rawTo : `http://${rawTo}`)
-  const fromPort = Number.parseInt(fromUrl.port) || (fromUrl.protocol === 'https:' ? 443 : 80)
+  const fromUrl = new URL(primaryFrom.startsWith('http') ? primaryFrom : `http://${primaryFrom}`)
+  const toUrl = new URL((options.to?.startsWith('http') ? options.to : `http://${options.to}`) || 'rpx.localhost')
+  const fromPort = Number.parseInt(fromUrl.port) || (fromUrl.protocol.includes('https:') ? 443 : 80)
 
   // Check and update hosts file for custom domains
   const hostsToCheck = [toUrl.hostname]
@@ -400,35 +404,24 @@ export async function startServer(options: SingleProxyConfig): Promise<void> {
     }
   }
 
-  // Start managed dev server if configured directly on startProxy/startServer
-  if (options.start) {
-    const proxyId = `${primaryFrom}-${toUrl.hostname}`
-    if (!processManager.isRunning(proxyId)) {
-      await processManager.startProcess(proxyId, options.start, options.verbose)
-    }
+  // Test connection to source server before proceeding
+  try {
+    await testConnection(fromUrl.hostname, fromPort, options.verbose)
   }
-
-  // Test connection to source server before proceeding (skip for static/redirect routes)
-  if (!options.static && !options.redirect) {
-    try {
-      await testConnection(fromUrl.hostname, fromPort, options.verbose)
-    }
-    catch (err) {
-      debugLog('server', `Connection test failed: ${err}`, options.verbose)
-      log.error((err as Error).message)
-      // Don't exit process, continue with proxy setup
-      log.warn('Continuing with proxy setup despite connection test failure...')
-      log.info('If you need to bypass connection testing, set environment variable RPX_BYPASS_CONNECTION_TEST=true')
-    }
+  catch (err) {
+    debugLog('server', `Connection test failed: ${err}`, options.verbose)
+    log.error((err as Error).message)
+    // Don't exit process, continue with proxy setup
+    log.warn('Continuing with proxy setup despite connection test failure...')
+    log.info('If you need to bypass connection testing, set environment variable RPX_BYPASS_CONNECTION_TEST=true')
   }
 
   let sslConfig = options._cachedSSLConfig || null
-  let resolvedHttps = options.https
 
-  if (resolvedHttps && !sslConfig) {
+  if (options.https) {
     try {
-      if (resolvedHttps === true) {
-        resolvedHttps = httpsConfig({
+      if (options.https === true) {
+        options.https = httpsConfig({
           ...options,
           to: toUrl.hostname,
         })
@@ -438,7 +431,7 @@ export async function startServer(options: SingleProxyConfig): Promise<void> {
       sslConfig = await checkExistingCertificates({
         ...options,
         to: toUrl.hostname,
-        https: resolvedHttps,
+        https: options.https,
       })
 
       // Generate new certificates if loading failed, returned null, or not trusted
@@ -448,14 +441,14 @@ export async function startServer(options: SingleProxyConfig): Promise<void> {
           ...options,
           from: fromUrl.toString(),
           to: toUrl.hostname,
-          https: resolvedHttps,
+          https: options.https,
         })
 
         // Try loading again after generation
         sslConfig = await checkExistingCertificates({
           ...options,
           to: toUrl.hostname,
-          https: resolvedHttps,
+          https: options.https,
         })
 
         if (!sslConfig) {
@@ -473,7 +466,6 @@ export async function startServer(options: SingleProxyConfig): Promise<void> {
 
   await setupProxy({
     ...options,
-    https: resolvedHttps,
     from: primaryFrom,
     originalFrom: options.from || primaryFrom,
     to: toUrl.hostname,
@@ -500,69 +492,45 @@ async function createProxyServer(
   originalFrom?: ProxyFrom,
   loadBalancer?: LoadBalancerConfig,
   imgx?: boolean | ImgxOptions,
-  scan?: boolean | import('./scan').ScanOptions,
-  extra?: {
-    path?: string
-    pathRewrites?: import('./types').PathRewrite[]
-    static?: string | import('./types').StaticRouteConfig
-    redirect?: string | import('./redirect').RedirectRouteConfig
-  },
+  dashboard?: DashboardConfig,
 ): Promise<void> {
   debugLog('proxy', `Creating proxy server ${from} -> ${to} with cleanUrls: ${cleanUrls}`, verbose)
 
-  const basePath = normalizePathPrefix(extra?.path)
-  const resolvedCleanUrls = cleanUrls || false
-  let pool: UpstreamPool | null = null
-  let route: ProxyRoute
-
-  if (extra?.redirect) {
-    route = {
-      redirect: resolveRedirect(extra.redirect),
-      basePath,
-      auth,
-    }
-  }
-  else if (extra?.static) {
-    route = {
-      static: resolveStaticRoute(extra.static, resolvedCleanUrls),
-      cleanUrls: resolvedCleanUrls,
-      imgx: resolveImgx(imgx),
-      scan: resolveScan(scan),
-      basePath,
-      auth,
-    }
-  }
-  else {
-    pool = createUpstreamPool(originalFrom ?? sourceUrl.host, loadBalancer)
-    startHealthChecks(pool)
-    route = {
-      sourceHost: sourceUrl.host,
-      upstreamPool: pool,
-      cleanUrls: resolvedCleanUrls,
-      changeOrigin: changeOrigin || false,
-      imgx: resolveImgx(imgx),
-      scan: resolveScan(scan),
-      pathRewrites: extra?.pathRewrites,
-      basePath,
-      auth,
-    }
-  }
+  // Route the single proxy through the same shared handler the multi-proxy and
+  // daemon paths use. This unifies HTTP forwarding (the pooled keepalive
+  // transport, path rewrites, changeOrigin) AND — crucially — gives WebSocket /
+  // `wss` proxying in single-proxy mode, which dev-server HMR over HTTPS relies
+  // on (issue #26). The previous hand-rolled `fetch()` forwarder had no
+  // `websocket` handler, so HMR upgrades were dropped.
+  //
+  // `from` may be a load-balanced pool (array); always route dispatch through
+  // an `upstreamPool` (even the degenerate single-upstream case) so the
+  // selection/health-tracking logic in `resolveTarget` has one code path.
+  // `sourceHost` is kept too as a plain-string mirror for tests/tools that
+  // still read it directly.
+  const pool = createUpstreamPool(originalFrom ?? sourceUrl.host, loadBalancer)
+  startHealthChecks(pool)
 
   const routeEntries = [{
     host: to,
-    path: extra?.path,
-    route,
+    route: {
+      sourceHost: sourceUrl.host,
+      upstreamPool: pool,
+      cleanUrls: cleanUrls || false,
+      changeOrigin: changeOrigin || false,
+      imgx: resolveImgx(imgx),
+      basePath: '/',
+      auth,
+    } as ProxyRoute,
   }]
 
-  const server = createSharedProxyServer({ routeEntries, listenPort, sslConfig: ssl, originGuard: null, verbose: verbose ?? false })
+  const server = createSharedProxyServer({ routeEntries, listenPort, sslConfig: ssl, originGuard: null, verbose: verbose ?? false, dashboard })
   if (!server) {
-    if (pool)
-      stopHealthChecks(pool)
+    stopHealthChecks(pool)
     throw new Error(`Failed to start proxy server for ${to} on port ${listenPort}`)
   }
 
-  if (pool)
-    activeUpstreamPools.add(pool)
+  activeUpstreamPools.add(pool)
 
   logToConsole({
     from,
@@ -578,7 +546,7 @@ async function createProxyServer(
 export async function setupProxy(options: ProxySetupOptions): Promise<void> {
   debugLog('setup', `Setting up reverse proxy: ${safeStringify(options)}`, options.verbose)
 
-  const { from, originalFrom, to, sourceUrl, ssl, verbose, vitePluginUsage, changeOrigin, cleanUrls } = options
+  const { from, originalFrom, to, sourceUrl, ssl, verbose, cleanup: cleanupOptions, vitePluginUsage, changeOrigin, cleanUrls } = options
   const httpPort = options.httpPort ?? 80
   const httpsPort = options.httpsPort ?? 443
   const hostname = bindHostname()
@@ -640,7 +608,7 @@ export async function setupProxy(options: ProxySetupOptions): Promise<void> {
     // First check if the target port is already in use
     const isTargetPortBusy = await isPortInUse(targetPort, hostname, verbose)
 
-    let finalPort: number | null = null
+    let finalPort: number
 
     if (isTargetPortBusy) {
       debugLog('setup', `Port ${targetPort} is already in use`, verbose)
@@ -650,14 +618,14 @@ export async function setupProxy(options: ProxySetupOptions): Promise<void> {
       // For port 443, we need admin/sudo privileges to use it directly
       if (targetPort === 443) {
         // Use the enhanced port manager with connectivity testing for more reliability
-        finalPort = await portManager.getNextAvailablePort(3443, true, hostname)
+        finalPort = await portManager.getNextAvailablePort(3443, true)
         debugLog('setup', `Using port ${finalPort} instead of ${targetPort}`, verbose)
         if (verbose)
           log.info(`Using port ${finalPort} instead. Access your site at https://${to}:${finalPort}`)
       }
       else {
         // Use the enhanced port manager with connectivity testing for more reliability
-        finalPort = await portManager.getNextAvailablePort(targetPort + 1000, true, hostname)
+        finalPort = await portManager.getNextAvailablePort(targetPort + 1000, true)
         debugLog('setup', `Using port ${finalPort} instead of ${targetPort}`, verbose)
         if (verbose)
           log.info(`Using port ${finalPort} instead. Access your site at http://${to}:${finalPort}`)
@@ -670,77 +638,19 @@ export async function setupProxy(options: ProxySetupOptions): Promise<void> {
       debugLog('setup', `Using standard ${targetPort === 443 ? 'HTTPS' : 'HTTP'} port ${targetPort} for ${to}`, verbose)
     }
 
-    try {
-      await createProxyServer(
-        from,
-        to,
-        finalPort,
-        sourceUrl,
-        ssl,
-        vitePluginUsage,
-        verbose,
-        cleanUrls,
-        changeOrigin,
-        resolveAuth((options as { auth?: import('./types').BasicAuthConfig }).auth),
-        originalFrom,
-        options.loadBalancer,
-        options.imgx,
-        options.scan,
-        {
-          path: options.path,
-          pathRewrites: options.pathRewrites,
-          static: options.static,
-          redirect: options.redirect,
-        },
-      )
-    }
-    catch (createErr) {
-      if (finalPort !== null) {
-        if (typeof portManager.releasePort === 'function')
-          portManager.releasePort(finalPort)
-        else
-          portManager.usedPorts.delete(finalPort)
-      }
-      throw createErr
-    }
+    await createProxyServer(from, to, finalPort, sourceUrl, ssl, vitePluginUsage, verbose, cleanUrls, changeOrigin, resolveAuth((options as { auth?: import('./types').BasicAuthConfig }).auth), originalFrom, options.loadBalancer, options.imgx, (options as { dashboard?: DashboardConfig }).dashboard)
   }
   catch (err) {
     debugLog('setup', `Setup failed: ${err}`, verbose)
     log.error(`Failed to setup reverse proxy: ${(err as Error).message}`)
-    // Propagate failure to the caller instead of calling global `cleanup()`
-    // (which would tear down healthy sibling proxies and exit 0).
-    throw err
+    cleanup({
+      domains: [to],
+      hosts: typeof cleanupOptions === 'boolean' ? cleanupOptions : cleanupOptions?.hosts,
+      certs: typeof cleanupOptions === 'boolean' ? cleanupOptions : cleanupOptions?.certs,
+      verbose,
+      vitePluginUsage,
+    })
   }
-}
-
-// Moved to host-match so the daemon applies the same gate; kept exported here.
-export { reactiveIssuanceAllowed }
-
-function parseSafeRedirectHost(rawHost: string): string | null {
-  const trimmed = rawHost.trim()
-  if (!trimmed || trimmed.length > 255)
-    return null
-  if (/[\s/@\\?#\r\n]/.test(trimmed))
-    return null
-  if (trimmed.startsWith('[')) {
-    const end = trimmed.indexOf(']')
-    if (end <= 1)
-      return null
-    const literal = trimmed.slice(1, end)
-    if (!/^[0-9a-f:.]+$/i.test(literal))
-      return null
-    const rest = trimmed.slice(end + 1)
-    if (rest && !/^:\d{1,5}$/.test(rest))
-      return null
-    return `[${literal}]`
-  }
-  const colonIdx = trimmed.indexOf(':')
-  const host = colonIdx === -1 ? trimmed : trimmed.slice(0, colonIdx)
-  if (colonIdx !== -1 && !/^\d{1,5}$/.test(trimmed.slice(colonIdx + 1)))
-    return null
-  if (!host || !/^[a-z0-9.-]+$/i.test(host) || host.startsWith('-') || host.includes('..'))
-    return null
-  return host
 }
 
 export function startHttpRedirectServer(
@@ -750,13 +660,12 @@ export function startHttpRedirectServer(
   acmeChallengeWebroot?: string,
   onDemand?: OnDemandCertManager | null,
   shouldEnsureCert?: (hostname: string) => boolean,
-): http.Server | void {
+): void {
   debugLog('redirect', `Starting HTTP redirect server on port ${httpPort}`, verbose)
 
   const server = http
     .createServer((req, res) => {
-      const rawUrl = req.url || '/'
-      const pathname = rawUrl.split('?', 1)[0] || '/'
+      const pathname = req.url ? req.url.split('?', 1)[0] : ''
 
       // ACME http-01 challenges: rpx's on-demand manager keeps its tokens in
       // memory; an external `tlsx acme:renew --webroot` drops them on disk.
@@ -790,34 +699,24 @@ export function startHttpRedirectServer(
       }
 
       const rawHost = req.headers.host || ''
-      const hostname = parseSafeRedirectHost(rawHost)
-      if (!hostname) {
-        res.writeHead(400, { 'content-type': 'text/plain' })
-        res.end('Bad Request')
-        return
-      }
+      // Strip any incoming port so we can append the HTTPS port when it's
+      // non-standard (e.g. redirecting `:80` → `:8443` in a custom-port setup).
+      const hostname = rawHost.includes(':') ? rawHost.slice(0, rawHost.indexOf(':')) : rawHost
       // First plaintext hit for an approved-but-uncovered host: kick off
       // issuance so the cert exists for the subsequent HTTPS request.
-      const lookupHost = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname
-      if (onDemand && lookupHost && !onDemand.hasCert(lookupHost) && (!shouldEnsureCert || shouldEnsureCert(lookupHost)))
-        onDemand.ensureCert(lookupHost).catch(() => {})
+      if (onDemand && hostname && !onDemand.hasCert(hostname) && (!shouldEnsureCert || shouldEnsureCert(hostname)))
+        onDemand.ensureCert(hostname).catch(() => {})
 
       const target = httpsPort === 443 ? hostname : `${hostname}:${httpsPort}`
-      const safePath = rawUrl.startsWith('//') ? `/${rawUrl.replace(/^\/+/, '')}` : (rawUrl.startsWith('/') ? rawUrl : `/${rawUrl}`)
-      debugLog('redirect', `Redirecting request from ${rawHost}${safePath} to https://${target}${safePath}`, verbose)
+      debugLog('redirect', `Redirecting request from ${rawHost}${req.url} to https://${target}`, verbose)
       res.writeHead(301, {
-        Location: `https://${target}${safePath}`,
+        Location: `https://${target}${req.url}`,
       })
       res.end()
     })
-  server.on('error', (err) => {
-    activeServers.delete(server)
-    debugLog('redirect', `HTTP redirect server error on port ${httpPort}: ${err}`, verbose)
-  })
-  server.listen(httpPort, bindHostname())
+    .listen(httpPort)
   activeServers.add(server)
   debugLog('redirect', 'HTTP redirect server started', verbose)
-  return server
 }
 
 export function startProxy(options: ProxyOption): void {
@@ -832,8 +731,8 @@ export function startProxy(options: ProxyOption): void {
   // own :443. The daemon owns TLS termination and host-header routing for
   // every concurrent `rpx start` on this machine.
   if (mergedOptions.viaDaemon) {
-    if ((!mergedOptions.from && !mergedOptions.static && !mergedOptions.redirect) || !mergedOptions.to) {
-      log.error('viaDaemon mode requires `to` and one of `from`, `static`, or `redirect`')
+    if (!mergedOptions.from || !mergedOptions.to) {
+      log.error('viaDaemon mode requires both `from` and `to`')
       return
     }
     runViaDaemon({
@@ -845,11 +744,6 @@ export function startProxy(options: ProxyOption): void {
         cleanUrls: mergedOptions.cleanUrls,
         changeOrigin: mergedOptions.changeOrigin,
         imgx: mergedOptions.imgx,
-        scan: mergedOptions.scan,
-        auth: mergedOptions.auth,
-        static: mergedOptions.static,
-        redirect: mergedOptions.redirect,
-        loadBalancer: mergedOptions.loadBalancer,
         pathRewrites: mergedOptions.pathRewrites,
       }],
       verbose: mergedOptions.verbose,
@@ -906,55 +800,27 @@ export function startProxy(options: ProxyOption): void {
   const serverOptions: SingleProxyConfig = {
     from: mergedOptions.from,
     to: mergedOptions.to,
-    path: mergedOptions.path,
-    pathRewrites: mergedOptions.pathRewrites,
     cleanUrls: mergedOptions.cleanUrls,
-    https: mergedOptions.https === false ? false : httpsConfig(mergedOptions),
+    https: httpsConfig(mergedOptions),
     cleanup: mergedOptions.cleanup,
-    hostsManagement: mergedOptions.hostsManagement,
     vitePluginUsage: mergedOptions.vitePluginUsage,
     changeOrigin: mergedOptions.changeOrigin,
     imgx: mergedOptions.imgx,
-    scan: mergedOptions.scan,
-    auth: mergedOptions.auth,
-    start: mergedOptions.start,
-    static: mergedOptions.static,
-    redirect: mergedOptions.redirect,
-    loadBalancer: mergedOptions.loadBalancer,
-    httpPort: mergedOptions.httpPort,
-    httpsPort: mergedOptions.httpsPort,
     verbose: mergedOptions.verbose,
     regenerateUntrustedCerts: mergedOptions.regenerateUntrustedCerts,
   }
 
   debugLog('proxy', `Server options: ${safeStringify(serverOptions)}`, mergedOptions.verbose)
 
-  if (!mergedOptions.vitePluginUsage) {
-    const onStopSignal = () => {
-      cleanup({
-        domains: mergedOptions.to ? [mergedOptions.to] : [],
-        hosts: typeof mergedOptions.cleanup === 'boolean' ? mergedOptions.cleanup : mergedOptions.cleanup?.hosts,
-        certs: typeof mergedOptions.cleanup === 'boolean' ? mergedOptions.cleanup : mergedOptions.cleanup?.certs,
-        verbose: mergedOptions.verbose,
-        vitePluginUsage: mergedOptions.vitePluginUsage,
-      }).catch(() => {})
-    }
-    registerSignalListener('SIGINT', onStopSignal)
-    registerSignalListener('SIGTERM', onStopSignal)
-  }
-
-  startServer(serverOptions).catch(async (err) => {
+  startServer(serverOptions).catch((err) => {
     debugLog('proxy', `Failed to start proxy: ${err}`, mergedOptions.verbose)
     log.error(`Failed to start proxy: ${err.message}`)
-    await cleanup({
-      domains: mergedOptions.to ? [mergedOptions.to] : [],
+    cleanup({
+      domains: [mergedOptions.to],
       hosts: typeof mergedOptions.cleanup === 'boolean' ? mergedOptions.cleanup : mergedOptions.cleanup?.hosts,
       certs: typeof mergedOptions.cleanup === 'boolean' ? mergedOptions.cleanup : mergedOptions.cleanup?.certs,
       verbose: mergedOptions.verbose,
-      vitePluginUsage: true, // Prevent cleanup() from exiting 0 on startup failure
     })
-    if (process.env.NODE_ENV !== 'test' && process.env.BUN_ENV !== 'test' && !mergedOptions.vitePluginUsage)
-      process.exit(1)
   })
 }
 
@@ -964,15 +830,12 @@ function getVerbose(options: ProxyOptions): boolean {
 }
 
 /**
- * Whether rpx may read/write `/etc/hosts`.
- * - Explicit `hostsManagement: true` always enables hosts management (even when
- *   `cleanup.hosts` is `false`, as in `defaultConfig`).
- * - Explicit `hostsManagement: false` always disables hosts management.
- * - Otherwise falls back to `cleanup !== false && cleanup?.hosts !== false`.
+ * Whether rpx may read/write `/etc/hosts`. Disabled when `hostsManagement` is
+ * explicitly `false`, or when `cleanup.hosts` is `false` (or `cleanup` is
+ * `false`). Real-server deployments with real DNS should set
+ * `hostsManagement: false` so rpx never touches `/etc/hosts`.
  */
 function isHostsManagementEnabled(options: ProxyOptions): boolean {
-  if (options?.hostsManagement === true)
-    return true
   if (options?.hostsManagement === false)
     return false
   const cleanup = options?.cleanup
@@ -1037,7 +900,7 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
   if (mergedOptions.viaDaemon) {
     const isMulti = 'proxies' in mergedOptions && Array.isArray(mergedOptions.proxies)
     const proxies = isMulti
-      ? (mergedOptions.proxies as Array<BaseProxyConfig & { cleanUrls?: boolean, changeOrigin?: boolean, imgx?: boolean | ImgxOptions, scan?: boolean | import('./scan').ScanOptions }>)
+      ? (mergedOptions.proxies as Array<BaseProxyConfig & { cleanUrls?: boolean, changeOrigin?: boolean, imgx?: boolean | ImgxOptions }>)
         .map(p => ({
           id: p.id,
           from: p.from,
@@ -1046,11 +909,6 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
           cleanUrls: p.cleanUrls ?? mergedOptions.cleanUrls,
           changeOrigin: p.changeOrigin ?? mergedOptions.changeOrigin,
           imgx: p.imgx ?? mergedOptions.imgx,
-          scan: p.scan ?? mergedOptions.scan,
-          auth: p.auth ?? mergedOptions.auth,
-          static: p.static,
-          redirect: p.redirect,
-          loadBalancer: p.loadBalancer,
           pathRewrites: p.pathRewrites,
         }))
       : [{
@@ -1061,11 +919,6 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
           cleanUrls: mergedOptions.cleanUrls,
           changeOrigin: mergedOptions.changeOrigin,
           imgx: mergedOptions.imgx,
-          scan: mergedOptions.scan,
-          auth: mergedOptions.auth,
-          static: mergedOptions.static,
-          redirect: mergedOptions.redirect,
-          loadBalancer: mergedOptions.loadBalancer,
           pathRewrites: mergedOptions.pathRewrites,
         }]
     await runViaDaemon({ proxies, verbose })
@@ -1088,9 +941,9 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
           // load-balanced pool (array) — use the first upstream to gate
           // readiness (the `start` command boots a single process).
           const proxyPrimaryFrom = primaryUpstreamUrl(proxy.from)
-          const fromUrl = new URL(/^https?:\/\//i.test(proxyPrimaryFrom) ? proxyPrimaryFrom : `http://${proxyPrimaryFrom}`)
+          const fromUrl = new URL(proxyPrimaryFrom.startsWith('http') ? proxyPrimaryFrom : `http://${proxyPrimaryFrom}`)
           const hostname = fromUrl.hostname || 'localhost'
-          const port = Number(fromUrl.port) || (fromUrl.protocol === 'https:' ? 443 : 80)
+          const port = Number(fromUrl.port) || 80
 
           // Wait for the server to be ready
           try {
@@ -1130,9 +983,9 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
       // pool (array) — use the first upstream to gate readiness (the `start`
       // command boots a single process).
       const mergedPrimaryFrom = primaryUpstreamUrl(mergedOptions.from)
-      const fromUrl = new URL(/^https?:\/\//i.test(mergedPrimaryFrom) ? mergedPrimaryFrom : `http://${mergedPrimaryFrom}`)
+      const fromUrl = new URL(mergedPrimaryFrom.startsWith('http') ? mergedPrimaryFrom : `http://${mergedPrimaryFrom}`)
       const hostname = fromUrl.hostname || 'localhost'
-      const port = Number(fromUrl.port) || (fromUrl.protocol === 'https:' ? 443 : 80)
+      const port = Number(fromUrl.port) || 80
 
       // Wait for the server to be ready
       try {
@@ -1161,24 +1014,15 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
     ? mergedOptions.proxies[0]?.to
     : ('to' in mergedOptions ? mergedOptions.to : 'rpx.localhost')
 
-  // Pre-acquire sudo credentials ONLY in an interactive non-root terminal when
-  // privileged hosts-file or local dev-CA operations will actually be needed.
-  // Never invoke interactive `sudo -v` in non-TTY / test / production-cert runs.
-  const needsDevTlsSudo = Boolean(mergedOptions.https) && !mergedOptions.productionCerts && !mergedOptions.localCa
-  const isNonRoot = typeof process.getuid === 'function' ? process.getuid() !== 0 : true
-  const isTestEnv = process.env.NODE_ENV === 'test' || process.env.BUN_ENV === 'test'
-  if (
-    process.platform !== 'win32'
-    && process.stdin.isTTY === true
-    && isNonRoot
-    && !isTestEnv
-    && (hostsEnabled || needsDevTlsSudo)
-  ) {
+  // Pre-acquire sudo credentials once so that all subsequent sudo operations
+  // (cert trust, hosts file, DNS resolver) reuse the cached credential
+  // without prompting again. `sudo -v` validates and caches for the timeout period.
+  if (process.platform !== 'win32' && (mergedOptions.https || hostsEnabled)) {
     const sudoPassword = getSudoPassword()
     if (!sudoPassword) {
       try {
         debugLog('sudo', 'Pre-acquiring sudo credentials for privileged operations', verbose)
-        execFileSync('sudo', ['-v'], { stdio: 'inherit' })
+        execSync('sudo -v', { stdio: 'inherit' })
       }
       catch {
         debugLog('sudo', 'Could not pre-acquire sudo credentials', verbose)
@@ -1188,8 +1032,8 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
 
   let productionTlsConfig: SniTlsEntry[] = []
   // The cert presented when a client sends no SNI (IP-literal URL) or an
-  // unknown name: the LAN local-CA leaf, or for real certs a neutral one (Bun
-  // would otherwise fall back to the first SNI entry, another tenant's).
+  // unknown name. Only the LAN local-CA leaf sets one; Bun otherwise falls
+  // back to the first SNI entry.
   let defaultTls: DefaultTlsContext | null = null
 
   if (mergedOptions.productionCerts && !httpsDisabled) {
@@ -1219,12 +1063,6 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
       verbose,
     )
   }
-
-  // A real-cert listener answers a name it holds no certificate for (a
-  // made-up name, or one deeper than a wildcard covers) with a neutral
-  // certificate, never with whichever tenant's certificate was read first.
-  if (!defaultTls && !httpsDisabled && (productionTlsConfig.length > 0 || mergedOptions.onDemandTls?.enabled))
-    defaultTls = await fallbackTlsContext(verbose)
 
   // Resolve SSL configuration if HTTPS is enabled and no production SNI set was
   // provided. Production gateways must not fall back to dev-local certificates
@@ -1256,19 +1094,12 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
         vitePluginUsage: mergedOptions.vitePluginUsage,
         changeOrigin: proxy.changeOrigin ?? mergedOptions.changeOrigin,
         imgx: proxy.imgx ?? mergedOptions.imgx,
-        scan: proxy.scan ?? mergedOptions.scan,
         verbose,
         _cachedSSLConfig: mergedOptions._cachedSSLConfig,
       } as ProxyOption))
     : [{
         from: 'from' in mergedOptions ? mergedOptions.from : 'localhost:5173',
         to: 'to' in mergedOptions ? mergedOptions.to : 'rpx.localhost',
-        path: 'path' in mergedOptions ? mergedOptions.path : undefined,
-        pathRewrites: 'pathRewrites' in mergedOptions ? mergedOptions.pathRewrites : undefined,
-        static: 'static' in mergedOptions ? mergedOptions.static : undefined,
-        redirect: 'redirect' in mergedOptions ? mergedOptions.redirect : undefined,
-        loadBalancer: 'loadBalancer' in mergedOptions ? mergedOptions.loadBalancer : undefined,
-        hostsManagement: mergedOptions.hostsManagement,
         cleanUrls: 'cleanUrls' in mergedOptions ? mergedOptions.cleanUrls : false,
         https: mergedOptions.https,
         cleanup: mergedOptions.cleanup,
@@ -1276,7 +1107,6 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
         start: ('start' in mergedOptions) ? mergedOptions.start : undefined,
         changeOrigin: mergedOptions.changeOrigin,
         imgx: mergedOptions.imgx,
-        scan: mergedOptions.scan,
         auth: 'auth' in mergedOptions ? mergedOptions.auth : undefined,
         verbose,
         _cachedSSLConfig: mergedOptions._cachedSSLConfig,
@@ -1357,15 +1187,15 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
       hosts: typeof mergedOptions.cleanup === 'boolean' ? mergedOptions.cleanup : mergedOptions.cleanup?.hosts,
       certs: typeof mergedOptions.cleanup === 'boolean' ? mergedOptions.cleanup : mergedOptions.cleanup?.certs,
       verbose: mergedOptions.verbose || false,
-      vitePluginUsage: mergedOptions.vitePluginUsage,
     })
   }
 
-  // Register cleanup handlers for foreground runs; Vite plugin owns its own lifecycle.
-  if (!mergedOptions.vitePluginUsage) {
-    registerSignalListener('SIGINT', cleanupHandler)
-    registerSignalListener('SIGTERM', cleanupHandler)
-  }
+  // Register cleanup handlers. NB: no per-call uncaughtException handler — the
+  // module-level one logs-and-continues so a single stray error can't tear down
+  // every route (and stacking one per startProxies() call would re-run teardown
+  // N times on one error).
+  process.on('SIGINT', cleanupHandler)
+  process.on('SIGTERM', cleanupHandler)
 
   // Single-port routing: collapse every proxy onto one shared listener that
   // routes by Host header (and path) instead of binding a port per proxy.
@@ -1397,6 +1227,12 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
   // different port. The lone-proxy default keeps its per-proxy listener.
   const useSharedHttp = !sslConfig && proxyOptions.length > 0 && (singlePortMode || proxyOptions.length > 1)
   const maxTlsContexts = mergedOptions.maxTlsContexts
+  // Dashboard is machine-config in daemon mode; library mode takes it from
+  // the caller's options (defaults on when omitted).
+  const dashboardConfig: DashboardConfig | undefined = 'dashboard' in mergedOptions
+    ? (mergedOptions as { dashboard?: DashboardConfig }).dashboard
+    : undefined
+  const blockReservedPaths = (mergedOptions as { blockReservedPaths?: string[] }).blockReservedPaths
 
   if (useSharedHttps && sslConfig) {
     debugLog('proxies', `Creating shared HTTPS server for ${proxyOptions.length} domains on port ${httpsPort}`, verbose)
@@ -1441,38 +1277,24 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
      */
     let rebuildLatest: SniTlsEntry[] | null = null
     let rebuilding = false
-    const startGen = cleanupGeneration
-    const originGuardHeader = mergedOptions.originGuard?.header
     async function rebuildSharedTls(entries: SniTlsEntry[]): Promise<void> {
-      if (isCleaningUp || cleanupGeneration !== startGen)
-        return
       rebuildLatest = entries
       if (rebuilding)
         return
       rebuilding = true
       try {
         while (rebuildLatest) {
-          if (isCleaningUp || cleanupGeneration !== startGen)
-            return
           const target = rebuildLatest
           rebuildLatest = null
           debugLog('proxies', `rebuilding :${httpsPort} with ${target.length} SNI cert(s)`, verbose)
           if (sharedServer) {
             activeServers.delete(sharedServer as unknown as http.Server)
-            await Promise.resolve(sharedServer.stop(false)).catch(() => {})
-            sharedServer = null
+            sharedServer.stop(false)
           }
           let rebound = false
           for (let attempt = 0; !rebound && attempt < 60; attempt++) {
-            if (isCleaningUp || cleanupGeneration !== startGen)
-              return
-            const s = createSharedProxyServer({ routeEntries, listenPort: httpsPort, sslConfig: target, defaultTls, maxTlsContexts, originGuard, originGuardHeader, verbose })
+            const s = createSharedProxyServer({ routeEntries, listenPort: httpsPort, sslConfig: target, defaultTls, maxTlsContexts, originGuard, verbose, dashboard: dashboardConfig, blockReservedPaths })
             if (s) {
-              if (isCleaningUp || cleanupGeneration !== startGen) {
-                activeServers.delete(s as unknown as http.Server)
-                await Promise.resolve(s.stop(true)).catch(() => {})
-                return
-              }
               sharedServer = s
               rebound = true
               break
@@ -1491,40 +1313,20 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
     // Start HTTP→HTTPS redirect on the configured HTTP port if it's free. The
     // :80 server also serves the on-demand challenge store and kicks reactive
     // issuance on the first plaintext hit for an uncovered host.
-    const probeHost = bindHostname()
-    let redirectServer: http.Server | null = null
-    if (httpPort > 0) {
-      const isHttpPortBusy = await isPortInUse(httpPort, probeHost, verbose)
-      if (!isHttpPortBusy) {
-        const routeHosts = new Set(routeEntries.map(entry => entry.host))
-        const shouldEnsureCert = (hostname: string): boolean =>
-          reactiveIssuanceAllowed(hostname, routeHosts, name => !!onDemand?.hasServerName(name))
-        redirectServer = startHttpRedirectServer(verbose, httpPort, httpsPort, mergedOptions.acmeChallengeWebroot, onDemand, shouldEnsureCert) ?? null
-      }
+    const isHttpPortBusy = await isPortInUse(httpPort, '0.0.0.0', verbose)
+    if (!isHttpPortBusy) {
+      const routeHosts = new Set(routeEntries.map(entry => entry.host))
+      const shouldEnsureCert = (hostname: string): boolean =>
+        routeHosts.has(hostname)
+        || [...routeHosts].some(pattern => matchesWildcard(hostname, pattern))
+      startHttpRedirectServer(verbose, httpPort, httpsPort, mergedOptions.acmeChallengeWebroot, onDemand, shouldEnsureCert)
     }
 
-    const rollbackSharedStart = async () => {
-      detachAllSignalListeners()
-      if (redirectServer) {
-        activeServers.delete(redirectServer)
-        redirectServer.close()
-        redirectServer = null
-      }
-      for (const entry of routeEntries) {
-        if (entry.route.upstreamPool) {
-          stopHealthChecks(entry.route.upstreamPool)
-          activeUpstreamPools.delete(entry.route.upstreamPool)
-        }
-      }
-      await processManager.stopAll(verbose).catch(() => {})
-    }
-
-    const isPortBusy = await isPortInUse(httpsPort, probeHost, verbose)
+    const isPortBusy = await isPortInUse(httpsPort, '0.0.0.0', verbose)
     if (isPortBusy) {
       debugLog('proxies', `Port ${httpsPort} is already in use, cannot start shared proxy`, verbose)
       if (verbose)
         log.warn(`Port ${httpsPort} is in use. Shared HTTPS proxy cannot start.`)
-      await rollbackSharedStart()
       return
     }
 
@@ -1532,10 +1334,9 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
     // adopted certs from `certsDir` beyond the initial production set); until
     // it holds anything, serve the pre-on-demand TLS config as-is.
     const initialTls = onDemand && onDemand.sniEntries().length > 0 ? onDemand.sniEntries() : sslConfig
-    sharedServer = createSharedProxyServer({ routeEntries, listenPort: httpsPort, sslConfig: initialTls, defaultTls, maxTlsContexts, originGuard, originGuardHeader, verbose })
+    sharedServer = createSharedProxyServer({ routeEntries, listenPort: httpsPort, sslConfig: initialTls, defaultTls, maxTlsContexts, originGuard, verbose, dashboard: dashboardConfig, blockReservedPaths })
     if (!sharedServer) {
       log.error(`Shared HTTPS proxy failed to bind :${httpsPort}; not exiting`)
-      await rollbackSharedStart()
       return
     }
   }
@@ -1543,32 +1344,18 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
     debugLog('proxies', `Creating shared HTTP server for ${proxyOptions.length} domains on port ${httpPort}`, verbose)
 
     const routeEntries = await collectRouteEntries(proxyOptions, hostsEnabled, verbose)
-    const probeHost = bindHostname()
-    const originGuardHeader = mergedOptions.originGuard?.header
-    const rollbackHttpPools = async () => {
-      detachAllSignalListeners()
-      for (const entry of routeEntries) {
-        if (entry.route.upstreamPool) {
-          stopHealthChecks(entry.route.upstreamPool)
-          activeUpstreamPools.delete(entry.route.upstreamPool)
-        }
-      }
-      await processManager.stopAll(verbose).catch(() => {})
-    }
 
-    const isPortBusy = await isPortInUse(httpPort, probeHost, verbose)
+    const isPortBusy = await isPortInUse(httpPort, '0.0.0.0', verbose)
     if (isPortBusy) {
       debugLog('proxies', `Port ${httpPort} is already in use, cannot start shared proxy`, verbose)
       if (verbose)
         log.warn(`Port ${httpPort} is in use. Shared HTTP proxy cannot start.`)
-      await rollbackHttpPools()
       return
     }
 
-    const server = createSharedProxyServer({ routeEntries, listenPort: httpPort, sslConfig: null, originGuard, originGuardHeader, verbose })
+    const server = createSharedProxyServer({ routeEntries, listenPort: httpPort, sslConfig: null, originGuard, verbose, dashboard: dashboardConfig, blockReservedPaths })
     if (!server) {
       log.error(`Shared HTTP proxy failed to bind :${httpPort}; not exiting`)
-      await rollbackHttpPools()
       return
     }
   }
@@ -1585,19 +1372,15 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
           cleanUrls: option.cleanUrls || false,
           https: option.https || false,
           cleanup: option.cleanup || false,
-          hostsManagement: option.hostsManagement ?? mergedOptions.hostsManagement,
           vitePluginUsage: option.vitePluginUsage || false,
           verbose: option.verbose || false,
           _cachedSSLConfig: mergedOptions._cachedSSLConfig,
           changeOrigin: option.changeOrigin || false,
           imgx: option.imgx,
-          scan: option.scan,
           loadBalancer: option.loadBalancer,
           auth: option.auth,
           path: option.path,
           pathRewrites: option.pathRewrites,
-          static: option.static,
-          redirect: option.redirect,
           httpPort: mergedOptions.httpPort,
           httpsPort: mergedOptions.httpsPort,
         })
@@ -1637,7 +1420,6 @@ export async function collectRouteEntries(
 
     const auth = resolveAuth(option.auth)
     const imgx = resolveImgx(option.imgx)
-    const scan = resolveScan(option.scan)
 
     // Redirect route: answer with a Location (e.g. an alternate domain → its
     // canonical host). Takes precedence over proxy/static — no upstream needed.
@@ -1655,13 +1437,13 @@ export async function collectRouteEntries(
       routeEntries.push({
         host: domain,
         path: routePath,
-        route: { static: resolveStaticRoute(option.static, cleanUrls), cleanUrls, imgx, scan, basePath, auth },
+        route: { static: resolveStaticRoute(option.static, cleanUrls), cleanUrls, imgx, basePath, auth },
       })
       debugLog('proxies', `Route: ${domain}${routePath ?? ''} → static ${typeof option.static === 'string' ? option.static : option.static.dir}${auth ? ' (auth)' : ''}`, verbose)
     }
     else {
       const primaryFrom = primaryUpstreamUrl(option.from)
-      const fromUrl = new URL(/^https?:\/\//i.test(primaryFrom) ? primaryFrom : `http://${primaryFrom}`)
+      const fromUrl = new URL(primaryFrom.startsWith('http') ? primaryFrom : `http://${primaryFrom}`)
       // Always build an `upstreamPool` (even for a plain single-string `from`)
       // so route dispatch has one selection/health-tracking code path — see
       // `pickUpstream`/`resolveTarget` in proxy-handler.ts.
@@ -1677,7 +1459,6 @@ export async function collectRouteEntries(
           cleanUrls,
           changeOrigin: option.changeOrigin || false,
           imgx,
-          scan,
           pathRewrites: option.pathRewrites,
           basePath,
           auth,
@@ -1742,6 +1523,36 @@ export function bindHostname(): string {
 }
 
 /**
+ * Read-only dashboard middleware for single-proxy/library mode: answers the
+ * reserved prefix from the proxy's own route list, never proxies it upstream,
+ * and exposes no logs or actions (no supervisor/registry in this mode).
+ */
+function createSingleProxyDashboardMiddleware(
+  config: DashboardConfig | undefined,
+  routeEntries: Array<{ host: string, route: ProxyRoute }>,
+): ((_request: Request) => Promise<Response | null>) | null {
+  if (config === false)
+    return null
+  const resolved = config ?? defaultDashboardOptions()
+  const hostUpstreams = new Map<string, string | undefined>()
+  for (const entry of routeEntries)
+    hostUpstreams.set(entry.host.toLowerCase(), entry.route.sourceHost)
+  return createDashboardSiteMiddleware({
+    config: resolved,
+    mode: 'single',
+    resolveSite: (host) => {
+      const match = hostUpstreams.get(host.toLowerCase())
+      if (match === undefined && !hostUpstreams.has(host.toLowerCase()))
+        return null
+      return buildSingleProxyStatus({
+        host,
+        upstream: match,
+      })
+    },
+  })
+}
+
+/**
  * Create a single shared `Bun.serve` listener that routes every request by
  * `Host` header (and path) to the right upstream. When `sslConfig` is provided
  * the listener terminates TLS; otherwise it serves plain HTTP (single-port HTTP
@@ -1760,26 +1571,49 @@ export function createSharedProxyServer(opts: {
   /** Memory guard for the SNI array; see `SharedProxyConfig.maxTlsContexts`. */
   maxTlsContexts?: number
   originGuard: ReturnType<typeof createOriginGuard> | null
-  /** Optional shared-secret header name to strip before forwarding to upstreams. */
-  originGuardHeader?: string
   verbose: boolean
+  /** Read-only dashboard options for single-proxy/library mode. */
+  dashboard?: DashboardConfig
+  /** Paths answered 404 here instead of being proxied (gateway hardening). */
+  blockReservedPaths?: string[]
 }): ReturnType<typeof Bun.serve> | null {
-  const { routeEntries, listenPort, sslConfig, defaultTls, maxTlsContexts, originGuard, originGuardHeader, verbose } = opts
+  const { routeEntries, listenPort, sslConfig, defaultTls, maxTlsContexts, originGuard, verbose } = opts
   const routingTable = buildHostRoutes(routeEntries)
   const baseFetchHandler = createProxyFetchHandler(
     (host, pathname) => matchHostRoute(routingTable, host, pathname),
     verbose,
-    undefined,
-    originGuardHeader ? { stripHeaders: [originGuardHeader] } : undefined,
   )
+  const dashboardMiddleware = createSingleProxyDashboardMiddleware(opts.dashboard, routeEntries)
+  const blockedPaths = opts.blockReservedPaths ?? (opts.dashboard === false ? [] : [])
+  const reservedPrefixGuard = blockedPaths.length
+    ? (req: Request): Response | null => {
+        let pathname: string
+        try {
+          pathname = new URL(req.url).pathname
+        }
+        catch {
+          return null
+        }
+        const hit = blockedPaths.some(prefix => pathname === prefix || pathname.startsWith(`${prefix}/`))
+        return hit
+          ? new Response('Not Found', { status: 404, headers: { 'content-type': 'text/plain', 'cache-control': 'no-store' } })
+          : null
+      }
+    : null
+  const guardedFetchHandler = async (req: Request, server: ProxyServerLike): Promise<Response | undefined> => {
+    const blocked = reservedPrefixGuard?.(req)
+    if (blocked)
+      return blocked
+    const dash = dashboardMiddleware ? await dashboardMiddleware(req) : null
+    return dash ?? baseFetchHandler(req, server)
+  }
   const sharedFetchHandler = originGuard
-    ? (req: Request, server: ProxyServerLike) => originGuard(req) ?? baseFetchHandler(req, server)
-    : baseFetchHandler
+    ? (req: Request, server: ProxyServerLike) => originGuard(req) ?? guardedFetchHandler(req, server)
+    : guardedFetchHandler
   const sharedWsHandler = createProxyWebSocketHandler(verbose)
 
   try {
     const bunServer = Bun.serve({
-      maxRequestBodySize: proxyMaxRequestBodySize(),
       port: listenPort,
       /*
        * Dual-stack. `0.0.0.0` is IPv4 only, so every site behind this listener
@@ -1792,8 +1626,6 @@ export function createSharedProxyServer(opts: {
       // Opt-in (RPX_REUSE_PORT): lets multiple rpx instances share the port for
       // multi-core scaling on Linux. Off by default — see shouldReusePort().
       reusePort: shouldReusePort(),
-      // Time for the upstream to answer, not Bun's 10 seconds: see proxyIdleTimeout().
-      idleTimeout: proxyIdleTimeout(),
       ...(sslConfig
         ? {
             tls: Array.isArray(sslConfig)
@@ -1807,8 +1639,6 @@ export function createSharedProxyServer(opts: {
                 }),
           }
         : {}),
-      // Opt-in (RPX_HTTP2): h2 over ALPN beside HTTP/1.1. See shouldServeHttp2().
-      ...http2ServeOptions(sslConfig),
       fetch(req: Request, server: unknown) {
         return sharedFetchHandler(req, server as ProxyServerLike)
       },

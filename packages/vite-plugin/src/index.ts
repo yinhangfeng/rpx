@@ -1,19 +1,18 @@
 /* eslint-disable no-console */
-import type { AddressInfo } from 'node:net'
 import type { Plugin, ViteDevServer } from 'vite'
 import type { VitePluginRpxOptions } from './types'
-import { execFile, spawn } from 'node:child_process'
+import { exec, spawn } from 'node:child_process'
 import * as process from 'node:process'
 import { promisify } from 'node:util'
-import { checkExistingCertificates, checkHosts, cleanup, colors, startProxies } from '@stacksjs/rpx'
+import { checkExistingCertificates, checkHosts, cleanup, colors, portManager, startProxies } from '@vuact/rpx'
 import { SimplifiedVitePlugin } from './simplified-plugin'
-import { buildConfig, isHostsFileWritable } from './utils'
+import { buildConfig } from './utils'
 
-const execFileAsync = promisify(execFile)
+const execAsync = promisify(exec)
 
 async function checkInitialSudo(): Promise<boolean> {
   try {
-    await execFileAsync('sudo', ['-n', 'true'])
+    await execAsync('sudo -n true')
     return true
   }
   catch {
@@ -32,11 +31,19 @@ async function needsSudoAccess(options: VitePluginRpxOptions, domain: string): P
       }
     }
 
-    // Check if we need to modify hosts file without mutating /etc/hosts mtime
+    // Check if we need to modify hosts file
     if (!domain.includes('localhost') && !domain.includes('127.0.0.1')) {
       const hostsExist = await checkHosts([domain], options.verbose)
+      // Only need sudo if hosts don't exist and we don't have write permission
       if (!hostsExist[0]) {
-        return !(await isHostsFileWritable())
+        try {
+          // Try to write a test file to check permissions
+          await execAsync('sudo -n touch /etc/hosts')
+          return false
+        }
+        catch {
+          return true
+        }
       }
     }
 
@@ -75,19 +82,6 @@ export function VitePluginRpx(options: VitePluginRpxOptions): Plugin {
   let cleanupPromise: Promise<void> | null = null
   let serverInstance: ViteDevServer | undefined
   let isShuttingDown = false
-  let sigintListener: (() => void) | null = null
-  let sigtermListener: (() => void) | null = null
-
-  const detachSignalListeners = () => {
-    if (sigintListener) {
-      process.removeListener('SIGINT', sigintListener)
-      sigintListener = null
-    }
-    if (sigtermListener) {
-      process.removeListener('SIGTERM', sigtermListener)
-      sigtermListener = null
-    }
-  }
 
   const debug = (...args: unknown[]) => {
     if (verbose && originalConsole)
@@ -128,7 +122,6 @@ export function VitePluginRpx(options: VitePluginRpxOptions): Plugin {
   }
 
   const handleSignal = async (signal: string) => {
-    detachSignalListeners()
     debug(`Received ${signal}, initiating cleanup...`)
 
     try {
@@ -155,8 +148,9 @@ export function VitePluginRpx(options: VitePluginRpxOptions): Plugin {
       if (resolvedConfig.command === 'build')
         return
 
-      // Disable HMR WebSocket server by default unless enableHmr is opted in
-      if (!options.enableHmr && resolvedConfig.server) {
+      // Disable HMR WebSocket server completely by default
+      // This is critical to stop the infinite port allocation loop
+      if (resolvedConfig.server) {
         debug('Disabling HMR WebSocket server in Vite to prevent port allocation loops')
         resolvedConfig.server.hmr = false
       }
@@ -180,30 +174,24 @@ export function VitePluginRpx(options: VitePluginRpxOptions): Plugin {
         if (!hasSudoAccess) {
           const origLog = console.log
           console.log = () => { }
-          let gotSudoAccess = false
-          try {
-            process.stdout.write('\nSudo access required for proxy setup.\n')
 
-            gotSudoAccess = await new Promise<boolean>((resolve) => {
-              const sudo = spawn('sudo', ['true'], {
-                stdio: 'inherit',
-              })
+          process.stdout.write('\nSudo access required for proxy setup.\n')
 
-              sudo.once('error', () => {
-                resolve(false)
-              })
-
-              sudo.once('exit', (code) => {
-                resolve(code === 0)
-              })
+          const gotSudoAccess = await new Promise<boolean>((resolve) => {
+            const sudo = spawn('sudo', ['true'], {
+              stdio: 'inherit',
             })
-          }
-          finally {
-            console.log = origLog
-          }
+
+            sudo.on('exit', (code) => {
+              resolve(code === 0)
+            })
+          })
+
+          console.log = origLog
 
           if (!gotSudoAccess) {
-            throw new Error('Failed to get sudo access. Please try again.')
+            console.error('Failed to get sudo access. Please try again.')
+            process.exit(1)
           }
         }
       }
@@ -220,11 +208,9 @@ export function VitePluginRpx(options: VitePluginRpxOptions): Plugin {
         && process.listeners('SIGTERM').length > 0
 
       if (!registeredEvents) {
-        detachSignalListeners()
-        sigintListener = () => { void handleSignal('SIGINT').catch(console.error) }
-        sigtermListener = () => { void handleSignal('SIGTERM').catch(console.error) }
-        process.once('SIGINT', sigintListener)
-        process.once('SIGTERM', sigtermListener)
+        // Register signal handlers only if rpx hasn't registered them already
+        process.once('SIGINT', () => handleSignal('SIGINT').catch(console.error))
+        process.once('SIGTERM', () => handleSignal('SIGTERM').catch(console.error))
       }
 
       const colorUrl = (url: string) => colors.cyan(url.replace(/:(\d+)\//, (_, port) => `:${colors.bold(port)}/`))
@@ -261,25 +247,12 @@ export function VitePluginRpx(options: VitePluginRpxOptions): Plugin {
 
       const startProxy = async () => {
         try {
-          const bound = serverInstance?.httpServer?.address()
-          const configHost = typeof serverInstance?.config.server.host === 'string'
-            && serverInstance.config.server.host !== '0.0.0.0'
-            && serverInstance.config.server.host !== '::'
-            ? serverInstance.config.server.host
-            : 'localhost'
+          const host = typeof serverInstance?.config.server.host === 'boolean'
+            ? 'localhost'
+            : serverInstance?.config.server.host || 'localhost'
 
-          let serverUrl: string
-          if (bound && typeof bound === 'object') {
-            const info = bound as AddressInfo
-            const addr = info.address && info.address !== '0.0.0.0' && info.address !== '::'
-              ? (info.address.includes(':') ? `[${info.address}]` : info.address)
-              : configHost
-            serverUrl = `${addr}:${info.port}`
-          }
-          else {
-            const port = serverInstance?.config.server.port || 5173
-            serverUrl = `${configHost}:${port}`
-          }
+          const port = serverInstance?.config.server.port || 5173
+          const serverUrl = `${host}:${port}`
 
           const config = buildConfig(options, serverUrl)
           domains = [config.to]
@@ -294,19 +267,18 @@ export function VitePluginRpx(options: VitePluginRpxOptions): Plugin {
         }
         catch (error) {
           console.error('Failed to start reverse proxy:', error)
-          throw error
+          process.exit(1)
         }
       }
 
       // Wait for the server to be ready before starting the proxy
       if (serverInstance.httpServer) {
+        serverInstance.httpServer.once('listening', () => {
+          startProxy().catch(console.error)
+        })
+
         if (serverInstance.httpServer.listening) {
           await startProxy()
-        }
-        else {
-          serverInstance.httpServer.once('listening', () => {
-            startProxy().catch(console.error)
-          })
         }
       }
     },

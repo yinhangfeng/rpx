@@ -61,7 +61,7 @@ Or programmatically:
 ```ts
 // scripts/dev.js
 import { spawn } from 'node:child_process'
-import { startProxy } from '@stacksjs/rpx'
+import { startProxy } from '@vuact/rpx'
 
 // Start Vite
 const vite = spawn('npm', ['run', 'dev'], {
@@ -110,7 +110,7 @@ module.exports = {
 ```ts
 // scripts/dev.js
 import { spawn } from 'node:child_process'
-import { startProxy } from '@stacksjs/rpx'
+import { startProxy } from '@vuact/rpx'
 
 // Start Next.js
 const next = spawn('npm', ['run', 'dev'], {

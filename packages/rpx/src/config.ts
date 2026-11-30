@@ -1,8 +1,8 @@
 import type { ProxyConfig } from './types'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
-import * as process from 'node:process'
-import { loadConfig } from 'bunfig'
+import { loadConfig, tryLoadConfig } from 'bunfig'
+import { expandConfigServiceInputs, materializeManagedSiteConfigs } from './managed-site'
 
 export const defaultConfig: ProxyConfig = {
   from: 'localhost:5173',
@@ -28,43 +28,38 @@ export const defaultConfig: ProxyConfig = {
   regenerateUntrustedCerts: true,
 }
 
-// Lazy-loaded config cached per working directory (avoids top-level await for `bun --compile`).
-const _configCache = new Map<string, ProxyConfig>()
+// Lazy-loaded config to avoid top-level await (enables bun --compile)
+let _config: ProxyConfig | null = null
 
-function cloneConfig(cfg: ProxyConfig): ProxyConfig {
-  try {
-    return structuredClone(cfg)
+export async function getConfig(): Promise<ProxyConfig> {
+  if (!_config) {
+    _config = await loadConfig({
+      name: 'rpx',
+      cwd: resolve(__dirname, '..'),
+      defaultConfig,
+    })
   }
-  catch {
-    return {
-      ...cfg,
-      https: typeof cfg.https === 'object' && cfg.https ? { ...cfg.https } : cfg.https,
-      cleanup: typeof cfg.cleanup === 'object' && cfg.cleanup ? { ...cfg.cleanup } : cfg.cleanup,
+  return _config
+}
+
+export interface LoadConfigFileOptions {
+  selectSiteId?: string
+}
+
+export async function loadConfigFile(path: string, options: LoadConfigFileOptions = {}): Promise<ProxyConfig> {
+  const loaded = (await tryLoadConfig(path, defaultConfig)) ?? defaultConfig
+
+  if (loaded.onDemand?.sites) {
+    const selected = await expandConfigServiceInputs(path, options.selectSiteId, {
+      config: loaded,
+    })
+    loaded.onDemand = {
+      ...loaded.onDemand,
+      sites: materializeManagedSiteConfigs(selected),
     }
   }
-}
 
-export function clearConfigCache(cwd?: string): void {
-  if (cwd === undefined) {
-    _configCache.clear()
-    return
-  }
-  _configCache.delete(resolve(cwd))
-}
-
-export async function getConfig(cwd: string = process.cwd()): Promise<ProxyConfig> {
-  const resolvedCwd = resolve(cwd)
-  const cached = _configCache.get(resolvedCwd)
-  if (cached)
-    return cloneConfig(cached)
-
-  const loaded = await loadConfig({
-    name: 'rpx',
-    cwd: resolvedCwd,
-    defaultConfig,
-  })
-  _configCache.set(resolvedCwd, loaded)
-  return cloneConfig(loaded)
+  return loaded
 }
 
 // For backwards compatibility - synchronous access with default fallback

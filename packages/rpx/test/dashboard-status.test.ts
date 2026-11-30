@@ -1,0 +1,144 @@
+import { describe, expect, it } from 'bun:test'
+import type { RegistryEntry } from '../src/registry'
+import type { DedicatedListenerSnapshot } from '../src/dedicated-listeners'
+import {
+  buildGlobalStatus,
+  buildSiteStatus,
+  isGlobalStatusDto,
+  isSiteStatusDto,
+} from '../src/dashboard-status'
+
+function entry(overrides: Partial<RegistryEntry> = {}): RegistryEntry {
+  return {
+    uid: 'a'.repeat(32),
+    kind: 'managed',
+    persistence: 'persistent',
+    createdAt: '2026-09-15T00:00:00.000Z',
+    to: 'demo.localhost',
+    cwd: '/home/dev/demo',
+    command: ['pnpm', 'dev'],
+    env: { API_TOKEN: 'secret-value', NODE_ENV: 'development' },
+    idleTimeoutMs: 1800000,
+    generation: 2,
+    upstreamPort: 5173,
+    from: '127.0.0.1:5173',
+    ...overrides,
+  }
+}
+
+const caps = { start: true, restart: true, stop: true, logs: true }
+
+describe('buildSiteStatus', () => {
+  it('maps a running managed service with process fields and clear-text env', () => {
+    const dto = buildSiteStatus({
+      entry: entry(),
+      site: { state: 'running', pid: 4242, uptimeMs: 90000, idleMs: 3000, ports: { PORT: 5173 } },
+      activity: { lastAccess: 1700000000000, activeHttp: 2, activeWebSockets: 1 },
+      capabilities: caps,
+      publicUrl: 'https://demo.localhost',
+    })
+    expect(dto.state).toBe('running')
+    expect(dto.pid).toBe(4242)
+    expect(dto.host).toBe('demo.localhost')
+    expect(dto.command).toEqual(['pnpm', 'dev'])
+    expect(dto.env).toEqual({ API_TOKEN: 'secret-value', NODE_ENV: 'development' })
+    expect(dto.upstream).toBe('127.0.0.1:5173')
+    expect(dto.activity).toEqual({ activeHttp: 2, activeWebSockets: 1, lastAccess: 1700000000000 })
+    expect(dto.capabilities).toEqual({ canStart: true, canRestart: true, canStop: true, canTailLogs: true })
+    expect(dto.publicUrl).toBe('https://demo.localhost')
+    expect(isSiteStatusDto(dto)).toBe(true)
+  })
+
+  it('normalizes internal ready state to running', () => {
+    const dto = buildSiteStatus({
+      entry: entry(),
+      site: { state: 'ready', pid: 1, uptimeMs: 1, idleMs: 1, ports: {} },
+      capabilities: caps,
+    })
+    expect(dto.state).toBe('running')
+  })
+
+  it('maps a sleeping managed service: no pid, only start capability', () => {
+    const dto = buildSiteStatus({
+      entry: entry({ from: undefined, pid: undefined }),
+      site: { state: 'sleeping', pid: null, uptimeMs: 0, idleMs: 0, ports: {} },
+      activity: { lastAccess: 0, activeHttp: 0, activeWebSockets: 0 },
+      capabilities: { start: true, restart: false, stop: false, logs: true },
+    })
+    expect(dto.state).toBe('sleeping')
+    expect(dto.pid).toBeNull()
+    expect(dto.upstream).toBeUndefined()
+    expect(dto.capabilities).toMatchObject({ canStart: true, canRestart: false, canStop: false })
+    expect(isSiteStatusDto(dto)).toBe(true)
+  })
+
+  it('maps a static route as active with no process fields or capabilities', () => {
+    const dto = buildSiteStatus({
+      entry: entry({ kind: 'static', from: '127.0.0.1:8080', command: undefined, cwd: undefined, env: undefined, generation: 1 }),
+      site: { state: 'active' },
+      capabilities: { start: false, restart: false, stop: false, logs: false },
+    })
+    expect(dto.kind).toBe('static')
+    expect(dto.state).toBe('active')
+    expect(dto.command).toBeUndefined()
+    expect(dto.env).toBeUndefined()
+    expect(dto.capabilities).toEqual({ canStart: false, canRestart: false, canStop: false, canTailLogs: false })
+    expect(isSiteStatusDto(dto)).toBe(true)
+  })
+
+  it('carries the failure error through', () => {
+    const dto = buildSiteStatus({
+      entry: entry(),
+      site: { state: 'failed', pid: null, uptimeMs: 0, idleMs: 0, ports: {}, error: 'port 5173 already in use' },
+      capabilities: { start: true, restart: false, stop: false, logs: true },
+    })
+    expect(dto.state).toBe('failed')
+    expect(dto.error).toBe('port 5173 already in use')
+  })
+
+  it('includes the dedicated listener target', () => {
+    const dto = buildSiteStatus({
+      entry: entry({ to: undefined, listen: { protocol: 'https', address: '127.0.0.1', port: 'auto', resolvedAddress: '127.0.0.1', resolvedPort: 8443 } }),
+      capabilities: caps,
+    })
+    expect(dto.listener).toMatchObject({ resolvedPort: 8443 })
+  })
+})
+
+describe('buildGlobalStatus', () => {
+  it('assembles services, listeners, shared ports and daemon/dashboard meta', () => {
+    const listeners: DedicatedListenerSnapshot[] = [
+      { uid: 'a'.repeat(32), target: { protocol: 'https', address: '127.0.0.1', port: 8443, resolvedAddress: '127.0.0.1', resolvedPort: 8443 } },
+    ]
+    const dto = buildGlobalStatus({
+      services: [
+        buildSiteStatus({ entry: entry(), capabilities: caps }),
+        buildSiteStatus({
+          entry: entry({ uid: 'b'.repeat(32), to: 'api.localhost', generation: 1 }),
+          capabilities: caps,
+        }),
+      ],
+      listeners,
+      sharedPorts: [443, 80],
+      daemon: { instanceId: 'inst-1', version: '0.11.54', pid: 99, hostname: 'devbox', uptimeMs: 5000, rpxDir: '/home/dev/.stacks/rpx' },
+      dashboard: {
+        sitePath: '/__rpx__',
+        management: { urls: ['https://192.168.1.20:7777'] },
+        ca: { url: '/ca.crt' },
+        tailLines: 200,
+      },
+    })
+    expect(dto.services).toHaveLength(2)
+    expect(dto.listeners[0]!.target.resolvedPort).toBe(8443)
+    expect(dto.sharedPorts).toEqual([443, 80])
+    expect(dto.daemon.instanceId).toBe('inst-1')
+    expect(dto.dashboard.management!.urls).toEqual(['https://192.168.1.20:7777'])
+    expect(isGlobalStatusDto(dto)).toBe(true)
+  })
+
+  it('rejects malformed DTOs via validators', () => {
+    expect(isSiteStatusDto({ uid: 'not-a-uid', host: 'x' })).toBe(false)
+    expect(isSiteStatusDto({ state: 'exploded' })).toBe(false)
+    expect(isGlobalStatusDto({ services: 'nope' })).toBe(false)
+  })
+})

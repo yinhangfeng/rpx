@@ -118,6 +118,14 @@ describe('start', () => {
       // Don't check specific options as they're modified heavily in the implementation
     })
 
+    it('keeps direct proxy startup available when daemon mode is explicitly disabled', () => {
+      const startServerSpy = spyOn(Start, 'startServer').mockImplementation(async () => {})
+
+      Start.startProxy({ from: 'localhost:4000', to: 'direct.localhost', viaDaemon: false })
+
+      expect(startServerSpy).toHaveBeenCalledTimes(1)
+    })
+
     it('passes changeOrigin option to startServer', () => {
       const startServerSpy = spyOn(Start, 'startServer').mockImplementation(async () => {})
 

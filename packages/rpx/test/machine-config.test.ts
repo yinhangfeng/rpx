@@ -1,0 +1,87 @@
+import { afterEach, describe, expect, it } from 'bun:test'
+import * as fsp from 'node:fs/promises'
+import { join } from 'node:path'
+import {
+  defaultDaemonMachineConfig,
+  defaultMachineConfig,
+  loadMachineConfig,
+  resolveDaemonMachineConfig,
+} from '../src/machine-config'
+import { defaultDashboardOptions } from '../src/dashboard-config'
+
+let tempDirs: string[] = []
+
+async function tempRpxDir(): Promise<string> {
+  const dir = join(import.meta.dir, `tmp-machine-config-${Date.now()}-${Math.random().toString(36).slice(2)}`)
+  await fsp.mkdir(dir, { recursive: true })
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(async () => {
+  await Promise.all(tempDirs.map(dir => fsp.rm(dir, { recursive: true, force: true }).catch(() => {})))
+  tempDirs = []
+})
+
+describe('daemon machine config', () => {
+  it('exposes the classic shared gateway defaults', () => {
+    expect(defaultDaemonMachineConfig()).toEqual({ httpPort: 80, httpsPort: 443 })
+    expect(defaultMachineConfig()).toEqual({ dashboard: defaultDashboardOptions(), daemon: defaultDaemonMachineConfig() })
+  })
+
+  it('returns defaults when config.json is missing', async () => {
+    const dir = await tempRpxDir()
+    expect(await loadMachineConfig(dir)).toEqual(defaultMachineConfig())
+  })
+
+  it('accepts 0 to disable each shared listener', () => {
+    expect(resolveDaemonMachineConfig({ httpPort: 0, httpsPort: 0 })).toEqual({ httpPort: 0, httpsPort: 0 })
+    expect(resolveDaemonMachineConfig({ httpPort: 0, httpsPort: 0, listenPortStart: 8200 })).toEqual({ httpPort: 0, httpsPort: 0, listenPortStart: 8200 })
+    expect(resolveDaemonMachineConfig({ httpPort: 8080, httpsPort: 8443 })).toEqual({ httpPort: 8080, httpsPort: 8443 })
+  })
+
+  it.each([
+    ['negative', { httpPort: -1 }],
+    ['too large', { httpsPort: 65_536 }],
+    ['string', { httpPort: '0' }],
+    ['float', { httpsPort: 443.5 }],
+    ['listenPortStart below 1024', { listenPortStart: 800 }],
+    ['listenPortStart too large', { listenPortStart: 70_000 }],
+    ['listenPortStart string', { listenPortStart: '8200' }],
+  ])('rejects %s', (_name, value) => {
+    expect(() => resolveDaemonMachineConfig(value)).toThrow(/daemon config/)
+  })
+
+  it('rejects non-object daemon section', () => {
+    expect(() => resolveDaemonMachineConfig(80)).toThrow(/must be an object/)
+  })
+})
+
+describe('loadMachineConfig file handling', () => {
+  async function writeConfig(dir: string, body: string): Promise<void> {
+    await fsp.writeFile(join(dir, 'config.json'), body, 'utf8')
+  }
+
+  it('loads daemon ports alongside dashboard options', async () => {
+    const dir = await tempRpxDir()
+    await writeConfig(dir, JSON.stringify({
+      dashboard: { management: { port: 9000 } },
+      daemon: { httpPort: 0, httpsPort: 0, listenPortStart: 8200 },
+    }))
+    const loaded = await loadMachineConfig(dir)
+    expect(loaded.daemon).toEqual({ httpPort: 0, httpsPort: 0, listenPortStart: 8200 })
+    expect(loaded.dashboard === false ? false : loaded.dashboard.management).toMatchObject({ port: 9000 })
+  })
+
+  it('rejects unknown top-level and daemon keys', async () => {
+    const dir = await tempRpxDir()
+    await writeConfig(dir, JSON.stringify({ daemon: { gateway: true } }))
+    await expect(loadMachineConfig(dir)).rejects.toThrow(/unknown daemon key.*gateway/i)
+  })
+
+  it('rejects malformed JSON', async () => {
+    const dir = await tempRpxDir()
+    await writeConfig(dir, '{ nope')
+    await expect(loadMachineConfig(dir)).rejects.toThrow(/failed to parse/)
+  })
+})

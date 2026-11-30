@@ -15,7 +15,7 @@ You can set up multiple proxies in your configuration file:
 
 ```ts
 // rpx.config.ts
-import type { ReverseProxyOptions } from '@stacksjs/rpx'
+import type { ReverseProxyOptions } from '@vuact/rpx'
 
 const config: ReverseProxyOptions = {
   // Shared HTTPS settings for all proxies
@@ -66,7 +66,7 @@ To start multiple proxies:
 rpx start
 
 # Or programmatically
-import { startProxies } from '@stacksjs/rpx'
+import { startProxies } from '@vuact/rpx'
 import config from './rpx.config'
 
 startProxies(config)

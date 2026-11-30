@@ -1,0 +1,209 @@
+import { afterEach, describe, expect, it } from 'bun:test'
+
+// The management listener presents a freshly minted local-CA leaf.
+process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0'
+import * as fsp from 'node:fs/promises'
+import { join } from 'node:path'
+import { defaultDashboardOptions } from '../src/dashboard-config'
+import { ensureLocalCa } from '../src/local-ca'
+import type { GlobalStatusDto, SiteStatusDto } from '../src/dashboard-status'
+import {
+  ACTION_HEADER,
+  createDashboardSiteMiddleware,
+  createLogStreamResponse,
+  startManagementListener,
+} from '../src/dashboard-server'
+
+const uid = 'a'.repeat(32)
+const site: SiteStatusDto = {
+  uid,
+  host: 'demo.localhost',
+  kind: 'managed',
+  persistence: 'persistent',
+  state: 'sleeping',
+  pid: null,
+  activity: { activeHttp: 0, activeWebSockets: 0, lastAccess: 0 },
+  capabilities: { canStart: true, canRestart: false, canStop: false, canTailLogs: true },
+}
+const staticSite: SiteStatusDto = { ...site, uid: 'b'.repeat(32), host: 'static.localhost', kind: 'static', state: 'active', capabilities: { canStart: false, canRestart: false, canStop: false, canTailLogs: false } }
+
+let tempDirs: string[] = []
+async function tempDir(): Promise<string> {
+  const dir = join(import.meta.dir, `tmp-dashboard-server-${Date.now()}-${Math.random().toString(36).slice(2)}`)
+  await fsp.mkdir(dir, { recursive: true })
+  tempDirs.push(dir)
+  return dir
+}
+afterEach(async () => {
+  await Promise.all(tempDirs.map(dir => fsp.rm(dir, { recursive: true, force: true }).catch(() => {})))
+  tempDirs = []
+})
+
+function req(method: string, url: string, init: RequestInit = {}): Request {
+  return new Request(url, { method, ...init })
+}
+
+describe('createDashboardSiteMiddleware', () => {
+  const config = defaultDashboardOptions()
+
+  it('returns null for non-prefix paths (normal proxying continues)', async () => {
+    const mw = createDashboardSiteMiddleware({
+      config, mode: 'daemon',
+      resolveSite: () => site,
+    })
+    expect(await mw(req('GET', 'https://demo.localhost/app.js'))).toBeNull()
+    expect(await mw(req('GET', 'https://demo.localhost/__rpx_other/x'))).toBeNull()
+  })
+
+  it('serves the HTML app at the prefix root without waking anything', async () => {
+    let resolvedHost = ''
+    const mw = createDashboardSiteMiddleware({
+      config, mode: 'daemon',
+      resolveSite: (host) => { resolvedHost = host; return site },
+    })
+    const res = await mw(req('GET', 'https://demo.localhost/__rpx__/'))
+    expect(res?.status).toBe(200)
+    expect(res?.headers.get('content-type')).toContain('text/html')
+    expect(resolvedHost).toBe('demo.localhost')
+  })
+
+  it('serves status.json for the requested host and 404 for unknown hosts', async () => {
+    const mw = createDashboardSiteMiddleware({
+      config, mode: 'daemon',
+      resolveSite: host => host === 'demo.localhost' ? site : null,
+    })
+    const ok = await mw(req('GET', 'https://demo.localhost/__rpx__/status.json'))
+    expect(ok?.status).toBe(200)
+    expect(await ok?.json()).toMatchObject({ host: 'demo.localhost' })
+    const missing = await mw(req('GET', 'https://other.localhost/__rpx__/status.json'))
+    expect(missing?.status).toBe(404)
+  })
+
+  it('rejects action requests without the custom header (CSRF barrier)', async () => {
+    const action = async () => ({ ok: true as const })
+    const mw = createDashboardSiteMiddleware({ config, mode: 'daemon', resolveSite: () => site, action })
+    const res = await mw(req('POST', 'https://demo.localhost/__rpx__/action/start'))
+    expect(res?.status).toBe(403)
+  })
+
+  it('rejects non-POST action requests and unknown verbs', async () => {
+    const mw = createDashboardSiteMiddleware({
+      config, mode: 'daemon', resolveSite: () => site,
+      action: async () => ({ ok: true }),
+    })
+    expect((await mw(req('GET', 'https://demo.localhost/__rpx__/action/start', { headers: { [ACTION_HEADER]: '1' } })))?.status).toBe(405)
+    expect((await mw(req('POST', 'https://demo.localhost/__rpx__/action/detonate', { headers: { [ACTION_HEADER]: '1' } })))?.status).toBe(404)
+  })
+
+  it('runs a valid action and maps failure statuses', async () => {
+    const calls: Array<[string, string]> = []
+    const mw = createDashboardSiteMiddleware({
+      config, mode: 'daemon', resolveSite: () => site,
+      action: async (u, verb) => { calls.push([u, verb]); return verb === 'restart' ? { status: 409, error: 'operation in progress' } : { ok: true } },
+    })
+    const ok = await mw(req('POST', 'https://demo.localhost/__rpx__/action/start', { headers: { [ACTION_HEADER]: '1' } }))
+    expect(ok?.status).toBe(200)
+    expect(calls).toEqual([[uid, 'start']])
+    const conflict = await mw(req('POST', 'https://demo.localhost/__rpx__/action/restart', { headers: { [ACTION_HEADER]: '1' } }))
+    expect(conflict?.status).toBe(409)
+  })
+
+  it('refuses logs and actions in single-proxy mode', async () => {
+    const mw = createDashboardSiteMiddleware({ config, mode: 'single', resolveSite: () => site })
+    expect((await mw(req('GET', 'https://demo.localhost/__rpx__/log')))?.status).toBe(404)
+    expect((await mw(req('POST', 'https://demo.localhost/__rpx__/action/start', { headers: { [ACTION_HEADER]: '1' } })))?.status).toBe(405)
+    // read-only inspection still works
+    expect((await mw(req('GET', 'https://demo.localhost/__rpx__/status.json')))?.status).toBe(200)
+  })
+
+  it('404s log requests for sites without logs', async () => {
+    const mw = createDashboardSiteMiddleware({
+      config, mode: 'daemon', resolveSite: () => staticSite, logPathFor: () => undefined,
+    })
+    expect((await mw(req('GET', 'https://static.localhost/__rpx__/log')))?.status).toBe(404)
+  })
+
+  it('404s unknown sub-paths instead of forwarding them', async () => {
+    const mw = createDashboardSiteMiddleware({ config, mode: 'daemon', resolveSite: () => site })
+    expect((await mw(req('GET', 'https://demo.localhost/__rpx__/nope')))?.status).toBe(404)
+  })
+})
+
+describe('createLogStreamResponse', () => {
+  it('returns SSE headers and an initial comment frame', async () => {
+    const dir = await tempDir()
+    const file = join(dir, 'site.log')
+    await fsp.writeFile(file, 'boot line\n')
+    const res = createLogStreamResponse({ logPath: file, tailLines: 10, signal: null })
+    expect(res.headers.get('content-type')).toContain('text/event-stream')
+    expect(res.headers.get('cache-control')).toBe('no-store')
+    const reader = res.body!.getReader()
+    const first = await reader.read()
+    expect(new TextDecoder().decode(first.value)).toContain(': connected')
+    await reader.cancel()
+  })
+})
+
+describe('startManagementListener', () => {
+  function globalStatus(urls: string[] = []): GlobalStatusDto {
+    return {
+      daemon: { instanceId: 'i', version: '0', pid: 1, hostname: 'h', uptimeMs: 0, rpxDir: '/tmp/x' },
+      services: [site, staticSite],
+      listeners: [],
+      sharedPorts: [443],
+      dashboard: { sitePath: '/__rpx__', management: { urls }, ca: { url: '/ca.crt' }, tailLines: 200 },
+    }
+  }
+
+  it('serves global status, per-site routes, CA and trust pages; falls forward on busy port', async () => {
+    const dir = await tempDir()
+    // Occupy the preferred port to exercise fallback.
+    const blocker = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('blocked') })
+    const blockedPort = blocker.port!
+    const caMaterial = await ensureLocalCa({ dir: join(dir, 'ca'), hosts: ['localhost'], ips: ['127.0.0.1'] })
+    const handle = await startManagementListener({
+      config: { ...defaultDashboardOptions(), management: { enabled: true, host: '127.0.0.1', port: blockedPort } },
+      tls: { cert: caMaterial.cert, key: caMaterial.key },
+      globalStatus: async () => globalStatus([`https://127.0.0.1:${blockedPort + 1}`]),
+      siteStatus: async u => u === uid ? site : null,
+      logPathFor: () => join(dir, 'missing.log'),
+      action: async (_u, verb) => verb === 'stop' ? { status: 400, error: 'static service has no managed process' } : { ok: true },
+      caCertPem: '-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n',
+    })
+    expect(handle.actualPort).toBeGreaterThanOrEqual(blockedPort + 1)
+    const base = `https://127.0.0.1:${handle.actualPort}`
+    // NODE_TLS_REJECT_UNAUTHORIZED is disabled for this file above.
+    const tls: RequestInit = {}
+
+    const root = await fetch(`${base}/`, tls)
+    expect(root.status).toBe(200)
+    expect(await root.text()).toContain('id="services-table"')
+
+    const status = await fetch(`${base}/status.json`, tls)
+    const body = await status.json() as { services: unknown[] }
+    expect(body.services).toHaveLength(2)
+
+    const siteRes = await fetch(`${base}/api/sites/${uid}/status.json`, tls)
+    expect(siteRes.status).toBe(200)
+    expect((await siteRes.json() as { uid: string }).uid).toBe(uid)
+    expect((await fetch(`${base}/api/sites/unknown/status.json`, tls)).status).toBe(404)
+
+    const ca = await fetch(`${base}/ca.crt`, tls)
+    expect(ca.headers.get('content-type')).toBe('application/x-x509-ca-cert')
+    expect(await ca.text()).toContain('BEGIN CERTIFICATE')
+
+    const trust = await fetch(`${base}/trust`, tls)
+    expect(trust.status).toBe(200)
+    expect(await trust.text()).toContain('/ca.crt')
+
+    const noHeader = await fetch(`${base}/api/sites/${uid}/action/start`, { method: 'POST', ...tls })
+    expect(noHeader.status).toBe(403)
+    const acted = await fetch(`${base}/api/sites/${uid}/action/start`, { method: 'POST', headers: { 'X-RPX-Action': '1' }, ...tls })
+    expect(acted.status).toBe(200)
+
+    expect((await fetch(`${base}/nope`, tls)).status).toBe(404)
+
+    handle.stop()
+    blocker.stop(false)
+  }, 15000)
+})

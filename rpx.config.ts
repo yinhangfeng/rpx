@@ -1,4 +1,4 @@
-import type { ProxyOptions } from '@stacksjs/rpx'
+import type { ProxyOptions } from '@vuact/rpx'
 import os from 'node:os'
 import path from 'node:path'
 

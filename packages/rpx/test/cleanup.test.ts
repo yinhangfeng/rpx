@@ -23,9 +23,7 @@ const processOverrides: Record<string | symbol, unknown> = {
   exit: mockProcessExit,
   on: () => {},
   once: () => {},
-  // Cluster tests set RPX_WORKER_BIN after this module is evaluated. Keep the
-  // real environment live instead of hiding later per-worker settings.
-  env: realProcess.env,
+  env: { ...realProcess.env, NODE_ENV: 'test' },
 }
 const processMock = new Proxy(realProcess, {
   get(target, prop) {

@@ -1,14 +1,14 @@
 {
   "name": "vite-plugin-rpx",
   "type": "module",
-  "version": "0.11.66",
+  "version": "0.12.0-vuact.0",
   "description": "A modern and smart reverse proxy. Vite plugin.",
   "author": "Chris Breuer <chris@stacksjs.org>",
   "license": "MIT",
-  "homepage": "https://github.com/stacksjs/rpx",
+  "homepage": "https://github.com/yinhangfeng/rpx",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/stacksjs/rpx.git"
+    "url": "git+https://github.com/yinhangfeng/rpx.git"
   },
   "bugs": {
     "url": "https://github.com/stacksjs/rpx/issues"
@@ -20,8 +20,7 @@
     "environment",
     "proxy",
     "bun",
-    "vite",
-    "vite-plugin",
+    "bun-plugin",
     "stacks",
     "typescript",
     "javascript"
@@ -45,12 +44,17 @@
     "changelog": "changelogen --output CHANGELOG.md",
     "prepublishOnly": "bun --bun run build",
     "test": "bun test",
-    "typecheck": "bunx --bun tsc --noEmit"
+    "typecheck": "bunx tsc --noEmit"
   },
   "dependencies": {
-    "@stacksjs/rpx": "workspace:*"
+    "@vuact/rpx": "workspace:*",
+    "@stacksjs/tlsx": "^0.13.19"
   },
-  "peerDependencies": {
-    "vite": ">=5.0.0"
-  }
+  "simple-git-hooks": {
+    "pre-commit": "bunx lint-staged"
+  },
+  "lint-staged": {
+    "*.{js,ts}": "bunx --bun pickier . --fix"
+  },
+  "private": true
 }
