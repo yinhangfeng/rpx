@@ -41,6 +41,9 @@
     "x64",
     "arm64"
   ],
+  "engines": {
+    "bun": ">=1.3.14"
+  },
   "bin": {
     "rpx": "./launcher.sh",
     "reverse-proxy": "./launcher.sh"
@@ -48,11 +51,7 @@
   "files": [
     "README.md",
     "dist",
-    "launcher.sh",
-    "bin/rpx-linux-x64",
-    "bin/rpx-linux-arm64",
-    "bin/rpx-darwin-x64",
-    "bin/rpx-darwin-arm64"
+    "launcher.sh"
   ],
   "scripts": {
     "build": "bun build.ts && bun build --production ./bin/cli.ts --compile --bytecode --format=esm --outfile bin/rpx",
@@ -83,6 +82,12 @@
     "zip:windows-x64": "zip -j bin/rpx-windows-x64.zip bin/rpx-windows-x64.exe",
     "zip:darwin-x64": "zip -j bin/rpx-darwin-x64.zip bin/rpx-darwin-x64",
     "zip:darwin-arm64": "zip -j bin/rpx-darwin-arm64.zip bin/rpx-darwin-arm64"
+  },
+  "optionalDependencies": {
+    "@vuact/rpx-linux-x64": "0.12.0-vuact.0",
+    "@vuact/rpx-linux-arm64": "0.12.0-vuact.0",
+    "@vuact/rpx-darwin-x64": "0.12.0-vuact.0",
+    "@vuact/rpx-darwin-arm64": "0.12.0-vuact.0"
   },
   "devDependencies": {
     "@stacksjs/clapp": "^0.2.17",

@@ -9,12 +9,18 @@ afterEach(async () => {
   await Promise.all(temporaryDirectories.splice(0).map(directory => rm(directory, { recursive: true, force: true })))
 })
 
+/**
+ * The launcher picks the prebuilt binary for the running platform out of the
+ * optional dependency package that sits beside it, so the fixture mirrors an
+ * installed `node_modules/@vuact` scope rather than a single package directory.
+ */
 async function createFixture() {
-  const packageDir = await mkdtemp(path.join(tmpdir(), 'rpx-launcher-'))
-  temporaryDirectories.push(packageDir)
-  const binDir = path.join(packageDir, 'bin')
-  const fakeBinDir = path.join(packageDir, 'fake-bin')
-  await mkdir(binDir)
+  const root = await mkdtemp(path.join(tmpdir(), 'rpx-launcher-'))
+  temporaryDirectories.push(root)
+  const scope = path.join(root, 'node_modules', '@vuact')
+  const packageDir = path.join(scope, 'rpx')
+  const fakeBinDir = path.join(root, 'fake-bin')
+  await mkdir(packageDir, { recursive: true })
   await mkdir(fakeBinDir)
   await copyFile(path.resolve(import.meta.dir, '..', 'launcher.sh'), path.join(packageDir, 'launcher.sh'))
   await chmod(path.join(packageDir, 'launcher.sh'), 0o755)
@@ -28,7 +34,7 @@ async function createFixture() {
     '',
   ].join('\n'), 'utf8')
   await chmod(path.join(fakeBinDir, 'uname'), 0o755)
-  return { packageDir, binDir, fakeBinDir }
+  return { root, scope, packageDir, fakeBinDir }
 }
 
 function launch(fixture: Awaited<ReturnType<typeof createFixture>>, os: string, arch: string, args: string[] = []) {
@@ -40,16 +46,18 @@ function launch(fixture: Awaited<ReturnType<typeof createFixture>>, os: string, 
 }
 
 describe('rpx launcher', () => {
-  for (const [os, arch, executable] of [
+  for (const [os, arch, platform] of [
     ['Linux', 'x86_64', 'rpx-linux-x64'],
     ['Linux', 'aarch64', 'rpx-linux-arm64'],
     ['Darwin', 'x86_64', 'rpx-darwin-x64'],
     ['Darwin', 'arm64', 'rpx-darwin-arm64'],
   ] as const) {
-    test(`selects ${executable} and forwards every argument`, async () => {
+    test(`selects ${platform} and forwards every argument`, async () => {
       const fixture = await createFixture()
-      await writeFile(path.join(fixture.binDir, executable), "#!/usr/bin/env sh\nprintf '%s\\n' \"$*\"\n", 'utf8')
-      await chmod(path.join(fixture.binDir, executable), 0o755)
+      const binary = path.join(fixture.scope, platform, 'bin', 'rpx')
+      await mkdir(path.dirname(binary), { recursive: true })
+      await writeFile(binary, "#!/usr/bin/env sh\nprintf '%s\\n' \"$*\"\n", 'utf8')
+      await chmod(binary, 0o755)
 
       const result = launch(fixture, os, arch, ['serve', '--port', '8443'])
 

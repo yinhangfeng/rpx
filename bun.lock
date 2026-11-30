@@ -38,6 +38,28 @@
         "ts-images": "^0.2.32",
         "typescript": "^7.0.2",
       },
+      "optionalDependencies": {
+        "@vuact/rpx-darwin-arm64": "0.12.0-vuact.0",
+        "@vuact/rpx-darwin-x64": "0.12.0-vuact.0",
+        "@vuact/rpx-linux-arm64": "0.12.0-vuact.0",
+        "@vuact/rpx-linux-x64": "0.12.0-vuact.0",
+      },
+    },
+    "packages/rpx-darwin-arm64": {
+      "name": "@vuact/rpx-darwin-arm64",
+      "version": "0.12.0-vuact.0",
+    },
+    "packages/rpx-darwin-x64": {
+      "name": "@vuact/rpx-darwin-x64",
+      "version": "0.12.0-vuact.0",
+    },
+    "packages/rpx-linux-arm64": {
+      "name": "@vuact/rpx-linux-arm64",
+      "version": "0.12.0-vuact.0",
+    },
+    "packages/rpx-linux-x64": {
+      "name": "@vuact/rpx-linux-x64",
+      "version": "0.12.0-vuact.0",
     },
     "packages/vite-plugin": {
       "name": "vite-plugin-rpx",
@@ -55,6 +77,14 @@
     "@buddysh/buddy": ["@buddysh/buddy@0.11.20", "https://registry.npmjs.org/@buddysh/buddy/-/buddy-0.11.20.tgz", { "dependencies": { "@stacksjs/clapp": "^0.2.17", "ts-pantry": "^0.11.64" }, "peerDependencies": { "@anthropic-ai/sdk": ">=0.117.1 <0.123.0" }, "optionalPeers": ["@anthropic-ai/sdk"], "bin": { "bud": "./dist/bin/stacks.js", "buddy": "./dist/bin/entry.js", "stacks": "./dist/bin/stacks.js" } }, "sha512-E5r8wSEMRpZfTuV8+L9dTKhhr4j854lS4aQ10prkT+VtjeX4nOtTCSNAmZWbyfq1g1x3y7umtfDNFqHPoqC8bA=="],
 
     "@vuact/rpx": ["@vuact/rpx@workspace:packages/rpx"],
+
+    "@vuact/rpx-darwin-arm64": ["@vuact/rpx-darwin-arm64@workspace:packages/rpx-darwin-arm64"],
+
+    "@vuact/rpx-darwin-x64": ["@vuact/rpx-darwin-x64@workspace:packages/rpx-darwin-x64"],
+
+    "@vuact/rpx-linux-arm64": ["@vuact/rpx-linux-arm64@workspace:packages/rpx-linux-arm64"],
+
+    "@vuact/rpx-linux-x64": ["@vuact/rpx-linux-x64@workspace:packages/rpx-linux-x64"],
 
     "@cwcss/crosswind": ["@cwcss/crosswind@0.2.19", "https://registry.npmjs.org/@cwcss/crosswind/-/crosswind-0.2.19.tgz", { "dependencies": { "@stacksjs/clapp": "^0.2.0", "bunfig": "^0.15.17" }, "bin": { "crosswind": "./dist/cli.js" } }, "sha512-NswUZPNHbdkW4rxvmwjjIM7jyfQ/rr0X1J1uwjTUwixc3BXQs1Fk7pP5cC7MxkGGnmRTFs2O9J+U9tJ36ZJ7fQ=="],
 

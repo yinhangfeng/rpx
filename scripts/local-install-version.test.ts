@@ -24,5 +24,10 @@ test('install-local derives and restores a commit-derived package version', () =
   expect(script).toContain('local-install-version.ts')
   expect(script).toContain('manifest_backup=$(mktemp')
   expect(script).toContain('mv -f "$manifest_backup" "$pkg_dir/package.json"')
-  expect(script).toContain('npm install -g --force "$tarball"')
+  // The launcher package carries no binary: the platform package is installed
+  // first, then the launcher with optional dependencies omitted (its pins point
+  // at published versions, not at this +local build).
+  expect(script).toContain('npm install -g --force "$platform_tarball"')
+  expect(script).toContain('npm install -g --force --omit=optional "$tarball"')
+  expect(script).toContain('sync-platform-packages.ts')
 })
