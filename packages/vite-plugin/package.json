@@ -1,14 +1,14 @@
 {
   "name": "vite-plugin-rpx",
   "type": "module",
-  "version": "0.12.0-vuact.0",
+  "version": "0.12.0",
   "description": "A modern and smart reverse proxy. Vite plugin.",
   "author": "Chris Breuer <chris@stacksjs.org>",
   "license": "MIT",
-  "homepage": "https://github.com/stacksjs/rpx",
+  "homepage": "https://github.com/yinhangfeng/rpx",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/stacksjs/rpx.git"
+    "url": "git+https://github.com/yinhangfeng/rpx.git"
   },
   "bugs": {
     "url": "https://github.com/stacksjs/rpx/issues"

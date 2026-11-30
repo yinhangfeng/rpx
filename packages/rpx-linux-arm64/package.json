@@ -1,12 +1,12 @@
 {
   "name": "@vuact/rpx-linux-arm64",
-  "version": "0.12.0-vuact.0",
+  "version": "0.12.0",
   "description": "Prebuilt rpx CLI for linux-arm64. Installed automatically by @vuact/rpx.",
   "license": "MIT",
-  "homepage": "https://github.com/stacksjs/rpx",
+  "homepage": "https://github.com/yinhangfeng/rpx",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/stacksjs/rpx.git"
+    "url": "git+https://github.com/yinhangfeng/rpx.git"
   },
   "os": [
     "linux"
