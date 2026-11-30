@@ -294,6 +294,83 @@ describe('daemon dashboard site prefix', () => {
     }
   })
 
+  it('pauses implicit starts past the auto-start cap and allows a manual Start', async () => {
+    const registryDir = path.join(rpxDir, 'registry.d')
+    const uids = ['e'.repeat(32), 'f'.repeat(32)]
+    const fetches = new Map<string, (request: Request) => Promise<Response | undefined>>()
+    const launches: string[] = []
+    let exit!: (code: number) => void
+    const exited = new Promise<number>(resolve => { exit = resolve })
+    for (const [index, uid] of uids.entries()) {
+      await createPersistentService({
+        uid,
+        kind: 'managed',
+        persistence: 'persistent',
+        id: `cap-${index}`,
+        cwd: rpxDir,
+        command: ['bun', 'dev'],
+        idleTimeoutMs: 0,
+        listen: {
+          protocol: 'http',
+          address: '127.0.0.1',
+          port: 8443 + index,
+          resolvedAddress: '127.0.0.1',
+          resolvedPort: 8443 + index,
+        },
+        generation: 1,
+        createdAt: new Date().toISOString(),
+      }, { dir: registryDir })
+    }
+
+    const daemon = await startPlainDaemon({
+      onDemand: true,
+      supervisorOptions: {
+        maxAutoStartServices: 1,
+        launcher: (spec: { cwd: string }) => {
+          launches.push(spec.cwd)
+          return { pid: process.pid, exited, stop: () => exit(0) }
+        },
+        pickPort: async () => 18_000,
+        // Never ready, so the first boot keeps counting toward the cap.
+        probePort: async () => false,
+      },
+      listenerFactory: async (uid: string, target: ListenerTarget, fetch: ProxyFetchHandler) => {
+        fetches.set(uid, request => fetch(request, {} as never))
+        return { target, close: () => {} }
+      },
+    })
+    try {
+      const first = fetches.get(uids[0]!)!
+      const second = fetches.get(uids[1]!)!
+
+      const booted = await first(new Request('http://127.0.0.1:8443/', { headers: { Accept: 'text/html' } }))
+      expect(booted?.status).toBe(200)
+      expect(launches).toHaveLength(1)
+
+      // Opening the second service must not boot it: the panel says why.
+      const paused = await second(new Request('http://127.0.0.1:8444/', { headers: { Accept: 'text/html' } }))
+      expect(paused?.status).toBe(200)
+      const status = await (await second(new Request('http://127.0.0.1:8444/__rpx__/status.json')))!.json() as {
+        state: string
+        wakeBlocked?: { reason: string, limit: number, running: number }
+      }
+      expect(status.state).toBe('sleeping')
+      expect(status.wakeBlocked).toEqual({ reason: 'auto-start-limit', limit: 1, running: 1 })
+      expect(launches).toHaveLength(1)
+
+      // The dashboard's Start button is the explicit path and bypasses the cap.
+      const started = await second(new Request('http://127.0.0.1:8444/__rpx__/action/start', {
+        method: 'POST',
+        headers: { 'X-RPX-Action': '1' },
+      }))
+      expect(started?.status).toBe(200)
+      expect(launches).toHaveLength(2)
+    }
+    finally {
+      await daemon.stop()
+    }
+  })
+
   it('serves status.json for a sleeping service without waking it', async () => {
     await seedSleeping()
     const daemon = await startPlainDaemon()
@@ -856,6 +933,14 @@ describe('daemon unified Root CA', () => {
       },
     })
     try {
+      // startDashboardConsole() runs detached after the daemon starts, so its
+      // leaf (and dashboard.json) may land slightly later on a loaded runner.
+      const dashboardCertPath = path.join(rpxDir, 'dashboard-ca', 'rpx-local-host.crt')
+      for (let attempt = 0; attempt < 100; attempt++) {
+        if (await fsp.access(dashboardCertPath).then(() => true).catch(() => false))
+          break
+        await new Promise(resolve => setTimeout(resolve, 50))
+      }
       const canonicalPath = path.join(rpxDir, 'ca', 'rpx-root-ca.crt')
       const canonical = await fsp.readFile(canonicalPath, 'utf8')
       const ca = new X509Certificate(canonical)

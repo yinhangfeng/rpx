@@ -67,11 +67,25 @@ export type SiteLauncher = (spec: {
   logPath: string
 }) => SiteProcessHandle | Promise<SiteProcessHandle>
 
-export type SiteRequestStatus = 
+/**
+ * Why an implicit (page-open) start was refused instead of booting the site.
+ * Surfaced so the dashboard can explain the manual Start requirement.
+ */
+export interface AutoStartGate {
+  reason: 'auto-start-limit'
+  /** Configured cap (`daemon.maxAutoStartServices`). */
+  limit: number
+  /** Services currently running or still booting. */
+  running: number
+}
+
+export type SiteRequestStatus =
 | { kind: 'unknown' }
 | { kind: 'starting', host: string, sinceMs: number, source: ResolvedSite['source'], logTail: string }
 | { kind: 'ready', host: string }
 | { kind: 'failed', host: string, error: string, logTail: string }
+/** Implicit start refused by the auto-start cap; the caller should render the manual Start panel. */
+| { kind: 'sleeping', host: string, gate: AutoStartGate }
 
 /** A point-in-time view of one supervised site, for `rpx sites` / status. */
 export interface SiteSnapshot {
@@ -114,6 +128,14 @@ export interface SiteSupervisorOptions {
   reapIdleDefinitions?: boolean
   /** Sleeping duration (ms) before an idle registry definition is deleted. Default 10 days. */
   reapIdleDefinitionsAfterMs?: number
+  /**
+   * Cap on simultaneously running (or still booting) services for *implicit*
+   * starts. Once reached, {@link SiteSupervisor.onRequest} refuses to boot and
+   * reports `{ kind: 'sleeping' }` instead; explicit starts (`startByUid`,
+   * `restartByUid`, dashboard Start, `rpx start`) always bypass it.
+   * `0` (default) disables the cap; the daemon passes `daemon.maxAutoStartServices`.
+   */
+  maxAutoStartServices?: number
   // ── injection seams ──
   launcher?: SiteLauncher
   /** Probe whether a TCP port answers. Default {@link testPortConnectivity}. */
@@ -215,6 +237,7 @@ export class SiteSupervisor {
   private readonly checkCwdOnIdleDefault: boolean
   private readonly reapIdleDefinitions: boolean
   private readonly reapIdleDefinitionsAfterMs: number
+  private readonly maxAutoStartServices: number
 
   private readonly sites = new Map<ServiceUid, SiteState>()
   private readonly startFlights = new Map<ServiceUid, Promise<SiteState>>()
@@ -257,6 +280,7 @@ export class SiteSupervisor {
     this.checkCwdOnIdleDefault = opts.checkCwdOnIdleDefault ?? false
     this.reapIdleDefinitions = opts.reapIdleDefinitions ?? true
     this.reapIdleDefinitionsAfterMs = opts.reapIdleDefinitionsAfterMs ?? DEFAULT_REAP_IDLE_DEFINITIONS_AFTER_MS
+    this.maxAutoStartServices = opts.maxAutoStartServices ?? 0
 
     const reapInterval = opts.reapIntervalMs ?? DEFAULT_REAP_INTERVAL_MS
     this.reaper = setInterval(() => { void this.reapIdle() }, reapInterval)
@@ -284,15 +308,25 @@ export class SiteSupervisor {
       state = undefined
     }
 
+    // Implicit starts (a page open / an on-demand hit) respect the machine's
+    // concurrency cap: past it the site stays asleep and the caller renders the
+    // manual Start panel instead of booting a dev server.
     if (!state) {
       const site = resolved
       if (!site)
         return { kind: 'unknown' }
+      const gate = this.autoStartGate()
+      if (gate)
+        return this.gatedStatus(host, gate)
       state = await this.startFlight(this.runtimeSite(site))
     }
 
-    if (state.status === 'sleeping')
+    if (state.status === 'sleeping') {
+      const gate = this.autoStartGate()
+      if (gate)
+        return this.gatedStatus(host, gate)
       state = await this.startFlight(state.site)
+    }
     state.lastAccess = this.now()
 
     if (state.status === 'ready')
@@ -354,6 +388,43 @@ export class SiteSupervisor {
     }
     state.lastAccess = this.now()
     return this.snapshotFor(state)
+  }
+
+  /**
+   * The current implicit-start gate, or `undefined` when the cap is disabled or
+   * not reached. Counts services that are running or still booting, so a burst
+   * of page opens cannot all slip past the limit before the first ones settle.
+   */
+  autoStartGate(): AutoStartGate | undefined {
+    const limit = this.maxAutoStartServices
+    if (!Number.isFinite(limit) || limit <= 0)
+      return undefined
+    let running = 0
+    for (const state of this.sites.values()) {
+      if (state.status === 'ready' || state.status === 'starting')
+        running++
+    }
+    return running >= limit ? { reason: 'auto-start-limit', limit, running } : undefined
+  }
+
+  /**
+   * Implicit wake addressed by uid (dedicated-listener traffic). Same contract
+   * as {@link onRequest}, but honors the auto-start cap. Explicit
+   * {@link startByUid} stays the uncapped path used by `rpx start` and the
+   * dashboard's Start action.
+   */
+  async startByUidIfAllowed(uid: ServiceUid): Promise<{ snapshot: SiteSnapshot } | { gate: AutoStartGate }> {
+    const gate = this.autoStartGate()
+    if (gate) {
+      debugLog('sites', `auto-start paused for ${uid} (${gate.running}/${gate.limit} running)`, this.verbose)
+      return { gate }
+    }
+    return { snapshot: await this.startByUid(uid) }
+  }
+
+  private gatedStatus(host: string, gate: AutoStartGate): SiteRequestStatus {
+    debugLog('sites', `auto-start paused for ${host} (${gate.running}/${gate.limit} running)`, this.verbose)
+    return { kind: 'sleeping', host, gate }
   }
 
   adoptGeneration(uid: ServiceUid, expectedGeneration: number, generation: number): void {

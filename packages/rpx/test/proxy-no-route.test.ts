@@ -107,6 +107,34 @@ describe('createProxyFetchHandler — onNoRoute fallback', () => {
     expect(events).toEqual(['open', 'close'])
   })
 
+  it('closes HTTP activity exactly once when the request aborts before its response body is consumed', async () => {
+    const events: string[] = []
+    const controller = new AbortController()
+    const handler = createProxyFetchHandler(() => ({
+      static: resolveStaticRoute('.', false),
+      basePath: '/',
+      activity: {
+        httpOpen: () => events.push('open'),
+        httpClose: () => events.push('close'),
+        websocketOpen() {},
+        websocketMessage() {},
+        websocketClose() {},
+      },
+    }))
+
+    const response = await handler(new Request('http://myapp.localhost/missing', {
+      headers: { host: 'myapp.localhost' },
+      signal: controller.signal,
+    }))
+    expect(response).toBeDefined()
+    expect(response!.body).not.toBeNull()
+
+    controller.abort()
+    await Promise.resolve()
+
+    expect(events).toEqual(['open', 'close'])
+  })
+
   it('still 404s when retry is signalled but the route is still missing', async () => {
     const handler = createProxyFetchHandler(
       () => undefined,

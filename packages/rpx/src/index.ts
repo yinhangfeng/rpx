@@ -293,6 +293,7 @@ export type {
 
 export { SiteSupervisor } from './site-supervisor'
 export type {
+  AutoStartGate,
   SiteLauncher,
   SiteProcessHandle,
   SiteRequestStatus,
@@ -300,7 +301,7 @@ export type {
   SiteSupervisorOptions,
 } from './site-supervisor'
 
-export { escapeHtml, renderFailedPage, renderStartingPage } from './site-splash'
+export { escapeHtml, renderAutoStartPausedPage, renderFailedPage, renderStartingPage } from './site-splash'
 export { SiteActivity } from './site-activity'
 export type { RouteActivity, SiteActivitySnapshot } from './site-activity'
 export { assertNoDedicatedListenerConflicts, assertSameNumberUpstreamIsLoopback, DedicatedListenerRegistry, normalizeListenerTarget, selectLanIPv4 } from './dedicated-listeners'

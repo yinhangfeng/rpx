@@ -52,14 +52,36 @@ const STYLE = `
   table { border-collapse: collapse; width: 100%; white-space: nowrap }
   th, td { text-align: left; padding: .45rem .7rem; border-bottom: 1px solid #1c1f26 }
   th { color: #9aa1ad; font-weight: 500; background: #101216; position: sticky; top: 0 }
+  /* The Uptime/Idle columns tick on every poll. Under the default auto table
+    layout a duration that gains a digit widens its column and shifts every
+    column to its right, so the whole list jumps while the user is reading it.
+    Fixed layout takes column widths from the colgroup and ignores content;
+    tabular numerals keep the digits themselves from jittering. */
+  #services-table { table-layout: fixed }
+  #services-table th, #services-table td { overflow: hidden; text-overflow: ellipsis }
+  #services-table .service-row-link, #services-table .cwd-path {
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  #services-table .cwd-path { max-width: 100% }
+  .num { font-variant-numeric: tabular-nums }
   tr.service-row a { display: block; color: inherit; text-decoration: none }
   tr.service-row:hover { background: #12151b }
-  .cwd-path { display: inline-block; max-width: 34rem; overflow: hidden; vertical-align: bottom }
+  .row-actions { display: flex; align-items: center; gap: .3rem }
+  .row-action { padding: .15rem .45rem; font-size: 11px; white-space: nowrap; border-radius: 5px }
   .open-service-button {
     display: inline-flex !important; align-items: center; padding: .2rem .55rem;
     border: 1px solid #323846; border-radius: 6px; color: #8ab4f8 !important;
   }
   .open-service-button:hover { border-color: #4a5264 }
+  /* Row-action feedback is a fixed overlay so it can never reflow the table. */
+  .toast {
+    position: fixed; right: 1.25rem; bottom: 1.25rem; z-index: 10;
+    max-width: min(60ch, 90vw); padding: .6rem .9rem;
+    background: #16181d; border: 1px solid #323846; border-radius: 8px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, .45); color: #cbd2dc;
+    overflow-wrap: anywhere;
+  }
+  .toast.error { border-color: #7f2d2d; color: #fca5a5 }
   .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: .4rem }
   .dot.running, .dot.active { background: #4ade80 }
   .dot.sleeping { background: #6b7280 }
@@ -144,6 +166,9 @@ const APP_SCRIPT = `
   var latestResource = null
   var resourceStale = false
   var logSource = null
+  // uid -> latest DTO, so delegated row actions act on the freshest capabilities
+  // without re-reading the DOM.
+  var servicesByUid = Object.create(null)
 
   function el(id) { return document.getElementById(id) }
   function esc(value) {
@@ -158,6 +183,12 @@ const APP_SCRIPT = `
     var h = Math.floor(s / 3600); s -= h * 3600
     var m = Math.floor(s / 60); s -= m * 60
     return (d ? d + 'd ' : '') + (h || d ? h + 'h ' : '') + (m || h || d ? m + 'm ' : '') + s + 's'
+  }
+  function fmtRegistrationTime(value) {
+    if (!value) return '—'
+    var date = new Date(value)
+    if (Number.isNaN(date.getTime())) return '—'
+    return date.toLocaleString()
   }
   function idleLabel(s) {
     var a = s.activity || {}
@@ -241,6 +272,85 @@ const APP_SCRIPT = `
       ? '<a class="service-row-link" href="' + esc(s.dashboardUrl) + '">' + esc(text) + '</a>'
       : esc(text)
   }
+
+  // Lifecycle controls live on each row so a service can be started, restarted
+  // or stopped without opening its panel. Only the verbs the DTO reports as
+  // available are rendered: a sleeping service shows Start, a running one shows
+  // Restart/Stop, and a static route (no managed process) shows none.
+  function rowActionSig(s) {
+    var c = s.capabilities || {}
+    return (c.canStart ? '1' : '0') + (c.canRestart ? '1' : '0') + (c.canStop ? '1' : '0')
+      + '|' + (safePublicUrl(s.publicUrl) || '')
+  }
+  function rowActionsHtml(s) {
+    var c = s.capabilities || {}
+    var buttons = ''
+    if (c.canStart) buttons += '<button type="button" class="row-action" data-action="start">Start</button>'
+    if (c.canRestart) buttons += '<button type="button" class="row-action" data-action="restart">Restart</button>'
+    if (c.canStop) buttons += '<button type="button" class="row-action" data-action="stop">Stop</button>'
+    var publicUrl = safePublicUrl(s.publicUrl)
+    var open = publicUrl
+      ? '<a class="open-service-button" href="' + esc(publicUrl) + '" target="_blank" rel="noopener noreferrer">Open &#8599;</a>'
+      : ''
+    if (!buttons && !open) return '—'
+    return (buttons ? '<span class="row-actions">' + buttons + '</span>' : '') + open
+  }
+  function renderRowActions(cell, s) {
+    if (!cell || !s) return
+    var sig = rowActionSig(s)
+    if (cell.dataset.sig === sig && cell.dataset.pending !== '1') return
+    cell.innerHTML = rowActionsHtml(s)
+    cell.dataset.sig = sig
+    delete cell.dataset.pending
+  }
+
+  // Transient feedback for row actions. A toast keeps the table's own layout
+  // untouched — surfacing errors inside a fixed-width cell would clip them.
+  var toastTimer = null
+  function showToast(message, isError) {
+    var node = el('toast')
+    if (!node) return
+    node.textContent = message
+    node.className = isError ? 'toast error' : 'toast'
+    node.hidden = false
+    if (toastTimer) clearTimeout(toastTimer)
+    toastTimer = setTimeout(function () { node.hidden = true }, isError ? 10000 : 4000)
+  }
+  function serviceLabel(s) { return s.id || displayId(s) || s.host }
+  // Delegated from #services-body: rows are reconciled in place, so a listener
+  // per button would be lost or duplicated across polls.
+  function onRowActionClick(event) {
+    var target = event.target
+    var button = target && target.closest ? target.closest('button[data-action]') : null
+    if (!button || button.disabled) return
+    var cell = button.closest('td.actions-cell')
+    var row = cell && cell.closest('tr.service-row')
+    if (!cell || !row) return
+    var s = servicesByUid[row.dataset.uid]
+    if (!s) return
+    var verb = button.dataset.action
+    var label = serviceLabel(s)
+    cell.dataset.pending = '1'
+    cell.querySelectorAll('button[data-action]').forEach(function (item) { item.disabled = true })
+    button.textContent = verb.charAt(0).toUpperCase() + verb.slice(1) + '…'
+    fetch(actionUrl(s.uid, verb), { method: 'POST', headers: { 'X-RPX-Action': '1' } })
+      .then(async function (res) {
+        var body = await res.text()
+        if (!res.ok) throw new Error(body || 'HTTP ' + res.status)
+        showToast(verb + ' ' + label + ': ok')
+        refresh()
+      })
+      .catch(function (err) {
+        showToast(verb + ' ' + label + ' failed: ' + String((err && err.message) || err), true)
+      })
+      .finally(function () {
+        // Restore the buttons now; the next poll re-renders them from the new
+        // capabilities (a started service no longer offers Start).
+        cell.dataset.sig = ''
+        renderRowActions(cell, servicesByUid[s.uid])
+      })
+  }
+
   function serviceRowHtml(s) {
     var dashboardAttr = ' data-dashboard-url="' + esc(s.dashboardUrl || '') + '"'
     var dot = '<span class="dot ' + esc(s.state) + '"></span>'
@@ -249,9 +359,6 @@ const APP_SCRIPT = `
       : dot
     var publicUrl = safePublicUrl(s.publicUrl)
     var cwd = s.cwd || ''
-    var open = publicUrl
-      ? '<a class="open-service-button" href="' + esc(publicUrl) + '" target="_blank" rel="noopener noreferrer">Open &#8599;</a>'
-      : '—'
     return '<tr class="service-row" data-uid="' + esc(s.uid) + '"' + dashboardAttr + '>'
       + '<td>' + linkedDot + '</td>'
       + '<td>' + (s.dashboardUrl ? '<a class="service-row-link" href="' + esc(s.dashboardUrl) + '"><code>' + esc(displayId(s)) + '</code></a>' : '<code>' + esc(displayId(s)) + '</code>') + '</td>'
@@ -260,11 +367,12 @@ const APP_SCRIPT = `
       + '<td>' + (s.dashboardUrl ? '<a class="service-row-link" href="' + esc(s.dashboardUrl) + '"><code class="cwd-path" title="' + esc(cwd) + '">' + esc(compactPath(cwd) || '—') + '</code></a>' : '<code class="cwd-path" title="' + esc(cwd) + '">' + esc(compactPath(cwd) || '—') + '</code>') + '</td>'
       + '<td>' + globalCell(s, s.kind) + '</td>'
       + '<td>' + globalCell(s, s.upstream || (s.listener && s.listener.resolvedPort) || '-') + '</td>'
-      + '<td>' + globalCell(s, s.pid == null ? '-' : s.pid) + '</td>'
-      + '<td>' + globalCell(s, fmtMs(s.uptimeMs)) + '</td>'
-      + '<td>' + globalCell(s, idleLabel(s)) + '</td>'
-      + '<td>' + globalCell(s, ((s.activity || {}).activeHttp || 0) + '/' + ((s.activity || {}).activeWebSockets || 0)) + '</td>'
-      + '<td>' + open + '</td>'
+      + '<td class="num">' + globalCell(s, s.pid == null ? '-' : s.pid) + '</td>'
+      + '<td class="num">' + globalCell(s, fmtMs(s.uptimeMs)) + '</td>'
+      + '<td class="num">' + globalCell(s, idleLabel(s)) + '</td>'
+      + '<td class="num">' + globalCell(s, ((s.activity || {}).activeHttp || 0) + '/' + ((s.activity || {}).activeWebSockets || 0)) + '</td>'
+      + '<td class="num">' + globalCell(s, fmtRegistrationTime(s.createdAt)) + '</td>'
+      + '<td class="actions-cell" data-sig="' + esc(rowActionSig(s)) + '">' + rowActionsHtml(s) + '</td>'
       + '</tr>'
   }
   function patchDashboardCell(cell, dashboardUrl) {
@@ -286,30 +394,11 @@ const APP_SCRIPT = `
   function globalCellNode(cell) {
     return cell && (cell.querySelector(':scope > .service-row-link') || cell)
   }
-  function patchOpenServiceCell(cell, publicUrl) {
-    if (!cell) return
-    var link = cell.querySelector('.open-service-button')
-    if (!publicUrl) {
-      if (link) link.remove()
-      setText(cell, '—')
-      return
-    }
-    if (!link) {
-      cell.textContent = ''
-      link = document.createElement('a')
-      link.className = 'open-service-button'
-      link.target = '_blank'
-      link.rel = 'noopener noreferrer'
-      link.textContent = 'Open ↗'
-      cell.appendChild(link)
-    }
-    link.setAttribute('href', publicUrl)
-  }
   function updateServiceRow(row, s) {
     var cells = row.cells
     var dashboardUrl = s.dashboardUrl || ''
     if (row.dataset.dashboardUrl !== dashboardUrl) {
-      for (var index = 0; index < 11; index++)
+      for (var index = 0; index < 12; index++)
         patchDashboardCell(cells[index], dashboardUrl)
       row.dataset.dashboardUrl = dashboardUrl
     }
@@ -332,12 +421,15 @@ const APP_SCRIPT = `
     setText(globalCellNode(cells[9]), idleLabel(s))
     var a = s.activity || {}
     setText(globalCellNode(cells[10]), (a.activeHttp || 0) + '/' + (a.activeWebSockets || 0))
-    patchOpenServiceCell(cells[11], safeUrl)
+    setText(globalCellNode(cells[11]), fmtRegistrationTime(s.createdAt))
+    renderRowActions(cells[12], s)
     return row
   }
   function patchServices(services) {
     var body = el('services-body')
     if (!body) return
+    servicesByUid = Object.create(null)
+    services.forEach(function (s) { servicesByUid[s.uid] = s })
     var existing = Object.create(null)
     body.querySelectorAll('tr.service-row').forEach(function (row) { existing[row.dataset.uid] = row })
     var seen = Object.create(null)
@@ -452,6 +544,7 @@ const APP_SCRIPT = `
       +   '<span data-field="state-error">' + (s.error ? esc(' — ' + s.error) : '') + '</span></dd>'
       + '<dt data-boot-hide>PID</dt><dd data-field="pid" data-boot-hide>' + esc(s.pid == null ? '-' : s.pid) + '</dd>'
       + '<dt data-boot-hide>Uptime / idle</dt><dd data-field="uptime" data-boot-hide>' + fmtMs(s.uptimeMs) + ' / ' + idleLabel(s) + '</dd>'
+      + '<dt data-boot-hide>Registered</dt><dd data-field="registered" data-boot-hide>' + fmtRegistrationTime(s.createdAt) + '</dd>'
       + '<dt data-boot-hide>Resources</dt><dd data-field="resources" data-boot-hide>-</dd>'
       + '<dt data-boot-hide>Upstream</dt><dd data-field="upstream" data-boot-hide>' + esc(s.upstream || s.upstreamPort || '-') + '</dd>'
       + '<dt>Command</dt><dd><code data-field="command">' + esc((s.command || []).join(' ')) + '</code></dd>'
@@ -592,6 +685,7 @@ const APP_SCRIPT = `
     setText(field(detail, 'state-error'), s.error ? ' — ' + s.error : '')
     setText(field(detail, 'pid'), s.pid == null ? '-' : s.pid)
     setText(field(detail, 'uptime'), fmtMs(s.uptimeMs) + ' / ' + idleLabel(s))
+    setText(field(detail, 'registered'), fmtRegistrationTime(s.createdAt))
     setText(field(detail, 'upstream'), s.upstream || s.upstreamPort || '-')
     setText(field(detail, 'command'), (s.command || []).join(' '))
     setText(field(detail, 'cwd'), s.cwd || '-')
@@ -634,7 +728,9 @@ const APP_SCRIPT = `
       setText(sub, s.error || 'Check the logs below, fix the cause, then restart.')
     } else if (s.state === 'sleeping') {
       setText(title, s.host + ' is not running')
-      setText(sub, 'Use Start below to boot it.')
+      setText(sub, s.wakeBlocked
+        ? 'Auto-start is paused: ' + s.wakeBlocked.running + ' of ' + s.wakeBlocked.limit + ' allowed services are already running. Press Start to boot it manually.'
+        : 'Use Start below to boot it.')
     } else {
       setText(title, s.host + ' is ready')
       setText(sub, 'Opening the app…')
@@ -696,8 +792,14 @@ const APP_SCRIPT = `
 
   // First paint from the bootstrap, then polls patch in place.
   if (scope === 'global') {
+    servicesByUid = Object.create(null)
+    ;(boot.status.services || []).forEach(function (s) { servicesByUid[s.uid] = s })
     el('services-body').innerHTML = (boot.status.services || []).map(serviceRowHtml).join('')
     patchGlobalMeta(boot.status)
+    // One delegated listener for every row's lifecycle buttons: rows are
+    // reconciled in place, so per-row listeners would leak across polls.
+    var actionsBody = el('services-body')
+    if (actionsBody) actionsBody.addEventListener('click', onRowActionClick)
   } else {
     mountSite(boot.status)
   }
@@ -740,10 +842,26 @@ export function renderDashboardHtml(options: RenderDashboardOptions): Response {
     <h2>Services</h2>
     <div class="table-wrap">
       <table id="services-table">
-        <thead><tr><th></th><th>ID</th><th>Host</th><th>Public URL</th><th>CWD</th><th>Kind</th><th>Upstream / port</th><th>PID</th><th>Uptime</th><th>Idle</th><th>HTTP/WS</th><th>Actions</th></tr></thead>
+        <colgroup>
+          <col style="width: 2.5rem">
+          <col style="width: 11rem">
+          <col style="width: 10rem">
+          <col style="width: 15rem">
+          <col style="width: 20rem">
+          <col style="width: 5.5rem">
+          <col style="width: 9rem">
+          <col style="width: 5.5rem">
+          <col style="width: 7.5rem">
+          <col style="width: 7.5rem">
+          <col style="width: 5rem">
+          <col style="width: 12rem">
+          <col style="width: 14rem">
+        </colgroup>
+        <thead><tr><th></th><th>ID</th><th>Host</th><th>Public URL</th><th>CWD</th><th>Kind</th><th>Upstream / port</th><th>PID</th><th>Uptime</th><th>Idle</th><th>HTTP/WS</th><th>Registered</th><th>Actions</th></tr></thead>
         <tbody id="services-body"></tbody>
       </table>
     </div>
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
     `
     : `${siteHeader}${bootBanner}<div id="detail-container"></div>`
 

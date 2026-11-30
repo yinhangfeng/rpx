@@ -5,6 +5,7 @@ import {
   DEFAULT_DAEMON_STARTUP_TIMEOUT_MS,
   DEFAULT_DISCOVERY_IDLE_TIMEOUT_MS,
   DEFAULT_DISCOVERY_TLDS,
+  DEFAULT_MAX_AUTO_START_SERVICES,
   DEFAULT_REAP_IDLE_DEFINITIONS_AFTER_MS,
   defaultDaemonMachineConfig,
   defaultMachineConfig,
@@ -33,6 +34,7 @@ describe('daemon machine config', () => {
     checkCwdOnIdle: false,
     reapIdleDefinitions: true,
     reapIdleDefinitionsAfterMs: DEFAULT_REAP_IDLE_DEFINITIONS_AFTER_MS,
+    maxAutoStartServices: DEFAULT_MAX_AUTO_START_SERVICES,
   }
 
   it('disables the shared :80/:443 gateway by default', () => {
@@ -72,6 +74,16 @@ describe('daemon machine config', () => {
     expect(resolveDaemonMachineConfig({ reapIdleDefinitionsAfterMs: 60_000 })).toMatchObject({ reapIdleDefinitionsAfterMs: 60_000 })
     expect(() => resolveDaemonMachineConfig({ checkCwdOnIdle: 'yes' })).toThrow(/checkCwdOnIdle/)
     expect(() => resolveDaemonMachineConfig({ reapIdleDefinitionsAfterMs: 0 })).toThrow(/reapIdleDefinitionsAfterMs/)
+  })
+
+  it('defaults the auto-start cap to 6 and accepts 0 to disable it', () => {
+    expect(DEFAULT_MAX_AUTO_START_SERVICES).toBe(6)
+    expect(defaultDaemonMachineConfig().maxAutoStartServices).toBe(6)
+    expect(resolveDaemonMachineConfig({ maxAutoStartServices: 12 })).toMatchObject({ maxAutoStartServices: 12 })
+    expect(resolveDaemonMachineConfig({ maxAutoStartServices: 0 })).toMatchObject({ maxAutoStartServices: 0 })
+    expect(() => resolveDaemonMachineConfig({ maxAutoStartServices: -1 })).toThrow(/maxAutoStartServices/)
+    expect(() => resolveDaemonMachineConfig({ maxAutoStartServices: 2.5 })).toThrow(/maxAutoStartServices/)
+    expect(() => resolveDaemonMachineConfig({ maxAutoStartServices: '6' })).toThrow(/maxAutoStartServices/)
   })
 
   it.each([
@@ -139,6 +151,7 @@ describe('loadMachineConfig file handling', () => {
       checkCwdOnIdle: false,
       reapIdleDefinitions: true,
       reapIdleDefinitionsAfterMs: DEFAULT_REAP_IDLE_DEFINITIONS_AFTER_MS,
+      maxAutoStartServices: DEFAULT_MAX_AUTO_START_SERVICES,
     })
     expect(loaded.dashboard === false ? false : loaded.dashboard.management).toMatchObject({ port: 9000 })
   })
