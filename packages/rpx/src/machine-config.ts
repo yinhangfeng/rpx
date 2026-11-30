@@ -34,8 +34,8 @@ export const DAEMON_HTTPS_PORT_DISABLED = 0
 export const DEFAULT_DAEMON_STARTUP_TIMEOUT_MS: number = 120_000
 /** Development suffixes used for convention discovery when `daemon.onDemand.tlds` is omitted. */
 export const DEFAULT_DISCOVERY_TLDS: string[] = ['localhost', 'test']
-/** Default idle sleep for convention-discovered projects: 30 minutes. */
-export const DEFAULT_DISCOVERY_IDLE_TIMEOUT_MS: number = 30 * 60_000
+/** Default idle sleep for convention-discovered projects: 15 minutes. */
+export const DEFAULT_DISCOVERY_IDLE_TIMEOUT_MS: number = 15 * 60_000
 
 const MIN_LISTEN_PORT_START = 1024
 const MAX_PORT = 65535

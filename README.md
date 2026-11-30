@@ -381,6 +381,10 @@ open its URL**. While it starts, the browser shows a "starting…" page and swit
 to the live app when it is ready. Idle services sleep and retain their identity
 and wake-up route.
 
+The default idle sleep is **15 minutes**. Set `--idle-timeout` or the service's
+`idleTimeoutMs` to override it; `0` disables idle sleep. Existing persistent
+registrations keep their stored timeout until explicitly updated.
+
 ```sh
 # On Linux this enables and starts rpx-daemon.service; it is independent of
 # the initiating terminal or agent task. macOS and Windows stay detached.
@@ -459,6 +463,16 @@ rpx ps                  # daemon and all descendants
 rpx ps web              # selected service and all descendants
 rpx ps web --json       # machine-readable resource snapshot
 ```
+
+Open `/config?path=<encoded absolute config path>` directly on the
+management listener for a project service table. No CLI preparation, project
+registration, token or expiring URL is required. Add `embed=1` for iframe mode;
+`rpx dashboard --config ./rpx.config.ts --json` is only an optional URL helper.
+The view combines config identities and live state, checkout-relative paths,
+single-service controls and real preview links. It shares the management console's
+network trust boundary: anyone with access can select and execute a local TS config.
+See [project dashboard](docs/features/project-dashboard.md) for execution, embedding
+and daemon version requirements.
 
 `rpx ps` performs one on-demand sample and never scans every service
 independently. An uncached sample takes approximately 500 ms. Process-tree
@@ -775,7 +789,12 @@ output. `sites [selector]` narrows to one service using the same locators as
 `--id` / `--to` / `--listen-port` / `--cwd` / `--cwd-key`); `--json` then prints
 a single object. A selector-less `sites` still lists everything and never
 implicitly narrows to the current directory, and `--running` cannot be combined
-with a selector. `logs` reads its uid-named log without changing state; `logs --follow` or `-f` starts with the last 15 lines and streams new appends. `stop` leaves a
+with a selector. `inspect [selector] --json` is the read-only status reader for
+external tools that poll live state: unlike `sites` it never upgrades, restarts,
+or spawns the daemon (it reads the snapshot with auto-upgrade disabled and daemon
+liveness from the pid file), and it always emits the same
+`{schemaVersion, daemon, services, unavailable?}` envelope — `services` stays an
+array, holding exactly one entry when a selector is given. `logs` reads its uid-named log without changing state; `logs --follow` or `-f` starts with the last 15 lines and streams new appends. `stop` leaves a
 persistent service `sleeping`, retaining its definition and listener; stopping
 an ephemeral service deletes its in-memory definition and listener and makes
 its uid invalid. Idle sleep retains either kind for wake-up, but ephemeral

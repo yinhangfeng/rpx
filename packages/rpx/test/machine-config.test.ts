@@ -49,6 +49,12 @@ describe('daemon machine config', () => {
     expect(defaultDaemonMachineConfig().onDemand).toBeUndefined()
   })
 
+  it.each([undefined, 0, 20 * 60_000])('defaults machine discovery idle sleep to fifteen minutes without replacing an override (%s)', (idleTimeoutMs) => {
+    expect(DEFAULT_DISCOVERY_IDLE_TIMEOUT_MS).toBe(900_000)
+    expect(resolveDaemonMachineConfig({ onDemand: { roots: ['~/work'], idleTimeoutMs } }).onDemand?.idleTimeoutMs)
+      .toBe(idleTimeoutMs ?? 900_000)
+  })
+
   it('normalizes discovery roots and optional defaults', () => {
     expect(resolveDaemonMachineConfig({ onDemand: { roots: ['~/work'] } }).onDemand).toEqual({
       roots: ['~/work'],

@@ -4,6 +4,7 @@
  * JSON bootstrap (`window.__RPX__`); afterwards the page only uses fetch/SSE
  * and keeps working across daemon restarts.
  */
+import { DASHBOARD_ICON } from './dashboard-icon'
 import type { GlobalStatusDto, SiteStatusDto } from './dashboard-status'
 import { escapeHtml } from './site-splash'
 
@@ -870,7 +871,7 @@ export function renderDashboardHtml(options: RenderDashboardOptions): Response {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="icon" href="data:,">
+<link rel="icon" type="image/svg+xml" href="${DASHBOARD_ICON}">
 <title>${bootMode ? 'Starting service' : 'rpx dashboard'}</title>
 <style>${STYLE}</style>
 </head>

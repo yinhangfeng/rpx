@@ -35,14 +35,7 @@ if (unknown.length > 0) {
 }
 const targets = requested.length > 0 ? TARGETS.filter(t => requested.includes(t.id)) : TARGETS
 
-if (!Bun.which('zip')) {
-  console.error('error: `zip` binary not found in PATH')
-  process.exit(1)
-}
-
-const repoRoot = path.resolve(import.meta.dir, '..')
-const cliEntry = path.join(repoRoot, 'packages/rpx/bin/cli.ts')
-const outDir = path.join(repoRoot, 'packages/rpx/bin')
+const outDir = path.resolve('packages/rpx/bin')
 mkdirSync(outDir, { recursive: true })
 
 let failed = 0
@@ -53,15 +46,18 @@ for (const target of targets) {
   const compile = Bun.spawnSync([
     'bun',
     'build',
-    '--production',
-    cliEntry,
+    'packages/rpx/bin/cli.ts',
     '--compile',
-    '--external',
-    '@zig-utils/anti-virus',
+    // Precompiled bytecode removes the per-start parse/compile pass; --format=esm
+    // is required because --bytecode otherwise defaults to cjs, which cannot hold
+    // the top-level await in the dependency tree.
+    '--bytecode',
+    '--format=esm',
+    '--minify',
     `--target=${target.bun}`,
     '--outfile',
     binary,
-  ], { cwd: repoRoot, stdout: 'inherit', stderr: 'inherit' })
+  ], { stdout: 'inherit', stderr: 'inherit' })
 
   if (compile.exitCode !== 0) {
     console.error(`FAIL ${target.name}: compile failed`)
@@ -73,7 +69,6 @@ for (const target of targets) {
   // rather than packages/rpx/bin/... paths.
   rmSync(zip, { force: true })
   const archive = Bun.spawnSync(['zip', '-j', '-q', zip, binary], { stdout: 'inherit', stderr: 'inherit' })
-  rmSync(binary, { force: true })
   if (archive.exitCode !== 0) {
     console.error(`FAIL ${target.name}: zip failed`)
     failed++

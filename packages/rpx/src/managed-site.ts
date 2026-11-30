@@ -5,7 +5,7 @@ import { dirname, isAbsolute, resolve } from 'node:path'
 import { tryLoadConfig as defaultTryLoadConfig } from 'bunfig'
 import { normalizeCwdKey, normalizeServiceHostname } from './service-identity'
 
-const DEFAULT_IDLE_TIMEOUT_MS = 30 * 60_000
+const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60_000
 const ID_PATTERN = /^[a-zA-Z0-9._-]+$/
 
 export interface ManagedServiceInput {

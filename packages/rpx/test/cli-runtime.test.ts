@@ -88,7 +88,9 @@ async function rewriteDaemonVersion(daemonVersion?: string) {
   else state.version = daemonVersion
   await fsp.writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`)
 }
-const worker = ['--', process.execPath, '-e', 'console.log("worker-started"); Bun.serve({hostname: "127.0.0.1", port: Number(process.env.PORT), fetch: () => new Response("ok")})']
+// `|| 0`: on the discover-ports path rpx injects no PORT, and Bun >=1.4 rejects
+// a NaN port instead of silently picking one, so fall back to an ephemeral port.
+const worker = ['--', process.execPath, '-e', 'console.log("worker-started"); Bun.serve({hostname: "127.0.0.1", port: Number(process.env.PORT) || 0, fetch: () => new Response("ok")})']
 const server = ['--', process.execPath, '-e', 'Bun.serve({hostname: "127.0.0.1", port: Number(process.env.PORT), fetch: () => new Response("ok")})']
 function freePort(): number {
   const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })

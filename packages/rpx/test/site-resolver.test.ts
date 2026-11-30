@@ -31,6 +31,21 @@ const HOME = '/home/dev'
 const UID = '11111111111111111111111111111111' as ServiceUid
 
 describe('resolvedSiteFromRegistry', () => {
+  it.each([undefined, 0, 20 * 60_000, 30 * 60_000])('uses fifteen minutes only when a persisted timeout is missing (%s)', (idleTimeoutMs) => {
+    const entry: ManagedRegistryEntry = {
+      uid: UID,
+      kind: 'managed',
+      persistence: 'persistent',
+      cwd: '/srv/app',
+      command: ['bun', 'dev'],
+      generation: 1,
+      createdAt: '2026-09-13T00:00:00.000Z',
+      idleTimeoutMs,
+    }
+
+    expect(resolvedSiteFromRegistry(entry).idleTimeoutMs).toBe(idleTimeoutMs ?? 900_000)
+  })
+
   it('carries API type and defaults legacy registry records to web', () => {
     const api = resolvedSiteFromRegistry({
       uid: UID,
@@ -271,7 +286,16 @@ describe('createSiteResolver — discovery', () => {
     expect(resolver.resolve('docs.myapp.localhost')).toBeNull()
   })
 
-  it('applies the default idle timeout', () => {
+  it.each([undefined, 0, 20 * 60_000])('defaults discovered sites to fifteen minutes while retaining a configured timeout (%s)', (idleTimeoutMs) => {
+    const probes = fakeProbes({
+      dirs: ['/home/dev/Code/myapp'],
+      files: { '/home/dev/Code/myapp/buddy': '' },
+    })
+    const resolver = createSiteResolver({ ...baseConfig, idleTimeoutMs }, { ...probes, homeDir: HOME })
+    expect(resolver.resolve('myapp.localhost')?.idleTimeoutMs).toBe(idleTimeoutMs ?? 900_000)
+  })
+
+  it('applies the configured discovery idle timeout', () => {
     const probes = fakeProbes({
       dirs: ['/home/dev/Code/myapp'],
       files: { '/home/dev/Code/myapp/buddy': '' },
@@ -282,6 +306,16 @@ describe('createSiteResolver — discovery', () => {
 })
 
 describe('createSiteResolver — explicit sites', () => {
+  it.each([undefined, 0, 20 * 60_000])('defaults explicit sites to fifteen minutes while retaining an override (%s)', (idleTimeoutMs) => {
+    const resolver = createSiteResolver({
+      enabled: true,
+      sites: [{ id: 'app', to: 'app.localhost', cwd: '/srv/app', command: 'bun dev', selfRegisters: true, idleTimeoutMs }],
+    }, { ...fakeProbes(), homeDir: HOME })
+
+    expect(resolver.resolve('app.localhost')?.idleTimeoutMs).toBe(idleTimeoutMs ?? 900_000)
+    expect(resolver.resolveId?.('app')?.idleTimeoutMs).toBe(idleTimeoutMs ?? 900_000)
+  })
+
   it('does not synthesize config-owned uid identity or a managed definition', () => {
     const resolver = createSiteResolver({
       enabled: true,

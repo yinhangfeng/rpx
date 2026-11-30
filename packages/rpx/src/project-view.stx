@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="{{ locale }}" data-theme="{{ theme }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>{{ title }}</title>
+  <link rel="icon" type="image/svg+xml" href="{!! icon !!}">
+  <link rel="stylesheet" href="{!! styleUrl !!}">
+  {!! clientScriptTag !!}
+</head>
+<body data-embed="{{ embed }}">
+  <main id="project-view" class="project-view flex flex-col min-w-0" data-bootstrap="{{ bootstrapBase64 }}">
+    @if (standalone)
+    <header class="page-heading flex items-center justify-between gap-3">
+      <h1>{{ title }}</h1>
+      @if (managementUrl)
+      <a class="management-link" href="{!! managementUrl !!}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">{{ management }}</a>
+      @endif
+    </header>
+    @endif
+    <section class="project-context flex items-center justify-between gap-3" aria-label="{{ contextLabel }}">
+      <div class="project-identity min-w-0">
+        <strong id="project-name">{!! name !!}</strong>
+        @if (branch)
+        <span id="project-branch" class="branch">{!! branch !!}</span>
+        @endif
+      </div>
+      <button id="refresh-config" type="button" class="refresh-button inline-flex items-center gap-1" aria-label="{{ refreshLabel }}">
+        <svg class="refresh-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 7a7 7 0 0 1 11.7-1L20 9M4 15l2.2 3A7 7 0 0 0 17.9 17"/></svg>
+        <span id="refresh-label">{{ refresh }}</span>
+      </button>
+    </section>
+    <p id="project-notice" class="project-notice" role="status" aria-live="polite" hidden></p>
+    <section id="service-list" class="service-list min-w-0" tabindex="0" aria-label="{{ listLabel }}" aria-busy="true">
+      <table id="services-table" class="w-full text-left">
+        <caption class="sr-only">{{ listLabel }}</caption>
+        <colgroup><col class="name-column"><col class="directory-column"><col class="status-column"><col class="actions-column"></colgroup>
+        <thead><tr><th scope="col">{{ service }}</th><th scope="col" class="directory-cell">{{ directory }}</th><th scope="col">{{ status }}</th><th scope="col">{{ actions }}</th></tr></thead>
+        <tbody id="services-body">
+          <tr id="list-placeholder"><td colspan="4" class="list-placeholder">{{ loading }}</td></tr>
+        </tbody>
+      </table>
+    </section>
+    <footer class="project-footer flex items-center justify-between gap-3">
+      <span id="service-count">{{ loading }}</span>
+      <span id="sync-status" role="status" aria-live="polite">{{ connecting }}</span>
+    </footer>
+    <noscript><p class="project-notice">{{ javascriptRequired }}</p></noscript>
+  </main>
+</body>
+</html>

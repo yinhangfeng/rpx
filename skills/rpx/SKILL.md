@@ -283,7 +283,7 @@ rpx 在写入前验证整个批次的 ref、claims、selector 和依赖环；失
 
 ## 选择器(selector)
 
-`start <selector>`、`stop`、`restart`、`logs`、`unregister` 和 `sites` 共享同一套 selector 语法。裸位置 token 按 tier 逐级解析，第一个命中的胜出：
+`start <selector>`、`stop`、`restart`、`logs`、`unregister`、`sites` 和 `inspect` 共享同一套 selector 语法。裸位置 token 按 tier 逐级解析，第一个命中的胜出：
 
 1. uid 前缀（≥ 4 位十六进制）
 2. 精确 id
@@ -324,6 +324,15 @@ rpx sites --uid a3f0b2c1 --json
 ```
 
 不带 selector 的 `sites` 仍列出全部，且绝不隐式收窄到当前目录。`--running` 不能与 selector 组合；未知或歧义的 selector 退出非 0。
+
+给外部工具（DevKit 等）轮询实时状态请用 `inspect`：它严格只读，绝不升级、重启或拉起守护进程（快照以 `autoUpgrade=false` 获取，daemon 存活状态只读 pid 文件），因此可以高频轮询：
+
+```bash
+rpx inspect --json              # 稳定信封：schemaVersion / daemon / services / unavailable
+rpx inspect web --json          # selector 语法同 sites；services 只含该服务（仍为数组）
+```
+
+`inspect --json` 形状固定为 `{"schemaVersion":1,"daemon":{"running":boolean,"pid":number|null},"services":[{"uid","id","cwd","cwdKey","kind","persistence","state","to","publicUrl","pid","idleTimeoutMs","activeConnections"}],"unavailable"?:string}`。`state` 与 `sites --json` 同义（`ready` 归一化为 `running`，无实时投影时为 `null`）；`unavailable` 原样取自快照，daemon 不可用时它给出原因而命令仍退出 0。与 `sites` 不同，`inspect` 无论是否带 selector 都输出同一个信封对象（`services` 始终是数组）。
 
 解析机器输出时按字段语义区分：`register/start/stop/restart/unregister --json`
 以及配置批次的每一行都用 `publicUrl` 表示调用方通过 rpx 访问服务的地址；地址

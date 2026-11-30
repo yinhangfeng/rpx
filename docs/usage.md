@@ -146,8 +146,16 @@ rpx stop --uid a3f0b2c1
    lists everything and never implicitly narrows to the current directory.
    `--running` cannot be combined with a selector, and an unknown or ambiguous
    selector exits non-zero.
-5. `logs` reads `~/.stacks/rpx/sites/<uid>.log` without changing state. Add `-f`/`--follow` to print the last 15 lines and continue streaming appends; `--lines N` changes the initial count while `Ctrl-C` exits.
-6. `stop` removes the live route and stops the process. A persistent service
+5. `inspect [selector] --json` is the read-only status reader meant for external
+   tools that poll live state (DevKit). Unlike `sites`, it never upgrades,
+   restarts, or spawns the daemon: the snapshot is read with auto-upgrade
+   disabled and daemon liveness comes from the pid file. It always prints the
+   same envelope, `{"schemaVersion":1,"daemon":{"running":boolean,"pid":number|null},"services":[{...}],"unavailable"?:string}`,
+   where `services` is an array holding exactly one entry when a selector is
+   given, `state` matches `sites --json`, and `unavailable` carries the snapshot's
+   own reason while the command still exits 0.
+6. `logs` reads `~/.stacks/rpx/sites/<uid>.log` without changing state. Add `-f`/`--follow` to print the last 15 lines and continue streaming appends; `--lines N` changes the initial count while `Ctrl-C` exits.
+7. `stop` removes the live route and stops the process. A persistent service
    remains `sleeping` with its definition and listener; an ephemeral service is
    deleted from memory, its listener closes, and its uid becomes invalid.
 

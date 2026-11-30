@@ -7,6 +7,26 @@ import {
 } from '../src/managed-site'
 
 describe('normalizeManagedServiceInput', () => {
+  it('defaults CLI and project-config services to fifteen minutes of idle sleep', async () => {
+    const inline = await normalizeManagedServiceInput({ cwd: '/repo/app', command: ['pnpm', 'dev'] })
+    const configured = await expandConfigServiceInputs('/repo/rpx.config.ts', {
+      config: { sites: [{ cwd: './app', command: ['pnpm', 'dev'] }] },
+    })
+
+    expect(inline.idleTimeoutMs).toBe(900_000)
+    expect(configured[0]?.idleTimeoutMs).toBe(900_000)
+  })
+
+  it.each([0, 20 * 60_000])('preserves an explicit idle timeout of %d ms for both entry points', async (idleTimeoutMs) => {
+    const inline = await normalizeManagedServiceInput({ cwd: '/repo/app', command: ['pnpm', 'dev'], idleTimeoutMs })
+    const configured = await expandConfigServiceInputs('/repo/rpx.config.ts', {
+      config: { sites: [{ cwd: './app', command: ['pnpm', 'dev'], idleTimeoutMs }] },
+    })
+
+    expect(inline.idleTimeoutMs).toBe(idleTimeoutMs)
+    expect(configured[0]?.idleTimeoutMs).toBe(idleTimeoutMs)
+  })
+
   it('normalizes config and equivalent CLI parameters identically', async () => {
     const configPath = '/repo/rpx.config.ts'
 

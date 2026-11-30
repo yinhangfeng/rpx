@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'bun:test'
+import { DASHBOARD_ICON } from '../src/dashboard-icon'
 import { renderDashboardHtml, renderTrustPage } from '../src/dashboard-page'
 
 const siteBootstrap = {
@@ -450,5 +451,63 @@ describe('renderTrustPage', () => {
   it('escapes interpolated URLs', async () => {
     const html = await htmlOf(renderTrustPage({ caUrl: '/ca.crt"><script>x</script>', managementUrls: [] }))
     expect(html).not.toContain('<script>x</script>')
+  })
+})
+
+describe('dashboard RPX artwork', () => {
+  const expectedPaths = [
+    'M1 3H7.2C11 3 12.8 5 12.8 7.4C12.8 9.3 11.7 10.7 9.9 11.4L13.8 17H9.7L6.4 12H4.2V17H1Z M4.2 5.8V9.3H7C8.7 9.3 9.5 8.7 9.5 7.55C9.5 6.4 8.7 5.8 7 5.8Z',
+    'M15 3H21.5C25.6 3 27.5 5.2 27.5 7.75C27.5 10.5 25.5 12.5 21.4 12.5H18.3V17H15Z M18.3 5.8V9.7H21.1C23.1 9.7 24.1 9.1 24.1 7.75C24.1 6.4 23.1 5.8 21.1 5.8Z',
+    'M28.6 3H32.5L35.7 7.8L38.9 3H42.8L37.7 9.8L43.2 17H39.1L35.7 11.9L32.3 17H28.3L33.6 9.8Z',
+  ]
+
+  function pathsOf(svg: string): string[] {
+    return Array.from(svg.matchAll(/<path\b[^>]*\bd="([^"]+)"/g), match => match[1])
+  }
+
+  it('provides a transparent blue wordmark and a blue square favicon with identical RPX outlines', async () => {
+    const logo = await Bun.file(new URL('../src/rpx-logo.svg', import.meta.url)).text()
+    const favicon = await Bun.file(new URL('../src/rpx-favicon.svg', import.meta.url)).text()
+
+    expect(logo).toContain('viewBox="0 0 44 20"')
+    expect(logo).toContain('<g fill="#2563EB" fill-rule="evenodd">')
+    expect(logo).not.toMatch(/<rect\b/)
+    expect(favicon).toContain('viewBox="0 0 48 48"')
+    expect(favicon).toContain('<rect width="48" height="48" rx="8" fill="#2563EB"/>')
+    expect(favicon).toContain('<g fill="#FFFFFF" fill-rule="evenodd" transform="translate(2 14)">')
+    expect(pathsOf(logo)).toEqual(expectedPaths)
+    expect(pathsOf(favicon)).toEqual(expectedPaths)
+  })
+
+  it('decodes the data URI to the standalone, self-contained blue RPX favicon', async () => {
+    const prefix = 'data:image/svg+xml,'
+    expect(DASHBOARD_ICON.startsWith(prefix)).toBe(true)
+    const svg = decodeURIComponent(DASHBOARD_ICON.slice(prefix.length))
+    const favicon = await Bun.file(new URL('../src/rpx-favicon.svg', import.meta.url)).text()
+    const logo = await Bun.file(new URL('../src/rpx-logo.svg', import.meta.url)).text()
+
+    expect(svg).toBe(favicon.trim())
+    expect(svg).toMatch(/^<svg\b[^>]*xmlns="http:\/\/www\.w3\.org\/2000\/svg"/)
+    expect(svg).toContain('fill="#2563EB"')
+    expect(pathsOf(svg)).toEqual(expectedPaths)
+    for (const artwork of [logo, svg]) {
+      // The namespace is the only URL; all visible letters are inline outlines.
+      expect(artwork.replace('xmlns="http://www.w3.org/2000/svg"', '')).not.toMatch(/https?:|\/\/|url\s*\(|(?:href|src)\s*=|<\s*(?:text|image|use|style|script|foreignObject)\b|font/i)
+    }
+  })
+
+  it('inlines the same favicon on global, site, custom-prefix, and boot dashboards', async () => {
+    const pages = [
+      renderDashboardHtml({ scope: 'global', bootstrap: { scope: 'global', status: { services: [] } }, sitePath: '/__rpx__' }),
+      renderDashboardHtml({ scope: 'site', bootstrap: siteBootstrap, sitePath: '/__rpx__' }),
+      renderDashboardHtml({ scope: 'site', bootstrap: siteBootstrap, sitePath: '/__panel__' }),
+      renderDashboardHtml({ scope: 'site', bootstrap: siteBootstrap, sitePath: '/__rpx__', boot: true }),
+    ]
+    for (const page of pages) {
+      const html = await htmlOf(page)
+      const iconUri = html.match(/<link rel="icon" type="image\/svg\+xml" href="([^"]+)">/)?.[1]
+      expect(iconUri).toBe(DASHBOARD_ICON)
+      expect(html).not.toContain('<link rel="icon" href="data:,">')
+    }
   })
 })
