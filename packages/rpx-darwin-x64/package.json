@@ -1,0 +1,24 @@
+{
+  "name": "@vuact/rpx-darwin-x64",
+  "version": "0.12.0-vuact.0",
+  "description": "Prebuilt rpx CLI for darwin-x64. Installed automatically by @vuact/rpx.",
+  "license": "MIT",
+  "homepage": "https://github.com/yinhangfeng/rpx",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yinhangfeng/rpx.git"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin/rpx"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
+  }
+}

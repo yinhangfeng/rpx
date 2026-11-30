@@ -14,11 +14,17 @@ pkg_dir=$(CDPATH= cd -- "$script_dir/../packages/rpx" && pwd)
 cd "$pkg_dir" || exit 1
 
 tarball=''
+platform_tarball=''
 manifest_backup=''
+platform_manifest_backup=''
 cleanup() {
   [[ -n "$tarball" ]] && rm -f "$tarball"
+  [[ -n "$platform_tarball" ]] && rm -f "$platform_tarball"
   if [[ -n "$manifest_backup" && -f "$manifest_backup" ]]; then
     mv -f "$manifest_backup" "$pkg_dir/package.json"
+  fi
+  if [[ -n "$platform_manifest_backup" && -f "$platform_manifest_backup" && -n "$platform_manifest" ]]; then
+    mv -f "$platform_manifest_backup" "$platform_manifest"
   fi
 }
 trap cleanup EXIT
@@ -74,8 +80,31 @@ scope="${pkg_name#@}"
 scope="${scope%/*}"
 tarball="$pkg_dir/${scope}-${unscoped}-${pkg_version}.tgz"
 
+# The launcher package no longer carries a binary: it pins one optional
+# dependency per platform, so stage the binary we just compiled into its own
+# package and install both.
+platform_id="${executable#rpx-}"
+platform_dir="$repo_dir/packages/rpx-$platform_id"
+# 平台包也带上 +local 标记：launcher 的 pin 是精确版本，只有两者一致时
+# 它才会选中刚构建的这份二进制，而不是上一次安装留下的同版本副本。
+platform_manifest="$platform_dir/package.json"
+platform_manifest_backup=$(mktemp "$platform_dir/.package.json.local-install.XXXXXX")
+cp "$platform_manifest" "$platform_manifest_backup"
+node - "$platform_manifest" "$local_version" <<'NODE'
+const fs = require('node:fs')
+const manifest = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'))
+manifest.version = process.argv[3]
+fs.writeFileSync(process.argv[2], `${JSON.stringify(manifest, null, 2)}\n`)
+NODE
+# sync 会按平台包清单重写 launcher 的 optionalDependencies，所以 pin 也会变成 +local。
+bun "$repo_dir/scripts/sync-platform-packages.ts" --only "$platform_id" >/dev/null
+
 printf 'Packing %s...\n' "$tarball"
 npm pack . --pack-destination "$pkg_dir" >/dev/null
+# The platform package keeps the released version (only the launcher carries
+# the +local suffix), so take the filename from npm rather than guessing it.
+platform_tarball_name="$(npm pack "$platform_dir" --pack-destination "$platform_dir" 2>/dev/null | tail -1)"
+platform_tarball="$platform_dir/$platform_tarball_name"
 
 # Remove a previous symlink-style install first: npm can otherwise keep the
 # global @vuact/rpx symlink ("up to date") instead of replacing it with files.
@@ -86,6 +115,16 @@ if [[ -L "$global_root/@vuact/rpx" ]]; then
 fi
 
 printf 'Installing local build %s (%s) globally (unpacked copy)...\n' "$pkg_version" "$commit_hash"
-npm install -g --force "$tarball"
+# Platform package first, so the launcher finds its sibling. The launcher is
+# installed with --omit=optional: the pins it carries point at published
+# versions, which this +local build is not.
+npm install -g --force "$platform_tarball"
+# A nested platform package from an earlier install would sit in front of the
+# sibling we just put down; drop it before and after so `rpx` cannot resolve to
+# that stale copy and no leftover is left behind.
+nested_platform_root="${global_root:?}/@vuact/rpx/node_modules/@vuact"
+rm -rf "$nested_platform_root"
+npm install -g --force --omit=optional "$tarball"
+rm -rf "$nested_platform_root"
 
 printf 'Done. Verify with: rpx --version\n'

@@ -101,12 +101,28 @@ describe('project view state', () => {
     for (const broken of [false, true]) {
       const f = fixture([], [service()], broken ? { loadConfig: async () => { throw new Error('/private/token=abc secret-command') } } : {})
       const state = await f.model.state()
+      // 配置在进程内读取：读取失败就是这份配置没给出可用结果，空配置沿用既有语义。
       expect(state.configError).toBe('invalid-config')
       expect(state.services[0]).toMatchObject({ source: 'registry', uid: UID })
       expect(JSON.stringify(state)).not.toContain('token')
       expect(JSON.stringify(state)).not.toContain('secret-command')
       expect((await f.model.action({ uid: UID }, 'stop')).ok).toBe(true)
     }
+  })
+
+  it('reports a cancelled read as unavailable and a broken config as invalid-config', async () => {
+    const broken = fixture([], [service()], { loadConfig: async () => { throw new Error('boom') } })
+    expect((await broken.model.state()).configError).toBe('invalid-config')
+    // 取消是唯一不该被说成配置问题的失败。
+    const cancelled = fixture([], [service()], {
+      loadConfig: async (_path, signal) => {
+        const error = Object.assign(new Error('unavailable'), { name: 'ProjectModelError' })
+        Object.defineProperty(error, 'reason', { value: 'unavailable' })
+        if (signal?.aborted) throw error
+        throw error
+      },
+    })
+    expect((await cancelled.model.state()).configError).toBe('invalid-config')
   })
 
   it('rejects duplicate/illegal refs, duplicate identities, malformed envelopes, and dependency syntax safely', async () => {

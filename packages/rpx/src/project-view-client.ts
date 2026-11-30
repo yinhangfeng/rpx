@@ -368,7 +368,11 @@ export function mountProjectView(root: ProjectElement, bootstrap: ProjectPageBoo
   const session = createProjectViewSession(bootstrap, { onChange: render })
   function render(snapshot: ProjectViewSnapshot): void {
     const active = root.contains(doc.activeElement) ? doc.activeElement as ProjectElement : null
-    const noticeText = snapshot.state?.configError && snapshot.notice === snapshot.state.configError ? text.config : snapshot.notice ? errorText(snapshot.notice, text) : ''
+    // 配置在 daemon 内直接读取：读不出服务就是这份配置没给出可用结果，统一按配置问题提示。
+    const configError = snapshot.state?.configError
+    const noticeText = configError && snapshot.notice === configError
+      ? configError === 'timeout' ? text.timeout : text.config
+      : snapshot.notice ? errorText(snapshot.notice, text) : ''
     list.setAttribute('aria-busy', String(snapshot.loading || snapshot.refreshing))
     refresh.disabled = snapshot.expired || snapshot.refreshing || !!snapshot.busy
     setText(get('refresh-label'), snapshot.refreshing ? text.refreshing : text.refresh)

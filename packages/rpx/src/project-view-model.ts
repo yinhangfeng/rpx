@@ -24,6 +24,12 @@ function reasonOf(error: unknown): ProjectViewErrorCode {
     return error.reason
   if (error instanceof Error && error.name === 'TimeoutError')
     return 'timeout'
+  // 执行器已经把失败归好类（invalid-config / invalid-output / unavailable…），直接沿用，
+  // 不再猜。跨模块按名字判断，避免打包后 instanceof 因模块实例不同而失效。
+  if (error instanceof Error && error.name === 'ProjectExecutionError') {
+    const code = (error as Error & { code?: ProjectViewErrorCode }).code
+    if (code !== undefined) return code
+  }
   return 'unavailable'
 }
 
@@ -208,7 +214,11 @@ export function createProjectViewModel(descriptor: ProjectViewDescriptor, deps: 
           return snapshot
         }
         catch (error) {
-          return { sites: [], error: reasonOf(error) === 'timeout' ? 'timeout' : 'invalid-config' }
+          // 配置在进程内读取，除「请求被取消」外没有别的失败来源：要么这份配置没给出
+          // 可用结果（invalid-config），要么是超时。不再把读取失败说成环境问题。
+          const reason = reasonOf(error)
+          const aborted = request.controller.signal.aborted
+          return { sites: [], error: reason === 'timeout' ? 'timeout' : aborted ? 'unavailable' : 'invalid-config' }
         }
         finally {
           if (pending === request)

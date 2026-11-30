@@ -106,6 +106,12 @@ export function createProjectViewHandler(options: {
     }
     catch (error) {
       if (error instanceof ProjectConfigError) return json({ ok: false, reason: error.code }, error.code === 'invalid-request' ? 400 : error.code === 'outside-project' ? 403 : 404)
+      // 配置读取阶段的失败可能从模型外层冒出来（例如配置在模块求值时抛错），
+      // 不能一律当成 503 unavailable，否则页面会把配置问题说成环境问题。
+      if (error instanceof Error && error.name === 'ProjectExecutionError') {
+        const code = (error as Error & { code?: string }).code ?? 'invalid-config'
+        return json({ ok: false, reason: code }, code === 'invalid-config' ? 400 : 503)
+      }
       return json({ ok: false, reason: 'unavailable' }, 503)
     }
   }

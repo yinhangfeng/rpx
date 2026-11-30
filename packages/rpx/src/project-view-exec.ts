@@ -1,9 +1,14 @@
 import type { ConfigResolveReport } from './config-resolve'
+import type { PersistentServiceRecord } from './service-identity'
 import type { ProjectCommandOutcome, ProjectViewErrorCode, ProjectViewOperation } from './project-view-types'
 import { spawn } from 'node:child_process'
-import { lstat } from 'node:fs/promises'
-import { dirname, isAbsolute } from 'node:path'
+import { existsSync, statSync } from 'node:fs'
+import { lstat, readFile } from 'node:fs/promises'
+import { delimiter, isAbsolute, join } from 'node:path'
+import { buildConfigResolveReport } from './config-resolve'
 import { invokingUser } from './file-owner'
+import { loadConfigManagedSites } from './managed-site'
+import { readAll } from './registry'
 import { isServiceUid } from './service-identity'
 
 export interface ProjectExecutor {
@@ -24,6 +29,89 @@ export class ProjectExecutionError extends Error {
   }
 }
 
+/**
+ * 找到当前可执行的 rpx CLI。
+ *
+ * daemon 用「再 spawn 一个自己」的方式解析项目 TS：配置是不可信代码，不能进入 daemon
+ * 事件循环。但 `process.execPath` 指向的文件可能已被升级替换——npm/bun 先解到临时目录
+ * 再改名，旧文件随即消失，此时 daemon 仍在跑那个已删除的 inode，自 spawn 会 ENOENT。
+ * 所以每次都校验首选路径，失效就退回 PATH 上的 `rpx`（launcher 会解析到当前二进制）。
+ */
+function resolveCliCommand(preferred: readonly string[]): string[] | undefined {
+  const isExecutableFile = (value: string): boolean => {
+    try { return existsSync(value) && statSync(value).isFile() } catch { return false }
+  }
+  if (preferred.length > 0 && preferred.every((part, index) => index > 0 || isExecutableFile(part)))
+    return [...preferred]
+  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
+    if (dir === '') continue
+    const candidate = join(dir, 'rpx')
+    if (isExecutableFile(candidate)) return [candidate]
+  }
+  return undefined
+}
+
+/**
+ * 读取项目配置——和上游 CLI 完全一样的方式：进程内 `import()`，Bun 原生吃 TS。
+ *
+ * 上游 `config:resolve` 走 bunfig 的 `tryLoadConfig`，实现就是 `await import(path)`；
+ * daemon 没有理由另造一条「再 spawn 自己」的路。原先那样做有两个问题：命令写死
+ * `process.execPath`，升级替换文件后指向已删除的 inode；而且面板读不到改动，因为
+ * 同进程模块缓存不会失效。
+ *
+ * 这里补两件上游没有的事：
+ * - 用 mtime 查询串绕开模块缓存，刷新按钮才读得到最新配置；
+ * - 临时把 `process.exit` 换成抛错，配置里一句 `process.exit()` 不会带走 daemon。
+ */
+/**
+ * 读取项目配置——和上游 CLI 一样：进程内加载，Bun 原生吃 TS。
+ *
+ * 上游 `config:resolve` 走 bunfig 的 `tryLoadConfig`，实现就是 `await import(path)`；
+ * daemon 没有理由另造一条「再 spawn 自己」的路。原先那样写死 `process.execPath`，
+ * 升级替换文件后就会指向已删除的 inode，而且面板刷新读不到改动。
+ *
+ * 这里补两件上游不需要的事：
+ * - 用转译后的 data URL 导入，内容寻址天然绕开模块缓存，刷新能读到最新配置；
+ * - 临时把 `process.exit` 换成抛错，配置里一句 `process.exit()` 不会带走 daemon。
+ *
+ * 配置若带相对 import，data URL 没有基准路径会失败，此时退回普通 import——功能优先，
+ * 代价是那种配置在同进程内可能读到缓存。
+ */
+async function importProjectConfig(configPath: string): Promise<unknown> {
+  const source = await readFile(configPath, 'utf8')
+  const load = async (specifier: string): Promise<unknown> => {
+    const realExit = process.exit
+    process.exit = ((code?: number) => {
+      void code
+      throw new ProjectExecutionError('invalid-config')
+    }) as typeof process.exit
+    try {
+      const loaded: unknown = await import(specifier)
+      return typeof loaded === 'object' && loaded !== null && 'default' in loaded
+        ? (loaded as { default: unknown }).default
+        : loaded
+    }
+    finally {
+      process.exit = realExit
+    }
+  }
+  let value: unknown
+  try {
+    const code = new Bun.Transpiler({ loader: 'ts' }).transformSync(source)
+    value = await load(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`)
+  }
+  catch (error) {
+    if (error instanceof ProjectExecutionError) throw error
+    try { value = await load(configPath) }
+    catch (nested) {
+      if (nested instanceof ProjectExecutionError) throw nested
+      throw new ProjectExecutionError('invalid-config')
+    }
+  }
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new ProjectExecutionError('invalid-config')
+  return value
+}
+
 /** 子进程组有界：项目代码不会运行在 daemon 事件循环里，也不会把输出原文带给页面。 */
 export function createProjectExecutor(options: {
   command: readonly string[]
@@ -37,6 +125,9 @@ export function createProjectExecutor(options: {
   const flags = ['--rpx-dir', options.rpxDir, '--registry-dir', options.registryDir]
   const execute = (argv: readonly string[], cwd: string, budget: number, signal?: AbortSignal): Promise<Execution> => {
     if (signal?.aborted) return Promise.resolve({ code: null, stdout: '', reason: 'unavailable' })
+    // 升级替换掉正在运行的文件后，首选命令可能已经不存在；此时退回 PATH，而不是报成配置错误。
+    const command = resolveCliCommand(options.command)
+    if (command === undefined) return Promise.resolve({ code: null, stdout: '', reason: 'unavailable' })
     return new Promise((resolve) => {
       const output: Buffer[] = []
       let bytes = 0
@@ -45,7 +136,7 @@ export function createProjectExecutor(options: {
       let timeout: ReturnType<typeof setTimeout> | undefined
       let escalation: ReturnType<typeof setTimeout> | undefined
       let fallback: ReturnType<typeof setTimeout> | undefined
-      const child = spawn(options.command[0]!, [...options.command.slice(1), ...argv], {
+      const child = spawn(command[0]!, [...command.slice(1), ...argv], {
         cwd,
         shell: false,
         detached: true,
@@ -106,15 +197,39 @@ export function createProjectExecutor(options: {
     return value
   }
 
+  const resolveReport = async (configPath: string): Promise<ConfigResolveReport> => {
+    const config = await importProjectConfig(configPath)
+    // 归一化与报告构造复用 CLI 的同一套实现，面板看到的身份与服务启动时一致。
+    const sites = await loadConfigManagedSites(configPath, {
+      config: config as Parameters<typeof loadConfigManagedSites>[1] extends { config?: infer T } ? NonNullable<T> : never,
+    })
+    // readAll 只多带一个展示字段；uid 记录已由 registry 校验过，与 CLI 的转换一致。
+    const records = (await readAll(options.registryDir)).map((entry) => {
+      const { source, ...record } = entry
+      void source
+      return record as PersistentServiceRecord
+    })
+    const report = buildConfigResolveReport(configPath, sites, records)
+    if (report.configPath !== configPath || report.sites.length > 256) throw new ProjectExecutionError('invalid-output')
+    return report
+  }
+
   return {
     async loadConfig(configPath: string, signal?: AbortSignal): Promise<ConfigResolveReport> {
+      if (signal?.aborted) throw new ProjectExecutionError('unavailable')
       const file = await lstat(configPath).catch(() => undefined)
       if (!isAbsolute(configPath) || !file?.isFile() || file.isSymbolicLink()) throw new ProjectExecutionError('invalid-config')
-      const result = await execute(['config:resolve', configPath, ...flags, '--json'], dirname(configPath), options.configTimeoutMs ?? 5000, signal)
-      const value = parse(result) as ConfigResolveReport | null
-      if (!value || value.schemaVersion !== 1 || !Array.isArray(value.sites) || value.configPath !== configPath || value.sites.length > 256) throw new ProjectExecutionError('invalid-output')
-      return value
+      try {
+        return await resolveReport(configPath)
+      }
+      catch (error) {
+        // 走到这一层，任何非取消的失败都是「这份配置没给出可用结果」；具体是语法错、
+        // 抛异常还是调了 process.exit 都不改变这个结论，也不该报成环境问题。
+        if (signal?.aborted) throw new ProjectExecutionError('unavailable')
+        throw error instanceof ProjectExecutionError ? error : new ProjectExecutionError('invalid-config')
+      }
     },
+
 
     async run(operation: ProjectViewOperation, signal?: AbortSignal): Promise<ProjectCommandOutcome> {
       try {

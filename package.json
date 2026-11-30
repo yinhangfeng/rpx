@@ -64,6 +64,7 @@
     "preview:docs": "bunx --bun bunpress preview",
     "fix-certs": "bun scripts/fix-certs.js",
     "build:binaries": "bun scripts/compile-binaries.ts",
+    "sync:platform-packages": "bun scripts/sync-platform-packages.ts",
     "install:local": "bash scripts/install-local.sh",
     "verify:release-tag": "bun scripts/verify-release-tag.ts"
   },
