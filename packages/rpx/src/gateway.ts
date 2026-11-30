@@ -30,6 +30,7 @@ import { readdir, readFile } from 'node:fs/promises'
 import * as path from 'node:path'
 import * as process from 'node:process'
 import { startProxies } from './start'
+import { DEFAULT_DASHBOARD_SITE_PATH } from './dashboard-config'
 import { debugLog } from './utils'
 
 /** Default directory on the box that holds real per-domain TLS certs. */
@@ -230,7 +231,16 @@ export async function resolveGatewayOptions(options: GatewayOptions = {}): Promi
   // A gateway is one listener per port by definition: with `https: false` (or
   // a single route) `startProxies` would otherwise fall back to a per-proxy
   // listener with its upstream probe and port hunting.
-  const resolved: ProxyOptions = { ...merged, verbose, singlePortMode: true }
+  // Gateway v1 has no supervisor/registry or management console: the reserved
+  // dashboard prefix is answered 404 by the gateway and never reaches an
+  // upstream app behind a fragment.
+  const resolved: ProxyOptions = {
+    ...merged,
+    verbose,
+    singlePortMode: true,
+    dashboard: false,
+    blockReservedPaths: [DEFAULT_DASHBOARD_SITE_PATH],
+  } as ProxyOptions
   if (options.https === false)
     resolved.https = false
   if (options.httpPort !== undefined)

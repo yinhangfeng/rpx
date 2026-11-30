@@ -18,6 +18,7 @@ import { isIP } from 'node:net'
 import * as path from 'node:path'
 import * as tlsx from '@stacksjs/tlsx'
 import { ensureRootCA, getRootCAPaths, isCertTrusted } from './https'
+import { canonicalIp, parseSanNames } from './cert-inspect'
 import { log } from './logger'
 import { matchesAllowedSuffix } from './on-demand'
 import { debugLog } from './utils'
@@ -99,44 +100,7 @@ export function resolveLocalCaConfig(cfg: LocalCaConfig, onDemandTls?: OnDemandT
 }
 
 /** Canonical form of an IP for SAN comparison (IPv6 zero-groups expanded, lowercase). */
-function canonicalIp(ip: string): string {
-  const family = isIP(ip)
-  if (family === 4)
-    return ip
-  if (family !== 6)
-    return ip.toLowerCase()
-  let head: string[] = []
-  let tail: string[] = []
-  const [left, right] = ip.split('::')
-  head = left ? left.split(':') : []
-  tail = right ? right.split(':') : []
-  // An embedded IPv4 tail (::ffff:192.168.0.1) becomes two hex groups.
-  const expandV4 = (groups: string[]): string[] => groups.flatMap((g) => {
-    if (!g.includes('.'))
-      return [g]
-    const octets = g.split('.').map(o => Number.parseInt(o, 10))
-    return [((octets[0] << 8) | octets[1]).toString(16), ((octets[2] << 8) | octets[3]).toString(16)]
-  })
-  head = expandV4(head)
-  tail = expandV4(tail)
-  const missing = ip.includes('::') ? 8 - head.length - tail.length : 0
-  const groups = [...head, ...Array.from({ length: Math.max(0, missing) }, () => '0'), ...tail]
-  return groups.map(g => Number.parseInt(g || '0', 16).toString(16)).join(':')
-}
-
-/** Parse Node's `subjectAltName` string into the dNSName and iPAddress sets. */
-export function parseSanNames(subjectAltName: string | undefined): { dns: Set<string>, ips: Set<string> } {
-  const dns = new Set<string>()
-  const ips = new Set<string>()
-  for (const raw of (subjectAltName ?? '').split(',')) {
-    const part = raw.trim()
-    if (part.startsWith('DNS:'))
-      dns.add(part.slice('DNS:'.length).toLowerCase())
-    else if (part.startsWith('IP Address:'))
-      ips.add(canonicalIp(part.slice('IP Address:'.length)))
-  }
-  return { dns, ips }
-}
+export { canonicalIp, parseSanNames } from './cert-inspect'
 
 /**
  * Why an on-disk leaf must be re-minted, or `null` when it can be reused.

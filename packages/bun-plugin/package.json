@@ -1,14 +1,14 @@
 {
   "name": "bun-plugin-rpx",
   "type": "module",
-  "version": "0.11.65",
+  "version": "0.12.0-vuact.0",
   "description": "A modern and smart reverse proxy. Bun plugin.",
   "author": "Chris Breuer <chris@stacksjs.org>",
   "license": "MIT",
-  "homepage": "https://github.com/stacksjs/rpx",
+  "homepage": "https://github.com/yinhangfeng/rpx",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/stacksjs/rpx.git"
+    "url": "git+https://github.com/yinhangfeng/rpx.git"
   },
   "bugs": {
     "url": "https://github.com/stacksjs/rpx/issues"
@@ -47,12 +47,13 @@
     "typecheck": "bunx tsc --noEmit"
   },
   "dependencies": {
-    "@stacksjs/rpx": "workspace:*"
+    "@vuact/rpx": "workspace:*"
   },
   "simple-git-hooks": {
     "pre-commit": "bunx lint-staged"
   },
   "lint-staged": {
     "*.{js,ts}": "bunx --bun pickier . --fix"
-  }
+  },
+  "private": true
 }

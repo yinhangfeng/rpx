@@ -40,6 +40,7 @@ export {
 
 export {
   certIncludesSanHostnames,
+  certIncludesSanIps,
   normalizeSha256Fingerprint,
   parseSha256HashesFromSecurityListing,
   readCertCommonName,
@@ -53,6 +54,51 @@ let cachedSSLConfig: { key: string, cert: string, ca?: string } | null = null
 
 /** Shared dev host cert path used by the rpx daemon and `./buddy dev`. */
 export const SHARED_DEV_HOST_CERT_PATH: string = join(homedir(), '.stacks', 'ssl', 'rpx.localhost.crt')
+
+/**
+ * Interfaces rpx never wants a LAN IP from: docker/podman bridges, veth pairs,
+ * libvirt/vmware/tailscale/utun tunnels, WireGuard, generic tun/tap, and K8s
+ * CNI/overlay devices (cni, flannel, cali, cilium). Their addresses are not how
+ * a laptop on the same network reaches this box, and baking them into every dev
+ * cert's SAN list is pure bloat.
+ */
+const VIRTUAL_INTERFACE = /^(?:docker|podman|br-|veth|virbr|vmnet|vboxnet|tailscale|utun|zt|wg|tun|tap|cni|flannel|cali|cilium)/i
+
+/** Node's NetworkInterfaceInfo.family has been `'IPv6'` and (older) `6`. */
+function isIPv6Family(family: string | number): boolean {
+  return family === 'IPv6' || family === 6
+}
+
+/**
+ * Every IP address a browser on this machine or the same LAN could type into
+ * the address bar for a service rpx fronts: the two loopback addresses always,
+ * plus each real (non-internal, non-virtual) interface address. IPv6
+ * link-local (`fe80::/10`, i.e. `fe80`–`febf`) is dropped — it needs a zone id
+ * to be usable and only bloats the SAN set.
+ *
+ * These become iPAddress SANs on the shared dev cert so `https://<lan-ip>:port`
+ * is trusted out of the box (once the Root CA is trusted), with no per-IP
+ * config. tlsx's hostname SAN matcher ignores IP SANs, so coverage is checked
+ * separately via {@link certIncludesSanIps}.
+ *
+ * `interfaces` is injectable for deterministic tests.
+ */
+export function localMachineIps(interfaces: ReturnType<typeof os.networkInterfaces> = os.networkInterfaces()): string[] {
+  const ips = new Set<string>(['127.0.0.1', '::1'])
+  for (const [name, values] of Object.entries(interfaces)) {
+    if (VIRTUAL_INTERFACE.test(name))
+      continue
+    for (const value of values ?? []) {
+      if (value.internal)
+        continue
+      // IPv6 link-local is fe80::/10 — the first hextet is fe80..febf.
+      if (isIPv6Family(value.family) && /^fe[89ab]/i.test(value.address))
+        continue
+      ips.add(value.address)
+    }
+  }
+  return [...ips]
+}
 
 /**
  * Bun needs one `tls[]` entry per SNI name even when a single PEM covers every SAN.
@@ -83,6 +129,9 @@ export function buildRegistryTlsProxyOptions(
       keyPath: join(sslDir, 'rpx.localhost.key'),
       caCertPath: join(sslDir, 'rpx.localhost.ca.crt'),
       commonName: primary,
+      // Cover every local/LAN IP so `https://<ip>:port` is trusted with no
+      // per-IP config — the common shape when services are addressed by IP.
+      altNameIPs: localMachineIps(),
     },
     verbose,
     regenerateUntrustedCerts: true,
@@ -788,8 +837,9 @@ export function httpsConfig(options: ProxyOption | ProxyOptions, verbose?: boole
       : defaultBasePath
 
     // IP SANs: the caller's `altNameIPs` (a LAN address the cert must also
-    // answer for) or the loopback pair. tlsx turns each into an iPAddress
-    // (type 7) SAN; the dNSName SANs below come from the routed hostnames.
+    // answer for) or every local/LAN IP of this box. tlsx turns each into an
+    // iPAddress (type 7) SAN so `https://<ip>:port` is trusted; the dNSName
+    // SANs below come from the routed hostnames.
     const altNameIPs = options.https.altNameIPs?.filter((ip): ip is string => typeof ip === 'string' && ip.length > 0)
     const config: TlsConfig = {
       domain: primaryDomain,
@@ -798,7 +848,7 @@ export function httpsConfig(options: ProxyOption | ProxyOptions, verbose?: boole
       caCertPath: options.https.caCertPath || defaultPaths.caCertPath,
       certPath: options.https.certPath || defaultPaths.certPath,
       keyPath: options.https.keyPath || defaultPaths.keyPath,
-      altNameIPs: altNameIPs && altNameIPs.length > 0 ? altNameIPs : ['127.0.0.1', '::1'],
+      altNameIPs: altNameIPs && altNameIPs.length > 0 ? altNameIPs : localMachineIps(),
       altNameURIs: [],
       commonName: options.https.commonName || primaryDomain,
       organizationName: options.https.organizationName || 'Local Development',
@@ -827,7 +877,7 @@ export function httpsConfig(options: ProxyOption | ProxyOptions, verbose?: boole
     hostCertCN: primaryDomain,
     basePath: defaultBasePath,
     ...defaultPaths,
-    altNameIPs: ['127.0.0.1', '::1'],
+    altNameIPs: localMachineIps(),
     altNameURIs: [],
     commonName: primaryDomain,
     organizationName: 'Local Development',

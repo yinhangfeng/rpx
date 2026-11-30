@@ -1,4 +1,5 @@
 import type { TlsConfig, TlsOption } from '@stacksjs/tlsx'
+import type { DashboardConfig } from './dashboard-config'
 import type { OriginGuardOptions } from './origin-guard'
 import type { RedirectRouteConfig } from './redirect'
 
@@ -166,10 +167,7 @@ export interface BaseProxyConfig {
    * exclusive with `from`/`static`.
    */
   redirect?: string | RedirectRouteConfig
-  /**
-   * Stable id used when registering this proxy with the rpx daemon. Derived
-   * from `to` if omitted. Must match `/^[a-zA-Z0-9._-]+$/` and be ≤128 chars.
-   */
+  /** Optional caller-provided alias (`/^[a-zA-Z0-9._-]+$/`, ≤128 chars); omitted stays undefined. Use the returned uid for daemon-backed lifecycle operations. */
   id?: string
 }
 
@@ -322,12 +320,16 @@ export interface SiteRouteTemplate {
  * but only run the ones in active use.
  */
 export interface SiteConfig {
+  /** Explicit stable service id for registry-backed or imported managed sites. */
+  id?: string
   /** Public host (or `*.suffix` wildcard) this site answers, e.g. `'myapp.localhost'`. */
-  to: string
+  to?: string
   /** Project directory the dev command runs in. `~` is expanded. */
-  dir: string
+  cwd?: string
+  /** @deprecated Use {@link cwd}; retained for existing config files. */
+  dir?: string
   /** Dev command to spawn (e.g. `'./buddy dev'` or `'bun run dev'`). */
-  command: string
+  command: string | string[]
   /** Extra env for the command, merged over `process.env` and the injected ports. */
   env?: Record<string, string>
   /**
@@ -343,6 +345,22 @@ export interface SiteConfig {
   selfRegisters?: boolean
   /** Idle period (ms) with no traffic before rpx stops the site. `0` disables. */
   idleTimeoutMs?: number
+  /** Fixed upstream port for managed CLI/config imports. */
+  upstreamPort?: number
+  /** When true, reaping also checks whether the working directory still exists. */
+  checkCwdOnIdle?: boolean
+  /** Optional dedicated listener instead of domain/Host routing. */
+  listen?: {
+    protocol?: 'http' | 'https'
+    address?: string | 'auto'
+    port?: number | 'auto' | 'upstream'
+    resolvedAddress?: string
+    resolvedPort?: number
+  }
+  /** Starting port for automatic listener allocation; not a claim or selector. */
+  listenPortStart?: number
+  /** Explicit canonical-CWD identity marker. */
+  cwdKey?: string | null
 }
 
 /**
@@ -368,6 +386,8 @@ export interface OnDemandSitesConfig {
   idleTimeoutMs?: number
   /** Max ms to wait for a site's ready gate before showing the failure page. Default 120s. */
   startupTimeoutMs?: number
+  /** Default first port for automatic dedicated listeners. */
+  listenPortStart?: number
 }
 
 /**
@@ -539,6 +559,19 @@ export interface SharedProxyConfig {
    * bypass the CDN. See {@link createOriginGuard}.
    */
   originGuard?: OriginGuardOptions
+  /**
+   * Built-in web dashboard in single-proxy/library mode. Omit for defaults
+   * (enabled, read-only per-site panel at `/__rpx__`); `false` disables it.
+   * Single-proxy mode has no management listener and no actions — the daemon
+   * instead reads its machine-level `<rpxDir>/config.json`.
+   */
+  dashboard?: DashboardConfig
+  /**
+   * Path prefixes the shared listener must answer 404 for itself rather than
+   * proxying to any upstream (gateway hardening for the reserved dashboard
+   * namespace; the gateway itself has no dashboard). Internal option.
+   */
+  blockReservedPaths?: string[]
 }
 
 export type SharedProxyOptions = Partial<SharedProxyConfig>

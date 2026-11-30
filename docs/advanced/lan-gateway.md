@@ -89,7 +89,7 @@ function itself is unaffected.
 
 ```ts
 // /etc/rpx/gateway.ts
-import { startGateway } from '@stacksjs/rpx'
+import { startGateway } from '@vuact/rpx'
 
 await startGateway({
   sitesDir: '/etc/rpx/sites.d',

@@ -1,257 +1,93 @@
-/**
- * Registry of currently-active rpx proxies.
- *
- * Each running upstream (e.g. a `./buddy dev` invocation) writes a small JSON
- * file into `~/.stacks/rpx/registry.d/<id>.json` describing where to forward
- * traffic. The rpx daemon watches this directory and rebuilds its routing
- * table whenever entries appear, change, or disappear.
- *
- * Design choices worth knowing about:
- *   - One file per entry → no shared-file locking, no merge conflicts.
- *   - Atomic write via temp file + rename → readers never see partial JSON.
- *   - Each entry carries the writer's PID so the daemon can GC files left
- *     behind by a writer that was killed -9.
- *   - `id` is validated against a strict charset to keep it from escaping
- *     the registry directory.
- */
-import type { BasicAuthConfig, ImgxOptions, LoadBalancerConfig, PathRewrite, ProxyFrom, StaticRouteConfig } from './types'
+import type { PersistentServiceRecord, ServiceClaim, ServiceUid } from './service-identity'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import type { BasicAuthConfig, ImgxOptions, LoadBalancerConfig, PathRewrite, ProxyFrom, SiteRouteTemplate, StaticRouteConfig } from './types'
 import * as fs from 'node:fs'
 import * as fsp from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import * as path from 'node:path'
 import * as process from 'node:process'
+import { claimsForService, generateServiceUid, isServiceUid } from './service-identity'
+import { chownToInvokingUser } from './file-owner'
 import { debugLog } from './utils'
 
 export interface RegistryEntry {
-  id: string
-  /**
-   * Upstream `host:port`. Optional when `static` is set. May be an array of
-   * upstreams (see {@link ProxyFrom}) to load-balance across for this route.
-   */
+  uid?: ServiceUid
+  kind?: 'managed' | 'static'
+  persistence?: 'persistent' | 'ephemeral'
+  id?: string
   from?: ProxyFrom
-  to: string
-  /**
-   * Optional path prefix this route owns under the host `to` (e.g. `'/api'`).
-   * Enables several routes to share one host, each claiming a different path
-   * (`/api` → app, `/docs` → static dir, `/` → public). Omitted (or `'/'`)
-   * means the route is the host default and behaves exactly like host-only
-   * routing did before path routing existed.
-   */
+  to?: string
   path?: string
-  /**
-   * Optional. PID of the long-running process that owns this entry. When set,
-   * the daemon's PID-GC reaps the entry the moment that process dies. Omit
-   * (or set to `undefined`) for manually-managed entries created via
-   * `rpx register` — those persist until explicit `rpx unregister`.
-   */
   pid?: number
-  cwd?: string
   createdAt: string
   pathRewrites?: PathRewrite[]
   cleanUrls?: boolean
   changeOrigin?: boolean
-  /** Transform image responses from imgix-style query params — see {@link ImgxOptions}. */
   imgx?: boolean | ImgxOptions
-  /** Serve a local directory for this route instead of proxying. */
   static?: string | StaticRouteConfig
-  /** Optional HTTP Basic auth gate for this route. */
   auth?: BasicAuthConfig
-  /** Load-balancing strategy/health-check config when `from` is a multi-upstream pool. */
   loadBalancer?: LoadBalancerConfig
+  command?: string[]
+  cwd?: string
+  env?: Record<string, string>
+  routes?: SiteRouteTemplate[]
+  selfRegisters?: boolean
+  idleTimeoutMs?: number
+  checkCwdOnIdle?: boolean
+  upstreamPort?: number
+  generation?: number
+  pendingReplacement?: PersistentServiceRecord['pendingReplacement']
+  listen?: false | ListenerTarget
+  /** Starting port for automatic listener allocation; not a claim or selector. */
+  listenPortStart?: number
+  /** @deprecated Compatibility-only marker. Persistent records never store source. */
+  source?: 'registry' | 'config'
 }
 
-const ID_PATTERN = /^[a-zA-Z0-9._-]+$/
-
-/**
- * Default location for the registry directory. The daemon's PID file and log
- * sit alongside it under `~/.stacks/rpx/`.
- */
-export function getRegistryDir(): string {
-  return path.join(homedir(), '.stacks', 'rpx', 'registry.d')
+export interface ManagedRegistryEntry extends RegistryEntry {
+  command: string[]
+  cwd: string
+  generation: number
 }
 
-/**
- * Validate an entry id. Rejects anything that could escape the registry dir
- * (path traversal, slashes) or that would round-trip oddly through a filename.
- */
-export function isValidId(id: string): boolean {
-  return typeof id === 'string' && id.length > 0 && id.length <= 128 && ID_PATTERN.test(id)
+export interface ListenerTarget {
+  protocol?: 'http' | 'https'
+  address?: string | 'auto'
+  port?: number | 'auto' | 'upstream'
+  resolvedAddress?: string
+  resolvedPort?: number
 }
 
-function entryPath(dir: string, id: string): string {
-  if (!isValidId(id))
-    throw new Error(`invalid registry id: ${JSON.stringify(id)}`)
-  return path.join(dir, `${id}.json`)
+export interface ServiceRuntimeFields {
+  from?: RegistryEntry['from']
+  pid?: RegistryEntry['pid']
+  to?: RegistryEntry['to']
+  listen?: RegistryEntry['listen']
 }
 
-/**
- * Check whether a PID is alive. `kill(pid, 0)` returns without sending a
- * signal but throws ESRCH if the process is gone — exactly the probe we need.
- * EPERM means the process exists but we don't own it; treat as alive.
- */
-export function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0)
-    return false
-  try {
-    process.kill(pid, 0)
-    return true
-  }
-  catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'EPERM'
-  }
-}
-
-function isValidEntry(value: unknown): value is RegistryEntry {
-  if (!value || typeof value !== 'object')
-    return false
-  const e = value as Partial<RegistryEntry>
-  // pid is optional. When present it must be a positive integer; when absent
-  // (manual entries from `rpx register`) the daemon's PID-GC skips it.
-  const pidOk = e.pid === undefined
-    || (typeof e.pid === 'number' && Number.isInteger(e.pid) && e.pid > 0)
-  // A route forwards to an upstream (`from`) OR serves files (`static`). `from`
-  // is either a plain `host:port` string or an array of upstreams/targets.
-  const hasFrom = (typeof e.from === 'string' && e.from.length > 0)
-    || (Array.isArray(e.from) && e.from.length > 0)
-  const hasStatic = typeof e.static === 'string'
-    || (!!e.static && typeof e.static === 'object' && typeof (e.static as StaticRouteConfig).dir === 'string')
-  // path is optional; when present it must be a string.
-  const pathOk = e.path === undefined || typeof e.path === 'string'
-  return (
-    typeof e.id === 'string' && isValidId(e.id)
-    && (hasFrom || hasStatic)
-    && typeof e.to === 'string' && e.to.length > 0
-    && pathOk
-    && pidOk
-    && typeof e.createdAt === 'string'
-  )
-}
-
-async function ensureDir(dir: string): Promise<void> {
-  await fsp.mkdir(dir, { recursive: true })
-}
-
-/**
- * Atomically write an entry to disk.
- *
- * Writes to a temp file in the same directory, then renames into place. POSIX
- * rename within the same filesystem is atomic, so a concurrent reader either
- * sees the old file or the new file — never a half-written one.
- */
-export async function writeEntry(entry: RegistryEntry, dir: string = getRegistryDir(), verbose?: boolean): Promise<void> {
-  if (!isValidEntry(entry))
-    throw new Error(`invalid registry entry: ${JSON.stringify(entry)}`)
-
-  await ensureDir(dir)
-  const finalPath = entryPath(dir, entry.id)
-  const tmpPath = `${finalPath}.tmp.${process.pid}.${Date.now()}`
-  const json = JSON.stringify(entry, null, 2)
-
-  try {
-    await fsp.writeFile(tmpPath, json, { encoding: 'utf8', mode: 0o644 })
-    await fsp.rename(tmpPath, finalPath)
-    debugLog('registry', `wrote entry ${entry.id} → ${finalPath}`, verbose)
-  }
-  catch (err) {
-    // Best-effort cleanup of the temp file if the rename never landed.
-    await fsp.unlink(tmpPath).catch(() => {})
-    throw err
+export interface RegistryTransactionOptions {
+  dir?: string
+  verbose?: boolean
+  lockTimeoutMs?: number
+  /** Providers run under the registry lock and must not wait for daemon control results. */
+  externalClaims?: ServiceClaim[] | (() => Promise<ServiceClaim[]>)
+  recordIO?: {
+    chmod?: typeof fsp.chmod
+    chown?: typeof chownToInvokingUser
+    unlink?: typeof fsp.unlink
   }
 }
 
-/**
- * Remove an entry by id. No-op if the file is already gone.
- */
-export async function removeEntry(id: string, dir: string = getRegistryDir(), verbose?: boolean): Promise<void> {
-  const target = entryPath(dir, id)
-  try {
-    await fsp.unlink(target)
-    debugLog('registry', `removed entry ${id}`, verbose)
-  }
-  catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT')
-      throw err
-  }
-}
-
-/**
- * Read a single entry by id. Returns `null` if missing or malformed (malformed
- * files are deleted so they don't keep poisoning subsequent reads).
- */
-export async function readEntry(id: string, dir: string = getRegistryDir(), verbose?: boolean): Promise<RegistryEntry | null> {
-  const target = entryPath(dir, id)
-  try {
-    const raw = await fsp.readFile(target, 'utf8')
-    const parsed = JSON.parse(raw)
-    if (!isValidEntry(parsed)) {
-      debugLog('registry', `entry ${id} failed validation, removing`, verbose)
-      await fsp.unlink(target).catch(() => {})
-      return null
-    }
-    return parsed
-  }
-  catch (err) {
-    const code = (err as NodeJS.ErrnoException).code
-    if (code === 'ENOENT')
-      return null
-    if (err instanceof SyntaxError) {
-      debugLog('registry', `entry ${id} has invalid JSON, removing`, verbose)
-      await fsp.unlink(target).catch(() => {})
-      return null
-    }
-    throw err
-  }
-}
-
-/**
- * Read all entries from the registry directory. Malformed files are pruned.
- * This does NOT GC stale PIDs — call `gcStaleEntries` for that explicitly.
- */
-export async function readAll(dir: string = getRegistryDir(), verbose?: boolean): Promise<RegistryEntry[]> {
-  let names: string[]
-  try {
-    names = await fsp.readdir(dir)
-  }
-  catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT')
-      return []
-    throw err
-  }
-
-  const out: RegistryEntry[] = []
-  for (const name of names) {
-    if (!name.endsWith('.json'))
-      continue
-    const id = name.slice(0, -'.json'.length)
-    if (!isValidId(id))
-      continue
-    const entry = await readEntry(id, dir, verbose)
-    if (entry)
-      out.push(entry)
-  }
-  return out
-}
-
-/**
- * Remove entries whose writer PID is no longer alive. Returns the count of
- * entries removed. Safe to call repeatedly; intended to run on daemon startup
- * and on a slow timer (e.g. every 5s) while the daemon is up.
- */
-export async function gcStaleEntries(dir: string = getRegistryDir(), verbose?: boolean): Promise<number> {
-  const entries = await readAll(dir, verbose)
-  let removed = 0
-  for (const entry of entries) {
-    // Manually-managed entries (no pid) opt out of PID-GC. The user is
-    // responsible for `rpx unregister` when they're done.
-    if (entry.pid === undefined)
-      continue
-    if (!isPidAlive(entry.pid)) {
-      debugLog('registry', `GC: pid ${entry.pid} for ${entry.id} is dead, removing`, verbose)
-      await removeEntry(entry.id, dir, verbose).catch(() => {})
-      removed++
-    }
-  }
-  return removed
+export interface RegistryTransaction {
+  readonly records: readonly PersistentServiceRecord[]
+  create(record: PersistentServiceRecord): Promise<PersistentServiceRecord>
+  createMany(records: PersistentServiceRecord[]): Promise<PersistentServiceRecord[]>
+  replace(uid: ServiceUid, expectedGeneration: number, definition: PersistentServiceRecord, reservePrevious?: boolean): Promise<PersistentServiceRecord>
+  commitReplacement(uid: ServiceUid, expectedGeneration: number): Promise<void>
+  remove(uid: ServiceUid, expectedGeneration: number): Promise<void>
+  restore(uid: ServiceUid, expectedGeneration: number, snapshot: PersistentServiceRecord): Promise<boolean>
+  updateRuntime(uid: ServiceUid, expectedGeneration: number, runtime: ServiceRuntimeFields): Promise<PersistentServiceRecord>
 }
 
 export interface WatchHandle {
@@ -264,15 +100,957 @@ export interface WatchOptions {
   verbose?: boolean
 }
 
-/**
- * Watch the registry directory and invoke `onChange` with the full current
- * entry list whenever something changes. Events are debounced so a flurry of
- * rapid writes (e.g. several `./buddy dev` invocations starting in parallel)
- * triggers at most one rebuild.
- *
- * The watcher tolerates a missing directory at startup — it creates the dir
- * before opening the watch, so the first `writeEntry` doesn't race the daemon.
- */
+const ID_PATTERN = /^[a-zA-Z0-9._-]+$/
+const UID_FILENAME_RE = /^[0-9a-f]{32}\.json$/
+const LOCK_NAME = '.registry.lock'
+const LOCK_OWNER_FILE = 'owner.pid'
+const LOCK_TAKEOVER_DIR = '.takeover'
+const activeRegistryTransactions = new AsyncLocalStorage<Set<string>>()
+
+export function getRegistryDir(): string {
+  return path.join(homedir(), '.stacks', 'rpx', 'registry.d')
+}
+
+export function isValidId(id: string): boolean {
+  return typeof id === 'string' && id.length > 0 && id.length <= 128 && ID_PATTERN.test(id)
+}
+
+export function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0)
+    return false
+  try {
+    process.kill(pid, 0)
+    return true
+  }
+  catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isNonEmptyStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length > 0
+    && typeof value[0] === 'string' && value[0].length > 0
+    && value.every(item => typeof item === 'string')
+}
+
+function isListenerTarget(value: unknown): value is ListenerTarget {
+  if (!isPlainObject(value))
+    return false
+
+  const protocolOk = value.protocol === undefined || value.protocol === 'http' || value.protocol === 'https'
+  const addressOk = value.address === undefined
+    || value.address === 'auto'
+    || (typeof value.address === 'string' && value.address.length > 0)
+  const portOk = value.port === undefined
+    || value.port === 'auto'
+    || value.port === 'upstream'
+    || (typeof value.port === 'number' && Number.isInteger(value.port) && value.port > 0 && value.port <= 65535)
+  const resolvedAddressOk = value.resolvedAddress === undefined
+    || (typeof value.resolvedAddress === 'string' && value.resolvedAddress.length > 0)
+  const resolvedPortOk = value.resolvedPort === undefined
+    || (typeof value.resolvedPort === 'number' && Number.isInteger(value.resolvedPort) && value.resolvedPort > 0 && value.resolvedPort <= 65535)
+
+  return protocolOk && addressOk && portOk && resolvedAddressOk && resolvedPortOk
+}
+
+function hasActiveListenerRoute(listen: RegistryEntry['listen'] | PersistentServiceRecord['listen']): boolean {
+  return listen !== undefined && listen !== false
+}
+
+export function isManagedEntry(value: unknown): value is ManagedRegistryEntry {
+  if (!value || typeof value !== 'object')
+    return false
+  const entry = value as Partial<RegistryEntry>
+  return isNonEmptyStringArray(entry.command) && typeof entry.cwd === 'string' && entry.cwd.length > 0
+}
+
+function hasUpstream(value: { from?: ProxyFrom, static?: string | StaticRouteConfig }): boolean {
+  return (typeof value.from === 'string' && value.from.length > 0)
+    || (Array.isArray(value.from) && value.from.length > 0)
+    || typeof value.static === 'string'
+    || (!!value.static && typeof value.static === 'object' && typeof value.static.dir === 'string')
+}
+
+function hasRouteTarget(value: { to?: string, listen?: RegistryEntry['listen'] | PersistentServiceRecord['listen'] }): boolean {
+  const hasDomainRoute = typeof value.to === 'string' && value.to.length > 0
+  const hasListenerRoute = hasActiveListenerRoute(value.listen)
+  return (hasDomainRoute || hasListenerRoute) && !(hasDomainRoute && hasListenerRoute)
+}
+
+function commonFieldValidation(value: Partial<PersistentServiceRecord> & Pick<Partial<RegistryEntry>, 'source'>): boolean {
+  const pidOk = value.pid === undefined
+    || (typeof value.pid === 'number' && Number.isInteger(value.pid) && value.pid > 0)
+  const pathOk = value.path === undefined || typeof value.path === 'string'
+  const envOk = value.env === undefined
+    || (isPlainObject(value.env) && Object.values(value.env).every(item => typeof item === 'string'))
+  const idleOk = value.idleTimeoutMs === undefined
+    || (typeof value.idleTimeoutMs === 'number' && Number.isFinite(value.idleTimeoutMs) && value.idleTimeoutMs >= 0)
+  const checkCwdOk = value.checkCwdOnIdle === undefined || typeof value.checkCwdOnIdle === 'boolean'
+  const routesOk = value.routes === undefined || (Array.isArray(value.routes) && value.routes.every(route => route && typeof route.portEnv === 'string'))
+  const selfRegistersOk = value.selfRegisters === undefined || typeof value.selfRegisters === 'boolean'
+  const upstreamPortOk = value.upstreamPort === undefined
+    || (typeof value.upstreamPort === 'number' && Number.isInteger(value.upstreamPort) && value.upstreamPort > 0 && value.upstreamPort <= 65535)
+  const listenPortStartOk = value.listenPortStart === undefined
+    || (typeof value.listenPortStart === 'number' && Number.isInteger(value.listenPortStart) && value.listenPortStart >= 1024 && value.listenPortStart <= 65535)
+  const listenOk = value.listen === undefined || value.listen === false || isListenerTarget(value.listen)
+
+  return pidOk && pathOk && envOk && idleOk && checkCwdOk && routesOk && selfRegistersOk && upstreamPortOk && listenPortStartOk && listenOk
+}
+
+function isValidEntry(value: unknown): value is RegistryEntry {
+  if (!isPlainObject(value))
+    return false
+  const entry = value as Partial<RegistryEntry>
+  if (typeof entry.id !== 'string' || !isValidId(entry.id))
+    return false
+  if (typeof entry.createdAt !== 'string')
+    return false
+  if (!commonFieldValidation(entry))
+    return false
+  if (entry.source !== undefined && entry.source !== 'registry' && entry.source !== 'config')
+    return false
+  if (isManagedEntry(entry))
+    return isValidManagedEntry(entry)
+
+  if (!hasUpstream(entry))
+    return false
+  return hasRouteTarget(entry)
+}
+
+function isValidManagedEntry(value: Partial<RegistryEntry>): value is ManagedRegistryEntry {
+  const generationOk = typeof value.generation === 'number'
+    && Number.isInteger(value.generation)
+    && value.generation > 0
+  return (
+    typeof value.id === 'string'
+    && isValidId(value.id)
+    && typeof value.createdAt === 'string'
+    && isNonEmptyStringArray(value.command)
+    && typeof value.cwd === 'string'
+    && value.cwd.length > 0
+    && commonFieldValidation(value)
+    && generationOk
+    && !(value.to && hasActiveListenerRoute(value.listen))
+  )
+}
+
+function isValidPersistentRecord(value: unknown): value is PersistentServiceRecord {
+  if (!isPlainObject(value))
+    return false
+
+  const record = value as Partial<PersistentServiceRecord>
+  if ('source' in record)
+    return false
+  if (!isServiceUid(record.uid))
+    return false
+  if (record.id !== undefined && !isValidId(record.id))
+    return false
+  if (record.kind !== 'managed' && record.kind !== 'static')
+    return false
+  if (record.persistence !== 'persistent' && record.persistence !== 'ephemeral')
+    return false
+  if (typeof record.createdAt !== 'string')
+    return false
+  if (typeof record.generation !== 'number' || !Number.isInteger(record.generation) || record.generation <= 0)
+    return false
+  if (!commonFieldValidation(record))
+    return false
+  if (record.pendingReplacement !== undefined) {
+    const pending = record.pendingReplacement
+    if (!isPlainObject(pending) || !isPlainObject(pending.previous) || pending.previous.pendingReplacement !== undefined
+      || !isValidPersistentRecord(pending.previous) || pending.previous.uid !== record.uid || pending.previous.generation !== record.generation - 1) return false
+  }
+
+  if (record.kind === 'managed') {
+    return (
+      isNonEmptyStringArray(record.command)
+      && typeof record.cwd === 'string'
+      && record.cwd.length > 0
+      && !(record.to && hasActiveListenerRoute(record.listen))
+    )
+  }
+
+  return hasUpstream(record) && hasRouteTarget(record)
+}
+
+export function isRoutableEntry(entry: RegistryEntry): boolean {
+  if (!hasUpstream(entry))
+    return false
+  return hasRouteTarget(entry)
+}
+
+function recordPath(dir: string, uid: ServiceUid): string {
+  if (!isServiceUid(uid))
+    throw new Error(`invalid registry uid: ${JSON.stringify(uid)}`)
+  return path.join(dir, `${uid}.json`)
+}
+
+function lockPath(dir: string): string {
+  return path.join(dir, LOCK_NAME)
+}
+
+function lockOwnerPath(dir: string): string {
+  return path.join(lockPath(dir), LOCK_OWNER_FILE)
+}
+
+async function sleep(ms: number): Promise<void> {
+  await new Promise(resolve => setTimeout(resolve, ms))
+}
+
+async function assertNoSymlink(target: string, label: string): Promise<void> {
+  const stats = await fsp.lstat(target).catch((err) => {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT')
+      return null
+    throw err
+  })
+  if (stats?.isSymbolicLink())
+    throw new Error(`${label} cannot be a symlink: ${target}`)
+}
+
+async function ensureRegistryDir(dir: string): Promise<void> {
+  await assertNoSymlink(dir, 'registry dir')
+  await fsp.mkdir(dir, { recursive: true, mode: 0o700 })
+  await fsp.chmod(dir, 0o700)
+  await chownToInvokingUser(dir)
+}
+
+async function canonicalizeRegistryDir(dir: string): Promise<string> {
+  const absoluteDir = path.resolve(dir)
+  await ensureRegistryDir(absoluteDir)
+  try {
+    return await fsp.realpath(absoluteDir)
+  }
+  catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT')
+      return absoluteDir
+    throw err
+  }
+}
+
+async function withRegistryLock<T>(dir: string, fn: () => Promise<T>, timeoutMs = 5000): Promise<T> {
+  await ensureRegistryDir(dir)
+  const target = lockPath(dir)
+  const owner = lockOwnerPath(dir)
+  const deadline = Date.now() + timeoutMs
+  let ownerPid = 0
+
+  while (true) {
+    if (Date.now() >= deadline)
+      throw new Error(`registry lock timed out after ${timeoutMs}ms: ${target}; owner ${ownerPid > 0 ? ownerPid : 'unknown'}`)
+    let acquired = false
+    try {
+      await fsp.mkdir(target, { mode: 0o700 })
+      acquired = true
+      try {
+        await fsp.chmod(target, 0o700)
+        await chownToInvokingUser(target)
+        await fsp.writeFile(owner, `${process.pid}\n`, { encoding: 'utf8', mode: 0o600, flag: 'w' })
+        await chownToInvokingUser(owner)
+        return await fn()
+      }
+      finally {
+        await fsp.rm(target, { recursive: true, force: true }).catch(() => {})
+      }
+    }
+    catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (acquired || code !== 'EEXIST')
+        throw err
+      await assertNoSymlink(target, 'registry lock')
+      const rawOwner = (await fsp.readFile(owner, 'utf8').catch(() => '')).trim()
+      ownerPid = /^\d+$/.test(rawOwner) && Number.isSafeInteger(Number(rawOwner)) ? Number(rawOwner) : 0
+      if (ownerPid > 0 && !isPidAlive(ownerPid)) {
+        // A contender may only remove a stale lock after atomically claiming the
+        // existing lock directory. This prevents a second contender from deleting
+        // the first contender's newly-created lock after it wins the recovery race.
+        const takeover = path.join(target, LOCK_TAKEOVER_DIR)
+        try {
+          await fsp.mkdir(takeover, { mode: 0o700 })
+        }
+        catch (takeoverErr) {
+          const takeoverCode = (takeoverErr as NodeJS.ErrnoException).code
+          if (takeoverCode === 'ENOENT')
+            continue
+          if (takeoverCode !== 'EEXIST')
+            throw takeoverErr
+          await sleep(10)
+          continue
+        }
+
+        const confirmedOwnerPid = Number.parseInt(await fsp.readFile(owner, 'utf8').catch(() => ''), 10)
+        if (confirmedOwnerPid > 0 && !isPidAlive(confirmedOwnerPid))
+          await fsp.rm(target, { recursive: true, force: true }).catch(() => {})
+        else
+          await fsp.rm(takeover, { recursive: true, force: true }).catch(() => {})
+        continue
+      }
+      await sleep(10)
+    }
+  }
+}
+
+function warnIgnoredRegistryFile(dir: string, name: string, reason: string, verbose?: boolean): void {
+  const message = `ignoring registry file ${path.join(dir, name)}: ${reason}`
+  debugLog('registry', message, verbose)
+  console.warn(`[rpx registry] ${message}`)
+}
+
+function sortRecords(records: PersistentServiceRecord[]): PersistentServiceRecord[] {
+  return [...records].sort((left, right) => {
+    const leftKey = left.id ?? left.uid
+    const rightKey = right.id ?? right.uid
+    return leftKey.localeCompare(rightKey)
+  })
+}
+
+function registryEntryFromRecord(record: PersistentServiceRecord): RegistryEntry {
+  return {
+    ...record,
+    // This is a legacy presentation field only. The uid record deliberately
+    // has no source semantics.
+    source: record.kind === 'managed' ? 'registry' : undefined,
+  }
+}
+
+function compatToPersistentRecord(entry: RegistryEntry, uid: ServiceUid): PersistentServiceRecord {
+  const kind = isManagedEntry(entry) ? 'managed' : 'static'
+  return {
+    uid,
+    kind,
+    persistence: 'persistent',
+    id: entry.id,
+    from: entry.from,
+    to: entry.to,
+    path: entry.path,
+    pid: entry.pid,
+    createdAt: entry.createdAt,
+    pathRewrites: entry.pathRewrites,
+    cleanUrls: entry.cleanUrls,
+    changeOrigin: entry.changeOrigin,
+    imgx: entry.imgx,
+    static: entry.static,
+    auth: entry.auth,
+    loadBalancer: entry.loadBalancer,
+    command: entry.command,
+    cwd: entry.cwd,
+    env: entry.env,
+    routes: entry.routes,
+    selfRegisters: entry.selfRegisters,
+    idleTimeoutMs: entry.idleTimeoutMs,
+    checkCwdOnIdle: entry.checkCwdOnIdle,
+    upstreamPort: entry.upstreamPort,
+    listenPortStart: entry.listenPortStart,
+    generation: entry.generation ?? 1,
+    listen: entry.listen,
+  }
+}
+
+function clearResolvedListener(listen: PersistentServiceRecord['listen']): PersistentServiceRecord['listen'] {
+  if (listen === undefined || listen === false)
+    return listen
+  return {
+    ...listen,
+    resolvedAddress: undefined,
+    resolvedPort: undefined,
+  }
+}
+
+function stripRuntimeFields(record: PersistentServiceRecord): PersistentServiceRecord {
+  if (record.kind !== 'managed')
+    return record
+  return {
+    ...record,
+    from: undefined,
+    pid: undefined,
+  }
+}
+
+function managedDefinitionFingerprint(record: PersistentServiceRecord): string {
+  const { source: _source, ...definition } = stripRuntimeFields(record) as PersistentServiceRecord & Pick<RegistryEntry, 'source'>
+  return JSON.stringify({
+    ...definition,
+    uid: '',
+    generation: 0,
+    createdAt: '',
+    listen: clearResolvedListener(definition.listen),
+  })
+}
+
+function sameListenerContract(left: PersistentServiceRecord['listen'], right: PersistentServiceRecord['listen']): boolean {
+  if (left === undefined || left === false || right === undefined || right === false)
+    return left === right
+  return (left.protocol ?? 'https') === (right.protocol ?? 'https')
+    && (left.address ?? 'auto') === (right.address ?? 'auto')
+    && (left.port ?? 'auto') === (right.port ?? 'auto')
+}
+
+function normalizeDefinitionListener(
+  current: PersistentServiceRecord['listen'],
+  requested: PersistentServiceRecord['listen'],
+): PersistentServiceRecord['listen'] {
+  if (requested === undefined || requested === false)
+    return requested
+  if (current !== undefined && current !== false && sameListenerContract(current, requested)) {
+    return {
+      ...requested,
+      resolvedAddress: current.resolvedAddress,
+      resolvedPort: current.resolvedPort,
+    }
+  }
+  if (current === undefined || current === false)
+    return clearResolvedListener(requested)
+  return clearResolvedListener(requested)
+}
+
+function claimsForRecord(record: PersistentServiceRecord): ServiceClaim[] {
+  const claims = claimsForService(record)
+  if (record.listen !== undefined && record.listen !== false) {
+    const protocol = record.listen.protocol ?? 'https'
+    const address = record.listen.resolvedAddress
+      ?? (typeof record.listen.address === 'string' && record.listen.address !== 'auto' ? record.listen.address : undefined)
+    const port = record.listen.resolvedPort
+      ?? (typeof record.listen.port === 'number' ? record.listen.port : undefined)
+    if (address && port !== undefined && !claims.some(claim => claim.kind === 'listener' && claim.protocol === protocol && claim.address === address && claim.port === port)) {
+      claims.push({ kind: 'listener', protocol, address, port })
+    }
+  }
+  return claims
+}
+
+function claimKey(claim: ServiceClaim): string {
+  if (claim.kind === 'listener')
+    return `listener:${claim.protocol}:${claim.address}:${claim.port}`
+  return `${claim.kind}:${claim.value}`
+}
+
+function assertUniqueClaims(
+  candidate: PersistentServiceRecord,
+  records: readonly PersistentServiceRecord[],
+  externalClaims: readonly ServiceClaim[] = [],
+  excludeUid?: ServiceUid,
+): void {
+  const seen = new Map<string, string>()
+
+  for (const record of records) {
+    if (excludeUid && record.uid === excludeUid)
+      continue
+    for (const claim of [...claimsForRecord(record), ...(record.pendingReplacement ? claimsForRecord(record.pendingReplacement.previous) : [])])
+      seen.set(claimKey(claim), record.uid)
+  }
+
+  for (const claim of externalClaims)
+    seen.set(claimKey(claim), 'external')
+
+  for (const claim of claimsForRecord(candidate)) {
+    const key = claimKey(claim)
+    const owner = seen.get(key)
+    if (owner)
+      throw new Error(`registry claim conflict on ${key} with ${owner}`)
+  }
+}
+
+async function writePersistentRecord(record: PersistentServiceRecord, dir: string, verbose?: boolean, io: RegistryTransactionOptions['recordIO'] = {}): Promise<void> {
+  if (!isValidPersistentRecord(record))
+    throw new Error(`invalid persistent registry record: ${JSON.stringify(record)}`)
+
+  await ensureRegistryDir(dir)
+  const finalPath = recordPath(dir, record.uid)
+  await assertNoSymlink(finalPath, 'registry entry')
+  const tmpPath = path.join(dir, `.${record.uid}.tmp.${process.pid}.${randomUUID()}`)
+
+  try {
+    const handle = await fsp.open(tmpPath, 'wx', 0o600)
+    try {
+      await handle.writeFile(JSON.stringify(record, null, 2), 'utf8')
+    }
+    finally {
+      await handle.close()
+    }
+    await (io.chmod ?? fsp.chmod)(tmpPath, 0o600)
+    await (io.chown ?? chownToInvokingUser)(tmpPath)
+    debugLog('registry', `publishing entry ${record.uid} → ${finalPath}`, verbose)
+    await fsp.rename(tmpPath, finalPath)
+  }
+  catch (err) {
+    await fsp.unlink(tmpPath).catch(() => {})
+    throw err
+  }
+}
+
+async function removePersistentRecord(uid: ServiceUid, dir: string, verbose?: boolean, io: RegistryTransactionOptions['recordIO'] = {}): Promise<void> {
+  const target = recordPath(dir, uid)
+  try {
+    await (io.unlink ?? fsp.unlink)(target)
+    debugLog('registry', `removed entry ${uid}`, verbose)
+  }
+  catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT')
+      throw err
+  }
+}
+
+async function readPersistentRecordByUid(uid: ServiceUid, dir: string, verbose?: boolean): Promise<PersistentServiceRecord | null> {
+  const target = recordPath(dir, uid)
+  try {
+    await assertNoSymlink(target, 'registry entry')
+    const raw = await fsp.readFile(target, 'utf8')
+    const parsed = JSON.parse(raw)
+    if (!isValidPersistentRecord(parsed)) {
+      warnIgnoredRegistryFile(dir, `${uid}.json`, 'record failed validation', verbose)
+      return null
+    }
+    if (parsed.uid !== uid) {
+      warnIgnoredRegistryFile(dir, `${uid}.json`, `filename uid ${uid} does not match payload uid ${parsed.uid}`, verbose)
+      return null
+    }
+    return parsed
+  }
+  catch (err) {
+    const code = (err as NodeJS.ErrnoException).code
+    if (code === 'ENOENT')
+      return null
+    if (err instanceof SyntaxError) {
+      warnIgnoredRegistryFile(dir, `${uid}.json`, 'invalid JSON', verbose)
+      return null
+    }
+    throw err
+  }
+}
+
+async function readPersistentRecords(dir: string = getRegistryDir(), verbose?: boolean): Promise<PersistentServiceRecord[]> {
+  await assertNoSymlink(dir, 'registry dir')
+  let names: string[]
+  try {
+    names = await fsp.readdir(dir)
+  }
+  catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT')
+      return []
+    throw err
+  }
+
+  const out: PersistentServiceRecord[] = []
+  for (const name of names) {
+    if (!name.endsWith('.json'))
+      continue
+    if (!UID_FILENAME_RE.test(name)) {
+      warnIgnoredRegistryFile(dir, name, 'filename is not a service uid', verbose)
+      continue
+    }
+    const uid = name.slice(0, -'.json'.length) as ServiceUid
+    const record = await readPersistentRecordByUid(uid, dir, verbose)
+    if (record)
+      out.push(record)
+  }
+  return sortRecords(out)
+}
+
+function findRecordById(records: readonly PersistentServiceRecord[], id: string): PersistentServiceRecord | undefined {
+  return records.find(record => record.id === id)
+}
+
+export async function withRegistryTransaction<T>(
+  options: RegistryTransactionOptions,
+  operation: (transaction: RegistryTransaction) => Promise<T>,
+): Promise<T> {
+  const dir = await canonicalizeRegistryDir(options.dir ?? getRegistryDir())
+  const verbose = options.verbose
+  const parentTransactions = activeRegistryTransactions.getStore()
+  if (parentTransactions?.has(dir))
+    throw new Error(`nested registry transaction is not allowed for ${dir}`)
+
+  return activeRegistryTransactions.run(new Set([...(parentTransactions ?? []), dir]), () => withRegistryLock(dir, async () => {
+    const externalClaims = typeof options.externalClaims === 'function' ? await options.externalClaims() : options.externalClaims ?? []
+    const state = new Map<ServiceUid, PersistentServiceRecord>(
+      (await readPersistentRecords(dir, verbose)).map(record => [record.uid, record]),
+    )
+
+    const currentRecords = () => sortRecords([...state.values()])
+
+    const transaction: RegistryTransaction = {
+      get records() {
+        return currentRecords()
+      },
+
+      async create(record) {
+        if (!isValidPersistentRecord(record))
+          throw new Error(`invalid persistent registry record: ${JSON.stringify(record)}`)
+        if (state.has(record.uid))
+          throw new Error(`registry entry already exists for uid ${record.uid}`)
+        assertUniqueClaims(record, currentRecords(), externalClaims)
+        await writePersistentRecord(record, dir, verbose, options.recordIO)
+        state.set(record.uid, record)
+        return record
+      },
+
+      async createMany(records) {
+        const next = currentRecords()
+        const seen = new Set<ServiceUid>()
+        for (const record of records) {
+          if (!isValidPersistentRecord(record))
+            throw new Error(`invalid persistent registry record: ${JSON.stringify(record)}`)
+          if (state.has(record.uid) || seen.has(record.uid))
+            throw new Error(`registry entry already exists for uid ${record.uid}`)
+          assertUniqueClaims(record, next, externalClaims)
+          next.push(record)
+          seen.add(record.uid)
+        }
+        const written: PersistentServiceRecord[] = []
+        try {
+          for (const record of records) {
+            await writePersistentRecord(record, dir, verbose, options.recordIO)
+            written.push(record)
+            state.set(record.uid, record)
+          }
+        }
+        catch (error) {
+          const rollbackErrors: Error[] = []
+          const survivingUids: ServiceUid[] = []
+          for (const record of written) {
+            try {
+              await removePersistentRecord(record.uid, dir, verbose, options.recordIO)
+              state.delete(record.uid)
+            }
+            catch (cause) {
+              survivingUids.push(record.uid)
+              rollbackErrors.push(new Error(`rollback failed for uid ${record.uid}`, { cause }))
+            }
+          }
+          if (rollbackErrors.length)
+            throw new AggregateError([error, ...rollbackErrors], `registry batch rollback failed; surviving uids: ${survivingUids.join(', ')}`, { cause: error })
+          throw error
+        }
+        return records
+      },
+
+      async replace(uid, expectedGeneration, definition, reservePrevious = false) {
+        const current = state.get(uid)
+        if (!current)
+          throw new Error(`registry entry ${uid} is missing`)
+        if (current.generation !== expectedGeneration)
+          throw new Error(`stale persistent replace for ${uid}: generation mismatch`)
+        if (current.pendingReplacement) throw new Error('service replacement is already pending')
+
+        const next: PersistentServiceRecord = {
+          ...stripRuntimeFields(definition),
+          uid,
+          kind: definition.kind,
+          persistence: definition.persistence,
+          createdAt: current.createdAt,
+          generation: expectedGeneration + 1,
+          listen: normalizeDefinitionListener(current.listen, definition.listen),
+          pendingReplacement: reservePrevious ? { previous: current } : undefined,
+        }
+        if (!isValidPersistentRecord(next))
+          throw new Error(`invalid persistent registry record: ${JSON.stringify(next)}`)
+        assertUniqueClaims(next, currentRecords(), externalClaims, uid)
+        await writePersistentRecord(next, dir, verbose, options.recordIO)
+        state.set(uid, next)
+        return next
+      },
+
+      async commitReplacement(uid, expectedGeneration) {
+        const current = state.get(uid)
+        if (!current || current.generation !== expectedGeneration || !current.pendingReplacement) return
+        const { pendingReplacement: _pending, ...next } = current
+        await writePersistentRecord(next, dir, verbose, options.recordIO)
+        state.set(uid, next)
+      },
+
+      async restore(uid, expectedGeneration, snapshot) {
+        const current = state.get(uid)
+        if (!current || current.generation !== expectedGeneration) return false
+        if (snapshot.uid !== uid || !isValidPersistentRecord(snapshot)) throw new Error('invalid registry rollback snapshot')
+        const restored = { ...snapshot, generation: expectedGeneration + 1 }
+        assertUniqueClaims(restored, currentRecords(), externalClaims, uid)
+        await writePersistentRecord(restored, dir, verbose, options.recordIO)
+        state.set(uid, restored)
+        return true
+      },
+
+      async remove(uid, expectedGeneration) {
+        const current = state.get(uid)
+        if (!current)
+          return
+        if (current.generation !== expectedGeneration)
+          throw new Error(`stale persistent remove for ${uid}: generation mismatch`)
+        if (current.pendingReplacement) throw new Error('service replacement is already pending')
+        await removePersistentRecord(uid, dir, verbose)
+        state.delete(uid)
+      },
+
+      async updateRuntime(uid, expectedGeneration, runtime) {
+        const current = state.get(uid)
+        if (!current)
+          throw new Error(`registry entry ${uid} is missing`)
+        if (current.generation !== expectedGeneration)
+          throw new Error(`stale persistent runtime update for ${uid}: generation mismatch`)
+
+        const next: PersistentServiceRecord = {
+          ...current,
+          from: runtime.from,
+          pid: runtime.pid,
+          to: runtime.to ?? current.to,
+          listen: runtime.listen ?? current.listen,
+        }
+        if (!isValidPersistentRecord(next))
+          throw new Error(`invalid persistent runtime update for ${uid}`)
+        assertUniqueClaims(next, currentRecords(), externalClaims, uid)
+        await writePersistentRecord(next, dir, verbose, options.recordIO)
+        state.set(uid, next)
+        return next
+      },
+    }
+
+    return await operation(transaction)
+  }, options.lockTimeoutMs))
+}
+
+export async function createPersistentService(
+  record: PersistentServiceRecord,
+  options: RegistryTransactionOptions = {},
+): Promise<PersistentServiceRecord> {
+  return withRegistryTransaction(options, transaction => transaction.create(record))
+}
+
+export async function replacePersistentService(
+  uid: ServiceUid,
+  expectedGeneration: number,
+  definition: PersistentServiceRecord,
+  options: RegistryTransactionOptions = {},
+): Promise<PersistentServiceRecord> {
+  return withRegistryTransaction(options, transaction => transaction.replace(uid, expectedGeneration, definition))
+}
+
+export async function removePersistentService(
+  uid: ServiceUid,
+  expectedGeneration: number,
+  options: RegistryTransactionOptions = {},
+): Promise<void> {
+  return withRegistryTransaction(options, transaction => transaction.remove(uid, expectedGeneration))
+}
+
+export async function updatePersistentRuntime(
+  uid: ServiceUid,
+  expectedGeneration: number,
+  runtime: ServiceRuntimeFields,
+  options: RegistryTransactionOptions = {},
+): Promise<PersistentServiceRecord> {
+  return withRegistryTransaction(options, transaction => transaction.updateRuntime(uid, expectedGeneration, runtime))
+}
+
+export async function readAll(dir: string = getRegistryDir(), verbose?: boolean): Promise<RegistryEntry[]> {
+  return (await readPersistentRecords(dir, verbose)).map(registryEntryFromRecord)
+}
+
+export async function readEntry(id: string, dir: string = getRegistryDir(), verbose?: boolean): Promise<RegistryEntry | null> {
+  if (isServiceUid(id)) {
+    await assertNoSymlink(dir, 'registry dir')
+    const byUid = await readPersistentRecordByUid(id, dir, verbose)
+    return byUid ? registryEntryFromRecord(byUid) : null
+  }
+  if (!isValidId(id))
+    throw new Error(`invalid registry id: ${JSON.stringify(id)}`)
+  const records = await readPersistentRecords(dir, verbose)
+  const record = findRecordById(records, id)
+  return record ? registryEntryFromRecord(record) : null
+}
+
+export async function writeEntry(entry: RegistryEntry, dir: string = getRegistryDir(), verbose?: boolean): Promise<void> {
+  const id = entry.id
+  if (id === undefined)
+    throw new Error('legacy registry entries require id')
+  if (!isValidEntry(entry))
+    throw new Error(`invalid registry entry: ${JSON.stringify(entry)}`)
+
+  await withRegistryTransaction({ dir, verbose }, async (transaction) => {
+    const current = findRecordById(transaction.records, id)
+    const uid = current?.uid ?? generateServiceUid()
+    const record = compatToPersistentRecord(entry, uid)
+    if (current) {
+      await transaction.replace(current.uid, current.generation, {
+        ...record,
+        uid: current.uid,
+        createdAt: current.createdAt,
+        generation: current.generation,
+      })
+      return
+    }
+    await transaction.create(record)
+  })
+}
+
+export async function removeEntry(id: string, dir: string = getRegistryDir(), verbose?: boolean): Promise<void> {
+  if (!isValidId(id))
+    throw new Error(`invalid registry id: ${JSON.stringify(id)}`)
+  await withRegistryTransaction({ dir, verbose }, async (transaction) => {
+    const current = findRecordById(transaction.records, id)
+    if (current)
+      await transaction.remove(current.uid, current.generation)
+  })
+}
+
+function validateManagedDefinition(entry: RegistryEntry): asserts entry is ManagedRegistryEntry {
+  if (!isManagedEntry(entry) || !isValidManagedEntry({ ...entry, generation: entry.generation ?? 1 }))
+    throw new Error(`invalid managed entry: ${JSON.stringify(entry)}`)
+}
+
+export async function upsertManagedEntry(entry: RegistryEntry, dir: string = getRegistryDir(), verbose?: boolean): Promise<RegistryEntry> {
+  const id = entry.id
+  if (id === undefined)
+    throw new Error('legacy managed entries require id')
+  validateManagedDefinition(entry)
+
+  return withRegistryTransaction({ dir, verbose }, async (transaction) => {
+    const current = findRecordById(transaction.records, id)
+    if (current && current.kind !== 'managed')
+      throw new Error(`managed upsert requires --replace semantics for legacy entry ${entry.id}`)
+
+    const uid = current?.uid ?? generateServiceUid()
+    const requested = stripRuntimeFields(compatToPersistentRecord({
+      ...entry,
+      source: entry.source ?? 'registry',
+      generation: current?.generation ?? entry.generation ?? 1,
+    }, uid))
+
+    if (current && managedDefinitionFingerprint(current) === managedDefinitionFingerprint(requested))
+      return registryEntryFromRecord(current)
+
+    const next = current
+      ? await transaction.replace(current.uid, current.generation, {
+          ...requested, uid: current.uid, createdAt: current.createdAt, generation: current.generation,
+        })
+      : await transaction.create(requested)
+    return registryEntryFromRecord(next)
+  })
+}
+
+export async function replaceWithManagedEntry(entry: RegistryEntry, dir: string = getRegistryDir(), verbose?: boolean): Promise<RegistryEntry> {
+  const id = entry.id
+  if (id === undefined)
+    throw new Error('legacy managed entries require id')
+  validateManagedDefinition(entry)
+  return withRegistryTransaction({ dir, verbose }, async (transaction) => {
+    const current = findRecordById(transaction.records, id)
+    if (current?.kind === 'managed')
+      throw new Error(`managed entry ${entry.id} must be updated instead of replaced`)
+
+    const uid = current?.uid ?? generateServiceUid()
+    const definition = stripRuntimeFields(compatToPersistentRecord({
+      ...entry, source: entry.source ?? 'registry', generation: 1,
+    }, uid))
+    const next = current
+      ? await transaction.replace(current.uid, current.generation, {
+          ...definition, uid: current.uid, createdAt: current.createdAt, generation: current.generation,
+        })
+      : await transaction.create(definition)
+    return registryEntryFromRecord(next)
+  })
+}
+
+export async function replaceWithLegacyEntry(entry: RegistryEntry, replace = false, dir: string = getRegistryDir(), verbose?: boolean): Promise<void> {
+  const id = entry.id
+  if (id === undefined)
+    throw new Error('legacy registry entries require id')
+  if (!isValidEntry(entry) || isManagedEntry(entry))
+    throw new Error(`invalid legacy registry entry: ${JSON.stringify(entry)}`)
+
+  await withRegistryTransaction({ dir, verbose }, async (transaction) => {
+    const current = findRecordById(transaction.records, id)
+    if (current?.kind === 'managed' && !replace)
+      throw new Error(`legacy write requires --replace semantics for managed entry ${entry.id}`)
+
+    const uid = current?.uid ?? generateServiceUid()
+    const record = compatToPersistentRecord(entry, uid)
+    if (current) {
+      await transaction.replace(current.uid, current.generation, {
+        ...record, uid: current.uid, createdAt: current.createdAt, generation: current.generation,
+      })
+      return
+    }
+    await transaction.create(record)
+  })
+}
+
+export async function restoreRegistryEntry(
+  id: string,
+  snapshot: RegistryEntry | undefined,
+  expectedGeneration: number,
+  dir: string = getRegistryDir(),
+  verbose?: boolean,
+): Promise<void> {
+  if (!isValidId(id))
+    throw new Error(`invalid registry id: ${JSON.stringify(id)}`)
+  await withRegistryTransaction({ dir, verbose }, async (transaction) => {
+    const current = findRecordById(transaction.records, id)
+    if (!current || current.generation !== expectedGeneration)
+      throw new Error(`cannot restore ${id}: generation changed during rollback`)
+
+    if (!snapshot) {
+      await transaction.remove(current.uid, current.generation)
+      return
+    }
+
+    const definition = compatToPersistentRecord(snapshot, current.uid)
+    await transaction.replace(current.uid, current.generation, {
+      ...definition, uid: current.uid, createdAt: current.createdAt, generation: current.generation,
+    })
+  })
+}
+
+export async function updateManagedRuntime(
+  id: string,
+  runtime: { generation: number } & ServiceRuntimeFields,
+  dir: string = getRegistryDir(),
+  verbose?: boolean,
+): Promise<RegistryEntry> {
+  if (!isValidId(id))
+    throw new Error(`invalid registry id: ${JSON.stringify(id)}`)
+  return withRegistryTransaction({ dir, verbose }, async (transaction) => {
+    const current = findRecordById(transaction.records, id)
+    if (!current || current.kind !== 'managed')
+      throw new Error(`managed entry ${JSON.stringify(id)} is missing`)
+    return registryEntryFromRecord(await transaction.updateRuntime(current.uid, runtime.generation, runtime))
+  })
+}
+
+export async function removeManagedEntry(id: string, generation: number, dir: string = getRegistryDir(), verbose?: boolean): Promise<void> {
+  if (!isValidId(id))
+    throw new Error(`invalid registry id: ${JSON.stringify(id)}`)
+  await withRegistryTransaction({ dir, verbose }, async (transaction) => {
+    const current = findRecordById(transaction.records, id)
+    if (!current)
+      return
+    if (current.kind !== 'managed')
+      throw new Error(`entry ${JSON.stringify(id)} is not managed`)
+    await transaction.remove(current.uid, generation)
+  })
+}
+
+export async function gcStaleEntries(dir: string = getRegistryDir(), verbose?: boolean): Promise<number> {
+  const entries = await readAll(dir, verbose)
+  let removed = 0
+
+  for (const entry of entries) {
+    if (entry.pid === undefined)
+      continue
+    if (!isPidAlive(entry.pid)) {
+      debugLog('registry', `GC: pid ${entry.pid} for ${entry.id ?? entry.uid} is dead`, verbose)
+      if (isManagedEntry(entry) && entry.uid)
+        await updatePersistentRuntime(entry.uid, entry.generation ?? 1, {}, { dir, verbose }).catch(() => {})
+      else if (entry.uid)
+        await removePersistentService(entry.uid, entry.generation ?? 1, { dir, verbose }).catch(() => {})
+      removed++
+    }
+  }
+
+  return removed
+}
+
 export function watchRegistry(
   onChange: (entries: RegistryEntry[]) => void | Promise<void>,
   opts: WatchOptions & { dir?: string } = {},
@@ -282,7 +1060,14 @@ export function watchRegistry(
   const pollMs = opts.pollMs ?? Math.max(debounceMs * 2, 250)
   const verbose = opts.verbose
 
-  // Create the dir up front so fs.watch has something to attach to.
+  try {
+    if (fs.lstatSync(dir).isSymbolicLink())
+      throw new Error(`registry dir cannot be a symlink: ${dir}`)
+  }
+  catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT')
+      throw err
+  }
   fs.mkdirSync(dir, { recursive: true })
 
   let pending: ReturnType<typeof setTimeout> | null = null
@@ -290,10 +1075,11 @@ export function watchRegistry(
   let lastSignature: string | null = null
   let pollInFlight = false
 
-  const signatureFor = (entries: RegistryEntry[]): string => {
-    return JSON.stringify(
+  const signatureFor = (entries: RegistryEntry[]): string =>
+    JSON.stringify(
       entries
         .map(entry => ({
+          uid: entry.uid,
           id: entry.id,
           from: entry.from,
           to: entry.to,
@@ -305,10 +1091,20 @@ export function watchRegistry(
           imgx: entry.imgx,
           static: entry.static,
           loadBalancer: entry.loadBalancer,
+          command: entry.command,
+          cwd: entry.cwd,
+          env: entry.env,
+          routes: entry.routes,
+          selfRegisters: entry.selfRegisters,
+          idleTimeoutMs: entry.idleTimeoutMs,
+          checkCwdOnIdle: entry.checkCwdOnIdle,
+          upstreamPort: entry.upstreamPort,
+          generation: entry.generation,
+          listen: entry.listen,
+          source: entry.source,
         }))
-        .sort((a, b) => a.id.localeCompare(b.id)),
+        .sort((left, right) => (left.id ?? left.uid ?? '').localeCompare(right.id ?? right.uid ?? '')),
     )
-  }
 
   const fire = () => {
     pending = null
@@ -335,7 +1131,6 @@ export function watchRegistry(
   const poll = () => {
     if (closed || pollInFlight)
       return
-
     pollInFlight = true
     readAll(dir, verbose)
       .then((entries) => {
@@ -352,10 +1147,8 @@ export function watchRegistry(
   }
 
   const pollInterval = setInterval(poll, pollMs)
-
   const watcher = fs.watch(dir, { persistent: true }, (_eventType, filename) => {
-    // Ignore temp files from our own atomic-write protocol.
-    if (filename && /\.tmp\.\d+\.\d+$/.test(filename))
+    if (filename && filename.startsWith('.') && filename.includes('.tmp.'))
       return
     schedule()
   })
@@ -364,7 +1157,6 @@ export function watchRegistry(
     debugLog('registry', `watcher error: ${err}`, verbose)
   })
 
-  // Fire once on startup so the daemon picks up entries that already exist.
   schedule()
 
   return {

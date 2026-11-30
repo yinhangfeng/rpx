@@ -521,9 +521,23 @@ export async function setupDevelopmentDns(opts: DevelopmentDnsOptions): Promise<
  */
 export async function syncDevelopmentDnsFromRegistry(
   entries: RegistryEntry[],
-  opts: { rpxDir?: string, verbose?: boolean, ownerPid?: number } = {},
+  opts: { rpxDir?: string, verbose?: boolean, ownerPid?: number, enabled?: boolean } = {},
 ): Promise<void> {
-  const domains = entries.map(e => e.to).filter(Boolean)
+  // Hostname routing exists only when the shared HTTPS gateway is bound. When
+  // it is disabled (machine config / failed bind), tear down any resolver
+  // state from a previous gateway-enabled run instead of claiming domains the
+  // daemon cannot serve.
+  if (opts.enabled === false) {
+    const rpxDir = opts.rpxDir ?? getDaemonRpxDir()
+    const state = await loadDnsState(rpxDir)
+    const previous = state?.resolvers ?? []
+    if (previous.length > 0)
+      await uninstallResolvers(previous, opts.verbose)
+    stopDnsServer(opts.verbose)
+    await clearDnsState(rpxDir)
+    return
+  }
+  const domains = entries.map(e => e.to).filter((domain): domain is string => Boolean(domain))
   const rpxDir = opts.rpxDir ?? getDaemonRpxDir()
   const wanted = resolverBasenamesForDomains(domains)
   const state = await loadDnsState(rpxDir)

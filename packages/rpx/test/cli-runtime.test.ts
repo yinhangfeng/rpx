@@ -1,0 +1,300 @@
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { spawnSync } from 'node:child_process'
+import * as fsp from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import * as process from 'node:process'
+import { pathToFileURL } from 'node:url'
+import { resolveCliPackageDirectory } from '../bin/runtime'
+import { applyControlRequest, listControlRequests, writeDaemonState, writeEphemeralClaims } from '../src/daemon-control'
+import { createPersistentService } from '../src/registry'
+
+const CLI = join(import.meta.dir, '..', 'bin', 'cli.ts')
+let rpxDir: string
+let registryDir: string
+let daemon: ReturnType<typeof Bun.spawn> | undefined
+beforeEach(async () => {
+  rpxDir = await fsp.mkdtemp(join(tmpdir(), 'rpx-cli-runtime-'))
+  registryDir = join(rpxDir, 'registry.d')
+})
+afterEach(async () => {
+  if (daemon) {
+    daemon.kill('SIGTERM')
+    await daemon.exited
+    daemon = undefined
+  }
+  await fsp.rm(rpxDir, { recursive: true, force: true })
+})
+function argv(args: string[]) {
+  const index = args.indexOf('--')
+  const flags = ['--rpx-dir', rpxDir, '--registry-dir', registryDir]
+  return [process.execPath, CLI, ...(index < 0 ? [...args, ...flags] : [...args.slice(0, index), ...flags, ...args.slice(index)])]
+}
+function run(args: string[]) {
+  const result = spawnSync(argv(args)[0]!, argv(args).slice(1), { encoding: 'utf8', cwd: rpxDir, timeout: 10_000 })
+  return { exitCode: result.status ?? -1, stdout: result.stdout, stderr: result.stderr }
+}
+async function runAsync(args: string[]) {
+  const child = Bun.spawn(argv(args), { cwd: rpxDir, stdout: 'pipe', stderr: 'pipe' })
+  const [exitCode, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])
+  return { exitCode, stdout, stderr }
+}
+async function boot(discoveredPort?: number) {
+  const module = pathToFileURL(join(import.meta.dir, '..', 'src', 'daemon.ts')).href
+  const script = join(rpxDir, 'daemon.ts')
+  await fsp.writeFile(script, `import { runDaemon } from '${module}'
+const handle = await runDaemon({ rpxDir: Bun.argv[2], registryDir: Bun.argv[3], https: false, httpPort: 0, hostname: '127.0.0.1', onDemand: true, gcIntervalMs: 60000, verbose: false, ${discoveredPort ? `supervisorOptions: { discoverPorts: async () => [${discoveredPort}] },` : ''} })
+await handle.done`)
+  daemon = Bun.spawn([process.execPath, script, rpxDir, registryDir], { stdout: 'ignore', stderr: 'ignore' })
+  const deadline = Date.now() + 5000
+  while (Date.now() < deadline) {
+    if (await fsp.access(join(rpxDir, 'daemon.state.json')).then(() => true).catch(() => false)) return
+    await Bun.sleep(25)
+  }
+  throw new Error('test daemon did not start')
+}
+async function bootWithPorts(httpPort: number, httpsPort: number) {
+  const module = pathToFileURL(join(import.meta.dir, '..', 'src', 'daemon.ts')).href
+  const script = join(rpxDir, 'daemon-custom-ports.ts')
+  const source = 'import { runDaemon } from ' + JSON.stringify(module) + '\n'
+    + "const handle = await runDaemon({ rpxDir: Bun.argv[2], registryDir: Bun.argv[3], https: false, httpPort: Number(Bun.argv[4]), httpsPort: Number(Bun.argv[5]), hostname: '127.0.0.1', onDemand: true, gcIntervalMs: 60000, verbose: false })\n"
+    + 'await handle.done\n'
+  await fsp.writeFile(script, source)
+  daemon = Bun.spawn([process.execPath, script, rpxDir, registryDir, String(httpPort), String(httpsPort)], { stdout: 'ignore', stderr: 'ignore' })
+  const deadline = Date.now() + 5000
+  while (Date.now() < deadline) {
+    if (await fsp.access(join(rpxDir, 'daemon.state.json')).then(() => true).catch(() => false)) return
+    await Bun.sleep(25)
+  }
+  throw new Error('test daemon did not start')
+}
+const worker = ['--', process.execPath, '-e', 'console.log("worker-started"); Bun.serve({hostname: "127.0.0.1", port: Number(process.env.PORT), fetch: () => new Response("ok")})']
+const server = ['--', process.execPath, '-e', 'Bun.serve({hostname: "127.0.0.1", port: Number(process.env.PORT), fetch: () => new Response("ok")})']
+function freePort(): number {
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('') })
+  const port = server.port!
+  server.stop(true)
+  return port
+}
+function sites() {
+  const result = run(['sites', '--json'])
+  expect(result.exitCode).toBe(0)
+  return JSON.parse(result.stdout)
+}
+async function waitForState(uid: string, state: string) {
+  const deadline = Date.now() + 5000
+  do {
+    const entry = sites().find((item: { uid: string }) => item.uid === uid)
+    if (entry?.state === state) return entry
+    await Bun.sleep(25)
+  } while (Date.now() < deadline)
+  throw new Error(`service ${uid} did not reach ${state}: ${JSON.stringify(sites())}; ${run(['logs', uid]).stdout}`)
+}
+
+describe('resolveCliPackageDirectory', () => {
+  test('returns the package directory for the JavaScript CLI', () => {
+    expect(resolveCliPackageDirectory('file:///workspace/packages/rpx/dist/bin/cli.js')).toBe('/workspace/packages/rpx/dist')
+  })
+  test('does not chdir for a standalone Bun executable', () => {
+    expect(resolveCliPackageDirectory('file:///$bunfs/root/rpx-linux-x64')).toBeNull()
+  })
+})
+
+describe('uid lifecycle CLI against real daemon', () => {
+  test('register, start, restart, force update, stop and unregister use persistent uid', async () => {
+    const port = freePort()
+    const worker = ['--upstream-port', String(port), '--', process.execPath, '-e', `console.log("worker-started"); Bun.serve({hostname: "127.0.0.1", port: ${port}, fetch: () => new Response("ok")})`]
+    await boot()
+    expect(run(['register', '--id', 'worker', ...worker]).exitCode).toBe(0)
+    const [sleeping] = sites()
+    expect(sleeping).toMatchObject({ id: 'worker', state: 'sleeping', kind: 'managed', persistence: 'persistent' })
+    expect(run(['start', 'worker']).exitCode).toBe(0)
+    const running = await waitForState(sleeping.uid, 'running')
+    const runningPid = running.pid
+    expect(running).toMatchObject({ uid: sleeping.uid, state: 'running', pid: expect.any(Number), activeConnections: 0 })
+    expect(run(['start', '--id', 'worker', ...worker]).exitCode).not.toBe(0)
+    expect(run(['start', '--force', '--id', 'worker', ...worker]).stdout).toContain('already running')
+    expect(sites()[0].pid).toBe(runningPid)
+    expect(run(['restart', sleeping.uid.slice(0, 8)]).exitCode).toBe(0)
+    expect(sites()[0].pid).not.toBe(runningPid)
+    const update = run(['register', '--force', '--id', 'worker', '--env', 'A=new', ...worker])
+    expect(update.exitCode, update.stderr).toBe(0)
+    expect(update.stdout).toContain('env')
+    expect(update.stdout).toContain('restart')
+    expect(update.stdout.indexOf('env')).toBeLessThan(update.stdout.indexOf('restarting'))
+    expect(run(['logs', 'worker']).stdout).toContain('worker-started')
+    expect(run(['stop', '--uid', sleeping.uid]).exitCode).toBe(0)
+    expect(run(['stop', 'worker']).exitCode).toBe(0)
+    expect(JSON.parse(run(['sites', '--running', '--json']).stdout)).toEqual([])
+    expect(sites()[0].state).toBe('sleeping')
+    expect(run(['unregister', 'worker']).exitCode).toBe(0)
+    expect(sites()).toEqual([])
+  }, 30_000)
+
+  test('ephemeral synchronous launch failure exits nonzero without a success message', async () => {
+    await boot()
+    const result = run(['start', '--listen-protocol', 'http', '--', '/not/a/real/executable'])
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stdout).not.toContain('started ')
+    expect(result.stderr).toContain('failed')
+    expect(sites()[0]).toMatchObject({ persistence: 'ephemeral', state: 'failed' })
+  })
+
+  test('identity-free start returns uid and public URL, is visible and explicit stop deletes it', async () => {
+    const port = freePort()
+    await boot(port)
+    const result = run(['start', '--listen-protocol', 'http', '--env', `PORT=${port}`, ...server])
+    expect(result.stderr).toBe('')
+    expect(result.exitCode).toBe(0)
+    const entry = await waitForState(sites()[0].uid, 'running')
+    expect(entry).toMatchObject({ persistence: 'ephemeral', kind: 'managed', state: 'running', id: null })
+    expect(result.stdout).toContain(entry.uid.slice(0, 8))
+    expect(result.stdout).toContain(entry.publicUrl)
+    expect(await (await fetch(entry.publicUrl)).text()).toBe('ok')
+    expect((await fsp.readdir(registryDir)).filter(file => file.endsWith('.json'))).toEqual([])
+    const unregister = run(['unregister', entry.uid])
+    expect(unregister.exitCode).not.toBe(0)
+    expect(unregister.stderr).toContain('stop')
+    expect(run(['restart', entry.uid]).exitCode).toBe(0)
+    expect(run(['stop', '--listen-port', String(entry.listen.resolvedPort)]).exitCode).toBe(0)
+    expect(sites()).toEqual([])
+    expect(run(['start', entry.uid]).exitCode).not.toBe(0)
+  }, 20_000)
+
+  test('config start includes ephemeral items in declaration order and stops after launch failure', async () => {
+    const port = freePort()
+    await boot(port)
+    const configPath = join(rpxDir, 'batch.config.ts')
+    await fsp.writeFile(configPath, `export default { onDemand: { sites: [
+      { dir: '.', command: ${JSON.stringify(server.slice(1))}, env: { PORT: '${port}' }, listen: { protocol: 'http', port: 'auto' } },
+      { id: 'broken', dir: '.', command: ['/not/a/real/executable'] },
+      { id: 'never', dir: '.', command: ${JSON.stringify(worker.slice(1))} }
+    ] } }`)
+    const result = run(['start', '--config', configPath])
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stdout).toContain('started')
+    expect(result.stderr).toContain('logs')
+    const entries = sites()
+    expect(entries).toHaveLength(2)
+    expect(entries.find((entry: any) => entry.id === 'broken')).toMatchObject({ persistence: 'persistent', state: 'failed' })
+    const ephemeral = entries.find((entry: { persistence: string }) => entry.persistence === 'ephemeral')
+    expect(ephemeral).toBeDefined()
+    expect((await waitForState(ephemeral.uid, 'running')).state).toBe('running')
+  }, 20_000)
+
+  test('includes active static routes in running output and rejects static process actions', async () => {
+    await boot()
+    expect(run(['register', '--from', '127.0.0.1:5173', '--to', 'static.localhost']).exitCode).toBe(0)
+    const entries = JSON.parse(run(['sites', '--running', '--json']).stdout)
+    expect(entries).toEqual([expect.objectContaining({ kind: 'static', state: 'active', persistence: 'persistent' })])
+    for (const verb of ['start', 'stop', 'restart']) {
+      expect(run([verb, 'static.localhost']).exitCode).not.toBe(0)
+    }
+    expect(run(['register', '--from', '127.0.0.1:5174', '--to', 'second.localhost']).exitCode).toBe(0)
+    const shared = run(['logs', '--listen-port', '443'])
+    expect(shared.exitCode).not.toBe(0)
+    expect(shared.stderr).toContain('not_found')
+    expect(run(['unregister', 'static.localhost']).exitCode).toBe(0)
+  }, 15_000)
+
+  test('selects domain services by the daemon configured shared ports', async () => {
+    const httpPort = freePort()
+    const httpsPort = freePort()
+    await bootWithPorts(httpPort, httpsPort)
+    expect(run(['register', '--from', '127.0.0.1:5173', '--to', 'custom.localhost']).exitCode).toBe(0)
+
+    const selected = run(['logs', '--listen-port', String(httpPort)])
+    expect(selected.stderr).not.toContain('not_found')
+    const defaultPort = run(['logs', '--listen-port', '80'])
+    expect({ exitCode: defaultPort.exitCode, stderr: defaultPort.stderr }).toEqual({ exitCode: 1, stderr: expect.stringContaining('not_found') })
+  }, 15_000)
+})
+
+describe('control snapshot and failure boundaries', () => {
+  test('uses one status snapshot, full uid/generation, and fails stale unregister without deleting', async () => {
+    const uid = 'a'.repeat(32)
+    const record = { uid, id: 'worker', kind: 'managed' as const, persistence: 'persistent' as const, cwd: rpxDir, command: worker.slice(1), listen: false as const, generation: 1, createdAt: '2026-09-13T00:00:00Z' }
+    await createPersistentService(record, { dir: registryDir })
+    await writeDaemonState({ rpxDir, instanceId: 'test-instance', pid: process.pid, onDemand: true })
+    await fsp.writeFile(join(rpxDir, 'daemon.pid'), String(process.pid))
+    const actions: string[] = []
+    let busy = false
+    const timer = setInterval(async () => {
+      if (busy) return
+      busy = true
+      try {
+        for (const request of await listControlRequests(join(rpxDir, 'control.d'))) {
+          actions.push(request.action)
+          if (request.action === 'status') {
+            await applyControlRequest({ controlDir: join(rpxDir, 'control.d'), request, daemonInstanceId: 'test-instance', status: { sites: [], listeners: [], services: [{ ...record, state: 'running' }] } })
+          }
+          else {
+            expect(request).toMatchObject({ uid, generation: 1, action: 'detach' })
+            await applyControlRequest({ controlDir: join(rpxDir, 'control.d'), request, daemonInstanceId: 'test-instance', reject: { code: 'generation-mismatch', message: 'stale generation' } })
+          }
+        }
+      }
+      finally { busy = false }
+    }, 10)
+    try {
+      const result = await runAsync(['unregister', 'worker'])
+      expect(result.exitCode).not.toBe(0)
+      expect(result.stderr).toContain('generation-mismatch')
+      expect(actions).toEqual(['status', 'detach'])
+      expect(await fsp.access(join(registryDir, `${uid}.json`)).then(() => true)).toBe(true)
+    }
+    finally { clearInterval(timer) }
+  })
+
+  test('reports lifecycle acknowledgement timeout with request id and never prints success', async () => {
+    const uid = 'd'.repeat(32)
+    const record = { uid, id: 'worker', kind: 'managed' as const, persistence: 'persistent' as const, cwd: rpxDir, command: worker.slice(1), listen: false as const, generation: 1, createdAt: '2026-09-13T00:00:00Z' }
+    await createPersistentService(record, { dir: registryDir })
+    await writeDaemonState({ rpxDir, instanceId: 'timeout', pid: process.pid, onDemand: true })
+    let requestId: string | undefined
+    let statuses = 0
+    let busy = false
+    const timer = setInterval(async () => {
+      if (busy) return
+      busy = true
+      try {
+        for (const request of await listControlRequests(join(rpxDir, 'control.d'))) {
+          if (request.action === 'status') {
+            statuses++
+            await applyControlRequest({ controlDir: join(rpxDir, 'control.d'), request, daemonInstanceId: 'timeout', status: { sites: [], listeners: [], services: [{ ...record, state: 'running' }] } })
+          }
+          else requestId = request.requestId
+        }
+      }
+      finally { busy = false }
+    }, 10)
+    try {
+      const result = await runAsync(['stop', 'worker'])
+      expect(result.exitCode).not.toBe(0)
+      expect(requestId).toBeDefined()
+      expect(result.stderr).toContain(requestId!)
+      expect(result.stderr).toContain('timed out')
+      expect(result.stdout).not.toContain('stopped')
+      expect(statuses).toBe(1)
+    }
+    finally { clearInterval(timer) }
+  }, 10_000)
+
+  test('timeout and unavailable status never report lifecycle success or mutate definitions', async () => {
+    const uid = 'b'.repeat(32)
+    await createPersistentService({ uid, id: 'worker', kind: 'managed', persistence: 'persistent', cwd: rpxDir, command: worker.slice(1), listen: false, generation: 1, createdAt: '2026-09-13T00:00:00Z' }, { dir: registryDir })
+    await writeDaemonState({ rpxDir, instanceId: 'silent', pid: process.pid, onDemand: true })
+    await fsp.writeFile(join(rpxDir, 'daemon.pid'), String(process.pid))
+    await writeEphemeralClaims(rpxDir, { version: 1, daemonInstanceId: 'silent', updatedAt: new Date().toISOString(), claims: [] })
+    for (const verb of ['stop', 'restart', 'unregister']) {
+      const result = run([verb, 'worker'])
+      expect(result.exitCode).not.toBe(0)
+      expect(result.stdout).not.toContain(`${verb}ed`)
+    }
+    const result = run(['register', '--force', '--id', 'worker', '--skip-spawn', '--env', 'A=changed', ...worker])
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stderr).toContain('dependency_failed')
+    const persisted = JSON.parse(await fsp.readFile(join(registryDir, `${uid}.json`), 'utf8'))
+    expect(persisted.generation).toBe(1)
+  }, 15_000)
+})

@@ -1,14 +1,14 @@
 {
-  "name": "@stacksjs/rpx",
+  "name": "@vuact/rpx",
   "type": "module",
-  "version": "0.11.65",
+  "version": "0.12.0-vuact.0",
   "description": "A modern and smart reverse proxy.",
   "author": "Chris Breuer <chris@stacksjs.org>",
   "license": "MIT",
-  "homepage": "https://github.com/stacksjs/rpx",
+  "homepage": "https://github.com/yinhangfeng/rpx",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/stacksjs/rpx.git"
+    "url": "git+https://github.com/yinhangfeng/rpx.git"
   },
   "bugs": {
     "url": "https://github.com/stacksjs/rpx/issues"
@@ -33,13 +33,26 @@
   },
   "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "cpu": [
+    "x64",
+    "arm64"
+  ],
   "bin": {
-    "rpx": "./dist/bin/cli.js",
-    "reverse-proxy": "./dist/bin/cli.js"
+    "rpx": "./launcher.sh",
+    "reverse-proxy": "./launcher.sh"
   },
   "files": [
     "README.md",
-    "dist"
+    "dist",
+    "launcher.sh",
+    "bin/rpx-linux-x64",
+    "bin/rpx-linux-arm64",
+    "bin/rpx-darwin-x64",
+    "bin/rpx-darwin-arm64"
   ],
   "scripts": {
     "build": "bun build.ts && bun build --production ./bin/cli.ts --compile --outfile bin/rpx",
@@ -58,7 +71,8 @@
     "lint:fix": "bunx --bun pickier . --fix",
     "fresh": "bunx rimraf node_modules/ bun.lock && bun i",
     "changelog": "changelogen --output CHANGELOG.md",
-    "prepublishOnly": "bun build.ts",
+    "build:npm": "bun build.ts && bun run compile:linux-x64 && bun run compile:linux-arm64 && bun run compile:darwin-x64 && bun run compile:darwin-arm64",
+    "prepublishOnly": "bun run build:npm",
     "release:binaries": "bun run compile:all && bun run zip",
     "test": "bun test",
     "typecheck": "bunx tsc --noEmit",
@@ -70,14 +84,13 @@
     "zip:darwin-x64": "zip -j bin/rpx-darwin-x64.zip bin/rpx-darwin-x64",
     "zip:darwin-arm64": "zip -j bin/rpx-darwin-arm64.zip bin/rpx-darwin-arm64"
   },
-  "dependencies": {
+  "devDependencies": {
     "@stacksjs/clapp": "^0.2.10",
     "@stacksjs/tlsx": "^0.13.19",
-    "ts-images": "^0.2.17"
-  },
-  "devDependencies": {
     "bunfig": "^0.15.6",
     "mitata": "^1.0.34",
+    "qrcode-terminal": "^0.12.0",
+    "ts-images": "^0.2.17",
     "typescript": "^7.0.2"
   },
   "simple-git-hooks": {
@@ -85,5 +98,9 @@
   },
   "lint-staged": {
     "*.{js,ts}": "bunx --bun pickier . --fix"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
   }
 }

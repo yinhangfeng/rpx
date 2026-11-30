@@ -31,6 +31,10 @@ export interface SystemAuthorizationOptions {
   interactive?: boolean
   /** Command runner override used by embedders and tests. */
   exec?: typeof execSync
+  /** Elevated-process detector override used by embedders and tests. */
+  isProcessElevated?: () => boolean
+  /** Sudo-password reader override used by embedders and tests. */
+  getSudoPassword?: () => string | undefined
 }
 
 /**
@@ -42,7 +46,10 @@ export interface SystemAuthorizationOptions {
 export function authorizeSystemAccess(options: SystemAuthorizationOptions = {}): boolean {
   if (process.platform === 'win32')
     return true
-  if (isProcessElevated() || !!getSudoPassword())
+
+  const elevated = options.isProcessElevated ?? isProcessElevated
+  const sudoPassword = options.getSudoPassword ?? getSudoPassword
+  if (elevated() || !!sudoPassword())
     return true
 
   const run = options.exec ?? execSync
@@ -111,61 +118,6 @@ export function debugLog(category: string, message: string, verbose?: boolean): 
 export function shouldReusePort(): boolean {
   const v = process.env.RPX_REUSE_PORT
   return v === '1' || v === 'true'
-}
-
-/**
- * Whether TLS listeners should also offer HTTP/2. Off by default while Bun
- * marks `Bun.serve({ http2 })` experimental. With it on, a browser that offers
- * "h2" over ALPN gets one multiplexed connection per origin instead of six
- * queued HTTP/1.1 sockets, and every other client (curl --http1.1, a
- * WebSocket upgrade, an old proxy) keeps HTTP/1.1 on the same port. Opt in
- * with `RPX_HTTP2=1`; plain-HTTP listeners never change.
- */
-export function shouldServeHttp2(): boolean {
-  const v = process.env.RPX_HTTP2
-  return v === '1' || v === 'true'
-}
-
-/**
- * The `Bun.serve` options that turn HTTP/2 on for a listener, or none. Only a
- * TLS listener qualifies: without TLS, Bun would answer HTTP/2 "prior
- * knowledge" connections, which no browser opens.
- */
-export function http2ServeOptions(tls: unknown): { http2?: true } {
-  return tls && shouldServeHttp2() ? { http2: true } : {}
-}
-
-/**
- * How long, in seconds, a proxied request may go without a byte before the
- * listener closes it. Bun's own default is 10, which for a reverse proxy is
- * the time an upstream gets to *answer*: a sync, an import or a report that
- * took longer reached the browser as a dropped connection (Safari's "Load
- * failed") while the app behind it carried on. 120 by default, matching the
- * Stacks API server; `RPX_IDLE_TIMEOUT` overrides it, 0 disables it, and Bun
- * caps it at 255.
- */
-export function proxyIdleTimeout(): number {
-  const raw = process.env.RPX_IDLE_TIMEOUT
-  const value = raw === undefined || raw.trim() === '' ? Number.NaN : Number(raw)
-  if (!Number.isFinite(value) || value < 0)
-    return 120
-  return Math.min(255, Math.floor(value))
-}
-
-/**
- * A bounded transport ceiling for streamed uploads, including multipart framing.
- * Applications enforce their own file limits. Bun's 128 MiB default otherwise
- * rejects valid larger files before they reach the upstream application.
- * Operators may set RPX_MAX_REQUEST_BODY_SIZE to a positive safe integer of bytes.
- */
-export function proxyMaxRequestBodySize(): number {
-  const raw = process.env.RPX_MAX_REQUEST_BODY_SIZE
-  if (raw === undefined || raw.trim() === '')
-    return 512 * 1024 * 1024
-  const value = Number(raw)
-  if (!Number.isSafeInteger(value) || value <= 0)
-    throw new RangeError('RPX_MAX_REQUEST_BODY_SIZE must be a positive safe integer of bytes')
-  return value
 }
 
 const REDACTED = '[redacted]'

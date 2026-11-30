@@ -2,9 +2,11 @@ import type { SingleProxyConfig } from '../src/types'
 import { beforeEach, describe, expect, it, mock } from 'bun:test'
 import path from 'node:path'
 import {
+  buildRegistryTlsProxyOptions,
   generateSSLPaths,
   generateWildcardPatterns,
   httpsConfig,
+  localMachineIps,
 } from '../src/https'
 
 describe('https', () => {
@@ -127,6 +129,97 @@ describe('https', () => {
       expect(config).toHaveProperty('keyPath')
       expect(config).toHaveProperty('certPath')
       expect(config).toHaveProperty('caCertPath')
+    })
+
+    it('always includes the loopback pair in altNameIPs so https://127.0.0.1:port is trusted', () => {
+      const options: SingleProxyConfig = {
+        from: 'localhost:3000',
+        to: 'example.com',
+        cleanUrls: false,
+        vitePluginUsage: false,
+        verbose: false,
+        https: true,
+        cleanup: false,
+      }
+      const config = httpsConfig(options)
+      expect(config.altNameIPs).toContain('127.0.0.1')
+      expect(config.altNameIPs).toContain('::1')
+    })
+  })
+
+  describe('localMachineIps', () => {
+    it('always includes the loopback pair', () => {
+      const ips = localMachineIps({})
+      expect(ips).toContain('127.0.0.1')
+      expect(ips).toContain('::1')
+    })
+
+    it('adds real interface IPs but skips internal, virtual (docker/veth) and IPv6 link-local', () => {
+      const ips = localMachineIps({
+        lo: [
+          { address: '127.0.0.1', family: 'IPv4', internal: true } as any,
+          { address: '::1', family: 'IPv6', internal: true } as any,
+        ],
+        eth0: [
+          { address: '192.168.1.20', family: 'IPv4', internal: false } as any,
+          { address: 'fdbd::1', family: 'IPv6', internal: false } as any,
+          { address: 'fe80::216:3eff:fe7a:a3ef', family: 'IPv6', internal: false } as any,
+        ],
+        docker0: [{ address: '172.17.0.1', family: 'IPv4', internal: false } as any],
+        'br-abc': [{ address: '172.19.0.1', family: 'IPv4', internal: false } as any],
+        veth123: [{ address: 'fe80::1', family: 'IPv6', internal: false } as any],
+      })
+      expect(ips).toContain('192.168.1.20')
+      expect(ips).toContain('fdbd::1')
+      expect(ips).not.toContain('172.17.0.1') // docker bridge
+      expect(ips).not.toContain('172.19.0.1') // user-defined docker bridge (br-*)
+      expect(ips).not.toContain('fe80::216:3eff:fe7a:a3ef') // link-local
+      // loopback still present
+      expect(ips).toContain('127.0.0.1')
+      expect(ips).toContain('::1')
+    })
+
+    it('drops the whole fe80::/10 link-local range and numeric-family IPv6 too', () => {
+      const ips = localMachineIps({
+        eth0: [
+          // fe80..febf is link-local; test both string and numeric family.
+          { address: 'fe80::1', family: 'IPv6', internal: false } as any,
+          { address: 'febf::1', family: 6, internal: false } as any,
+          // A global-unicast v6 with numeric family must still be kept.
+          { address: '2001:db8::1', family: 6, internal: false } as any,
+        ],
+      })
+      expect(ips).not.toContain('fe80::1')
+      expect(ips).not.toContain('febf::1')
+      expect(ips).toContain('2001:db8::1')
+    })
+
+    it('skips WireGuard / tun / K8s CNI (cni/flannel/cali/cilium) interfaces', () => {
+      const ips = localMachineIps({
+        wg0: [{ address: '10.8.0.2', family: 'IPv4', internal: false } as any],
+        tun0: [{ address: '10.9.0.2', family: 'IPv4', internal: false } as any],
+        cni0: [{ address: '10.244.0.1', family: 'IPv4', internal: false } as any],
+        'flannel.1': [{ address: '10.244.0.0', family: 'IPv4', internal: false } as any],
+        cilium_host: [{ address: '10.0.1.1', family: 'IPv4', internal: false } as any],
+        eth0: [{ address: '192.168.1.50', family: 'IPv4', internal: false } as any],
+      })
+      expect(ips).toContain('192.168.1.50')
+      for (const virtual of ['10.8.0.2', '10.9.0.2', '10.244.0.1', '10.244.0.0', '10.0.1.1'])
+        expect(ips).not.toContain(virtual)
+    })
+
+    it('returns just the loopback pair for empty interfaces', () => {
+      expect(localMachineIps({})).toEqual(['127.0.0.1', '::1'])
+    })
+  })
+
+  describe('buildRegistryTlsProxyOptions', () => {
+    it('carries local machine IPs into altNameIPs so LAN IP:port is covered', () => {
+      const opts = buildRegistryTlsProxyOptions(['app.localhost'], 'app.localhost')
+      expect(typeof opts.https).toBe('object')
+      const https = opts.https as { altNameIPs?: string[] }
+      expect(https.altNameIPs).toContain('127.0.0.1')
+      expect(https.altNameIPs).toContain('::1')
     })
   })
 })

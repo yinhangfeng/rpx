@@ -24,9 +24,12 @@
  * registry writes, the routability check — is dependency-injected so the whole
  * state machine is unit-testable without spawning a process or binding a port.
  */
+import type { NormalizedManagedServiceInput } from './managed-site'
 import type { ResolvedSite, SiteResolver } from './site-resolver'
 import type { RegistryEntry } from './registry'
+import type { PersistentServiceRecord, ServiceLifecycleState, ServicePersistence, ServiceUid } from './service-identity'
 import type { PathRewrite } from './types'
+import type { RouteActivity, SiteActivitySnapshot } from './site-activity'
 import { closeSync, openSync, readFileSync } from 'node:fs'
 import * as fsp from 'node:fs/promises'
 import { spawn } from 'node:child_process'
@@ -35,9 +38,20 @@ import * as path from 'node:path'
 import * as process from 'node:process'
 import { normalizePathPrefix } from './host-routes'
 import { findAvailablePort } from './port-manager'
-import { getRegistryDir, removeEntry as defaultRemoveEntry, writeEntry as defaultWriteEntry } from './registry'
+import {
+  getRegistryDir,
+  removePersistentService as defaultRemovePersistentService,
+  removeEntry as defaultRemoveEntry,
+  removeManagedEntry as defaultRemoveManagedEntry,
+  updateManagedRuntime as defaultUpdateManagedRuntime,
+  writeEntry as defaultWriteEntry,
+} from './registry'
 import { debugLog } from './utils'
 import { log } from './logger'
+import { chownToInvokingUser, invokingUser } from './file-owner'
+import { discoverChildHttpPorts } from './socket-discovery'
+import { assertSameNumberUpstreamIsLoopback } from './dedicated-listeners'
+import { generateServiceUid } from './service-identity'
 
 /** A launched site process, abstracted so tests can inject a fake. */
 export interface SiteProcessHandle {
@@ -51,7 +65,7 @@ export interface SiteProcessHandle {
 
 /** Spawn a site's dev command. Injected for tests; default spawns a shell. */
 export type SiteLauncher = (spec: {
-  command: string
+  command: string | string[]
   cwd: string
   env: Record<string, string>
   logPath: string
@@ -59,19 +73,25 @@ export type SiteLauncher = (spec: {
 
 export type SiteRequestStatus =
   | { kind: 'unknown' }
-  | { kind: 'starting', host: string, sinceMs: number, source: 'config' | 'discovered', logTail: string }
+  | { kind: 'starting', host: string, sinceMs: number, source: ResolvedSite['source'], logTail: string }
   | { kind: 'ready', host: string }
   | { kind: 'failed', host: string, error: string, logTail: string }
 
 /** A point-in-time view of one supervised site, for `rpx sites` / status. */
 export interface SiteSnapshot {
+  uid: ServiceUid
+  persistence: ServicePersistence
+  state: ServiceLifecycleState
+  id?: string
   host: string
   dir: string
-  status: 'starting' | 'ready' | 'failed'
+  source: ResolvedSite['source']
+  status: 'sleeping' | 'starting' | 'ready' | 'failed'
   pid: number | null
   ports: Record<string, number>
   uptimeMs: number
   idleMs: number
+  activeConnections: number
   error?: string
 }
 
@@ -98,6 +118,8 @@ export interface SiteSupervisorOptions {
   probePort?: (port: number) => Promise<boolean>
   /** Pick a free port at/after `preferred`. Default {@link findAvailablePort}. */
   pickPort?: (preferred: number) => Promise<number>
+  discoverPorts?: (pid: number) => Promise<number[]>
+  assertSameNumberUpstreamIsLoopback?: typeof assertSameNumberUpstreamIsLoopback
   /** True when the daemon's routing table already covers `host`. */
   isHostRoutable?: (host: string) => boolean
   /**
@@ -109,22 +131,44 @@ export interface SiteSupervisorOptions {
   now?: () => number
   writeEntry?: (entry: RegistryEntry, dir?: string, verbose?: boolean) => Promise<void>
   removeEntry?: (id: string, dir?: string, verbose?: boolean) => Promise<void>
+  removeManagedEntry?: typeof defaultRemoveManagedEntry
+  removePersistentService?: typeof defaultRemovePersistentService
+  updateManagedRuntime?: typeof defaultUpdateManagedRuntime
+  generateUid?: () => ServiceUid
+  publishRuntime?: (site: ResolvedSite, runtime: { pid: number | undefined, ports: Record<string, number> }) => Promise<void>
+  clearRuntimeAndRoutes?: (site: ResolvedSite) => Promise<void>
+  bindListener?: (site: ResolvedSite) => Promise<void>
+  closeListener?: (uid: ServiceUid) => Promise<void>
+  onEphemeralSetChanged?: () => Promise<void> | void
 }
 
 interface SiteState {
-  site: ResolvedSite
-  status: 'starting' | 'ready' | 'failed'
+  site: RuntimeResolvedSite
+  status: 'sleeping' | 'starting' | 'ready' | 'failed'
   handle: SiteProcessHandle | null
   ports: Map<string, number>
   routeIds: string[]
   startedAt: number
   lastAccess: number
+  activeConnections: number
+  /** Split counters for the dashboard; `activeConnections` stays their union. */
+  activeHttp: number
+  activeWebSockets: number
   failedAt: number
   error?: string
   logPath: string
   /** Set once the process has exited (so the readiness loop stops probing). */
   exited: boolean
+  /** An explicit lifecycle operation owns the exit; never treat it as a crash. */
+  intentionalStop: boolean
   ready: Promise<void>
+  cleanup?: Promise<void>
+}
+
+type RuntimeResolvedSite = Omit<ResolvedSite, 'uid' | 'persistence' | 'definition'> & {
+  uid: ServiceUid
+  persistence: ServicePersistence
+  definition: NormalizedManagedServiceInput | PersistentServiceRecord
 }
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 120_000
@@ -145,13 +189,26 @@ export class SiteSupervisor {
   private readonly launch: SiteLauncher
   private readonly probePort: (port: number) => Promise<boolean>
   private readonly pickPort: (preferred: number) => Promise<number>
+  private readonly discoverPorts: (pid: number) => Promise<number[]>
+  private readonly assertSameNumberUpstreamIsLoopback: typeof assertSameNumberUpstreamIsLoopback
   private readonly isHostRoutable: (host: string) => boolean
   private readonly onSiteActivating?: (host: string) => void
   private readonly now: () => number
   private readonly writeEntry: (entry: RegistryEntry, dir?: string, verbose?: boolean) => Promise<void>
   private readonly removeEntry: (id: string, dir?: string, verbose?: boolean) => Promise<void>
+  private readonly removeManagedEntry: typeof defaultRemoveManagedEntry
+  private readonly removePersistentService: typeof defaultRemovePersistentService
+  private readonly updateManagedRuntime: typeof defaultUpdateManagedRuntime
+  private readonly generateUid: () => ServiceUid
+  private readonly publishRuntimeCallback?: SiteSupervisorOptions['publishRuntime']
+  private readonly clearRuntimeAndRoutesCallback?: SiteSupervisorOptions['clearRuntimeAndRoutes']
+  private readonly bindListener?: SiteSupervisorOptions['bindListener']
+  private readonly closeListener?: SiteSupervisorOptions['closeListener']
+  private readonly onEphemeralSetChanged?: SiteSupervisorOptions['onEphemeralSetChanged']
 
-  private readonly sites = new Map<string, SiteState>()
+  private readonly sites = new Map<ServiceUid, SiteState>()
+  private readonly startFlights = new Map<ServiceUid, Promise<SiteState>>()
+  private readonly reapedDefinitions = new Set<string>()
   private readonly reaper: ReturnType<typeof setInterval>
   private stopped = false
 
@@ -167,11 +224,22 @@ export class SiteSupervisor {
     this.launch = opts.launcher ?? makeDefaultLauncher(this.verbose)
     this.probePort = opts.probePort ?? defaultReadinessProbe
     this.pickPort = opts.pickPort ?? (preferred => findAvailablePort(preferred, '127.0.0.1'))
+    this.discoverPorts = opts.discoverPorts ?? (pid => discoverChildHttpPorts(pid))
+    this.assertSameNumberUpstreamIsLoopback = opts.assertSameNumberUpstreamIsLoopback ?? assertSameNumberUpstreamIsLoopback
     this.isHostRoutable = opts.isHostRoutable ?? (() => false)
     this.onSiteActivating = opts.onSiteActivating
     this.now = opts.now ?? Date.now
     this.writeEntry = opts.writeEntry ?? defaultWriteEntry
     this.removeEntry = opts.removeEntry ?? defaultRemoveEntry
+    this.removeManagedEntry = opts.removeManagedEntry ?? defaultRemoveManagedEntry
+    this.removePersistentService = opts.removePersistentService ?? defaultRemovePersistentService
+    this.updateManagedRuntime = opts.updateManagedRuntime ?? defaultUpdateManagedRuntime
+    this.generateUid = opts.generateUid ?? generateServiceUid
+    this.publishRuntimeCallback = opts.publishRuntime
+    this.clearRuntimeAndRoutesCallback = opts.clearRuntimeAndRoutes
+    this.bindListener = opts.bindListener
+    this.closeListener = opts.closeListener
+    this.onEphemeralSetChanged = opts.onEphemeralSetChanged
 
     const reapInterval = opts.reapIntervalMs ?? DEFAULT_REAP_INTERVAL_MS
     this.reaper = setInterval(() => { void this.reapIdle() }, reapInterval)
@@ -189,22 +257,25 @@ export class SiteSupervisor {
     if (this.stopped)
       return { kind: 'unknown' }
 
-    let state = this.sites.get(host)
+    const resolved = this.resolver.resolve(host)
+    let state = resolved ? this.stateForResolvedSite(resolved) : undefined
 
     // A failed site retries on the next request once the restart delay elapses,
     // so a browser refresh is all it takes to try again after fixing the cause.
     if (state && state.status === 'failed' && this.now() - state.failedAt >= this.restartDelayMs) {
-      this.sites.delete(host)
+      this.sites.delete(state.site.uid)
       state = undefined
     }
 
     if (!state) {
-      const site = this.resolver.resolve(host)
+      const site = resolved
       if (!site)
         return { kind: 'unknown' }
-      state = await this.start(site)
+      state = await this.startFlight(this.runtimeSite(site))
     }
 
+    if (state.status === 'sleeping')
+      state = await this.startFlight(state.site)
     state.lastAccess = this.now()
 
     if (state.status === 'ready')
@@ -214,8 +285,180 @@ export class SiteSupervisor {
     return { kind: 'starting', host, sinceMs: this.now() - state.startedAt, source: state.site.source, logTail: this.readLogTail(state, 16) }
   }
 
+  /** Start (or inspect) one named persisted/configured site. Repeated calls are single-flight. */
+  async startById(id: string): Promise<SiteRequestStatus> {
+    if (this.stopped)
+      return { kind: 'unknown' }
+    const site = this.resolver.resolveId?.(id)
+    if (!site)
+      return { kind: 'unknown' }
+    let state = this.stateForResolvedSite(site)
+    if (!state)
+      state = await this.startFlight(this.runtimeSite(site))
+    else if (state.status === 'sleeping' || (state.status === 'failed' && this.now() - state.failedAt >= this.restartDelayMs))
+      state = await this.startFlight(state.site)
+    return this.statusFor(state)
+  }
+
+  /** Stop one named site while preserving a registry-owned definition. */
+  async stopById(id: string): Promise<boolean> {
+    const site = this.resolver.resolveId?.(id)
+    if (!site)
+      return false
+    const state = this.stateForResolvedSite(site)
+    if (!state)
+      return false
+    await this.stopByUid(state.site.uid, { explicit: true })
+    return true
+  }
+
+  async createEphemeral(definition: NormalizedManagedServiceInput): Promise<SiteSnapshot> {
+    if ('kind' in definition && definition.kind !== undefined)
+      throw new Error('createEphemeral only accepts managed definitions')
+    const site = this.siteFromDefinition(this.generateUid(), definition, 'ephemeral')
+    const state = await this.startFlight(site)
+    await this.bindListener?.(site)
+    await this.onEphemeralSetChanged?.()
+    return this.snapshotFor(state)
+  }
+
+  async startByUid(uid: ServiceUid): Promise<SiteSnapshot> {
+    let state = this.sites.get(uid)
+    if (!state) {
+      const site = (this.resolver.list?.() ?? []).find(candidate => candidate.uid === uid)
+      if (!site)
+        throw new Error(`unknown service uid: ${uid}`)
+      state = await this.startFlight(this.runtimeSite(site))
+    }
+    else if (state.status === 'sleeping' || (state.status === 'failed' && this.now() - state.failedAt >= this.restartDelayMs)) {
+      state = await this.startFlight(state.site)
+    }
+    state.lastAccess = this.now()
+    return this.snapshotFor(state)
+  }
+
+  adoptGeneration(uid: ServiceUid, expectedGeneration: number, generation: number): void {
+    const state = this.sites.get(uid)
+    if (state?.site.generation === expectedGeneration) state.site.generation = generation
+  }
+
+  async waitUntilRunning(uid: ServiceUid): Promise<SiteSnapshot> {
+    const state = this.sites.get(uid)
+    if (!state) throw new Error(`unknown service uid: ${uid}`)
+    const deadline = Date.now() + this.startupTimeoutMs
+    while (state.status === 'starting' && !this.stopped && !state.intentionalStop && this.sites.get(uid) === state) {
+      if (Date.now() >= deadline) {
+        this.fail(state, 'service readiness timed out')
+        break
+      }
+      await delay(Math.min(this.pollIntervalMs, 50))
+    }
+    if (state.status !== 'ready' || this.sites.get(uid) !== state || this.stopped || state.intentionalStop) {
+      await state.cleanup
+      throw new Error(state.error ?? 'service stopped before becoming ready')
+    }
+    return this.snapshotFor(state)
+  }
+
+  async stopByUid(uid: ServiceUid, options: { explicit: boolean }): Promise<SiteSnapshot | null> {
+    const state = this.sites.get(uid)
+    if (!state)
+      return null
+    state.intentionalStop = true
+    await this.clearRuntimeOrRoutes(state)
+    await this.killProcess(state)
+    if (state.site.persistence === 'ephemeral' && options.explicit) {
+      await this.closeListener?.(uid)
+      this.sites.delete(uid)
+      await this.onEphemeralSetChanged?.()
+      return null
+    }
+    state.status = 'sleeping'
+    state.handle = null
+    state.routeIds = []
+    return this.snapshotFor(state)
+  }
+
+  async restartByUid(uid: ServiceUid): Promise<SiteSnapshot> {
+    await this.stopByUid(uid, { explicit: false })
+    return this.startByUid(uid)
+  }
+
+  async detachByUid(uid: ServiceUid, generation: number): Promise<void> {
+    const state = this.sites.get(uid)
+    if (!state || state.site.generation !== generation)
+      return
+    state.intentionalStop = true
+    await this.clearRuntimeOrRoutes(state)
+    await this.killProcess(state)
+    this.sites.delete(uid)
+    if (state.site.persistence === 'ephemeral') {
+      await this.closeListener?.(uid)
+      await this.onEphemeralSetChanged?.()
+    }
+  }
+
+  /** Stop active states whose persisted definition disappeared or changed generation. */
+  async reconcileDefinitions(): Promise<void> {
+    for (const state of [...this.sites.values()]) {
+      if (state.site.source !== 'registry')
+        continue
+      const current = (this.resolver.list?.() ?? []).find(site => site.uid === state.site.uid)
+      if (!current || current.generation !== state.site.generation)
+        await this.detachByUid(state.site.uid, state.site.generation ?? 0)
+    }
+  }
+
+  private statusFor(state: SiteState): SiteRequestStatus {
+    if (state.status === 'ready')
+      return { kind: 'ready', host: state.site.host }
+    if (state.status === 'failed')
+      return { kind: 'failed', host: state.site.host, error: state.error ?? 'failed to start', logTail: this.readLogTail(state) }
+    return {
+      kind: 'starting',
+      host: state.site.host,
+      sinceMs: this.now() - state.startedAt,
+      source: state.site.source,
+      logTail: this.readLogTail(state, 16),
+    }
+  }
+
+  /** Split HTTP/WS counters for one live site (dashboard); undefined when absent. */
+  activitySnapshotFor(uid: ServiceUid): SiteActivitySnapshot | undefined {
+    const state = this.sites.get(uid)
+    if (!state)
+      return undefined
+    return { lastAccess: state.lastAccess, activeHttp: state.activeHttp, activeWebSockets: state.activeWebSockets }
+  }
+
+  activityFor(uid: ServiceUid): RouteActivity | undefined {
+    const state = this.sites.get(uid)
+    if (!state)
+      return undefined
+    const touch = () => { state.lastAccess = this.now() }
+    const httpOpen = () => { state.activeConnections++; state.activeHttp++; touch() }
+    const httpClose = () => {
+      state.activeConnections = Math.max(0, state.activeConnections - 1)
+      state.activeHttp = Math.max(0, state.activeHttp - 1)
+      touch()
+    }
+    const websocketOpen = () => { state.activeConnections++; state.activeWebSockets++; touch() }
+    const websocketClose = () => {
+      state.activeConnections = Math.max(0, state.activeConnections - 1)
+      state.activeWebSockets = Math.max(0, state.activeWebSockets - 1)
+      touch()
+    }
+    return {
+      httpOpen,
+      httpClose,
+      websocketOpen,
+      websocketMessage: touch,
+      websocketClose,
+    }
+  }
+
   /** Boot a site: pick ports, spawn the command, and kick off the readiness loop. */
-  private async start(site: ResolvedSite): Promise<SiteState> {
+  private async start(site: RuntimeResolvedSite): Promise<SiteState> {
     // Tell the daemon to cover this host in the dev cert now, so the splash that's
     // about to be served already has a matching certificate.
     try {
@@ -224,18 +467,25 @@ export class SiteSupervisor {
     catch { /* best-effort cert pre-warm */ }
 
     const ports = new Map<string, number>()
-    if (!site.selfRegisters) {
+    const discoversUpstream = site.source === 'registry' && !site.upstreamPort && !site.selfRegisters && site.routes.length === 1
+    if (!site.selfRegisters && !discoversUpstream) {
       // Distinct free port per env name; routes that share an env share a port.
       for (const route of site.routes) {
         if (ports.has(route.portEnv))
           continue
-        const port = await this.pickPort(route.defaultPort ?? 3000)
+        const port = site.upstreamPort ?? await this.pickPort(route.defaultPort ?? 3000)
         ports.set(route.portEnv, port)
       }
     }
 
-    const logPath = path.join(this.rpxDir, 'sites', `${site.id}.log`)
+    const logPath = path.join(this.rpxDir, 'sites', `${site.uid}.log`)
     await fsp.mkdir(path.dirname(logPath), { recursive: true }).catch(() => {})
+    await fsp.chmod(path.dirname(logPath), 0o700).catch(() => {})
+    await chownToInvokingUser(path.dirname(logPath))
+    const logFile = await fsp.open(logPath, 'a', 0o600)
+    await logFile.close()
+    await fsp.chmod(logPath, 0o600).catch(() => {})
+    await chownToInvokingUser(logPath)
 
     const env = this.buildEnv(site, ports)
     let handle: SiteProcessHandle | null = null
@@ -255,27 +505,68 @@ export class SiteSupervisor {
       routeIds: [],
       startedAt: this.now(),
       lastAccess: this.now(),
+      activeConnections: 0,
+      activeHttp: 0,
+      activeWebSockets: 0,
       failedAt: startError ? this.now() : 0,
       error: startError,
       logPath,
       exited: false,
+      intentionalStop: false,
       ready: Promise.resolve(),
     }
-    this.sites.set(site.host, state)
+    this.sites.set(site.uid, state)
 
     if (startError) {
       log.warn(`rpx: site ${site.host} ${startError}`)
       return state
     }
 
-    log.info(`rpx: booting ${site.host} → ${site.command} (${site.dir})`)
+    log.info(`rpx: booting ${site.host} (${site.dir})`)
     // One exit handler for the whole lifetime: fail a site that dies before it's
     // ready, or — once it's live — drop its route so the next visit reboots it.
     handle!.exited.then(code => this.onProcessExit(state, code)).catch(() => {})
+    if (discoversUpstream) {
+      state.ready = this.discoverAndDriveReadiness(state).catch((err) => {
+        if (this.isCurrentStartingState(state))
+          this.fail(state, `upstream discovery failed: ${(err as Error).message}`)
+      })
+      return state
+    }
     state.ready = this.driveReadiness(state).catch((err) => {
       debugLog('sites', `readiness loop for ${site.host} threw: ${err}`, this.verbose)
+      if (this.isCurrentStartingState(state))
+        this.fail(state, `readiness validation failed: ${(err as Error).message}`)
     })
     return state
+  }
+
+  private startFlight(site: RuntimeResolvedSite): Promise<SiteState> {
+    const current = this.startFlights.get(site.uid)
+    if (current)
+      return current
+    const next = this.start(site).finally(() => this.startFlights.delete(site.uid))
+    this.startFlights.set(site.uid, next)
+    return next
+  }
+
+  private async discoverAndDriveReadiness(state: SiteState): Promise<void> {
+    const deadline = this.now() + this.startupTimeoutMs
+    while (this.now() < deadline && this.isCurrentStartingState(state)) {
+      const candidates = await this.discoverPorts(state.handle!.pid)
+      if (!this.isCurrentStartingState(state))
+        return
+      if (candidates.length > 1)
+        throw new Error(`multiple HTTP ports found (${candidates.join(', ')}); provide --upstream-port`)
+      if (candidates.length === 1) {
+        state.ports.set(state.site.routes[0]!.portEnv, candidates[0]!)
+        await this.driveReadiness(state)
+        return
+      }
+      await delay(this.pollIntervalMs)
+    }
+    if (this.isCurrentStartingState(state))
+      this.fail(state, `did not discover an HTTP listener within ${Math.round(this.startupTimeoutMs / 1000)}s`)
   }
 
   /**
@@ -286,17 +577,20 @@ export class SiteSupervisor {
    */
   private async onProcessExit(state: SiteState, code: number | null): Promise<void> {
     state.exited = true
-    if (this.stopped || this.sites.get(state.site.host) !== state)
+    if (this.stopped || state.intentionalStop || this.sites.get(state.site.uid) !== state)
       return
     if (state.status === 'ready') {
       log.warn(`rpx: ${state.site.host} exited${code !== null ? ` (code ${code})` : ''} — will reboot on next request`)
-      this.sites.delete(state.site.host)
-      for (const id of state.routeIds)
-        await this.removeEntry(id, this.registryDir, this.verbose).catch(() => {})
+      this.sites.delete(state.site.uid)
+      await this.clearRuntimeOrRoutes(state)
     }
     else if (state.status === 'starting') {
       this.fail(state, `process exited${code !== null ? ` with code ${code}` : ''} before becoming ready`)
     }
+  }
+
+  private isCurrentStartingState(state: SiteState): boolean {
+    return !this.stopped && !state.intentionalStop && !state.exited && state.status === 'starting' && this.sites.get(state.site.uid) === state
   }
 
   /** Probe the ready gate, publish routes, and flip the site to `ready` (or `failed`). */
@@ -304,17 +598,26 @@ export class SiteSupervisor {
     const { site } = state
     const deadline = this.now() + this.startupTimeoutMs
 
-    const ready = site.selfRegisters
+    const ready = site.listen === false
+      ? () => true
+      : site.selfRegisters
       ? () => this.isHostRoutable(site.host)
       : await this.makeGateProbe(site, state.ports)
 
     while (this.now() < deadline && !this.stopped) {
       // `onProcessExit` fails/clears the state if the process died; stop probing.
-      if (state.status !== 'starting' || state.exited)
+      if (!this.isCurrentStartingState(state))
         return
-      if (await ready()) {
+      const isReady = await ready()
+      if (!this.isCurrentStartingState(state))
+        return
+      if (isReady) {
+        if (site.listen && site.listen.port === 'upstream' && state.handle && site.upstreamPort)
+          await this.assertSameNumberUpstreamIsLoopback(state.handle.pid, site.upstreamPort, site.listen.resolvedAddress ?? String(site.listen.address ?? ''))
+        if (!this.isCurrentStartingState(state))
+          return
         await this.publishRoutes(state)
-        if (state.status === 'starting') {
+        if (this.isCurrentStartingState(state)) {
           state.status = 'ready'
           log.success(`rpx: ${site.host} ready`)
         }
@@ -331,7 +634,7 @@ export class SiteSupervisor {
     if (this.stopped)
       return
 
-    if (state.status === 'starting')
+    if (this.isCurrentStartingState(state))
       this.fail(state, `did not become ready within ${Math.round(this.startupTimeoutMs / 1000)}s`)
   }
 
@@ -359,7 +662,22 @@ export class SiteSupervisor {
    */
   private async publishRoutes(state: SiteState): Promise<void> {
     const { site, ports } = state
-    if (site.selfRegisters || site.routes.length === 0)
+    if (this.publishRuntimeCallback) {
+      await this.publishRuntimeCallback(site, { pid: state.handle?.pid, ports: Object.fromEntries(ports) })
+      return
+    }
+    if (site.source === 'config')
+      return
+    if (site.source === 'registry' && site.generation && site.listen === false && site.id) {
+      await this.updateManagedRuntime(site.id, {
+        generation: site.generation,
+        pid: state.handle?.pid,
+        listen: false,
+      }, this.registryDir, this.verbose)
+      state.routeIds = [site.id]
+      return
+    }
+    if (site.selfRegisters || site.routes.length === 0 || !site.id)
       return
 
     const defaultRoute = site.routes.find(r => normalizePathPrefix(r.path) === '/') ?? site.routes[0]
@@ -384,15 +702,27 @@ export class SiteSupervisor {
     const entry: RegistryEntry = {
       id: site.id,
       from: `localhost:${fromPort}`,
-      to: site.host,
+      to: site.listen ? undefined : site.host,
       cwd: site.dir,
       createdAt: new Date(this.now()).toISOString(),
       pathRewrites: pathRewrites.length > 0 ? pathRewrites : undefined,
       // Owned by the site process: if the dev server dies, the daemon's PID-GC
       // reaps this route automatically (we also remove it explicitly on idle).
       pid: state.handle?.pid,
+      listen: site.listen || undefined,
     }
-    await this.writeEntry(entry, this.registryDir, this.verbose)
+    if (site.source === 'registry' && site.generation) {
+      await this.updateManagedRuntime(site.id, {
+        generation: site.generation,
+        from: entry.from,
+        pid: entry.pid,
+        to: site.listen ? undefined : site.host,
+        listen: site.listen,
+      }, this.registryDir, this.verbose)
+    }
+    else {
+      await this.writeEntry(entry, this.registryDir, this.verbose)
+    }
     state.routeIds = [site.id]
 
     // Give the daemon's registry watcher a moment to fold the entry into its
@@ -410,7 +740,12 @@ export class SiteSupervisor {
     state.failedAt = this.now()
     log.warn(`rpx: site ${state.site.host} failed — ${error}`)
     // Tear the process down so a retry starts clean.
-    void this.killProcess(state)
+    state.cleanup = this.killProcess(state)
+  }
+
+  statusById(id: string): SiteRequestStatus {
+    const state = [...this.sites.values()].find(candidate => candidate.site.id === id)
+    return state ? this.statusFor(state) : { kind: 'unknown' }
   }
 
   /** Build the child env: process env + site env + injected ports. */
@@ -440,16 +775,28 @@ export class SiteSupervisor {
 
   /** Stop one site: remove its published routes, then kill its process group. */
   async stop(host: string): Promise<void> {
-    const state = this.sites.get(host)
+    const state = [...this.sites.values()].find(candidate => candidate.site.host === host)
     if (!state)
       return
-    this.sites.delete(host)
+    this.sites.delete(state.site.uid)
     // Deregister the route first so the daemon stops handing traffic to a process
     // we're about to kill (a stale route → connection-refused → 502 window).
-    for (const id of state.routeIds)
-      await this.removeEntry(id, this.registryDir, this.verbose).catch(() => {})
+    await this.clearRuntimeOrRoutes(state)
     await this.killProcess(state)
     log.info(`rpx: stopped ${host}`)
+  }
+
+  private async clearRuntimeOrRoutes(state: SiteState): Promise<void> {
+    if (this.clearRuntimeAndRoutesCallback) {
+      await this.clearRuntimeAndRoutesCallback(state.site)
+      return
+    }
+    if (state.site.source === 'registry' && state.site.generation && state.site.id) {
+      await this.updateManagedRuntime(state.site.id, { generation: state.site.generation }, this.registryDir, this.verbose)
+      return
+    }
+    for (const id of state.routeIds)
+      await this.removeEntry(id, this.registryDir, this.verbose).catch(() => {})
   }
 
   private async killProcess(state: SiteState): Promise<void> {
@@ -478,16 +825,36 @@ export class SiteSupervisor {
     if (this.stopped)
       return
     const now = this.now()
-    for (const [host, state] of this.sites) {
+    for (const site of this.resolver.list?.() ?? []) {
+      if (site.source === 'registry' && site.uid && site.checkCwdOnIdle !== false) {
+        const reapKey = `${site.uid}:${site.generation ?? 0}`
+        if (this.reapedDefinitions.has(reapKey)) continue
+        const exists = await fsp.stat(site.dir).then(stat => stat.isDirectory()).catch(() => false)
+        if (!exists) {
+          this.reapedDefinitions.add(reapKey)
+          await this.stopByUid(site.uid, { explicit: true })
+          try {
+            if (site.generation)
+              await this.removePersistentService(site.uid, site.generation, { dir: this.registryDir, verbose: this.verbose })
+            else if (site.id)
+              await this.removeEntry(site.id, this.registryDir, this.verbose)
+          }
+          catch {
+            this.reapedDefinitions.delete(reapKey)
+          }
+        }
+      }
+    }
+    for (const [uid, state] of this.sites) {
       const idle = state.site.idleTimeoutMs
       if (idle <= 0)
         continue
       const idleFor = now - state.lastAccess
       // A still-booting site only reaps once it has also blown the startup budget.
-      const settled = state.status === 'ready' || now - state.startedAt > this.startupTimeoutMs
-      if (settled && idleFor > idle) {
-        debugLog('sites', `reaping ${host} (idle ${Math.round(idleFor / 1000)}s)`, this.verbose)
-        await this.stop(host)
+      if (state.activeConnections === 0 && idleFor > idle
+        && (state.status !== 'starting' || now - state.startedAt > this.startupTimeoutMs)) {
+        debugLog('sites', `reaping ${uid} (idle ${Math.round(idleFor / 1000)}s)`, this.verbose)
+        await this.stopByUid(uid, { explicit: false })
       }
     }
   }
@@ -495,23 +862,110 @@ export class SiteSupervisor {
   /** A snapshot of every supervised site, for status output. */
   list(): SiteSnapshot[] {
     const now = this.now()
-    return [...this.sites.values()].map(s => ({
+    return [...this.sites.values()].map(s => this.snapshotFor(s))
+  }
+
+  private snapshotFor(s: SiteState): SiteSnapshot {
+    const now = this.now()
+    return {
+      uid: s.site.uid,
+      persistence: s.site.persistence,
+      state: s.status === 'ready' ? 'running' : s.status,
+      id: s.site.id,
       host: s.site.host,
       dir: s.site.dir,
+      source: s.site.source,
       status: s.status,
       pid: s.handle?.pid ?? null,
       ports: Object.fromEntries(s.ports),
       uptimeMs: now - s.startedAt,
       idleMs: now - s.lastAccess,
+      activeConnections: s.activeConnections,
       error: s.error,
-    }))
+    }
   }
 
   /** Stop the reaper and every running site (daemon shutdown). */
   async stopAll(): Promise<void> {
     this.stopped = true
     clearInterval(this.reaper)
-    await Promise.allSettled([...this.sites.keys()].map(host => this.stop(host)))
+    const states = [...this.sites.values()]
+    const outcomes = await Promise.all(states.map(state => this.shutdownState(state)))
+    this.sites.clear()
+    this.startFlights.clear()
+    const failures = outcomes.flatMap(result => result)
+    if (failures.length > 0)
+      throw new AggregateError(failures, `site supervisor shutdown failed: ${failures.map(error => error.message).join('; ')}`)
+  }
+
+  async reapIdleNow(): Promise<void> {
+    await this.reapIdle()
+  }
+
+  private siteFromDefinition(uid: ServiceUid, definition: NormalizedManagedServiceInput, persistence: ServicePersistence): RuntimeResolvedSite {
+    const selfRegisters = definition.selfRegisters === true
+    const routes = selfRegisters ? [] : definition.routes ?? [{ path: '/', portEnv: 'PORT', defaultPort: definition.upstreamPort ?? 3000, readyGate: true }]
+    const host = definition.to ?? definition.id ?? uid
+    const id = definition.id
+    return {
+      uid, persistence, definition, publicEntry: { id, to: definition.to, listen: definition.listen } as ResolvedSite['publicEntry'],
+      host, id, dir: definition.cwd, command: definition.command, env: { ...(definition.env ?? {}) }, routes, selfRegisters,
+      idleTimeoutMs: definition.idleTimeoutMs, source: 'registry', checkCwdOnIdle: definition.checkCwdOnIdle,
+      upstreamPort: definition.upstreamPort, listen: definition.listen,
+      listenPortStart: definition.listenPortStart,
+    }
+  }
+
+  /** Config entries are parameter collections; runtime allocation happens only here. */
+  private runtimeSite(site: ResolvedSite): RuntimeResolvedSite {
+    if (site.uid && site.persistence && site.definition)
+      return site as RuntimeResolvedSite
+    return {
+      ...site,
+      uid: this.generateUid(),
+      persistence: 'ephemeral',
+      definition: {
+        id: site.id, to: site.host, cwd: site.dir, command: Array.isArray(site.command) ? site.command : ['sh', '-c', site.command],
+        env: site.env, idleTimeoutMs: site.idleTimeoutMs, checkCwdOnIdle: site.checkCwdOnIdle ?? true,
+        upstreamPort: site.upstreamPort, listenPortStart: site.listenPortStart, routes: site.routes, selfRegisters: site.selfRegisters, listen: site.listen,
+      } as NormalizedManagedServiceInput,
+    }
+  }
+
+  private stateForResolvedSite(site: ResolvedSite): SiteState | undefined {
+    return site.uid
+      ? this.sites.get(site.uid)
+      : [...this.sites.values()].find(state => state.site.source !== 'registry' && state.site.host === site.host)
+  }
+
+  private async shutdownState(state: SiteState): Promise<Error[]> {
+    state.intentionalStop = true
+    const failures: Error[] = []
+    const recordFailure = (error: unknown) => {
+      failures.push(error instanceof Error ? error : new Error(String(error)))
+    }
+
+    try {
+      await this.clearRuntimeOrRoutes(state)
+    }
+    catch (error) {
+      recordFailure(error)
+    }
+    try {
+      await this.killProcess(state)
+    }
+    catch (error) {
+      recordFailure(error)
+    }
+    if (state.site.persistence === 'ephemeral') {
+      try {
+        await this.closeListener?.(state.site.uid)
+      }
+      catch (error) {
+        recordFailure(error)
+      }
+    }
+    return failures
   }
 }
 
@@ -553,7 +1007,8 @@ function makeDefaultLauncher(verbose: boolean): SiteLauncher {
   return ({ command, cwd, env, logPath }) => {
     const fd = openSync(logPath, 'a')
     try {
-      const child = spawn('sh', ['-c', command], {
+      const argv = Array.isArray(command) ? command : ['sh', '-c', command]
+      const child = spawn(argv[0]!, argv.slice(1), {
         cwd,
         env,
         detached: true,
@@ -572,7 +1027,7 @@ function makeDefaultLauncher(verbose: boolean): SiteLauncher {
         }
         catch { /* already closed */ }
       })
-      debugLog('sites', `spawned pid ${pid}: sh -c ${command} (cwd ${cwd})`, verbose)
+      debugLog('sites', `spawned managed site pid ${pid} (cwd ${cwd})`, verbose)
       return {
         pid,
         exited,
@@ -603,14 +1058,5 @@ function makeDefaultLauncher(verbose: boolean): SiteLauncher {
 
 /** uid/gid to drop to when running elevated, or `null` when not applicable. */
 function privilegeDrop(): { uid: number, gid: number } | null {
-  if (process.platform === 'win32')
-    return null
-  const isRoot = typeof process.getuid === 'function' && process.getuid() === 0
-  if (!isRoot)
-    return null
-  const uid = Number.parseInt(process.env.SUDO_UID ?? '', 10)
-  const gid = Number.parseInt(process.env.SUDO_GID ?? '', 10)
-  if (!Number.isInteger(uid) || uid <= 0 || !Number.isInteger(gid) || gid <= 0)
-    return null
-  return { uid, gid }
+  return invokingUser()
 }

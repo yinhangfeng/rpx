@@ -58,7 +58,7 @@ const mockHttpServer = {
   }),
 }
 
-// No `mock.module` here on purpose. Nothing in this file imports `@stacksjs/rpx`,
+// No `mock.module` here on purpose. Nothing in this file imports `@vuact/rpx`,
 // `node:process` or `../src` — the tests drive the locally defined
 // `mockVitePluginRpx()`, which closes over the mock fns directly — so the three
 // module mocks that used to live here were dead weight. They were not harmless:

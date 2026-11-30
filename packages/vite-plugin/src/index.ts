@@ -4,7 +4,7 @@ import type { VitePluginRpxOptions } from './types'
 import { exec, spawn } from 'node:child_process'
 import * as process from 'node:process'
 import { promisify } from 'node:util'
-import { checkExistingCertificates, checkHosts, cleanup, colors, portManager, startProxies } from '@stacksjs/rpx'
+import { checkExistingCertificates, checkHosts, cleanup, colors, portManager, startProxies } from '@vuact/rpx'
 import { SimplifiedVitePlugin } from './simplified-plugin'
 import { buildConfig } from './utils'
 

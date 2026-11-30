@@ -29,7 +29,7 @@ rpx --from localhost:5173 --to my-app.test --https
 ### Library
 
 ```typescript
-import { startProxy } from '@stacksjs/rpx'
+import { startProxy } from '@vuact/rpx'
 
 startProxy({
   from: 'localhost:3000',

@@ -1,0 +1,340 @@
+---
+name: rpx
+description: 在配置、运行、检查或排查 rpx 反向代理与持久化按需开发服务时使用本 skill。覆盖 daemon 生命周期、uid/selector 服务身份、域名与专用监听器、同号端口、持久化与临时(ephemeral)服务、显式配置导入、实时状态与单服务查看、日志，以及安全删除。
+---
+
+# rpx
+
+使用仓库的 `rpx` CLI 暴露本地服务并管理持久化按需开发进程。优先使用现有命令和增量式配置；不要臆造单独的 `rpx dev` 工作流。
+
+## 从这里开始
+
+依赖某个选项前，先确认已安装的命令面：
+
+```bash
+rpx --help
+rpx <command> --help
+```
+
+源码树开发时，把 `rpx` 替换为：
+
+```bash
+bun packages/rpx/bin/cli.ts
+```
+
+公开概览看 `README.md`；CLI 操作演练看 `docs/usage.md#uid-service-workflow`；需要精确的持久化注册表语义时看 `docs/superpowers/specs/2026-09-11-persistent-on-demand-registry-design.md`。
+
+## 服务身份模型
+
+每个服务都有一个随机、不可变的 32 位小写十六进制 `uid`。身份来自你显式声明(claim)的内容，而不是派生出来的 id：
+
+- `--id <alias>` — 显式、全局唯一的别名（1–128 个字符，取值 `a-z A-Z 0-9 . _ -`）；绝不从 hostname、监听器、cwd、命令或 uid 派生。
+- `--to <host>` — 对整个规范化 hostname 的声明。
+- 固定的 `--listen-port <n>` — 对专用监听器 socket 的声明。
+- `--cwd-key [marker]` — cwd 身份：裸写 `--cwd-key` 声明规范化 cwd；`--cwd-key worker` 声明 `(规范化 cwd, worker)`。
+
+一个定义至少要具备上述之一才是**持久化(persistent)**的。裸 cwd 和自动分配的监听器只是属性/运行时声明，不构成持久化身份。
+
+关于 `--cwd` 与 `--cwd-key`：
+
+- `--cwd <path>` 覆盖 PWD 指定规范化工作目录；realpath 等价的目录（如软链）共享同一份声明。它本身只是属性，不构成持久化身份，也不唯一。
+- `--cwd-key`（裸写）把规范化 cwd 本身变成一个唯一声明；`--cwd-key worker` 用一个 marker 在同一 cwd 下声明 `(cwd, worker)`，从而允许同目录下多个受管服务并存。
+- marker 使用与 `--id` 相同的字符集；重复的 `--cwd-key`、非法 marker、无法解析的 keyed cwd 路径都会报错。
+
+```bash
+# 用当前目录本身作为身份注册（无需 id/hostname）
+rpx register --cwd-key -- pnpm dev
+
+# 同一目录下用 marker 区分多个服务
+rpx register --cwd ./ --cwd-key web -- pnpm dev
+rpx register --cwd ./ --cwd-key worker -- pnpm worker
+```
+
+`register` 以及定义形态的 `start` 都是**只创建(create-only)**。用 `--force` 更新已存在的服务，且 `--force` 只使用优先级最高的那个 locator（uid > id > hostname/固定监听器 > cwd key）；优先级更低的字段是新定义内容，绝不作为回退目标。`register`/`start` 上没有 `--replace`、`--unique-by`、`--on-demand`，这些 flag 已被移除。
+
+## daemon 生命周期
+
+按需 daemon 只需启动一次（前台运行；绑定 :443 + :80）：
+
+```bash
+rpx daemon:start --on-demand
+rpx daemon:start --on-demand --roots ~/Code,~/work
+```
+
+`--on-demand`（是 `daemon:start` 的 flag，不是 `register`/`start` 的 flag）用于启用受管服务控制。rpx 没有 `daemon:install`/`daemon:uninstall`，也不会安装 systemd/launchd 单元；只有用户明确要求开机/登录自启时，才使用外部服务管理器。服务命令会在需要时自动拉起 daemon；如果已有 daemon 不支持服务控制，用 `rpx daemon:start --on-demand` 重启它。
+
+`daemon:start` 的其他常用选项：`--roots <dirs>`（逗号分隔的发现根目录）、`--config <path>`（显式 on-demand 配置）、`--listen-port-start <port>`（自动专用监听器的默认起始端口）、`--https-port`/`--http-port`/`--hostname`（网关绑定，`--http-port 0` 关闭 HTTP 重定向）、`--certs-dir <path>`（按域名 SNI 的真实 PEM 证书目录）、`--workers <n>`（多核集群）。
+
+```bash
+rpx daemon:status
+rpx daemon:status --json
+rpx daemon:stop
+```
+
+## 选择工作流
+
+### 已有上游，无受管开发进程（静态路由）
+
+按 hostname 注册一个已经在运行的服务：
+
+```bash
+rpx register --id demo --from localhost:5173 --to demo.localhost
+rpx unregister demo
+```
+
+静态路由接受 `--clean-urls` 和 `--change-origin`；它们拒绝进程操作（`start`/`stop`/`restart`），用 `unregister` 删除。
+
+### 持久化按需开发进程
+
+注册一个 sleeping 定义，但不启动其开发进程：
+
+```bash
+rpx register \
+  --id demo \
+  --to demo.localhost \
+  --idle-timeout 30m \
+  -- pnpm dev
+```
+
+创建或更新并立即启动：
+
+```bash
+rpx start \
+  --id demo \
+  --to demo.localhost \
+  --idle-timeout 30m \
+  -- pnpm dev
+```
+
+用 selector 管理一个已存在的服务（见下文）：
+
+```bash
+rpx start demo       # 启动 / 恢复
+rpx restart demo     # 重启进程
+rpx stop demo        # 停止进程，保留定义
+rpx unregister demo  # 停止、清除待处理控制请求、删除定义 + 监听器
+```
+
+`stop` 会保留持久化定义（服务转为 `sleeping`，保留其监听器）。`unregister` 会删除它。临时(ephemeral)服务（身份自由的 `start`）没有可 unregister 的定义——用 `stop`，它会使该 uid 失效。
+
+## 选择接入模式
+
+### 域名模式
+
+用 `--to` 通过共享 daemon 监听器按 Host header 路由：
+
+```bash
+rpx register --id demo --to demo.localhost -- pnpm dev
+```
+
+### 本地专用端口
+
+省略 `--to`。专用监听器默认在 `127.0.0.1` 上使用 HTTPS，并分配一个稳定的自动端口：
+
+```bash
+rpx register --id demo -- pnpm dev
+# https://localhost:<auto-port> -> http://127.0.0.1:<upstream>
+```
+
+用 `--listen-port-start 9000` 选择自动分配的起始端口（只影响 `port: auto`；不能与固定的 `--listen-port` 同时使用）。需要时显式覆盖协议/地址/端口：
+
+```bash
+rpx register --id demo \
+  --listen-protocol http \
+  --listen-address 127.0.0.1 \
+  --listen-port 8443 \
+  --upstream-port 3000 \
+  -- pnpm dev
+```
+
+服务 sleeping 时公共监听器保持绑定，这样一个进入的请求就能唤醒它；sleeping 的开发进程不存在，也不会占用其上游端口。
+
+### 同号 LAN 端口
+
+在不同地址上使用相同的数字端口：
+
+```bash
+rpx register --id demo \
+  --listen-port upstream \
+  --upstream-port 8001 \
+  -- pnpm dev
+# https://<LAN-IP>:8001 -> http://127.0.0.1:8001
+```
+
+只有这种模式的公共地址默认走自动 LAN 选择。开发服务器必须绑定 loopback，而不是 `0.0.0.0`、`::` 或所选的 LAN IP。显式 `--listen-address` 始终优先。
+
+> 不支持纯进程(process-only)服务：每个受管服务都必须有 hostname 或专用监听器。`--no-listen` 和 `listen: false` 会被拒绝。
+
+## 导入显式配置
+
+只通过显式路径加载配置；不会搜索 cwd/父目录。
+
+```bash
+rpx daemon:start --on-demand --config ./rpx.config.ts
+rpx register --config ./rpx.config.ts            # 持久化全部 item
+rpx register --config ./rpx.config.ts --id demo  # 按 id 过滤
+rpx start --config ./rpx.config.ts
+rpx start --force --config ./rpx.config.ts --id demo
+```
+
+`--config` 和 `--` 之后的 argv 命令互斥；除 `--force` 和 `--id` 过滤外，任何定义覆盖项都不能与 `--config` 组合。相对值（如 `cwd`）从配置文件所在目录解析。配置 item 只是等价的参数集，不是单独的服务种类：身份自由的 item 在 `start` 下是 ephemeral，在 `register` 下被拒绝。
+
+```ts
+export default {
+  onDemand: {
+    sites: [
+      { id: 'web', to: 'web.localhost', cwd: './apps/web', command: ['pnpm', 'dev'], idleTimeoutMs: 30 * 60 * 1000 },
+      { cwd: './worker', cwdKey: 'worker', command: ['pnpm', 'dev'], listen: { port: 8443 } },
+      { cwd: './preview', command: ['pnpm', 'dev'] }, // 身份自由 → ephemeral
+    ],
+  },
+}
+```
+
+完整字段表见 [configuration](../../docs/config.md#service-parameters)。
+
+## 选择器(selector)
+
+`start <selector>`、`stop`、`restart`、`logs`、`unregister` 和 `sites` 共享同一套 selector 语法。裸位置 token 按 tier 逐级解析，第一个命中的胜出：
+
+1. uid 前缀（≥ 4 位十六进制）
+2. 精确 id
+3. 规范化 hostname
+4. 数字公共监听端口
+5. cwd marker（配合 cwd）
+
+或传显式、且必须一致的 flag：`--uid`、`--id`、`--to`、`--listen-port`、`--cwd`、`--cwd-key`。当某个 uid 前缀也会匹配时，用 `--id` 选中一个形似十六进制的别名。歧义会以候选列表报错；绝不提示或向下穿透。仅按 cwd 选择时必须唯一。
+
+```bash
+rpx logs web                          # 裸 token（uid 前缀 / id / hostname / 端口）
+rpx logs --id web
+rpx logs --to new.localhost
+rpx logs --listen-port 8443
+rpx logs --cwd ./apps/web             # 该规范化目录下必须唯一
+rpx logs --cwd ./apps/web --cwd-key worker
+rpx logs web --follow --lines 50
+```
+
+显式 selector 之间是 AND 关系，必须指向同一个 uid。`--cwd` 单独使用要求该规范化目录下只有一个服务；`--cwd-key worker` 不会退化成仅按 cwd 匹配。数字端口在多地址或共享 hostname 的 80/443 上可能歧义。未命中或冲突的 selector 不改变任何状态即失败。
+
+## 查看实时状态
+
+```bash
+rpx sites                 # 列出所有已知服务
+rpx sites --json          # 带完整 uid 的归一化记录
+rpx sites --running       # 仅 starting/running 受管服务 + active 静态路由
+rpx sites --long          # 表格中显示完整 uid
+```
+
+用 selector 查看单个服务（语法同上）；此时 `--json` 输出单个对象而非数组：
+
+```bash
+rpx sites demo            # 按 id/uid/hostname/port token
+rpx sites --id web
+rpx sites 8443 --json
+rpx sites --uid a3f0b2c1 --json
+```
+
+不带 selector 的 `sites` 仍列出全部，且绝不隐式收窄到当前目录。`--running` 不能与 selector 组合；未知或歧义的 selector 退出非 0。
+
+按需 daemon 可用时，`sites` 会请求实时快照，报告生命周期状态、开发进程 PID、上游、公共 URL、idle 超时和活跃连接数。daemon 不可用时，注册表/配置定义按离线处理；会以警告提示运行时不可用，并省略 ephemeral 服务。不要仅因为存在专用公共监听器配置就推断进程正在运行。
+
+公开生命周期状态：`sleeping`、`starting`、`running`、`failed`，以及静态路由的 `active`。内部的 `ready` 会归一化为 `running`，不是公开状态。failed 的受管定义仍可用 `start <selector>` 重试。
+
+单独查看 daemon 状态和日志：
+
+```bash
+rpx daemon:status
+rpx logs demo               # ~/.stacks/rpx/sites/<uid>.log 的末尾若干行
+rpx logs demo --lines 100
+rpx logs demo --follow      # 或 -f：先打印最后 15 行，再持续跟随追加（Ctrl-C 退出）
+```
+
+## Web dashboard
+
+daemon 内置网页面板，无需额外进程：
+
+```bash
+rpx dashboard            # 打印全局控制台 URL、各站点面板链接和二维码
+rpx dashboard --open     # 同时打开浏览器
+rpx dashboard --json     # 机器可读输出
+```
+
+- 每站点面板：`https://<host>/__rpx__/`（前缀可配），展示状态/PID/上游/命令/cwd/env/活跃连接和实时日志，managed 服务可启动/重启/停止；打开面板**不会**唤醒 sleeping 服务。
+- 全局控制台：独立 HTTPS 管理监听器，默认 `0.0.0.0:7777`（端口占用自动顺延），高密度服务表格 + 行展开同一详情视图，另提供 `/ca.crt` 和 `/trust` 证书信任指引。
+- 机器级配置在 `<rpx-dir>/config.json`（默认 `~/.stacks/rpx/config.json`）的 `dashboard` 段：`sitePath`、`management.{enabled,host,port}`、`tailLines`；`"dashboard": false` 全关，未知键直接报错。daemon 实际绑定的 URL 发布在 `<rpx-dir>/dashboard.json`。
+- 单代理/库模式（`startProxy`）只有只读站点面板；gateway 模式对该前缀一律 404。
+- 安全：面板无鉴权，env 与完整 argv 明文展示，仅应在可信网络开启；动作请求带自定义头 `X-RPX-Action` 防止跨站表单。
+
+## 注册选项
+
+```text
+--force                         从只创建改为更新（优先级最高的 locator 胜出）
+--idle-timeout 30s|10m|2h|0     0 表示禁用 idle 休眠
+--upstream-port <port>          固定上游端口（也用于身份自由的 ephemeral 启动）
+--listen-protocol http|https
+--listen-address <address>|auto
+--listen-port <number>|auto|upstream
+--listen-port-start <port>      自动分配尝试的起始端口（仅 port: auto）
+--env KEY=VALUE                 可重复
+--no-check-cwd                  cwd 消失后仍保留注册
+--from <upstream>               静态路由上游（仅 register；配合 --to）
+--clean-urls                    仅静态路由
+--change-origin                 仅静态路由
+--config <path>                 从 onDemand.sites 读取参数
+--skip-spawn                    注册但不拉起 daemon
+```
+
+持久化的命令参数和环境变量值是本地明文。不要把 secret 放进去；CLI 的日志和 `sites` 输出绝不会打印 env 值或完整 argv（内置 web dashboard 是另一个显式、可整体关闭的面，见上文「Web dashboard」）。
+
+## 其他命令
+
+这些命令不属于按需服务生命周期，按需使用：
+
+- `rpx gateway` — 生产网关：把某个 `sites.d` 目录下每个 `<slug>.json` 应用片段合并，统一在 :80/:443 上提供服务。关键选项：`--sites-dir`、`--certs-dir`、`--https-port`/`--http-port`、`--no-https`（仅 HTTP）、LAN 生产模式的 `--local-ca-dir`/`--local-ca-hosts`/`--local-ca-ips`/`--install-trust`、`--max-tls-contexts`。这与按需 daemon 是不同入口，面向多应用生产部署。
+- `rpx watch:start <proxy>` / `rpx watch:stop <proxy>` / `rpx watch:stopall` — 针对**库配置(`rpx.config.ts` 的 `proxies`/`start`)**里定义的某个 proxy 启停其 dev server。`<proxy>` 用 `to`（或 `<from>-<to>`）匹配。这套 `watch:*` 面向库形态的 proxy 配置，与 uid/selector 受管服务模型是两条线，不要与 `start`/`stop <selector>` 混用。
+- `rpx dns:reconcile` — 清理 macOS 上遗留的 DNS override（域名作用域解析器留下的陈旧条目）。
+
+## 生命周期规则
+
+- daemon 在各自独立的进程组中拉起每个受管命令。
+- root daemon 会把受管子进程降权到原始 sudo 用户。
+- 启动时等待配置的 readiness；未提供 `--upstream-port` 时，在 Linux 上探测唯一一个 HTTP 监听器。
+- HTTP、SSE 和 WebSocket 活动会阻止 idle 关停。
+- idle 关停会先移除实时路由，再终止进程组。
+- CWD 缺失时默认删除注册表拥有的定义；`--no-check-cwd` 会保留它。
+- daemon 重启会把受管定义恢复为 `sleeping`，且不接管过期 PID；ephemeral 服务不会在 daemon 关停后存活。
+- 运行中的受管定义发生变更会重启（含 `register --force`）；未变更则为 no-op。
+- 持久化按需进程管理需要一个 daemon worker。
+
+## 排障
+
+### 服务卡在 `starting` / `failed`
+
+```bash
+rpx logs <selector>
+rpx sites <selector> --json
+```
+
+检查命令是否在记录的 CWD 中启动，且其 HTTP 监听器与 `--upstream-port` 匹配。自动上游探测要求 Linux，且进程树中恰好拥有一个 HTTP 监听器。
+
+### 同号模式失败
+
+让开发服务器绑定 `127.0.0.1:<port>`。rpx 监听器使用 `<LAN-IP>:<port>`；通配或绑定 LAN 的上游会被拒绝。
+
+### 控制命令拒绝该 daemon
+
+在 on-demand 模式下显式重启：
+
+```bash
+rpx daemon:stop
+rpx daemon:start --on-demand
+```
+
+### 创建被报为冲突
+
+`register` 和定义形态的 `start` 都是只创建。要更新已存在的服务，加 `--force` 并给出你打算匹配的最高优先级 locator（例如 `--force --uid <existing-uid> --id new` 用于重命名）。缺少显式 uid 会失败，而不是新建一个服务。
+
+### 遗留注册表文件
+
+pre-uid 模型遗留的 `<id>.json` 注册表文件会被忽略并警告，保持原样不动；没有迁移命令。

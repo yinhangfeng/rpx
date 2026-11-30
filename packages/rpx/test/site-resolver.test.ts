@@ -1,4 +1,6 @@
+import type { ManagedRegistryEntry } from '../src/registry'
 import type { ResolverProbes } from '../src/site-resolver'
+import type { ServiceUid } from '../src/service-identity'
 import type { OnDemandSitesConfig } from '../src/types'
 import { describe, expect, it } from 'bun:test'
 import {
@@ -7,6 +9,7 @@ import {
   expandHome,
   listDiscoverableSites,
   projectNameFromHost,
+  resolvedSiteFromRegistry,
   siteIdForHost,
 } from '../src/site-resolver'
 
@@ -25,6 +28,32 @@ function fakeProbes(opts: { dirs?: string[], files?: Record<string, string> } = 
 }
 
 const HOME = '/home/dev'
+const UID = '11111111111111111111111111111111' as ServiceUid
+
+describe('resolvedSiteFromRegistry', () => {
+  it('preserves persistent uid identity and does not create a config projection', () => {
+    const entry: ManagedRegistryEntry = {
+      uid: UID,
+      kind: 'managed',
+      persistence: 'persistent',
+      id: 'api',
+      to: 'api.localhost',
+      cwd: '/srv/api',
+      command: ['bun', 'run', 'dev'],
+      generation: 4,
+      createdAt: '2026-09-13T00:00:00.000Z',
+    }
+
+    expect(resolvedSiteFromRegistry(entry)).toMatchObject({
+      uid: UID,
+      id: 'api',
+      persistence: 'persistent',
+      generation: 4,
+      definition: { uid: UID, kind: 'managed', persistence: 'persistent', id: 'api' },
+      publicEntry: { id: 'api', to: 'api.localhost' },
+    })
+  })
+})
 
 describe('expandHome', () => {
   it('expands a bare ~ and ~/…', () => {
@@ -185,6 +214,19 @@ describe('createSiteResolver — discovery', () => {
 })
 
 describe('createSiteResolver — explicit sites', () => {
+  it('does not synthesize config-owned uid identity or a managed definition', () => {
+    const resolver = createSiteResolver({
+      enabled: true,
+      sites: [{ id: 'api', to: 'api.localhost', dir: '/srv/api', command: 'bun run start', selfRegisters: true }],
+    }, { ...fakeProbes(), homeDir: HOME })
+
+    const site = resolver.resolve('api.localhost')!
+    expect(site.id).toBe('api')
+    expect('uid' in site).toBe(false)
+    expect('definition' in site).toBe(false)
+    expect('publicEntry' in site).toBe(false)
+  })
+
   it('matches an exact explicit host before discovery', () => {
     const config: OnDemandSitesConfig = {
       enabled: true,
@@ -221,6 +263,34 @@ describe('createSiteResolver — explicit sites', () => {
     }
     const resolver = createSiteResolver(config, { ...fakeProbes(), homeDir: HOME })
     expect(resolver.resolve('x.localhost')?.idleTimeoutMs).toBe(99)
+  })
+
+  it('skips explicit config sites without `to` instead of inferring a host', () => {
+    const config: OnDemandSitesConfig = {
+      enabled: true,
+      sites: [
+        { id: 'import-only', dir: '/srv/import-only', command: 'bun run start' },
+        { to: 'api.localhost', dir: '/srv/api', command: 'bun run start', selfRegisters: true },
+      ],
+    }
+    const resolver = createSiteResolver(config, { ...fakeProbes(), homeDir: HOME })
+    expect(resolver.resolve('import-only.localhost')).toBeNull()
+    expect(resolver.resolve('api.localhost')?.host).toBe('api.localhost')
+  })
+
+  it('resolves and lists explicit dedicated and hostname sites by id', () => {
+    const resolver = createSiteResolver({
+      enabled: true,
+      roots: [],
+      sites: [
+        { id: 'dedicated', dir: '/srv/dedicated', command: ['bun', 'dev'], listen: { protocol: 'http', address: '127.0.0.2', port: 8443 } },
+        { id: 'worker', to: 'worker.localhost', dir: '/srv/worker', command: ['bun', 'worker'] },
+      ],
+    }, { ...fakeProbes(), homeDir: HOME, readdir: () => [] })
+
+    expect(resolver.resolveId?.('dedicated')).toMatchObject({ id: 'dedicated', listen: { protocol: 'http', port: 8443 } })
+    expect(resolver.resolveId?.('worker')).toMatchObject({ id: 'worker', host: 'worker.localhost' })
+    expect(resolver.list?.().map(site => site.id).sort()).toEqual(['dedicated', 'worker'])
   })
 })
 
@@ -259,5 +329,18 @@ describe('listDiscoverableSites', () => {
     }
     const sites = listDiscoverableSites(config, { ...fakeProbes(), homeDir: HOME, readdir: () => [] })
     expect(sites).toEqual([])
+  })
+
+  it('skips explicit config sites without `to` when enumerating discoverable hosts', () => {
+    const config: OnDemandSitesConfig = {
+      enabled: true,
+      roots: ['~/none'],
+      sites: [
+        { id: 'import-only', dir: '/srv/import-only', command: 'bun run start' },
+        { to: 'explicit.localhost', dir: '/srv/x', command: 'bun run start', selfRegisters: true },
+      ],
+    }
+    const sites = listDiscoverableSites(config, { ...fakeProbes(), homeDir: HOME, readdir: () => [] })
+    expect(sites.map(site => site.host)).toEqual(['explicit.localhost'])
   })
 })

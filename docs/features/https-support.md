@@ -95,3 +95,39 @@ export default {
 When rpx generates certificates, it attempts to add them to your system's trust store. You may need to approve this operation, which typically requires administrative privileges.
 
 If you encounter certificate warnings in your browser, you may need to manually trust the generated CA certificate. See [Advanced SSL Configuration](/advanced/ssl-configuration) for more details.
+
+## One CA for every rpx service
+
+rpx does **not** issue a pile of unrelated self-signed certificates. It creates a single local **Root CA** once (persisted at `~/.stacks/ssl/rpx-root-ca.crt`, private key mode `0600`) and signs every per-service leaf certificate from it. Because the CA is a singleton, you only ever trust **one** file, and every current and future rpx HTTPS service is trusted automatically.
+
+The CA is created on the **first** run that needs HTTPS (`rpx start`, the daemon, or `rpx gateway`) and reused on every subsequent run — it is never regenerated unless you delete it.
+
+Trust it once per machine:
+
+```bash
+# Linux (Debian/Ubuntu)
+sudo cp ~/.stacks/ssl/rpx-root-ca.crt /usr/local/share/ca-certificates/
+sudo update-ca-certificates
+
+# Linux (Fedora/RHEL)
+sudo cp ~/.stacks/ssl/rpx-root-ca.crt /etc/pki/ca-trust/source/anchors/
+sudo update-ca-trust extract
+
+# macOS
+sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ~/.stacks/ssl/rpx-root-ca.crt
+
+# Windows (Administrator)
+certutil -addstore -f "ROOT" %USERPROFILE%\.stacks\ssl\rpx-root-ca.crt
+```
+
+> Firefox keeps its own trust store (NSS). Either import the CA in Firefox, or set `security.enterprise_roots.enabled` to `true` so it reads the system store.
+
+## Accessing services by IP address
+
+When you reach a service by an IP literal (`https://127.0.0.1:8443`, `https://192.168.1.20:8443`) instead of a hostname, two extra things have to line up. rpx handles both automatically:
+
+1. **The IP must be in the certificate's SAN list.** A hostname SAN never matches an IP, so the leaf has to carry the address as an `iPAddress` SAN. rpx's shared dev certificate now includes the loopback pair **and every real (non-internal, non-virtual) address of this machine** — the addresses a browser on the same LAN would type. Docker/veth/link-local interfaces are skipped. If the machine grows a new network interface, the shared cert is re-minted from the same Root CA to add it, so nothing extra needs configuring.
+
+2. **An IP-literal request sends no SNI.** With no server name, the TLS listener falls back to its default context; rpx serves a certificate that covers the IP, so the handshake still validates.
+
+For a dedicated, long-lived deployment (a Raspberry Pi, a LAN box that answers a fixed private IP and/or a `.local` name), use [`localCa`](/advanced/lan-gateway) to pin exactly the hosts and IPs you want on the leaf and optionally install trust automatically with `--install-trust`.

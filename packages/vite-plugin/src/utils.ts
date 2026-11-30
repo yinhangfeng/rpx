@@ -1,9 +1,9 @@
 // @ts-expect-error dtsx needs to fully support this
-import type { SingleReverseProxyConfig } from '@stacksjs/rpx'
+import type { SingleReverseProxyConfig } from '@vuact/rpx'
 import type { VitePluginRpxOptions } from './types'
 import os from 'node:os'
 import path from 'node:path'
-import { httpsConfig } from '@stacksjs/rpx'
+import { httpsConfig } from '@vuact/rpx'
 
 export function getDefaultSSLConfig(): { caCertPath: string, certPath: string, keyPath: string } {
   return {

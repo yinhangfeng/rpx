@@ -20,7 +20,7 @@ Middleware functions intercept requests and responses, allowing you to:
 Intercept and modify requests:
 
 ```ts
-import { startProxy } from '@stacksjs/rpx'
+import { startProxy } from '@vuact/rpx'
 
 await startProxy({
   from: 'localhost:3000',

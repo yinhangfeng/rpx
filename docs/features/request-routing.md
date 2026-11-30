@@ -18,7 +18,7 @@ Request routing lets you:
 Route specific paths to different servers:
 
 ```ts
-import { startProxy } from '@stacksjs/rpx'
+import { startProxy } from '@vuact/rpx'
 
 await startProxy({
   to: 'my-app.localhost',

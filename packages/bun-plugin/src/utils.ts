@@ -1,7 +1,7 @@
 import type { SudoCheckOptions } from './types'
 import { exec } from 'node:child_process'
 import { promisify } from 'node:util'
-import { checkExistingCertificates, checkHosts } from '@stacksjs/rpx'
+import { checkExistingCertificates, checkHosts } from '@vuact/rpx'
 
 export const execAsync: typeof exec.__promisify__ = promisify(exec)
 

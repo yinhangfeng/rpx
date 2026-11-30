@@ -1,189 +1,129 @@
 /**
- * Bridges the `startProxy` / `startProxies` entrypoints to the long-running
- * rpx daemon. When `viaDaemon: true` is set on a proxy config (or
- * `--via-daemon` is passed to the CLI), we don't bind our own `:443` —
- * instead we:
- *
- *   1. Write a registry entry per proxy under `~/.stacks/rpx/registry.d`.
- *   2. Ensure the daemon is running (lazy-spawn if needed).
- *   3. Block until SIGINT/SIGTERM, then unregister our entries.
- *
- * The daemon's PID-GC reaps anything we miss if this process dies `kill -9`.
+ * Bridges the public proxy entrypoints to the long-running rpx daemon.
+ * Daemon-owned proxy definitions use fresh service uids; an optional `id` is
+ * only an alias supplied by the caller and is never inferred from the target.
  */
 import type { ImgxOptions, LoadBalancerConfig, PathRewrite, ProxyFrom, StaticRouteConfig } from './types'
-import * as fs from 'node:fs'
-import * as path from 'node:path'
 import * as process from 'node:process'
 import { ensureDaemonRunning } from './daemon'
 import { log } from './logger'
-import { getRegistryDir, isValidId, removeEntry, writeEntry } from './registry'
+import { getRegistryDir, removePersistentService } from './registry'
+import { executeConfigBatch } from './service-commands'
+import { generateServiceUid } from './service-identity'
+import type { ServiceUid } from './service-identity'
 import { debugLog } from './utils'
 
 export interface DaemonRunnerProxy {
+  /** Optional caller-owned alias; daemon identity is always a generated uid. */
   id?: string
-  /**
-   * Upstream `host:port`. Optional when `static` is set. May be an array of
-   * upstreams (see {@link ProxyFrom}) to load-balance across for this route.
-   */
   from?: ProxyFrom
   to: string
-  /**
-   * Optional path prefix this route owns under the host `to` (e.g. `'/api'`).
-   * Lets several routes share one host on different paths. When two proxies
-   * share `to` but differ by `path`, give each an explicit `id` (or rely on the
-   * path being folded into the derived id).
-   */
+  /** The whole hostname is one daemon claim, regardless of this route prefix. */
   path?: string
   cleanUrls?: boolean
   changeOrigin?: boolean
-  /** Transform image responses from imgix-style query params — see {@link ImgxOptions}. */
   imgx?: boolean | ImgxOptions
   pathRewrites?: PathRewrite[]
-  /** Serve a local directory for this route instead of proxying. */
   static?: string | StaticRouteConfig
-  /** Load-balancing strategy/health-check config when `from` is a multi-upstream pool. */
   loadBalancer?: LoadBalancerConfig
 }
 
 export interface DaemonRunnerOptions {
   proxies: DaemonRunnerProxy[]
   verbose?: boolean
-  /** Override the registry dir (tests). Defaults to `~/.stacks/rpx/registry.d`. */
   registryDir?: string
-  /** Override the rpx state dir (tests). Defaults to `~/.stacks/rpx`. */
   rpxDir?: string
-  /**
-   * Skip the blocking await + signal handlers. Tests use this to register
-   * entries, verify, and tear down without keeping the test runner alive.
-   */
   detached?: boolean
-  /** Override the daemon spawn command (tests). */
   spawnCommand?: string[]
-  /** Passed through to `ensureDaemonRunning` (default 5000ms). */
   startupTimeoutMs?: number
-  /** Extra env for the daemon child (e.g. `SUDO_PASSWORD`). */
   spawnEnv?: Record<string, string>
-  /**
-   * When true, registry entries omit `pid` so they persist until
-   * `rpx unregister` — avoids PID-GC dropping routes when the registering
-   * process is short-lived (e.g. a CLI wrapper).
-   */
   persistent?: boolean
 }
 
-/**
- * Sanitize an arbitrary `to` host into a valid registry id. Drops anything
- * that isn't `[a-zA-Z0-9._-]`, collapses runs to a single dash, and trims
- * leading/trailing dashes. Falls back to `'rpx'` if nothing's left.
- */
-export function deriveIdFromTarget(to: string, routePath?: string): string {
-  // Fold the path into the id so several routes on the same host don't collide
-  // (e.g. `stacksjs.com` + `/api` and `stacksjs.com` + `/docs`).
-  const base = routePath && routePath !== '/' ? `${to}${routePath}` : to
-  const cleaned = base.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 128)
-  return cleaned.length > 0 ? cleaned : 'rpx'
+export interface DaemonRunnerService {
+  uid: ServiceUid
+  id?: string
+  to: string
 }
 
 /**
- * Register every proxy with the daemon and (unless `detached`) block until a
- * shutdown signal arrives. Throws if any id collides or the daemon fails to
- * spawn.
+ * Register all proxies atomically, then ensure the daemon is available.
+ * A daemon-control/spawn failure preserves explicitly persistent definitions;
+ * process-owned records are rolled back before the error is rethrown.
  */
-export async function runViaDaemon(opts: DaemonRunnerOptions): Promise<void> {
+export async function runViaDaemon(opts: DaemonRunnerOptions): Promise<DaemonRunnerService[]> {
   if (opts.proxies.length === 0)
     throw new Error('runViaDaemon: no proxies provided')
 
   const verbose = opts.verbose ?? false
-  const registryDir = opts.registryDir
-  const ids = new Set<string>()
-
-  // Resolve and validate all ids up front so we don't half-register and bail.
-  const resolved = opts.proxies.map((p) => {
-    const id = p.id ?? deriveIdFromTarget(p.to, p.path)
-    if (!isValidId(id))
-      throw new Error(`invalid registry id "${id}" derived from to="${p.to}"`)
-    if (ids.has(id))
-      throw new Error(`duplicate registry id "${id}" — set an explicit \`id\` on one of the proxies`)
-    ids.add(id)
-    return { ...p, id }
-  })
-
   const createdAt = new Date().toISOString()
-  for (const p of resolved) {
-    await writeEntry({
-      id: p.id,
-      from: p.from,
-      to: p.to,
-      path: p.path,
+  const resolved = opts.proxies.map(proxy => ({ ...proxy, uid: generateServiceUid() }))
+  const registration = await executeConfigBatch(resolved.map(proxy => ({
+    verb: 'register-static' as const,
+    force: false,
+    uid: proxy.uid,
+    input: {
+      id: proxy.id, from: proxy.from, to: proxy.to, path: proxy.path,
       pid: opts.persistent ? undefined : process.pid,
-      cwd: process.cwd(),
-      createdAt,
-      cleanUrls: p.cleanUrls,
-      changeOrigin: p.changeOrigin,
-      imgx: p.imgx,
-      pathRewrites: p.pathRewrites,
-      static: p.static,
-      loadBalancer: p.loadBalancer,
-    }, registryDir, verbose)
+      cleanUrls: proxy.cleanUrls, changeOrigin: proxy.changeOrigin, imgx: proxy.imgx,
+      pathRewrites: proxy.pathRewrites, static: proxy.static, loadBalancer: proxy.loadBalancer,
+    },
+  })), { registryDir: opts.registryDir ?? getRegistryDir(), rpxDir: opts.rpxDir, now: () => createdAt }, { atomic: true })
+  if (!registration.ok)
+    throw new Error(registration.results[registration.failedIndex ?? 0]?.message ?? 'failed to register daemon proxy services')
+
+  const services: DaemonRunnerService[] = resolved.map(proxy => ({ uid: proxy.uid, id: proxy.id, to: proxy.to }))
+  let result
+  try {
+    result = await ensureDaemonRunning({
+      rpxDir: opts.rpxDir, verbose, spawnCommand: opts.spawnCommand,
+      startupTimeoutMs: opts.startupTimeoutMs, spawnEnv: opts.spawnEnv,
+    })
+  }
+  catch (error) {
+    if (!opts.persistent) {
+      const cleanupErrors: Error[] = []
+      for (const service of services) {
+        try {
+          await removePersistentService(service.uid, 1, { dir: opts.registryDir, verbose })
+        }
+        catch (cleanupError) {
+          cleanupErrors.push(cleanupError instanceof Error ? cleanupError : new Error(String(cleanupError)))
+        }
+      }
+      if (cleanupErrors.length > 0)
+        throw new AggregateError([error, ...cleanupErrors], 'daemon startup failed and temporary registry cleanup was incomplete')
+    }
+    throw error
   }
 
-  const result = await ensureDaemonRunning({
-    rpxDir: opts.rpxDir,
-    verbose,
-    spawnCommand: opts.spawnCommand,
-    startupTimeoutMs: opts.startupTimeoutMs,
-    spawnEnv: opts.spawnEnv,
-  })
-
-  for (const p of resolved) {
-    const target = p.static
-      ? `static ${typeof p.static === 'string' ? p.static : p.static.dir}`
-      : p.from
-    log.success(`https://${p.to}  →  ${target}`)
+  for (const proxy of resolved) {
+    const target = proxy.static
+      ? `static ${typeof proxy.static === 'string' ? proxy.static : proxy.static.dir}`
+      : proxy.from
+    log.success(`https://${proxy.to}  →  ${target}`)
   }
   log.info(`(via rpx daemon pid=${result.pid}; \`rpx daemon:status\` to inspect)`)
 
   if (opts.detached)
-    return
+    return services
 
-  // Cleanup registry entries on shutdown so the daemon's routing table reflects
-  // reality immediately (its PID-GC would catch us eventually, but this is
-  // faster and avoids a stale-route window).
   let cleaned = false
-  const dirForCleanup = registryDir ?? getRegistryDir()
-  const idsForCleanup = resolved.map(p => p.id)
-
   const cleanup = async (): Promise<void> => {
-    if (cleaned)
-      return
+    if (cleaned) return
     cleaned = true
-    for (const id of idsForCleanup) {
-      await removeEntry(id, registryDir, verbose).catch((err) => {
-        debugLog('runner', `removeEntry(${id}) failed: ${err}`, verbose)
+    for (const service of services) {
+      await removePersistentService(service.uid, 1, { dir: opts.registryDir, verbose }).catch((error) => {
+        debugLog('runner', `removePersistentService(${service.uid}) failed: ${error}`, verbose)
       })
     }
   }
-
-  const onSignal = (sig: NodeJS.Signals): void => {
-    debugLog('runner', `received ${sig}, unregistering ${idsForCleanup.length} entries`, verbose)
+  const onSignal = (signal: NodeJS.Signals): void => {
+    debugLog('runner', `received ${signal}, unregistering ${services.length} entries`, verbose)
     cleanup().finally(() => process.exit(0))
   }
   process.once('SIGINT', onSignal)
   process.once('SIGTERM', onSignal)
-
-  // Last-resort sync cleanup if the process exits without our signal handlers
-  // running (e.g. a thrown uncaught exception or `process.exit()` from elsewhere).
-  process.once('exit', () => {
-    if (cleaned)
-      return
-    for (const id of idsForCleanup) {
-      try {
-        fs.unlinkSync(path.join(dirForCleanup, `${id}.json`))
-      }
-      catch {}
-    }
-  })
-
-  // Park forever; signal handlers do the actual exiting.
   await new Promise<void>(() => {})
+  return services
 }

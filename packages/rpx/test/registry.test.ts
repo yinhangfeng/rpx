@@ -1,21 +1,49 @@
-import type { RegistryEntry } from '../src/registry'
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import type { PersistentServiceRecord, ServiceClaim } from '../src/service-identity'
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, spyOn } from 'bun:test'
 import * as fsp from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import * as process from 'node:process'
 import {
+  createPersistentService,
   gcStaleEntries,
+  isManagedEntry,
   isPidAlive,
+  isRoutableEntry,
   isValidId,
   readAll,
   readEntry,
+  removePersistentService,
   removeEntry,
+  replaceWithLegacyEntry,
+  replaceWithManagedEntry,
+  replacePersistentService,
+  restoreRegistryEntry,
+  removeManagedEntry,
+  updatePersistentRuntime,
+  updateManagedRuntime,
+  upsertManagedEntry,
+  withRegistryTransaction,
   watchRegistry,
   writeEntry,
 } from '../src/registry'
+import type { RegistryEntry } from '../src/registry'
 
 let tmpDir: string
+let registryDir: string
+
+function persistentRecord(uid: string, overrides: Partial<PersistentServiceRecord> = {}): PersistentServiceRecord {
+  return {
+    uid,
+    kind: 'managed',
+    persistence: 'persistent',
+    cwd: tmpDir,
+    command: ['bun', 'run', 'dev'],
+    generation: 1,
+    createdAt: '2026-09-13T00:00:00.000Z',
+    ...overrides,
+  }
+}
 
 function entry(id: string, overrides: Partial<RegistryEntry> = {}): RegistryEntry {
   return {
@@ -29,229 +57,593 @@ function entry(id: string, overrides: Partial<RegistryEntry> = {}): RegistryEntr
   }
 }
 
+function managedEntry(id: string, overrides: Partial<RegistryEntry> = {}): RegistryEntry {
+  return {
+    id,
+    command: ['bun', 'run', 'dev'],
+    cwd: process.cwd(),
+    generation: 1,
+    createdAt: new Date().toISOString(),
+    ...overrides,
+  }
+}
+
+function registryFile(uid: string): string {
+  return path.join(registryDir, `${uid}.json`)
+}
+
+async function modeOf(target: string): Promise<number> {
+  return (await fsp.stat(target)).mode & 0o777
+}
+
+async function readRegistryFilenames(): Promise<string[]> {
+  return (await fsp.readdir(registryDir)).sort()
+}
+
 beforeEach(async () => {
   tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'rpx-registry-test-'))
+  registryDir = path.join(tmpDir, 'registry.d')
 })
 
 afterEach(async () => {
   await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {})
 })
 
-describe('isValidId', () => {
-  it('accepts plain ids', () => {
-    expect(isValidId('pet-store')).toBe(true)
-    expect(isValidId('training_2')).toBe(true)
-    expect(isValidId('app.v1')).toBe(true)
+describe('persistent registry transactions', () => {
+  for (const owner of [String(process.pid), '', 'invalid']) {
+    it(`bounds acquisition without stealing an unknown or live owner (${owner})`, async () => {
+      const lock = path.join(registryDir, '.registry.lock')
+      await fsp.mkdir(lock, { recursive: true })
+      if (owner) await fsp.writeFile(path.join(lock, 'owner.pid'), owner)
+      const operation = withRegistryTransaction({ dir: registryDir, lockTimeoutMs: 30 } as never, async () => 'acquired')
+      const outcome = await Promise.race([operation.catch(error => error.message), Bun.sleep(100).then(() => 'hung')])
+      await fsp.rm(lock, { recursive: true, force: true })
+      await operation.catch(() => {})
+      expect(outcome).toContain('timed out')
+      expect(outcome).toContain(owner === String(process.pid) ? owner : 'unknown')
+      expect(await withRegistryTransaction({ dir: registryDir }, async () => 'recovered')).toBe('recovered')
+    })
+  }
+
+  it('cleans a lock when initialization fails before writing its owner', async () => {
+    const chmod = fsp.chmod
+    const spy = spyOn(fsp, 'chmod').mockImplementation(async (target, mode) => {
+      if (String(target).endsWith('.registry.lock')) throw new Error('lock chmod failed')
+      return chmod(target, mode)
+    })
+    try {
+      await expect(withRegistryTransaction({ dir: registryDir }, async () => undefined)).rejects.toThrow('lock chmod failed')
+    }
+    finally { spy.mockRestore() }
+    await expect(fsp.stat(path.join(registryDir, '.registry.lock'))).rejects.toMatchObject({ code: 'ENOENT' })
   })
 
-  it('rejects path traversal and slashes', () => {
+  it('cleans a lock when writing its owner fails', async () => {
+    const writeFile = fsp.writeFile
+    const spy = spyOn(fsp, 'writeFile').mockImplementation(async (target, ...args) => {
+      if (String(target).endsWith('owner.pid')) throw new Error('owner write failed')
+      return writeFile(target, ...args)
+    })
+    try {
+      await expect(withRegistryTransaction({ dir: registryDir }, async () => undefined)).rejects.toThrow('owner write failed')
+    }
+    finally { spy.mockRestore() }
+    await expect(fsp.stat(path.join(registryDir, '.registry.lock'))).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('waits for a missing owner to publish before recovering its dead PID', async () => {
+    const lock = path.join(registryDir, '.registry.lock')
+    await fsp.mkdir(lock, { recursive: true })
+    const operation = withRegistryTransaction({ dir: registryDir, lockTimeoutMs: 500 }, async () => 'recovered')
+    await Bun.sleep(20)
+    await fsp.writeFile(path.join(lock, 'owner.pid'), '2000000000\n')
+    expect(await operation).toBe('recovered')
+  })
+
+  it('persists records under uid filenames with locked-down permissions', async () => {
+    const uid = 'a'.repeat(32)
+    let created: PersistentServiceRecord | undefined
+    await withRegistryTransaction({ dir: registryDir }, async (transaction) => {
+      created = await transaction.create(persistentRecord(uid, {
+        id: 'pet-store',
+        to: 'pet-store.localhost',
+      }))
+      expect(await modeOf(path.join(registryDir, '.registry.lock'))).toBe(0o700)
+      expect(await fsp.readFile(path.join(registryDir, '.registry.lock', 'owner.pid'), 'utf8')).toMatch(/^\d+\n$/)
+    })
+
+    expect(created).toMatchObject({
+      uid,
+      id: 'pet-store',
+      to: 'pet-store.localhost',
+      generation: 1,
+    })
+    expect(await readRegistryFilenames()).toEqual([`${uid}.json`])
+    expect(await modeOf(registryDir)).toBe(0o700)
+    expect(await modeOf(registryFile(uid))).toBe(0o600)
+    await expect(fsp.stat(path.join(registryDir, '.registry.lock'))).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('supports persistent records whose id is omitted', async () => {
+    const uid = 'b'.repeat(32)
+    await createPersistentService(persistentRecord(uid, {
+      id: undefined,
+      to: 'anonymous.localhost',
+    }), { dir: registryDir })
+
+    const [record] = await readAll(registryDir)
+    expect(record).toMatchObject({ uid, to: 'anonymous.localhost' })
+    expect(record?.id).toBeUndefined()
+  })
+
+  it('exposes anonymous uid records with an optional id type', async () => {
+    const uid = '6'.repeat(32)
+    await createPersistentService(persistentRecord(uid, {
+      id: undefined,
+      to: 'uid-only.localhost',
+    }), { dir: registryDir })
+
+    const entry: RegistryEntry = (await readAll(registryDir))[0]!
+    expect(entry.uid).toBe(uid)
+    expect(entry.id).toBeUndefined()
+    expectTypeOf(entry.id).toEqualTypeOf<string | undefined>()
+  })
+
+  it('rejects source on new persistent records', async () => {
+    await expect(createPersistentService({
+      ...persistentRecord('0'.repeat(32), { to: 'no-source.localhost' }),
+      source: 'registry',
+    } as PersistentServiceRecord, { dir: registryDir })).rejects.toThrow(/invalid persistent/i)
+  })
+
+  it('ignores legacy id-keyed files without deleting them', async () => {
+    const legacyPath = path.join(registryDir, 'legacy-id.json')
+    const legacyBody = JSON.stringify({
+      id: 'legacy-id',
+      from: '127.0.0.1:3000',
+      to: 'legacy.localhost',
+      createdAt: '2026-09-13T00:00:00.000Z',
+    }, null, 2)
+    await fsp.mkdir(registryDir, { recursive: true })
+    await fsp.writeFile(legacyPath, legacyBody, 'utf8')
+
+    const uid = 'c'.repeat(32)
+    await createPersistentService(persistentRecord(uid, { to: 'fresh.localhost' }), { dir: registryDir })
+
+    const records = await readAll(registryDir)
+    expect(records.map(record => record.uid)).toEqual([uid])
+    expect(await fsp.readFile(legacyPath, 'utf8')).toBe(legacyBody)
+  })
+
+  it('preserves resolved auto listeners only when the listener contract is unchanged', async () => {
+    const uid = 'd'.repeat(32)
+    const created = await createPersistentService(persistentRecord(uid, {
+      listen: {
+        protocol: 'https',
+        address: 'auto',
+        port: 'auto',
+        resolvedAddress: '127.0.0.1',
+        resolvedPort: 4443,
+      },
+    }), { dir: registryDir })
+
+    const preserved = await replacePersistentService(uid, created.generation, {
+      ...created,
+      idleTimeoutMs: 30_000,
+      generation: created.generation,
+    }, { dir: registryDir })
+    expect(preserved.listen).toMatchObject({
+      protocol: 'https',
+      address: 'auto',
+      port: 'auto',
+      resolvedAddress: '127.0.0.1',
+      resolvedPort: 4443,
+    })
+
+    const changed = await replacePersistentService(uid, preserved.generation, {
+      ...preserved,
+      listen: {
+        ...preserved.listen,
+        protocol: 'http',
+      },
+      generation: preserved.generation,
+    }, { dir: registryDir })
+    expect(changed.listen).toEqual({
+      protocol: 'http',
+      address: 'auto',
+      port: 'auto',
+    })
+
+    const noListener = await createPersistentService(persistentRecord('9'.repeat(32)), { dir: registryDir })
+    const autoListener = await replacePersistentService(noListener.uid, noListener.generation, {
+      ...noListener,
+      generation: noListener.generation,
+      listen: {
+        address: 'auto',
+        port: 'auto',
+        resolvedAddress: '127.0.0.1',
+        resolvedPort: 8443,
+      },
+    }, { dir: registryDir })
+    expect(autoListener.listen).toEqual({ address: 'auto', port: 'auto' })
+  })
+
+  it('fails fast when a transaction callback nests a convenience mutation for the same registry', async () => {
+    const nested = withRegistryTransaction({ dir: registryDir }, async () => {
+      await createPersistentService(persistentRecord('7'.repeat(32)), { dir: registryDir })
+    })
+
+    await expect(Promise.race([
+      nested,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('nested transaction timed out')), 100)),
+    ])).rejects.toThrow(/nested registry transaction/i)
+  })
+
+  it('fails fast when nested transactions use equivalent registry paths', async () => {
+    const relativeRegistryDir = path.join('.', path.relative(process.cwd(), registryDir))
+    const nested = withRegistryTransaction({ dir: relativeRegistryDir }, async () => {
+      await createPersistentService(persistentRecord('8'.repeat(32)), { dir: registryDir })
+    })
+
+    await expect(Promise.race([
+      nested,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('equivalent-path transaction timed out')), 100)),
+    ])).rejects.toThrow(/nested registry transaction/i)
+  })
+
+  it('rejects stale generation removal and stale runtime updates', async () => {
+    const uid = 'e'.repeat(32)
+    const created = await createPersistentService(persistentRecord(uid, {
+      to: 'stale.localhost',
+    }), { dir: registryDir })
+    const replaced = await replacePersistentService(uid, created.generation, {
+      ...created,
+      idleTimeoutMs: 5_000,
+      generation: created.generation,
+    }, { dir: registryDir })
+
+    await expect(removePersistentService(uid, created.generation, { dir: registryDir })).rejects.toThrow(/generation/i)
+    await expect(updatePersistentRuntime(uid, created.generation, {
+      from: '127.0.0.1:4300',
+      pid: 12345,
+      to: 'stale.localhost',
+    }, { dir: registryDir })).rejects.toThrow(/generation/i)
+
+    expect(await readAll(registryDir)).toEqual([
+      expect.objectContaining({
+        uid,
+        generation: replaced.generation,
+        idleTimeoutMs: 5_000,
+      }),
+    ])
+  })
+
+  it('serializes different uids that race for the same hostname', async () => {
+    const definition = (uid: string) =>
+      persistentRecord(uid, {
+        to: 'same.localhost',
+      })
+
+    const results = await Promise.allSettled([
+      createPersistentService(definition('f'.repeat(32)), { dir: registryDir }),
+      createPersistentService(definition('1'.repeat(32)), { dir: registryDir }),
+    ])
+
+    expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1)
+    expect(results.filter(result => result.status === 'rejected')).toHaveLength(1)
+    expect(await readAll(registryDir)).toHaveLength(1)
+  })
+
+  it('rejects creates that collide with external claims', async () => {
+    const uid = '2'.repeat(32)
+    const externalClaims: ServiceClaim[] = [
+      { kind: 'listener', protocol: 'https', address: '127.0.0.1', port: 9443 },
+    ]
+
+    await expect(withRegistryTransaction(
+      { dir: registryDir, externalClaims },
+      transaction => transaction.create(persistentRecord(uid, {
+        listen: {
+          protocol: 'https',
+          address: '127.0.0.1',
+          port: 9443,
+          resolvedAddress: '127.0.0.1',
+          resolvedPort: 9443,
+        },
+      })),
+    )).rejects.toThrow(/listener|claim/i)
+  })
+
+  it('rolls back successful batch writes when later ownership preparation fails', async () => {
+    const existing = persistentRecord('0'.repeat(32), { id: 'existing' })
+    await createPersistentService(existing, { dir: registryDir })
+    const first = persistentRecord('1'.repeat(32))
+    const second = persistentRecord('2'.repeat(32))
+    let prepared = 0
+    await expect(withRegistryTransaction({
+      dir: registryDir,
+      recordIO: { chown: async (target) => {
+        prepared++
+        if (prepared === 2) {
+          expect(await fsp.readFile(registryFile(first.uid), 'utf8')).toContain(first.uid)
+          await expect(fsp.access(registryFile(second.uid))).rejects.toMatchObject({ code: 'ENOENT' })
+          expect(await fsp.readFile(target, 'utf8')).toContain(second.uid)
+          throw new Error('ownership failed')
+        }
+      } },
+    }, transaction => transaction.createMany([first, second]))).rejects.toThrow('ownership failed')
+    expect(await readRegistryFilenames()).toEqual([`${existing.uid}.json`])
+    expect(await readEntry(existing.uid, registryDir)).toMatchObject(existing)
+  })
+
+  it('surfaces surviving batch uids and continues rollback after deletion failure', async () => {
+    const records = ['1', '2', '3'].map(char => persistentRecord(char.repeat(32)))
+    const writeError = new Error('ownership failed')
+    const deleteError = new Error('deletion denied')
+    let prepared = 0
+    const error = await withRegistryTransaction({
+      dir: registryDir,
+      recordIO: {
+        chown: async () => { if (++prepared === 3) throw writeError },
+        unlink: async (target) => {
+          if (target === registryFile(records[0].uid)) throw deleteError
+          await fsp.unlink(target)
+        },
+      },
+    }, transaction => transaction.createMany(records)).then(() => undefined, error => error)
+    expect(error).toBeInstanceOf(AggregateError)
+    expect(error.message).toContain(records[0].uid)
+    expect(error.errors).toContain(writeError)
+    expect(error.errors.some((failure: Error) => failure.cause === deleteError)).toBe(true)
+    expect(await readRegistryFilenames()).toEqual([`${records[0].uid}.json`])
+  })
+
+  it('preserves the existing definition when replacement file preparation fails', async () => {
+    const original = persistentRecord('4'.repeat(32), { to: 'original.localhost' })
+    await createPersistentService(original, { dir: registryDir })
+    await expect(replacePersistentService(original.uid, 1, { ...original, to: 'replacement.localhost' }, {
+      dir: registryDir,
+      recordIO: { chmod: async () => { throw new Error('mode failed') } },
+    })).rejects.toThrow('mode failed')
+    expect(await readEntry(original.uid, registryDir)).toMatchObject(original)
+    expect(await readRegistryFilenames()).toEqual([`${original.uid}.json`])
+  })
+
+  it('resolves asynchronous external claims under the registry lock', async () => {
+    await expect(withRegistryTransaction({
+      dir: registryDir,
+      externalClaims: async () => {
+        expect(await fsp.readFile(path.join(registryDir, '.registry.lock', 'owner.pid'), 'utf8')).toBe(`${process.pid}\n`)
+        return [{ kind: 'hostname', value: 'claimed.localhost' }]
+      },
+    }, transaction => transaction.create(persistentRecord('5'.repeat(32), { to: 'claimed.localhost' })))).rejects.toThrow(/claim conflict/)
+    expect(await readAll(registryDir)).toEqual([])
+  })
+
+  it('rejects symlink registry directories', async () => {
+    const realDir = path.join(tmpDir, 'real-registry')
+    const linkedDir = path.join(tmpDir, 'linked-registry')
+    await fsp.mkdir(realDir, { recursive: true })
+    await fsp.symlink(realDir, linkedDir)
+
+    await expect(createPersistentService(persistentRecord('3'.repeat(32)), {
+      dir: linkedDir,
+    })).rejects.toThrow(/symlink/i)
+  })
+
+  it('rejects symlink registry directories on read and watch paths', async () => {
+    const realDir = path.join(tmpDir, 'real-registry')
+    const linkedDir = path.join(tmpDir, 'linked-registry')
+    await fsp.mkdir(realDir, { recursive: true })
+    await fsp.symlink(realDir, linkedDir)
+
+    await expect(readAll(linkedDir)).rejects.toThrow(/symlink/i)
+    await expect(readEntry('missing', linkedDir)).rejects.toThrow(/symlink/i)
+    expect(() => watchRegistry(() => {}, { dir: linkedDir })).toThrow(/symlink/i)
+  })
+})
+
+describe('legacy registry API compatibility', () => {
+  it('keeps id validation and PID liveness checks', () => {
+    expect(isValidId('pet-store')).toBe(true)
     expect(isValidId('../escape')).toBe(false)
     expect(isValidId('a/b')).toBe(false)
-    expect(isValidId('a\\b')).toBe(false)
-  })
-
-  it('rejects empty and oversized ids', () => {
     expect(isValidId('')).toBe(false)
     expect(isValidId('x'.repeat(129))).toBe(false)
-  })
-})
-
-describe('isPidAlive', () => {
-  it('reports the current process as alive', () => {
     expect(isPidAlive(process.pid)).toBe(true)
-  })
-
-  it('reports an obviously-dead pid as dead', () => {
-    // PID 0 / negative PIDs are never valid user processes
     expect(isPidAlive(0)).toBe(false)
     expect(isPidAlive(-1)).toBe(false)
-    // A very high PID that's almost certainly unallocated
     expect(isPidAlive(2_000_000_000)).toBe(false)
   })
-})
 
-describe('writeEntry / readEntry round-trip', () => {
-  it('persists and reads back an entry', async () => {
-    const e = entry('pet-store')
-    await writeEntry(e, tmpDir)
-    const got = await readEntry('pet-store', tmpDir)
-    expect(got).toEqual(e)
+  it('scans uid records for id reads and writes only uid files', async () => {
+    const legacy = entry('pet-store')
+    await writeEntry(legacy, registryDir)
+
+    expect(await readEntry('pet-store', registryDir)).toMatchObject(legacy)
+    expect(await readRegistryFilenames()).toEqual([expect.stringMatching(/^[0-9a-f]{32}\.json$/)])
+    expect(await fsp.readdir(registryDir)).not.toContain('pet-store.json')
+
+    await removeEntry('pet-store', registryDir)
+    expect(await readEntry('pet-store', registryDir)).toBeNull()
   })
 
-  it('returns null for missing entries', async () => {
-    expect(await readEntry('does-not-exist', tmpDir)).toBeNull()
+  it('rejects invalid legacy read ids before touching the registry', async () => {
+    await expect(readEntry('../escape', registryDir)).rejects.toThrow(/invalid registry id/i)
   })
 
-  it('rejects an entry with an invalid id', async () => {
-    expect(writeEntry(entry('../bad'), tmpDir)).rejects.toThrow()
-  })
+  it('validates legacy writes and preserves manual routes', async () => {
+    await expect(writeEntry(entry('../bad'), registryDir)).rejects.toThrow(/invalid/i)
+    await expect(writeEntry({ id: 'x', from: 'localhost:5173' } as RegistryEntry, registryDir)).rejects.toThrow(/invalid/i)
 
-  it('rejects entries missing required fields', async () => {
-    const bad = { id: 'x', from: 'localhost:5173' } as unknown as RegistryEntry
-    expect(writeEntry(bad, tmpDir)).rejects.toThrow()
-  })
-})
-
-describe('removeEntry', () => {
-  it('deletes an existing entry', async () => {
-    await writeEntry(entry('pet-store'), tmpDir)
-    await removeEntry('pet-store', tmpDir)
-    expect(await readEntry('pet-store', tmpDir)).toBeNull()
-  })
-
-  it('is a no-op when the entry is missing', async () => {
-    await expect(removeEntry('nope', tmpDir)).resolves.toBeUndefined()
-  })
-})
-
-describe('readAll', () => {
-  it('returns an empty list for a missing directory', async () => {
-    const ghost = path.join(tmpDir, 'does-not-exist')
-    expect(await readAll(ghost)).toEqual([])
-  })
-
-  it('returns all valid entries', async () => {
-    await writeEntry(entry('pet-store'), tmpDir)
-    await writeEntry(entry('training'), tmpDir)
-    const all = await readAll(tmpDir)
-    expect(all.map(e => e.id).sort()).toEqual(['pet-store', 'training'])
-  })
-
-  it('skips and removes malformed JSON files', async () => {
-    await fsp.writeFile(path.join(tmpDir, 'broken.json'), '{ not valid')
-    await writeEntry(entry('ok'), tmpDir)
-    const all = await readAll(tmpDir)
-    expect(all.map(e => e.id)).toEqual(['ok'])
-    // Malformed file should have been pruned
-    expect(await readEntry('broken', tmpDir)).toBeNull()
-  })
-
-  it('ignores non-json files', async () => {
-    await fsp.writeFile(path.join(tmpDir, 'README'), 'noise')
-    await writeEntry(entry('ok'), tmpDir)
-    const all = await readAll(tmpDir)
-    expect(all.map(e => e.id)).toEqual(['ok'])
-  })
-})
-
-describe('gcStaleEntries', () => {
-  it('removes entries whose PID is dead and keeps live ones', async () => {
-    await writeEntry(entry('alive', { pid: process.pid }), tmpDir)
-    await writeEntry(entry('dead', { pid: 2_000_000_000 }), tmpDir)
-    const removed = await gcStaleEntries(tmpDir)
-    expect(removed).toBe(1)
-    const survivors = await readAll(tmpDir)
-    expect(survivors.map(e => e.id)).toEqual(['alive'])
-  })
-
-  it('returns zero when nothing is stale', async () => {
-    await writeEntry(entry('alive'), tmpDir)
-    expect(await gcStaleEntries(tmpDir)).toBe(0)
-  })
-
-  it('skips entries without a pid (manual entries opt out of GC)', async () => {
-    // Build an entry with no pid field at all — pid is optional and its
-    // absence opts the entry out of PID-based GC.
-    const manual: RegistryEntry = {
-      id: 'manual',
+    const manual = entry('legacy', { pid: undefined })
+    await writeEntry(manual, registryDir)
+    const current = await readEntry('legacy', registryDir)
+    expect(current).toMatchObject({
+      id: 'legacy',
       from: 'localhost:5173',
-      to: 'manual.localhost',
-      cwd: process.cwd(),
-      createdAt: new Date().toISOString(),
+      to: 'legacy.localhost',
+      createdAt: manual.createdAt,
+    })
+    expect(current?.uid).toMatch(/^[0-9a-f]{32}$/)
+  })
+
+  it('retains managed validation, definition generation, and runtime rules', async () => {
+    const sleeping = managedEntry('sleeping')
+    expect(isManagedEntry(sleeping)).toBe(true)
+    expect(isRoutableEntry(sleeping)).toBe(false)
+    await upsertManagedEntry(sleeping, registryDir)
+    expect(await readEntry('sleeping', registryDir)).toMatchObject({ ...sleeping, source: 'registry' })
+
+    await expect(upsertManagedEntry({ ...managedEntry('missing-command'), command: undefined }, registryDir)).rejects.toThrow(/invalid/i)
+    await expect(upsertManagedEntry({ ...managedEntry('missing-cwd'), cwd: undefined }, registryDir)).rejects.toThrow(/invalid/i)
+    await expect(upsertManagedEntry(managedEntry('conflict', {
+      to: 'conflict.localhost',
+      listen: { port: 'auto' },
+    }), registryDir)).rejects.toThrow(/invalid/i)
+
+    const initial = await upsertManagedEntry(managedEntry('svc', { to: 'svc.localhost' }), registryDir)
+    await updateManagedRuntime('svc', {
+      generation: initial.generation!,
+      from: '127.0.0.1:4100',
+      pid: process.pid,
+      to: 'svc.localhost',
+    }, registryDir)
+    const unchanged = await upsertManagedEntry(managedEntry('svc', { to: 'svc.localhost' }), registryDir)
+    expect(unchanged).toMatchObject({ generation: 1, from: '127.0.0.1:4100', pid: process.pid })
+
+    const updated = await upsertManagedEntry(managedEntry('svc', {
+      to: 'svc.localhost',
+      command: ['bun', 'run', 'dev:next'],
+    }), registryDir)
+    expect(updated).toMatchObject({ generation: 2, command: ['bun', 'run', 'dev:next'] })
+    expect(updated.from).toBeUndefined()
+    expect(updated.pid).toBeUndefined()
+    await expect(updateManagedRuntime('svc', { generation: 1, from: '127.0.0.1:4200' }, registryDir)).rejects.toThrow(/generation/i)
+  })
+
+  it('keeps explicit conversion, rollback, and stale removal behavior', async () => {
+    await writeEntry(entry('convert'), registryDir)
+    await expect(upsertManagedEntry(managedEntry('convert'), registryDir)).rejects.toThrow(/replace/i)
+    const converted = await replaceWithManagedEntry(managedEntry('convert'), registryDir)
+    expect(converted).toMatchObject({ id: 'convert', generation: 2 })
+    expect(isManagedEntry(converted)).toBe(true)
+    await expect(replaceWithManagedEntry(managedEntry('convert'), registryDir)).rejects.toThrow(/updated/i)
+    await expect(replaceWithLegacyEntry(entry('convert'), false, registryDir)).rejects.toThrow(/replace/i)
+    await replaceWithLegacyEntry(entry('convert'), true, registryDir)
+    expect(isManagedEntry(await readEntry('convert', registryDir))).toBe(false)
+
+    const original = await upsertManagedEntry(managedEntry('rollback', { to: 'rollback.localhost', idleTimeoutMs: 10 }), registryDir)
+    const applied = await upsertManagedEntry(managedEntry('rollback', { to: 'rollback.localhost', idleTimeoutMs: 20 }), registryDir)
+    await restoreRegistryEntry('rollback', original, applied.generation!, registryDir)
+    expect(await readEntry('rollback', registryDir)).toMatchObject({ generation: 3, idleTimeoutMs: 10 })
+    await expect(restoreRegistryEntry('rollback', original, applied.generation!, registryDir)).rejects.toThrow(/generation/i)
+
+    await removeManagedEntry('rollback', 3, registryDir)
+    await expect(updateManagedRuntime('rollback', { generation: 3, from: '127.0.0.1:4400' }, registryDir)).rejects.toThrow(/missing/i)
+  })
+
+  it('recovers a stale registry lock without deleting a contender lock', async () => {
+    await fsp.mkdir(registryDir, { recursive: true })
+    const lockDir = path.join(registryDir, '.registry.lock')
+    await fsp.mkdir(lockDir, { recursive: true })
+    await fsp.writeFile(path.join(lockDir, 'owner.pid'), '2000000000\n')
+
+    let active = 0
+    let overlapped = false
+    await Promise.all([
+      withRegistryTransaction({ dir: registryDir }, async () => {
+        active++
+        await new Promise(resolve => setTimeout(resolve, 35))
+        overlapped ||= active > 1
+        active--
+      }),
+      withRegistryTransaction({ dir: registryDir }, async () => {
+        active++
+        await new Promise(resolve => setTimeout(resolve, 35))
+        overlapped ||= active > 1
+        active--
+      }),
+    ])
+    expect(overlapped).toBe(false)
+
+    const realLock = path.join(tmpDir, 'real-lock')
+    await fsp.mkdir(realLock)
+    await fsp.rm(lockDir, { recursive: true, force: true })
+    await fsp.symlink(realLock, lockDir)
+    await expect(upsertManagedEntry(managedEntry('lock-symlink'), registryDir)).rejects.toThrow(/symlink/i)
+  })
+
+  it('keeps PID GC semantics for manual, legacy, and managed records', async () => {
+    await writeEntry(entry('alive', { pid: process.pid }), registryDir)
+    await writeEntry(entry('dead', { pid: 2_000_000_000 }), registryDir)
+    await writeEntry(entry('manual', { pid: undefined }), registryDir)
+    await upsertManagedEntry(managedEntry('managed-dead', { to: 'managed.localhost' }), registryDir)
+    await updateManagedRuntime('managed-dead', {
+      generation: 1,
+      from: '127.0.0.1:4100',
+      pid: 2_000_000_000,
+      to: 'managed.localhost',
+    }, registryDir)
+
+    expect(await gcStaleEntries(registryDir)).toBe(2)
+    expect((await readAll(registryDir)).map(record => record.id).sort()).toEqual(['alive', 'managed-dead', 'manual'])
+    const managed = await readEntry('managed-dead', registryDir)
+    expect(managed?.from).toBeUndefined()
+    expect(managed?.pid).toBeUndefined()
+  })
+
+  it('clears stale runtime by uid for anonymous managed records', async () => {
+    const first = await createPersistentService(persistentRecord('4'.repeat(32), {
+      from: '127.0.0.1:4101',
+      pid: 2_000_000_000,
+      to: 'anonymous-one.localhost',
+    }), { dir: registryDir })
+    const second = await createPersistentService(persistentRecord('5'.repeat(32), {
+      from: '127.0.0.1:4102',
+      pid: 2_000_000_000,
+      to: 'anonymous-two.localhost',
+    }), { dir: registryDir })
+
+    expect(await gcStaleEntries(registryDir)).toBe(2)
+    for (const uid of [first.uid, second.uid]) {
+      const record = await readEntry(uid, registryDir)
+      expect(record?.from).toBeUndefined()
+      expect(record?.pid).toBeUndefined()
     }
-    await writeEntry(manual, tmpDir)
-    // Plus a dead-pid entry to prove GC still works for entries that DO opt in.
-    await writeEntry(entry('dead', { pid: 2_000_000_000 }), tmpDir)
+  })
 
-    expect(await gcStaleEntries(tmpDir)).toBe(1)
-    const survivors = await readAll(tmpDir)
-    expect(survivors.map(e => e.id).sort()).toEqual(['manual'])
+  it('watches startup, definition-only updates, debounced additions, and deletions', async () => {
+    await writeEntry(entry('preexisting'), registryDir)
+    const seen: string[][] = []
+    const watcher = watchRegistry(entries => {
+      seen.push(entries.map(entry => `${entry.id}:${entry.from ?? ''}`).sort())
+    }, { dir: registryDir, debounceMs: 15, pollMs: 25 })
+
+    await waitFor(() => seen.some(snapshot => snapshot.join(',') === 'preexisting:localhost:5173'))
+    await writeEntry(entry('watched'), registryDir)
+    await writeEntry(entry('watched', { from: '127.0.0.1:4999' }), registryDir)
+    await waitFor(() => seen.some(snapshot => snapshot.includes('watched:127.0.0.1:4999')))
+    const afterAddition = seen.length
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(seen.length).toBeLessThanOrEqual(afterAddition + 1)
+    await writeEntry(entry('watched', { from: '127.0.0.1:5999' }), registryDir)
+    await waitFor(() => seen.some(snapshot => snapshot.includes('watched:127.0.0.1:5999')))
+    expect((await readEntry('watched', registryDir))?.from).toBe('127.0.0.1:5999')
+    const snapshotCountBeforeRemoval = seen.length
+    await removeEntry('watched', registryDir)
+    await waitFor(() => seen.slice(snapshotCountBeforeRemoval).some(
+      snapshot => snapshot.join(',') === 'preexisting:localhost:5173',
+    ))
+    expect(seen.slice(snapshotCountBeforeRemoval)).toContainEqual(['preexisting:localhost:5173'])
+    watcher.close()
   })
 })
 
-describe('watchRegistry', () => {
-  it('fires once on startup with the current entries', async () => {
-    await writeEntry(entry('preexisting'), tmpDir)
-
-    const seen: string[][] = []
-    const handle = watchRegistry(
-      (entries) => { seen.push(entries.map(e => e.id).sort()) },
-      { dir: tmpDir, debounceMs: 30 },
-    )
-
-    // Wait a touch longer than the debounce so the startup fire lands
-    await new Promise(r => setTimeout(r, 80))
-    handle.close()
-
-    expect(seen.length).toBeGreaterThan(0)
-    expect(seen[0]).toEqual(['preexisting'])
-  })
-
-  // Skipped on CI: fs.watch (inotify on Linux) doesn't reliably fire
-  // for the immediate-burst write pattern this test exercises, even
-  // with generous polling. The debounce logic itself is exercised by
-  // the `fires once on startup` test which is deterministic.
-  const itLocal = process.env.CI === 'true' ? it.skip : it
-  itLocal('coalesces rapid changes through the debounce', async () => {
-    // Use a generous debounce so a slow CI machine doesn't push individual
-    // writes outside the window — that would make each one trigger its own
-    // fire and turn this test into a no-op timing check rather than a real
-    // coalescing assertion.
-    const debounceMs = 250
-    const seen: string[][] = []
-    const handle = watchRegistry(
-      (entries) => { seen.push(entries.map(e => e.id).sort()) },
-      { dir: tmpDir, debounceMs },
-    )
-
-    // Drain the startup fire first
-    await new Promise(r => setTimeout(r, debounceMs + 60))
-    const seenAfterStartup = seen.length
-
-    // Burst of writes within the debounce window
-    await writeEntry(entry('a'), tmpDir)
-    await writeEntry(entry('b'), tmpDir)
-    await writeEntry(entry('c'), tmpDir)
-
-    // Poll for the coalesced fire to land. CI filesystems (especially
-    // GHA Linux runners) are slower than dev machines, so a fixed wait
-    // sometimes misses the fire entirely. Poll up to ~2s.
-    const deadline = Date.now() + 2000
-    while (seen.length === seenAfterStartup && Date.now() < deadline)
-      await new Promise(r => setTimeout(r, 50))
-    // Small grace window in case a second fire is still in flight
-    await new Promise(r => setTimeout(r, debounceMs + 100))
-    handle.close()
-
-    const burstFires = seen.length - seenAfterStartup
-    // 3 writes in a 250ms window must coalesce. Allow up to 2 fires to
-    // account for an occasional rename-event straggler, but never N=3.
-    expect(burstFires).toBeGreaterThan(0)
-    expect(burstFires).toBeLessThanOrEqual(2)
-    // The final state should reflect all three writes
-    expect(seen[seen.length - 1]).toEqual(['a', 'b', 'c'])
-  })
-
-  it('reflects deletions', async () => {
-    await writeEntry(entry('keep'), tmpDir)
-    await writeEntry(entry('drop'), tmpDir)
-
-    const seen: string[][] = []
-    const handle = watchRegistry(
-      (entries) => { seen.push(entries.map(e => e.id).sort()) },
-      { dir: tmpDir, debounceMs: 30 },
-    )
-
-    await new Promise(r => setTimeout(r, 80))
-    await removeEntry('drop', tmpDir)
-    // Poll for the watcher to reflect the deletion rather than asserting after a
-    // fixed wait: fs.watch latency + the debounce vary under load, and a too-tight
-    // fixed wait was the source of intermittent failures.
-    const deadline = Date.now() + 2000
-    while (Date.now() < deadline && JSON.stringify(seen[seen.length - 1]) !== JSON.stringify(['keep']))
-      await new Promise(r => setTimeout(r, 25))
-    handle.close()
-
-    expect(seen[seen.length - 1]).toEqual(['keep'])
-  })
-})
+async function waitFor(predicate: () => boolean, timeoutMs = 1500): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!predicate() && Date.now() < deadline)
+    await new Promise(resolve => setTimeout(resolve, 10))
+  if (!predicate())
+    throw new Error('waitFor timed out')
+}

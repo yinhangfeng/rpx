@@ -27,14 +27,18 @@ import { resolveRedirect } from './redirect'
 import { readAcmeChallenge } from './acme-challenge'
 import { resolveAuth } from './auth'
 import type { ResolvedAuth } from './auth'
-import { isWildcardPattern, reactiveIssuanceAllowed } from './host-match'
+import { isWildcardPattern, matchesWildcard } from './host-match'
 import { buildHostRoutes, matchHostRoute, normalizePathPrefix } from './host-routes'
-import { buildListenerTls, buildSniTlsConfig, fallbackTlsContext, withLowMemoryTls } from './sni'
+import { buildListenerTls, buildSniTlsConfig, withLowMemoryTls } from './sni'
 import type { DefaultTlsContext, SniTlsEntry } from './sni'
 import { ensureLocalCa, resolveLocalCaConfig } from './local-ca'
 import { OnDemandCertManager, resolveCertificateReloadStrategy } from './on-demand'
 import { resolveStaticRoute } from './static-files'
-import { debugLog, getSudoPassword, http2ServeOptions, proxyMaxRequestBodySize, proxyIdleTimeout, safeStringify, shouldReusePort } from './utils'
+import { defaultDashboardOptions } from './dashboard-config'
+import type { DashboardConfig } from './dashboard-config'
+import { createDashboardSiteMiddleware } from './dashboard-server'
+import { buildSingleProxyStatus } from './dashboard-status'
+import { debugLog, getSudoPassword, safeStringify, shouldReusePort } from './utils'
 import { version } from './version'
 
 const processManager = new ProcessManager()
@@ -488,6 +492,7 @@ async function createProxyServer(
   originalFrom?: ProxyFrom,
   loadBalancer?: LoadBalancerConfig,
   imgx?: boolean | ImgxOptions,
+  dashboard?: DashboardConfig,
 ): Promise<void> {
   debugLog('proxy', `Creating proxy server ${from} -> ${to} with cleanUrls: ${cleanUrls}`, verbose)
 
@@ -519,7 +524,7 @@ async function createProxyServer(
     } as ProxyRoute,
   }]
 
-  const server = createSharedProxyServer({ routeEntries, listenPort, sslConfig: ssl, originGuard: null, verbose: verbose ?? false })
+  const server = createSharedProxyServer({ routeEntries, listenPort, sslConfig: ssl, originGuard: null, verbose: verbose ?? false, dashboard })
   if (!server) {
     stopHealthChecks(pool)
     throw new Error(`Failed to start proxy server for ${to} on port ${listenPort}`)
@@ -633,7 +638,7 @@ export async function setupProxy(options: ProxySetupOptions): Promise<void> {
       debugLog('setup', `Using standard ${targetPort === 443 ? 'HTTPS' : 'HTTP'} port ${targetPort} for ${to}`, verbose)
     }
 
-    await createProxyServer(from, to, finalPort, sourceUrl, ssl, vitePluginUsage, verbose, cleanUrls, changeOrigin, resolveAuth((options as { auth?: import('./types').BasicAuthConfig }).auth), originalFrom, options.loadBalancer, options.imgx)
+    await createProxyServer(from, to, finalPort, sourceUrl, ssl, vitePluginUsage, verbose, cleanUrls, changeOrigin, resolveAuth((options as { auth?: import('./types').BasicAuthConfig }).auth), originalFrom, options.loadBalancer, options.imgx, (options as { dashboard?: DashboardConfig }).dashboard)
   }
   catch (err) {
     debugLog('setup', `Setup failed: ${err}`, verbose)
@@ -647,9 +652,6 @@ export async function setupProxy(options: ProxySetupOptions): Promise<void> {
     })
   }
 }
-
-// Moved to host-match so the daemon applies the same gate; kept exported here.
-export { reactiveIssuanceAllowed }
 
 export function startHttpRedirectServer(
   verbose?: boolean,
@@ -1030,8 +1032,8 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
 
   let productionTlsConfig: SniTlsEntry[] = []
   // The cert presented when a client sends no SNI (IP-literal URL) or an
-  // unknown name: the LAN local-CA leaf, or for real certs a neutral one (Bun
-  // would otherwise fall back to the first SNI entry, another tenant's).
+  // unknown name. Only the LAN local-CA leaf sets one; Bun otherwise falls
+  // back to the first SNI entry.
   let defaultTls: DefaultTlsContext | null = null
 
   if (mergedOptions.productionCerts && !httpsDisabled) {
@@ -1061,12 +1063,6 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
       verbose,
     )
   }
-
-  // A real-cert listener answers a name it holds no certificate for (a
-  // made-up name, or one deeper than a wildcard covers) with a neutral
-  // certificate, never with whichever tenant's certificate was read first.
-  if (!defaultTls && !httpsDisabled && (productionTlsConfig.length > 0 || mergedOptions.onDemandTls?.enabled))
-    defaultTls = await fallbackTlsContext(verbose)
 
   // Resolve SSL configuration if HTTPS is enabled and no production SNI set was
   // provided. Production gateways must not fall back to dev-local certificates
@@ -1231,6 +1227,12 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
   // different port. The lone-proxy default keeps its per-proxy listener.
   const useSharedHttp = !sslConfig && proxyOptions.length > 0 && (singlePortMode || proxyOptions.length > 1)
   const maxTlsContexts = mergedOptions.maxTlsContexts
+  // Dashboard is machine-config in daemon mode; library mode takes it from
+  // the caller's options (defaults on when omitted).
+  const dashboardConfig: DashboardConfig | undefined = 'dashboard' in mergedOptions
+    ? (mergedOptions as { dashboard?: DashboardConfig }).dashboard
+    : undefined
+  const blockReservedPaths = (mergedOptions as { blockReservedPaths?: string[] }).blockReservedPaths
 
   if (useSharedHttps && sslConfig) {
     debugLog('proxies', `Creating shared HTTPS server for ${proxyOptions.length} domains on port ${httpsPort}`, verbose)
@@ -1291,7 +1293,7 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
           }
           let rebound = false
           for (let attempt = 0; !rebound && attempt < 60; attempt++) {
-            const s = createSharedProxyServer({ routeEntries, listenPort: httpsPort, sslConfig: target, defaultTls, maxTlsContexts, originGuard, verbose })
+            const s = createSharedProxyServer({ routeEntries, listenPort: httpsPort, sslConfig: target, defaultTls, maxTlsContexts, originGuard, verbose, dashboard: dashboardConfig, blockReservedPaths })
             if (s) {
               sharedServer = s
               rebound = true
@@ -1315,7 +1317,8 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
     if (!isHttpPortBusy) {
       const routeHosts = new Set(routeEntries.map(entry => entry.host))
       const shouldEnsureCert = (hostname: string): boolean =>
-        reactiveIssuanceAllowed(hostname, routeHosts, name => !!onDemand?.hasServerName(name))
+        routeHosts.has(hostname)
+        || [...routeHosts].some(pattern => matchesWildcard(hostname, pattern))
       startHttpRedirectServer(verbose, httpPort, httpsPort, mergedOptions.acmeChallengeWebroot, onDemand, shouldEnsureCert)
     }
 
@@ -1331,7 +1334,7 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
     // adopted certs from `certsDir` beyond the initial production set); until
     // it holds anything, serve the pre-on-demand TLS config as-is.
     const initialTls = onDemand && onDemand.sniEntries().length > 0 ? onDemand.sniEntries() : sslConfig
-    sharedServer = createSharedProxyServer({ routeEntries, listenPort: httpsPort, sslConfig: initialTls, defaultTls, maxTlsContexts, originGuard, verbose })
+    sharedServer = createSharedProxyServer({ routeEntries, listenPort: httpsPort, sslConfig: initialTls, defaultTls, maxTlsContexts, originGuard, verbose, dashboard: dashboardConfig, blockReservedPaths })
     if (!sharedServer) {
       log.error(`Shared HTTPS proxy failed to bind :${httpsPort}; not exiting`)
       return
@@ -1350,7 +1353,7 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
       return
     }
 
-    const server = createSharedProxyServer({ routeEntries, listenPort: httpPort, sslConfig: null, originGuard, verbose })
+    const server = createSharedProxyServer({ routeEntries, listenPort: httpPort, sslConfig: null, originGuard, verbose, dashboard: dashboardConfig, blockReservedPaths })
     if (!server) {
       log.error(`Shared HTTP proxy failed to bind :${httpPort}; not exiting`)
       return
@@ -1520,6 +1523,36 @@ export function bindHostname(): string {
 }
 
 /**
+ * Read-only dashboard middleware for single-proxy/library mode: answers the
+ * reserved prefix from the proxy's own route list, never proxies it upstream,
+ * and exposes no logs or actions (no supervisor/registry in this mode).
+ */
+function createSingleProxyDashboardMiddleware(
+  config: DashboardConfig | undefined,
+  routeEntries: Array<{ host: string, route: ProxyRoute }>,
+): ((_request: Request) => Promise<Response | null>) | null {
+  if (config === false)
+    return null
+  const resolved = config ?? defaultDashboardOptions()
+  const hostUpstreams = new Map<string, string | undefined>()
+  for (const entry of routeEntries)
+    hostUpstreams.set(entry.host.toLowerCase(), entry.route.sourceHost)
+  return createDashboardSiteMiddleware({
+    config: resolved,
+    mode: 'single',
+    resolveSite: (host) => {
+      const match = hostUpstreams.get(host.toLowerCase())
+      if (match === undefined && !hostUpstreams.has(host.toLowerCase()))
+        return null
+      return buildSingleProxyStatus({
+        host,
+        upstream: match,
+      })
+    },
+  })
+}
+
+/**
  * Create a single shared `Bun.serve` listener that routes every request by
  * `Host` header (and path) to the right upstream. When `sslConfig` is provided
  * the listener terminates TLS; otherwise it serves plain HTTP (single-port HTTP
@@ -1539,6 +1572,10 @@ export function createSharedProxyServer(opts: {
   maxTlsContexts?: number
   originGuard: ReturnType<typeof createOriginGuard> | null
   verbose: boolean
+  /** Read-only dashboard options for single-proxy/library mode. */
+  dashboard?: DashboardConfig
+  /** Paths answered 404 here instead of being proxied (gateway hardening). */
+  blockReservedPaths?: string[]
 }): ReturnType<typeof Bun.serve> | null {
   const { routeEntries, listenPort, sslConfig, defaultTls, maxTlsContexts, originGuard, verbose } = opts
   const routingTable = buildHostRoutes(routeEntries)
@@ -1546,14 +1583,37 @@ export function createSharedProxyServer(opts: {
     (host, pathname) => matchHostRoute(routingTable, host, pathname),
     verbose,
   )
+  const dashboardMiddleware = createSingleProxyDashboardMiddleware(opts.dashboard, routeEntries)
+  const blockedPaths = opts.blockReservedPaths ?? (opts.dashboard === false ? [] : [])
+  const reservedPrefixGuard = blockedPaths.length
+    ? (req: Request): Response | null => {
+        let pathname: string
+        try {
+          pathname = new URL(req.url).pathname
+        }
+        catch {
+          return null
+        }
+        const hit = blockedPaths.some(prefix => pathname === prefix || pathname.startsWith(`${prefix}/`))
+        return hit
+          ? new Response('Not Found', { status: 404, headers: { 'content-type': 'text/plain', 'cache-control': 'no-store' } })
+          : null
+      }
+    : null
+  const guardedFetchHandler = async (req: Request, server: ProxyServerLike): Promise<Response | undefined> => {
+    const blocked = reservedPrefixGuard?.(req)
+    if (blocked)
+      return blocked
+    const dash = dashboardMiddleware ? await dashboardMiddleware(req) : null
+    return dash ?? baseFetchHandler(req, server)
+  }
   const sharedFetchHandler = originGuard
-    ? (req: Request, server: ProxyServerLike) => originGuard(req) ?? baseFetchHandler(req, server)
-    : baseFetchHandler
+    ? (req: Request, server: ProxyServerLike) => originGuard(req) ?? guardedFetchHandler(req, server)
+    : guardedFetchHandler
   const sharedWsHandler = createProxyWebSocketHandler(verbose)
 
   try {
     const bunServer = Bun.serve({
-      maxRequestBodySize: proxyMaxRequestBodySize(),
       port: listenPort,
       /*
        * Dual-stack. `0.0.0.0` is IPv4 only, so every site behind this listener
@@ -1566,8 +1626,6 @@ export function createSharedProxyServer(opts: {
       // Opt-in (RPX_REUSE_PORT): lets multiple rpx instances share the port for
       // multi-core scaling on Linux. Off by default — see shouldReusePort().
       reusePort: shouldReusePort(),
-      // Time for the upstream to answer, not Bun's 10 seconds: see proxyIdleTimeout().
-      idleTimeout: proxyIdleTimeout(),
       ...(sslConfig
         ? {
             tls: Array.isArray(sslConfig)
@@ -1581,8 +1639,6 @@ export function createSharedProxyServer(opts: {
                 }),
           }
         : {}),
-      // Opt-in (RPX_HTTP2): h2 over ALPN beside HTTP/1.1. See shouldServeHttp2().
-      ...http2ServeOptions(sslConfig),
       fetch(req: Request, server: unknown) {
         return sharedFetchHandler(req, server as ProxyServerLike)
       },

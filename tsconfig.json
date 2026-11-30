@@ -7,8 +7,8 @@
     "moduleResolution": "bundler",
     "paths": {
       "bun-plugin-rpx": ["./packages/bun-plugin/src"],
-      "@stacksjs/rpx": ["./packages/rpx/src"],
-      "@stacksjs/rpx/*": ["./packages/rpx/src/*"]
+      "@vuact/rpx": ["./packages/rpx/src"],
+      "@vuact/rpx/*": ["./packages/rpx/src/*"]
     },
     "resolveJsonModule": true,
     "allowImportingTsExtensions": true,

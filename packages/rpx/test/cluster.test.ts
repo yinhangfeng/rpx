@@ -10,7 +10,7 @@ import * as fsp from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { runDaemon, runDaemonWorker } from '../src/daemon'
-import { writeEntry } from '../src/registry'
+import { createPersistentService, removePersistentService, writeEntry } from '../src/registry'
 
 let rpxDir: string
 let registryDir: string
@@ -90,6 +90,22 @@ afterAll(() => {
 })
 
 describe('cluster worker (in-process)', () => {
+  it('routes anonymous uid static records and removes them after registry detach', async () => {
+    const uid = 'd'.repeat(32)
+    await createPersistentService({ uid, kind: 'static', persistence: 'persistent', to: 'anonymous.test', from: `127.0.0.1:${upstream.port}`, generation: 1, createdAt: new Date().toISOString() }, { dir: registryDir })
+    await fsp.writeFile(path.join(rpxDir, 'cluster-sni.json'), JSON.stringify({ sni: [{ serverName: 'site.test', cert, key }], dev: null }))
+    const { port, handle } = await serveOnFreshPort(p => runDaemonWorker({ rpxDir, registryDir, httpsPort: p, hostname: '127.0.0.1', verbose: false }))
+    const request = () => fetch(`https://127.0.0.1:${port}/anonymous`, { headers: { host: 'anonymous.test' }, tls: { rejectUnauthorized: false } })
+    try {
+      expect(await (await request()).text()).toContain('hello from upstream /anonymous')
+      await removePersistentService(uid, 1, { dir: registryDir })
+      let status = 200
+      for (let i = 0; i < 50 && status !== 404; i++) { const response = await request(); status = response.status; await response.text(); if (status !== 404) await sleep(10) }
+      expect(status).toBe(404)
+    }
+    finally { await handle.stop(); await removePersistentService(uid, 1, { dir: registryDir }) }
+  })
+
   it('serves :443 from the coordinator-published SNI set', async () => {
     await fsp.writeFile(
       path.join(rpxDir, 'cluster-sni.json'),

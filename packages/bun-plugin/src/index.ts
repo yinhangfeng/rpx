@@ -7,7 +7,7 @@ import {
   colors,
   httpsConfig,
   startProxies,
-} from '@stacksjs/rpx'
+} from '@vuact/rpx'
 import { execAsync, needsSudoAccess } from './utils'
 
 /**

@@ -24,7 +24,7 @@
 ## Install
 
 ```bash
-bun install -d @stacksjs/rpx
+bun install -d @vuact/rpx
 ```
 
 <!-- _Alternatively, you can install:_
@@ -43,8 +43,8 @@ There are two ways of using this reverse proxy: _as a library or as a CLI._
 Given the npm package is installed:
 
 ```ts
-import type { TlsConfig } from '@stacksjs/rpx'
-import { startProxy } from '@stacksjs/rpx'
+import type { TlsConfig } from '@vuact/rpx'
+import { startProxy } from '@vuact/rpx'
 
 export interface CleanupConfig {
   hosts: boolean // clean up /etc/hosts, defaults to false
@@ -80,7 +80,7 @@ In case you are trying to start multiple proxies, you may use this configuration
 
 ```ts
 // rpx.config.{ts,js}
-import type { ProxyOptions } from '@stacksjs/rpx'
+import type { ProxyOptions } from '@vuact/rpx'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -136,7 +136,7 @@ The Reverse Proxy can be configured using a `rpx.config.ts` _(or `rpx.config.js`
 
 ```ts
 // rpx.config.{ts,js}
-import type { ProxyOptions } from '@stacksjs/rpx'
+import type { ProxyOptions } from '@vuact/rpx'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -224,8 +224,8 @@ The MIT License (MIT). Please see [LICENSE](https://github.com/stacksjs/stacks/t
 Made with 💙
 
 <!-- Badges -->
-[npm-version-src]: https://img.shields.io/npm/v/@stacksjs/rpx?style=flat-square
-[npm-version-href]: https://npmjs.com/package/@stacksjs/rpx
+[npm-version-src]: https://img.shields.io/npm/v/@vuact/rpx?style=flat-square
+[npm-version-href]: https://npmjs.com/package/@vuact/rpx
 [github-actions-src]: https://img.shields.io/github/actions/workflow/status/stacksjs/rpx/ci.yml?style=flat-square&branch=main
 [github-actions-href]: https://github.com/stacksjs/rpx/actions?query=workflow%3Aci
 

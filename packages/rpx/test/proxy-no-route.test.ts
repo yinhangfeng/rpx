@@ -53,6 +53,60 @@ describe('createProxyFetchHandler — onNoRoute fallback', () => {
     }
   })
 
+  it('accounts for the first HTTP request after onNoRoute publishes a route', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'rpx-retry-activity-'))
+    await fsp.writeFile(path.join(dir, 'index.html'), 'live')
+    const events: string[] = []
+    try {
+      let published = false
+      const route: ProxyRoute = {
+        static: resolveStaticRoute(dir, false),
+        cleanUrls: false,
+        basePath: '/',
+        activity: {
+          httpOpen: () => events.push('open'),
+          httpClose: () => events.push('close'),
+          websocketOpen() {},
+          websocketMessage() {},
+          websocketClose() {},
+        },
+      }
+      const handler = createProxyFetchHandler(
+        () => (published ? route : undefined),
+        false,
+        async () => { published = true; return { retry: true } },
+      )
+
+      const res = await handler(get('http://myapp.localhost/'))
+      expect(await res?.text()).toBe('live')
+      expect(events).toEqual(['open', 'close'])
+    }
+    finally {
+      await fsp.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('closes HTTP activity exactly once when a response body is cancelled', async () => {
+    const events: string[] = []
+    const handler = createProxyFetchHandler(() => ({
+      static: resolveStaticRoute('.', false),
+      basePath: '/',
+      activity: {
+        httpOpen: () => events.push('open'),
+        httpClose: () => events.push('close'),
+        websocketOpen() {},
+        websocketMessage() {},
+        websocketClose() {},
+      },
+    }))
+
+    const response = await handler(get('http://myapp.localhost/missing'))
+    await response?.body?.cancel()
+    await response?.body?.cancel().catch(() => {})
+
+    expect(events).toEqual(['open', 'close'])
+  })
+
   it('still 404s when retry is signalled but the route is still missing', async () => {
     const handler = createProxyFetchHandler(
       () => undefined,

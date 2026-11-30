@@ -1,195 +1,587 @@
-import type { BaseProxyConfig, OnDemandSitesConfig, ProxyOption, StartOptions } from '../src/types'
-import { dirname, join } from 'node:path'
+import type { BaseProxyConfig, OnDemandSitesConfig } from '../src/types'
+import { readFile, realpath } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
 import * as process from 'node:process'
-import { fileURLToPath } from 'node:url'
+import { resolveCliPackageDirectory } from './runtime'
 
+const originalCwd = process.cwd()
 // Avoid loading a Stacks app's bunfig/preloader when invoked from a project cwd.
-process.chdir(join(dirname(fileURLToPath(import.meta.url)), '..'))
+const packageDirectory = resolveCliPackageDirectory(import.meta.url)
+if (packageDirectory)
+  process.chdir(packageDirectory)
 import { CLI } from '@stacksjs/clapp'
-import { config, getConfig } from '../src/config'
-import { listDiscoverableSites, siteIdForHost } from '../src/site-resolver'
+import { tryLoadConfig } from 'bunfig'
+import { config, defaultConfig, loadConfigFile } from '../src/config'
+import type { ManagedServiceInput } from '../src/managed-site'
+import { normalizeManagedServiceInput } from '../src/managed-site'
+import type { DaemonControlResult, DaemonRuntimeStatus, DaemonState, WriteControlRequestOptions } from '../src/daemon-control'
+import { readDaemonState, removeControlRequest, waitForControlResult, writeControlRequest } from '../src/daemon-control'
 import {
-  ensureDaemonRunning,
-  getDaemonPidPath,
-  getDaemonRpxDir,
-  isDaemonRunning,
-  readDaemonPid,
-  reconcileDevelopmentDnsOnIdle,
-  runDaemon,
-  stopDaemon,
+  defaultOnDemandDaemonSpawnCommand, ensureDaemonRunning, getDaemonPidPath, getDaemonRpxDir,
+  isDaemonRunning, readDaemonPid, reconcileDevelopmentDnsOnIdle, runDaemon, stopDaemon,
 } from '../src/daemon'
-import { reconcileStaleDevelopmentDns } from '../src/dns'
 import { processManager } from '../src/process-manager'
-import {
-  getRegistryDir,
-  isValidId,
-  readAll,
-  readEntry,
-  removeEntry,
-  writeEntry,
-} from '../src/registry'
+import { getRegistryDir, readAll, removePersistentService } from '../src/registry'
+import type { ListenerTarget } from '../src/registry'
+import type { DefinitionCommand, DefinitionCommandResult, ServiceCommandDeps } from '../src/service-commands'
+import { executeConfigBatch, executeDefinitionCommand } from '../src/service-commands'
+import type { PersistentServiceRecord } from '../src/service-identity'
+import { createLogTail } from '../src/log-tail'
+import { renderQrTerminal } from '../src/qrcode'
+import { spawn } from 'node:child_process'
+
+/** Best-effort cross-platform browser launch; never throws. */
+function openInBrowser(url: string): void {
+  const platform = process.platform
+  const command = platform === 'darwin'
+    ? 'open'
+    : platform === 'win32'
+      ? 'cmd'
+      : 'xdg-open'
+  const args = platform === 'win32' ? ['/c', 'start', '""', url] : [url]
+  try {
+    const child = spawn(command, args, { stdio: 'ignore', detached: true })
+    child.on('error', () => {})
+    child.unref()
+  }
+  catch {
+    // Opening the browser is a convenience.
+  }
+}
+import { normalizeCwdKey } from '../src/service-identity'
+import type { ServiceSelector, ServiceView } from '../src/service-selector'
+import { mergeServiceViews, resolveServiceSelector } from '../src/service-selector'
 import { DEFAULT_GATEWAY_CERTS_DIR, DEFAULT_GATEWAY_SITES_DIR, startGateway } from '../src/gateway'
-import { startProxies, startProxy } from '../src/start'
 import { isMultiProxyConfig } from '../src/utils'
 import { version } from '../src/version'
 
 const cli = new CLI('rpx')
+const rawArgs = process.argv.slice(2)
+const separator = rawArgs.indexOf('--')
+const optionArgs = separator < 0 ? rawArgs : rawArgs.slice(0, separator)
+const commandArgv = separator < 0 ? [] : rawArgs.slice(separator + 1)
 
-// Define CLI options interface to match our core types
-interface CLIOptions {
-  from?: string
-  to?: string
-  keyPath?: string
-  certPath?: string
-  caCertPath?: string
-  hostsCleanup?: boolean
-  certsCleanup?: boolean
-  startCommand?: string
-  startCwd?: string
-  startEnv?: string
-  changeOrigin?: boolean
-  singlePortMode?: boolean
-  httpPort?: number
-  httpsPort?: number
-  verbose?: boolean
-  viaDaemon?: boolean
+interface ServiceOptions {
+  uid?: string
   id?: string
-  imgx?: boolean
+  to?: string
+  cwd?: string
+  cwdKey?: string | boolean
+  listenPort?: string | number
+  listenPortStart?: string | number
+  listenProtocol?: 'http' | 'https'
+  listenAddress?: string
+  listen?: boolean
+  force?: boolean
+  config?: string
+  from?: string
+  env?: string
+  idleTimeout?: string
+  upstreamPort?: string | number
+  checkCwd?: boolean
+  cleanUrls?: boolean
+  changeOrigin?: boolean
+  skipSpawn?: boolean
+  rpxDir?: string
+  registryDir?: string
+  verbose?: boolean
+  lines?: string | number
+  follow?: boolean
+  f?: boolean
 }
 
-cli
-  .command('start', 'Start the Reverse Proxy Server')
-  .option('--from <from>', 'The URL to proxy from')
-  .option('--to <to>', 'The URL to proxy to')
-  .option('--key-path <path>', 'Absolute path to the SSL key')
-  .option('--cert-path <path>', 'Absolute path to the SSL certificate')
-  .option('--ca-cert-path <path>', 'Absolute path to the SSL CA certificate')
-  .option('--hosts-cleanup', 'Cleanup /etc/hosts on exit')
-  .option('--certs-cleanup', 'Cleanup SSL certificates on exit')
-  .option('--start-command <command>', 'Command to start the dev server')
-  .option('--start-cwd <path>', 'Current working directory for the dev server')
-  .option('--start-env <env>', 'Environment variables for the dev server')
-  .option('--change-origin', 'Change the origin of the host header to the target URL')
-  .option('--imgx', 'Transform image responses on the fly from imgix-style query params (?w=200&h=1200&q=80) via imgx')
-  .option('--single-port-mode', 'Route all proxies through one shared listener (by Host header) instead of a port per proxy')
-  .option('--http-port <port>', 'Port for the shared HTTP listener / redirect (default: 80)')
-  .option('--https-port <port>', 'Port for the shared HTTPS listener (default: 443)')
-  .option('--via-daemon', 'Route through the shared rpx daemon instead of binding :443 directly')
-  .option('--id <id>', 'Stable id used when registering with the daemon (auto-derived from --to)')
-  .option('--verbose', 'Enable verbose logging')
-  .example('rpx start --from localhost:5173 --to my-project.localhost')
-  .example('rpx start --from localhost:3000 --to my-project.localhost/api')
-  .example('rpx start --from localhost:3000 --to localhost:3001')
-  .example('rpx start --from localhost:5173 --to my-project.test --key-path /absolute/path/to/key --cert-path /absolute/path/to/cert')
-  .example('rpx start --from localhost:5173 --to my-project.localhost --change-origin')
-  .example('rpx start --single-port-mode --https-port 8443')
-  .action(async (options?: CLIOptions) => {
-    if (!options?.from || !options.to) {
-      return startProxies(config)
+function rawValues(name: string, optional = false): Array<string | null> {
+  const values: Array<string | null> = []
+  for (let index = 0; index < optionArgs.length; index++) {
+    const arg = optionArgs[index]!
+    if (arg.startsWith(`--${name}=`)) values.push(arg.slice(name.length + 3))
+    else if (arg === `--${name}`) {
+      const next = optionArgs[index + 1]
+      if (optional && (!next || next.startsWith('-'))) values.push(null)
+      else values.push(optionArgs[++index] ?? '')
     }
+  }
+  return values
+}
 
-    // Convert CLI options to ProxyOption
-    const proxyOptions: ProxyOption = {
-      from: options.from,
-      to: options.to,
-      https: {
-        keyPath: options.keyPath,
-        certPath: options.certPath,
-        caCertPath: options.caCertPath,
-      },
-      cleanup: {
-        certs: options.certsCleanup || false,
-        hosts: options.hostsCleanup || false,
-      },
-      verbose: options.verbose || false,
-      changeOrigin: options.changeOrigin || false,
-      imgx: options.imgx || false,
-      singlePortMode: options.singlePortMode || false,
-      httpPort: options.httpPort !== undefined ? Number(options.httpPort) : undefined,
-      httpsPort: options.httpsPort !== undefined ? Number(options.httpsPort) : undefined,
-      viaDaemon: options.viaDaemon || false,
-      id: options.id,
+function cwdKey(): string | null | undefined {
+  const values = rawValues('cwd-key', true)
+  if (values.length > 1) throw new Error('repeated --cwd-key is not allowed')
+  const value = values[0]
+  if (value !== undefined) normalizeCwdKey(originalCwd, value)
+  return value
+}
+
+function parsePort(value: number | string | undefined): number | undefined {
+  if (value === undefined) return undefined
+  const port = Number(value)
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error(`invalid port: ${value}`)
+  return port
+}
+
+function listenerPort(value: number | string | undefined): ListenerTarget['port'] {
+  if (value === undefined || value === 'auto' || value === 'upstream') return value
+  const port = parsePort(value)
+  if (!port) throw new Error(`invalid listener port: ${value}`)
+  return port
+}
+
+function listener(opts: ServiceOptions): ListenerTarget | undefined {
+  if (opts.listenProtocol !== undefined && !['http', 'https'].includes(opts.listenProtocol)) throw new Error('invalid listener protocol')
+  if (opts.listenPortStart !== undefined && opts.listenPort !== undefined) throw new Error('cannot set both --listen-port and --listen-port-start')
+  const explicit = opts.listenPort !== undefined || opts.listenAddress !== undefined || opts.listenProtocol !== undefined || opts.listenPortStart !== undefined
+  if (opts.to !== undefined && explicit) throw new Error('cannot set both --to and listener options')
+  if (opts.to) return undefined
+  const port = listenerPort(opts.listenPort) ?? 'auto'
+  return { protocol: opts.listenProtocol ?? 'https', address: opts.listenAddress ?? (port === 'upstream' ? 'auto' : '127.0.0.1'), port }
+}
+
+function parseEnv(): Record<string, string> | undefined {
+  const values = rawValues('env')
+  if (!values.length) return undefined
+  return Object.fromEntries(values.map((value) => {
+    const equals = value!.indexOf('=')
+    if (equals <= 0) throw new Error('invalid --env; expected KEY=VALUE')
+    return [value!.slice(0, equals), value!.slice(equals + 1)]
+  }))
+}
+
+function duration(value?: string): number | undefined {
+  if (value === undefined) return undefined
+  if (value === '0') return 0
+  const match = /^(\d+)(ms|s|m|h)$/.exec(value)
+  if (!match) throw new Error(`invalid duration: ${value}`)
+  return Number(match[1]) * ({ ms: 1, s: 1000, m: 60_000, h: 3_600_000 }[match[2]!] ?? 1)
+}
+
+function paths(opts: ServiceOptions) {
+  const rpxDir = resolve(originalCwd, opts.rpxDir ?? getDaemonRpxDir())
+  return { rpxDir, registryDir: resolve(originalCwd, opts.registryDir ?? join(rpxDir, 'registry.d')) }
+}
+
+async function registryRecords(registryDir: string): Promise<PersistentServiceRecord[]> {
+  // readAll adds only a legacy presentation field; uid records are validated by the registry.
+  return (await readAll(registryDir)).map(({ source: _source, ...entry }) => entry as PersistentServiceRecord)
+}
+
+async function ensureServiceDaemon(opts: ServiceOptions): Promise<DaemonState> {
+  const { rpxDir, registryDir } = paths(opts)
+  const ensured = await ensureDaemonRunning({ rpxDir, spawnCommand: [...defaultOnDemandDaemonSpawnCommand(), '--rpx-dir', rpxDir, '--registry-dir', registryDir], spawnCwd: originalCwd, verbose: opts.verbose })
+  const deadline = Date.now() + 5000
+  do {
+    const state = await readDaemonState(rpxDir)
+    if (state?.pid === ensured.pid) {
+      if (!state.onDemand) throw new Error('daemon does not support service control; restart with `rpx daemon:start --on-demand`')
+      return state
     }
+    await Bun.sleep(25)
+  } while (Date.now() < deadline)
+  throw new Error('timed out waiting for service daemon state')
+}
 
-    // Add start options if provided
-    if (options.startCommand) {
-      const startOptions: StartOptions = {
-        command: options.startCommand,
-      }
-      if (options.startCwd)
-        startOptions.cwd = options.startCwd
-      if (options.startEnv) {
-        try {
-          startOptions.env = JSON.parse(options.startEnv)
-        }
-        catch (err) {
-          console.error('Failed to parse start-env JSON:', err)
-          process.exit(1)
-        }
-      }
-      proxyOptions.start = startOptions
+async function controlResult(request: WriteControlRequestOptions): Promise<DaemonControlResult> {
+  const written = await writeControlRequest(request)
+  const state = ['start', 'restart', 'create-ephemeral'].includes(request.action) ? await readDaemonState(dirname(request.controlDir)) : null
+  const startupTimeout = state?.startupTimeoutMs
+  const timeoutMs = request.action === 'status' ? 1000 : typeof startupTimeout === 'number' && Number.isFinite(startupTimeout) && startupTimeout > 0 ? startupTimeout + 10_000 : 5000
+  return waitForControlResult(written, request.controlDir, { timeoutMs })
+}
+
+function requireApplied(result: DaemonControlResult): void {
+  if (result.outcome !== 'applied') throw new Error(`${result.error?.code ?? 'control_rejected'}: ${result.error?.message ?? 'daemon rejected operation'}`)
+}
+
+async function snapshot(opts: ServiceOptions) {
+  const { rpxDir, registryDir } = paths(opts)
+  const records = await registryRecords(registryDir)
+  const state = await readDaemonState(rpxDir)
+  let runtime: DaemonRuntimeStatus | undefined
+  let unavailable: string | undefined
+  if (state?.onDemand) {
+    const request = await writeControlRequest({ controlDir: join(rpxDir, 'control.d'), daemonInstanceId: state.instanceId, action: 'status' })
+    try {
+      const result = await waitForControlResult(request, join(rpxDir, 'control.d'), { timeoutMs: 1000 })
+      requireApplied(result)
+      if (!result.status) throw new Error('daemon status is missing')
+      runtime = result.status
     }
+    catch (error) {
+      unavailable = error instanceof Error ? error.message : String(error)
+      await removeControlRequest(join(rpxDir, 'control.d'), request.requestId)
+    }
+  }
+  else unavailable = 'daemon is offline or does not support service status'
+  if (!runtime) console.warn(`warning: runtime unavailable; ephemeral services omitted (${unavailable})`)
+  const services = mergeServiceViews(records, runtime)
+  for (const service of services) {
+    const bound = runtime?.listeners.find(item => item.uid === service.uid)
+    if (bound) service.listen = bound.target
+  }
+  return { records, services, runtime, state, unavailable }
+}
 
-    return startProxy(proxyOptions)
+type Snapshot = Awaited<ReturnType<typeof snapshot>>
+
+function shortUid(uid: string, services: readonly ServiceView[]): string {
+  let length = 8
+  while (length < uid.length && services.some(service => service.uid !== uid && service.uid.startsWith(uid.slice(0, length)))) length++
+  return uid.slice(0, length)
+}
+
+function select(services: ServiceView[], selector: ServiceSelector): ServiceView {
+  const result = resolveServiceSelector(services, selector)
+  if (result.kind === 'match') return result.service
+  if (result.kind === 'not-found') throw new Error('not_found: no service matches selector')
+  const candidates = (result.kind === 'ambiguous'
+    ? result.services
+    : [...new Map(result.matches.flatMap(match => match.services).map(service => [service.uid, service])).values()]
+  ).sort((a, b) => a.uid.localeCompare(b.uid))
+  throw new Error(`${result.kind === 'ambiguous' ? 'multiple services match' : 'selector conflict'}\n${candidates.map(service => `  ${shortUid(service.uid, services)}  id=${service.id ?? '-'}  cwd=${service.cwd ?? '-'}  to=${service.to ?? '-'}`).join('\n')}`)
+}
+
+async function managementSelector(token: string | undefined, opts: ServiceOptions, view: Snapshot): Promise<ServiceView> {
+  const services = view.services
+  const marker = cwdKey()
+  const port = opts.listenPort === undefined ? undefined : listenerPort(opts.listenPort)
+  if (port !== undefined && typeof port !== 'number') throw new Error('management --listen-port requires a numeric port')
+  const numericToken = token !== undefined && /^\d+$/.test(token) ? Number(token) : undefined
+  const selectedPort = port ?? numericToken
+  const sharedPorts = view.runtime?.sharedPorts ?? view.state?.sharedPorts ?? []
+  const candidates = selectedPort !== undefined && sharedPorts.includes(selectedPort)
+    ? services.map(service => service.to ? { ...service, listen: { protocol: 'https' as const, resolvedPort: selectedPort } } : service)
+    : services
+  const explicit = opts.uid !== undefined || opts.id !== undefined || opts.to !== undefined || port !== undefined
+  const cwd = opts.cwd !== undefined || marker !== undefined || (!token && !explicit) ? await realpath(resolve(originalCwd, opts.cwd ?? '.')) : undefined
+  const selector: ServiceSelector = { token, uid: opts.uid, id: opts.id, to: opts.to, listenPort: port, cwd, cwdKey: marker }
+  if (token && cwd === undefined && !explicit) {
+    const initial = resolveServiceSelector(candidates, selector)
+    if (initial.kind !== 'not-found') return services.find(service => service.uid === select(candidates, selector).uid)!
+    selector.cwd = await realpath(originalCwd)
+  }
+  return services.find(service => service.uid === select(candidates, selector).uid)!
+}
+
+function publicUrl(service: ServiceView): string | undefined {
+  if (service.publicUrl) return service.publicUrl
+  if (service.to) return `https://${service.to}`
+  const target = service.listen
+  if (!target || !target.resolvedAddress || !target.resolvedPort) return undefined
+  const address = target.resolvedAddress.includes(':') ? `[${target.resolvedAddress}]` : target.resolvedAddress
+  return `${target.protocol ?? 'https'}://${address}:${target.resolvedPort}`
+}
+
+function positiveInteger(value: string | number | undefined, name: string): number | undefined {
+  if (value === undefined) return undefined
+  const n = Number(value)
+  if (!Number.isInteger(n) || n <= 0) throw new Error(`${name} must be a positive integer`)
+  return n
+}
+
+function followLog(logPath: string, startLines: number): void {
+  const tail = createLogTail({
+    logPath,
+    tailLines: startLines,
+    onData: chunk => process.stdout.write(chunk),
+    onError: (error) => {
+      console.error(error.message)
+      process.exit(1)
+    },
+  })
+  const cleanup = (): void => {
+    void tail.stop().finally(() => process.exit(0))
+  }
+  process.once('SIGINT', cleanup)
+  process.once('SIGTERM', cleanup)
+  void tail.start()
+}
+
+async function manage(verb: 'start' | 'stop' | 'restart' | 'logs' | 'unregister', token: string | undefined, opts: ServiceOptions): Promise<void> {
+  if (cli.args.length > 1) throw new Error('only one selector is allowed')
+  if (separator >= 0) throw new Error(`${verb} does not accept command argv`)
+  if (verb === 'start') {
+    const definitionOnly = ['force', 'env', 'idle-timeout', 'upstream-port', 'listen-address', 'listen-protocol', 'no-listen', 'no-check-cwd', 'skip-spawn']
+    if (definitionOnly.some(name => optionArgs.some(arg => arg === `--${name}` || arg.startsWith(`--${name}=`)))) throw new Error('definition options require a command after --')
+  }
+  const { rpxDir, registryDir } = paths(opts)
+  const view = await snapshot(opts)
+  const service = await managementSelector(token, opts, view)
+  const label = `${shortUid(service.uid, view.services)}${service.id ? ` (${service.id})` : ''}`
+  if (verb === 'logs') {
+    const n = positiveInteger(opts.lines, '--lines')
+    const logPath = join(rpxDir, 'sites', `${service.uid}.log`)
+    if (opts.f === true || opts.follow === true) {
+      followLog(logPath, n ?? 15)
+      return
+    }
+    const text = await readFile(logPath, 'utf8').catch(() => { throw new Error(`no log for ${label}; looked in ${logPath}`) })
+    const lines = text.replace(/\n$/, '').split('\n')
+    process.stdout.write(n === undefined ? text : `${lines.slice(-n).join('\n')}${text.endsWith('\n') ? '\n' : ''}`)
+    return
+  }
+  if (verb === 'unregister' && service.persistence === 'ephemeral') throw new Error(`ephemeral service ${label} is not registered; use stop`)
+  if (verb !== 'unregister' && service.kind === 'static') throw new Error('static service has no managed process')
+  if (!view.runtime && (verb !== 'unregister' || view.state || await isDaemonRunning(rpxDir))) throw new Error(`daemon_unavailable: ${view.unavailable}`)
+  if (view.runtime && view.state) {
+    requireApplied(await controlResult({ controlDir: join(rpxDir, 'control.d'), daemonInstanceId: view.state.instanceId, action: verb === 'unregister' ? 'detach' : verb, uid: service.uid, generation: service.generation }))
+  }
+  if (verb === 'unregister') await removePersistentService(service.uid, service.generation, { dir: registryDir })
+  console.log(`${{ start: 'started', stop: 'stopped', restart: 'restarted', unregister: 'unregistered' }[verb]} ${label}`)
+}
+
+async function definitionUid(token: string | undefined, opts: ServiceOptions): Promise<string | undefined> {
+  if (token === undefined && opts.uid === undefined) return undefined
+  if (!opts.force) throw new Error('definition uid requires --force')
+  const records = await registryRecords(paths(opts).registryDir)
+  const resolveUid = (uid: string) => {
+    const match = resolveServiceSelector(records, { uid })
+    if (match.kind === 'not-found') throw new Error('uid_not_found: no persistent definition exists for uid')
+    return select(records, { uid }).uid
+  }
+  const uid = resolveUid(opts.uid ?? token!)
+  if (token && resolveUid(token) !== uid) throw new Error('positional uid and --uid conflict')
+  return uid
+}
+
+async function normalizeInput(input: ManagedServiceInput) {
+  if (input.id !== undefined && !/^[a-zA-Z0-9._-]{1,128}$/.test(input.id)) throw new Error('invalid id')
+  return normalizeManagedServiceInput({ ...input, cwd: await realpath(resolve(input.cwdBase ?? originalCwd, input.cwd)) })
+}
+
+async function define(verb: 'start' | 'register', token: string | undefined, opts: ServiceOptions): Promise<void> {
+  cwdKey()
+  if (cli.args.length > 1) throw new Error('only one selector is allowed')
+  if (!opts.from && (opts.cleanUrls || opts.changeOrigin)) throw new Error('--clean-urls and --change-origin require static --from registration')
+  if (opts.from && (rawValues('env').length || opts.idleTimeout !== undefined || opts.upstreamPort !== undefined || opts.checkCwd === false)) throw new Error('managed process options are not valid for static registration')
+  if (opts.config && separator >= 0) throw new Error('--config and a command after -- are mutually exclusive')
+  if (opts.config && (token || opts.uid || opts.to || opts.cwd || cwdKey() !== undefined || opts.from || rawValues('env').length || opts.listenPort !== undefined || opts.listenPortStart !== undefined || opts.listenProtocol !== undefined || opts.listenAddress !== undefined || opts.listen === false || opts.idleTimeout !== undefined || opts.upstreamPort !== undefined || opts.checkCwd === false)) throw new Error('--config accepts only --id filtering and --force, not definition overrides')
+  if (verb === 'start' && !opts.config && separator < 0 && !opts.from) return manage('start', token, opts)
+  if (opts.from && (verb !== 'register' || separator >= 0 || !opts.to)) throw new Error('static registration requires --from and --to without command argv')
+  if (!opts.from && !opts.config && commandArgv.length === 0) throw new Error('register requires a command after -- or --config')
+  const uid = await definitionUid(token, opts)
+  const { rpxDir, registryDir } = paths(opts)
+  const deps: ServiceCommandDeps = { rpxDir, registryDir, beforeRestart: ({ changedFields }) => { console.log(`changed fields: ${changedFields.join(', ')}`) } }
+  let lastService: ServiceView | undefined
+  deps.control = async (request) => {
+    const state = await ensureServiceDaemon(opts)
+    if (request.action === 'restart') console.log(`restarting ${request.uid!.slice(0, 8)} (definition changed)`)
+    const base = { controlDir: join(rpxDir, 'control.d'), daemonInstanceId: state.instanceId }
+    const result = await controlResult(request.action === 'create-ephemeral'
+      ? { ...base, action: request.action, definition: request.definition! }
+      : { ...base, action: request.action, uid: request.uid!, generation: request.generation! })
+    lastService = result.service
+    return result.outcome === 'applied' ? { ok: true } : { ok: false, code: result.error?.code, message: result.error?.message }
+  }
+  const render = async (result: DefinitionCommandResult, id?: string) => {
+    const resultUid = result.uid ?? lastService?.uid
+    if (!result.ok) throw new Error(`${result.code}: ${result.message}${resultUid ? `; uid=${resultUid}; logs: ${join(rpxDir, 'sites', `${resultUid}.log`)}` : ''}`)
+    if (verb === 'register' && !opts.skipSpawn) {
+      const state = await ensureServiceDaemon(opts)
+      const deadline = Date.now() + 5000
+      do {
+        const status = await controlResult({ controlDir: join(rpxDir, 'control.d'), daemonInstanceId: state.instanceId, action: 'status' })
+        requireApplied(status)
+        lastService = status.status?.services?.find(service => service.uid === resultUid)
+        if (lastService && (lastService.to || lastService.listen === false || publicUrl(lastService))) break
+        await Bun.sleep(25)
+      } while (Date.now() < deadline)
+      if (!lastService || (!lastService.to && lastService.listen !== false && !publicUrl(lastService))) throw new Error(`timed out waiting for registered service ${resultUid}; logs: ${join(rpxDir, 'sites', `${resultUid}.log`)}`)
+    }
+    let url = lastService ? publicUrl(lastService) : undefined
+    if (resultUid && !url && !opts.skipSpawn) {
+      const current = await registryRecords(registryDir)
+      const entry = current.find(record => record.uid === resultUid)
+      if (entry) url = publicUrl(entry)
+    }
+    if (result.changedFields?.length && !result.restarted) console.log(`changed fields: ${result.changedFields.join(', ')}`)
+    const action = verb === 'start' ? result.action === 'unchanged' ? 'already running' : 'started' : 'registered'
+    console.log(`${action} ${resultUid?.slice(0, 8) ?? '-'}${id ? ` (${id})` : ''}${url ? ` ${url}` : ''}${opts.skipSpawn ? ' (daemon spawn skipped)' : ''}`)
+    lastService = undefined
+  }
+  if (opts.config) {
+    const configPath = resolve(originalCwd, opts.config)
+    const loaded = await tryLoadConfig(configPath, defaultConfig)
+    const all = loaded?.onDemand?.sites ?? []
+    const selected = opts.id === undefined ? all : all.filter(site => site.id === opts.id)
+    if (!selected.length) throw new Error(opts.id === undefined ? 'config contains no service items' : `missing config item id: ${opts.id}`)
+    for (const site of selected) {
+      const input = await normalizeInput({ ...site, cwd: site.cwd ?? site.dir!, cwdBase: dirname(configPath) })
+      const batch = await executeConfigBatch([{ verb, force: opts.force === true, input }], deps)
+      await render(batch.results[0]!, site.id)
+    }
+    return
+  }
+  let definition: DefinitionCommand
+  if (opts.from) {
+    listener(opts)
+    definition = { verb: 'register-static', uid, force: opts.force === true, input: { id: opts.id, to: opts.to, from: opts.from, cwd: opts.cwd ? await realpath(resolve(originalCwd, opts.cwd)) : undefined, cwdKey: cwdKey(), cleanUrls: opts.cleanUrls, changeOrigin: opts.changeOrigin } }
+  }
+  else {
+    const upstreamPort = opts.upstreamPort === undefined ? undefined : listenerPort(opts.upstreamPort)
+    const serviceListenPortStart = listenPortStart(opts.listenPortStart)
+    if (upstreamPort !== undefined && typeof upstreamPort !== 'number') throw new Error('upstream port must be numeric')
+    const input = await normalizeInput({ id: opts.id, to: opts.to, cwd: opts.cwd ?? originalCwd, cwdBase: originalCwd, cwdKey: cwdKey(), rawCwdKeys: rawValues('cwd-key', true), command: commandArgv, env: parseEnv(), idleTimeoutMs: duration(opts.idleTimeout), checkCwdOnIdle: opts.checkCwd, upstreamPort, listen: listener(opts), listenPortStart: serviceListenPortStart })
+    definition = { verb, uid, force: opts.force === true, input }
+  }
+  if (definition.input.to && !opts.skipSpawn) {
+    // `--to` is a hostname/SNI route; it only exists while the shared HTTPS
+    // gateway is actually bound. Registering it against an IP:port-only daemon
+    // would produce a service nobody can reach — fail with the reason instead.
+    const daemon = await ensureServiceDaemon(opts)
+    // Older daemons don't publish sharedGatewayPort; they always serve :443,
+    // so infer gateway availability from sharedPorts for them.
+    const sharedGateway = daemon.sharedGatewayPort ?? (daemon.sharedPorts?.includes(443) || daemon.sharedPorts?.includes(80) ? (daemon.sharedPorts.find(p => p === 443) ?? 80) : null)
+    if (sharedGateway == null)
+      throw new Error(`shared gateway unavailable: --to hostname routes require the daemon's shared 80/443 listener, but it is disabled or failed to bind. Remove --to for IP:port access, or enable a shared port in <rpxDir>/config.json ("daemon": {"httpsPort": 443})`)
+  }
+  await render(await executeDefinitionCommand(definition, deps), opts.id)
+}
+
+function selectorOptions(command: ReturnType<CLI['command']>) {
+  return command
+    .option('--uid <uid>', 'Full uid or unique hexadecimal prefix')
+    .option('--id <id>', 'Explicit service alias (including hex-shaped ids)')
+    .option('--to <host>', 'Public hostname')
+    .option('--listen-port <port>', 'Public listener port')
+    .option('--cwd <path>', 'Canonical service working directory')
+    .option('--cwd-key [marker]', 'Exact cwd identity; bare claims the cwd')
+    .option('--rpx-dir <path>', 'Override the rpx state dir')
+    .option('--registry-dir <path>', 'Override the registry dir')
+    .option('--verbose', 'Enable verbose logging')
+}
+
+for (const verb of ['start', 'register'] as const) {
+  selectorOptions(cli.command(`${verb} [selector]`, verb === 'start' ? 'Create and start a service, or start an existing selector' : 'Register a persistent service definition'))
+    .option('--force', 'Create or update using the highest-priority identity')
+    .option('--config <path>', 'Read service parameters from a config; --id filters items')
+    .option('--from <upstream>', 'Static route upstream (register only)')
+    .option('--listen-protocol <protocol>', 'Dedicated listener protocol: http or https')
+    .option('--listen-address <address>', 'Dedicated listener address')
+    .option('--listen-port-start <port>', 'Start automatic listener allocation at this port')
+    .option('--env <KEY=VALUE>', 'Process environment (repeatable)')
+    .option('--idle-timeout <duration>', 'Idle timeout: ms, s, m, h; 0 disables')
+    .option('--upstream-port <port>', 'Fixed upstream port')
+    .option('--no-check-cwd', 'Keep registration after cwd disappears')
+    .option('--clean-urls', 'Static route clean URLs')
+    .option('--change-origin', 'Static route Origin rewriting')
+    .option('--skip-spawn', 'Do not spawn the daemon for registration')
+    .action((token: string | undefined, opts: ServiceOptions) => define(verb, token, opts))
+}
+for (const verb of ['stop', 'restart', 'logs', 'unregister'] as const) {
+  const command = selectorOptions(cli.command(`${verb} [selector]`, `${verb} a service selected by uid, id, hostname, port or cwd`))
+  if (verb === 'logs') {
+    command.option('-f, --follow', 'Follow log output after the last 15 lines')
+    command.option('--lines <n>', 'Show the last N log lines')
+  }
+  command.action((token: string | undefined, opts: ServiceOptions) => manage(verb, token, opts))
+}
+
+function serviceRows(view: Snapshot) {
+  return view.services.map((service) => {
+    const live = view.runtime?.services?.find(item => item.uid === service.uid)
+    const site = view.runtime?.sites.find(item => item.uid === service.uid)
+    const state = live?.state as string | undefined
+    let listen = service.listen || null
+    if (!live && listen) {
+      const { resolvedAddress: _address, resolvedPort: _port, ...requested } = listen
+      listen = requested
+    }
+    return {
+      uid: service.uid, id: service.id ?? null, cwdKey: service.cwdKey ?? null,
+      kind: service.kind, persistence: service.persistence, state: state === 'ready' ? 'running' : state ?? null,
+      cwd: service.cwd ?? null, to: service.to ?? null, listen,
+      upstream: live ? service.from ?? null : null, publicUrl: live ? publicUrl(service) ?? null : null,
+      pid: live ? site?.pid ?? service.pid ?? null : null, idleTimeoutMs: service.idleTimeoutMs ?? null,
+      activeConnections: live ? site?.activeConnections ?? 0 : null,
+    }
+  })
+}
+
+type ServiceRow = ReturnType<typeof serviceRows>[number]
+
+function printServiceRow(row: ServiceRow, view: Snapshot, long?: boolean) {
+  console.log(`${long ? row.uid : shortUid(row.uid, view.services)}  id=${row.id ?? '-'}  cwd-key=${row.cwdKey ?? '-'}  ${row.kind}/${row.persistence}  ${row.state ?? 'unavailable'}`)
+  console.log(`  cwd=${row.cwd ?? '-'}  url=${row.publicUrl ?? '-'}  pid=${row.pid ?? '-'}  upstream=${row.upstream ?? '-'}  idle=${row.idleTimeoutMs === 0 ? 'off' : row.idleTimeoutMs ?? '-'}  active=${row.activeConnections ?? '-'}`)
+}
+
+// Build a selector only from explicit signals so a bare `sites` still lists all
+// services instead of implicitly narrowing to the current working directory.
+async function optionalSelector(token: string | undefined, opts: ServiceOptions): Promise<ServiceSelector | undefined> {
+  const marker = cwdKey()
+  const port = opts.listenPort === undefined ? undefined : listenerPort(opts.listenPort)
+  if (port !== undefined && typeof port !== 'number') throw new Error('sites --listen-port requires a numeric port')
+  const hasSelector = token !== undefined || opts.uid !== undefined || opts.id !== undefined
+    || opts.to !== undefined || port !== undefined || opts.cwd !== undefined || marker !== undefined
+  if (!hasSelector) return undefined
+  const cwd = opts.cwd !== undefined || marker !== undefined ? await realpath(resolve(originalCwd, opts.cwd ?? '.')) : undefined
+  return { token, uid: opts.uid, id: opts.id, to: opts.to, listenPort: port, cwd, cwdKey: marker }
+}
+
+selectorOptions(cli.command('sites [selector]', 'List services, or show one selected by uid, id, hostname, port or cwd'))
+  .option('--running', 'Show starting/running managed and active static services')
+  .option('--long', 'Show full uids')
+  .option('--json', 'Emit normalized service records with full uids')
+  .action(async (token: string | undefined, opts: ServiceOptions & { running?: boolean, long?: boolean, json?: boolean }) => {
+    if (cli.args.length > 1) throw new Error('only one selector is allowed')
+    const view = await snapshot(opts)
+    const all = serviceRows(view)
+    const selector = await optionalSelector(token, opts)
+    if (selector) {
+      if (opts.running) throw new Error('--running cannot be combined with a selector')
+      const service = select(view.services, selector)
+      const row = all.find(item => item.uid === service.uid)!
+      if (opts.json) { console.log(JSON.stringify(row, null, 2)); return }
+      printServiceRow(row, view, opts.long)
+      return
+    }
+    const rows = opts.running ? all.filter(row => row.kind === 'static' ? row.state === 'active' : row.state === 'starting' || row.state === 'running') : all
+    if (opts.json) { console.log(JSON.stringify(rows, null, 2)); return }
+    if (!rows.length) { console.log('no services'); return }
+    for (const row of rows) printServiceRow(row, view, opts.long)
   })
 
-cli
-  .command('watch:start <proxy>', 'Start the dev server for a specific proxy')
+cli.command('watch:start <proxy>', 'Start the dev server for a specific proxy')
   .option('--verbose', 'Enable verbose logging')
   .action(async (proxyId: string, options: { verbose?: boolean }) => {
-    // Find the proxy configuration
     const proxyConfig = isMultiProxyConfig(config)
       ? config.proxies.find((p: BaseProxyConfig) => p.to === proxyId || `${p.from}-${p.to}` === proxyId)
       : config.to === proxyId ? config : null
-
     if (!proxyConfig?.start) {
-      console.error(`No watch configuration found for proxy: ${proxyId}`)
+      console.error('No watch configuration found for proxy: ' + proxyId)
       process.exit(1)
     }
-
     try {
       await processManager.startProcess(proxyId, proxyConfig.start, options.verbose)
-      console.log(`Started dev server for ${proxyId}`)
+      console.log('Started dev server for ' + proxyId)
     }
-    catch (err) {
-      console.error(`Failed to start dev server for ${proxyId}:`, err)
+    catch (error) {
+      console.error('Failed to start dev server for ' + proxyId + ':', error)
       process.exit(1)
     }
   })
-
-cli
-  .command('watch:stop <proxy>', 'Stop the dev server for a specific proxy')
+cli.command('watch:stop <proxy>', 'Stop the dev server for a specific proxy')
   .option('--verbose', 'Enable verbose logging')
   .action(async (proxyId: string, options: { verbose?: boolean }) => {
     try {
       await processManager.stopProcess(proxyId, options.verbose)
-      console.log(`Stopped dev server for ${proxyId}`)
+      console.log('Stopped dev server for ' + proxyId)
     }
-    catch (err) {
-      console.error(`Failed to stop dev server for ${proxyId}:`, err)
+    catch (error) {
+      console.error('Failed to stop dev server for ' + proxyId + ':', error)
       process.exit(1)
     }
   })
-
-cli
-  .command('watch:stopall', 'Stop all running dev servers')
+cli.command('watch:stopall', 'Stop all running dev servers')
   .option('--verbose', 'Enable verbose logging')
   .action(async (options: { verbose?: boolean }) => {
     try {
       await processManager.stopAll(options.verbose)
       console.log('Stopped all dev servers')
     }
-    catch (err) {
-      console.error('Failed to stop all dev servers:', err)
+    catch (error) {
+      console.error('Failed to stop all dev servers:', error)
       process.exit(1)
     }
   })
-
-// ---------------------------------------------------------------------------
-// gateway: the production entry a box runs from the prebuilt binary. Merges
-// every per-app fragment under sites.d (what ts-cloud's generated assembler
-// used to do after an on-box `bun build`) and serves :80/:443.
-// ---------------------------------------------------------------------------
 
 interface GatewayCliOptions {
   sitesDir?: string
@@ -204,22 +596,27 @@ interface GatewayCliOptions {
   maxTlsContexts?: number | string
   verbose?: boolean
 }
-
-function parsePort(value: number | string | undefined): number | undefined {
-  if (value === undefined)
-    return undefined
-  const port = typeof value === 'string' ? Number.parseInt(value, 10) : value
-  if (!Number.isInteger(port) || port < 0 || port > 65535)
-    throw new Error(`invalid port: ${JSON.stringify(value)}`)
+function gatewayPort(value: number | string | undefined): number | undefined {
+  if (value === undefined) return undefined
+  const port = Number(value)
+  if ((typeof value === 'string' && value.trim() === '') || !Number.isInteger(port) || port < 0 || port > 65535) throw new Error('invalid port: ' + JSON.stringify(value))
   return port
 }
-
-function parseList(value: string | undefined): string[] {
-  return (value ?? '').split(',').map(entry => entry.trim()).filter(Boolean)
+function daemonWorkers(value: number | string | undefined): number | undefined {
+  if (value === undefined) return undefined
+  const workers = Number(value)
+  if ((typeof value === 'string' && value.trim() === '') || !Number.isInteger(workers) || workers <= 0) throw new Error('invalid workers: ' + JSON.stringify(value))
+  return workers
 }
 
-cli
-  .command('gateway', 'Serve every app fragment under a sites.d directory on :80/:443 (production gateway)')
+function listenPortStart(value: number | string | undefined): number | undefined {
+  if (value === undefined) return undefined
+  const port = Number(value)
+  if ((typeof value === 'string' && value.trim() === '') || !Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('invalid listen port start: ' + JSON.stringify(value))
+  return port
+}
+function parseList(value?: string): string[] { return (value ?? '').split(',').map(entry => entry.trim()).filter(Boolean) }
+cli.command('gateway', 'Serve every app fragment under a sites.d directory on :80/:443 (production gateway)')
   .option('--sites-dir <path>', `Directory of per-app <slug>.json fragments (default ${DEFAULT_GATEWAY_SITES_DIR})`)
   .option('--certs-dir <path>', `Fallback directory of real PEM certs when no fragment names one (default ${DEFAULT_GATEWAY_CERTS_DIR})`)
   .option('--no-https', 'Serve plain HTTP on the http port only; bind nothing on the https port')
@@ -236,350 +633,161 @@ cli
   .example('rpx gateway --local-ca-dir /etc/rpx/local-ca --local-ca-hosts pi-stacks.local --local-ca-ips 192.168.1.20 --install-trust')
   .action(async (opts: GatewayCliOptions) => {
     try {
-      const localCaHosts = parseList(opts.localCaHosts)
-      const localCaIps = parseList(opts.localCaIps)
-      if ((localCaHosts.length > 0 || localCaIps.length > 0 || opts.installTrust) && !opts.localCaDir)
-        throw new Error('--local-ca-hosts / --local-ca-ips / --install-trust need --local-ca-dir')
-      if (opts.localCaDir && localCaHosts.length === 0)
-        throw new Error('--local-ca-dir needs at least one --local-ca-hosts entry')
-      await startGateway({
-        sitesDir: opts.sitesDir ?? DEFAULT_GATEWAY_SITES_DIR,
-        certsDir: opts.certsDir,
-        https: opts.https !== false,
-        httpPort: parsePort(opts.httpPort),
-        httpsPort: parsePort(opts.httpsPort),
-        maxTlsContexts: opts.maxTlsContexts === undefined ? undefined : Number.parseInt(String(opts.maxTlsContexts), 10),
-        localCa: opts.localCaDir
-          ? { dir: opts.localCaDir, hosts: localCaHosts, ips: localCaIps, installTrust: opts.installTrust === true }
-          : undefined,
-        verbose: opts.verbose === undefined ? undefined : opts.verbose,
-      })
+      const hosts = parseList(opts.localCaHosts)
+      const ips = parseList(opts.localCaIps)
+      if ((hosts.length || ips.length || opts.installTrust) && !opts.localCaDir) throw new Error('--local-ca-hosts / --local-ca-ips / --install-trust need --local-ca-dir')
+      if (opts.localCaDir && !hosts.length) throw new Error('--local-ca-dir needs at least one --local-ca-hosts entry')
+      await startGateway({ sitesDir: opts.sitesDir ?? DEFAULT_GATEWAY_SITES_DIR, certsDir: opts.certsDir, https: opts.https !== false, httpPort: gatewayPort(opts.httpPort), httpsPort: gatewayPort(opts.httpsPort), maxTlsContexts: opts.maxTlsContexts === undefined ? undefined : Number.parseInt(String(opts.maxTlsContexts), 10), localCa: opts.localCaDir ? { dir: opts.localCaDir, hosts, ips, installTrust: opts.installTrust === true } : undefined, verbose: opts.verbose === undefined ? undefined : opts.verbose })
     }
-    catch (err) {
-      console.error(`Failed to start rpx gateway: ${(err as Error).message}`)
+    catch (error) {
+      console.error('Failed to start rpx gateway: ' + (error as Error).message)
       process.exit(1)
     }
   })
 
-// ---------------------------------------------------------------------------
-// daemon — long-running shared :443 server. Multi-app dev (./buddy dev) talks
-// to this through the registry under `~/.stacks/rpx/registry.d`.
-// ---------------------------------------------------------------------------
-
-interface DaemonStartOptions {
-  rpxDir?: string
-  registryDir?: string
-  httpsPort?: number
-  httpPort?: number
+async function resolveOnDemandSitesConfig(rootsCsv?: string, configFile?: string): Promise<OnDemandSitesConfig> {
+  const loaded = configFile ? await loadConfigFile(configFile).catch(() => null) : null
+  const base: OnDemandSitesConfig = { ...(loaded?.onDemand ?? {}), enabled: true }
+  if (!configFile && !rootsCsv) base.roots = []
+  if (rootsCsv) {
+    const roots = parseList(rootsCsv)
+    if (roots.length) base.roots = roots
+  }
+  return base
+}
+interface DaemonStartOptions extends ServiceOptions {
+  httpsPort?: number | string
+  httpPort?: number | string
   hostname?: string
   certsDir?: string
   onDemand?: boolean
   roots?: string
-  verbose?: boolean
+  workers?: number | string
 }
-
-/**
- * Build the on-demand sites config for the daemon. Starts from the user's
- * `rpx.config.ts` `onDemand` block, force-enables it (the `--on-demand` flag is
- * the opt-in), and lets `--roots a,b` override the scan roots from the CLI.
- */
-async function resolveOnDemandSitesConfig(rootsCsv: string | undefined): Promise<OnDemandSitesConfig> {
-  const loaded = await getConfig().catch(() => null)
-  const base: OnDemandSitesConfig = { ...(loaded?.onDemand ?? {}), enabled: true }
-  if (rootsCsv) {
-    const roots = rootsCsv.split(',').map(r => r.trim()).filter(Boolean)
-    if (roots.length > 0)
-      base.roots = roots
-  }
-  return base
-}
-
-cli
-  .command('daemon:start', 'Start the rpx daemon in the foreground (binds :443 + :80)')
+cli.command('daemon:start', 'Start the rpx daemon in the foreground (binds :443 + :80)')
   .option('--rpx-dir <path>', 'Override the rpx state dir (default ~/.stacks/rpx)')
   .option('--registry-dir <path>', 'Override the registry dir (default <rpx-dir>/registry.d)')
-  .option('--https-port <port>', 'HTTPS port (default 443)', { default: 443 })
-  .option('--http-port <port>', 'HTTP redirect port; 0 to disable (default 80)', { default: 80 })
+  .option('--https-port <port>', 'HTTPS port (default: 443, or daemon.httpPort/httpsPort in <rpxDir>/config.json)')
+  .option('--http-port <port>', 'HTTP redirect port; 0 to disable (default: 80, or daemon.httpPort in <rpxDir>/config.json)')
   .option('--hostname <host>', 'Bind address (default 0.0.0.0)', { default: '0.0.0.0' })
-  .option('--certs-dir <path>', 'Directory of real PEM certs for per-domain SNI (<domain>.crt/.key, _wildcard.<apex>.crt/.key)')
-  .option('--workers <n>', 'Run as a multi-core cluster of N worker processes (default 1; also RPX_WORKERS)')
-  .option('--on-demand', 'Lazily boot a project\'s dev server the first time its host is visited (reads config `onDemand`)')
-  .option('--roots <dirs>', 'Comma-separated roots scanned for on-demand sites (overrides config; default ~/Code)')
+  .option('--listen-port-start <port>', 'Default starting port for automatic dedicated listeners (1024-65535; default from <rpxDir>/config.json)')
+  .option('--certs-dir <path>', 'Directory of real PEM certs for per-domain SNI')
+  .option('--workers <n>', 'Run as a multi-core cluster of N worker processes')
+  .option('--on-demand', 'Enable managed service control')
+  .option('--config <path>', 'Explicit on-demand config')
+  .option('--roots <dirs>', 'Comma-separated discovery roots')
   .option('--verbose', 'Enable verbose logging')
   .example('rpx daemon:start --on-demand')
   .example('rpx daemon:start --on-demand --roots ~/Code,~/work')
-  .action(async (opts: DaemonStartOptions & { workers?: number | string }) => {
+  .action(async (opts: DaemonStartOptions) => {
     try {
-      const onDemandSites = opts.onDemand ? await resolveOnDemandSitesConfig(opts.roots) : undefined
-      const handle = await runDaemon({
-        rpxDir: opts.rpxDir,
-        registryDir: opts.registryDir,
-        httpsPort: typeof opts.httpsPort === 'string' ? Number.parseInt(opts.httpsPort, 10) : opts.httpsPort,
-        httpPort: typeof opts.httpPort === 'string' ? Number.parseInt(opts.httpPort, 10) : opts.httpPort,
-        hostname: opts.hostname,
-        productionCerts: opts.certsDir ? { certsDir: opts.certsDir } : undefined,
-        workers: opts.workers === undefined ? undefined : (typeof opts.workers === 'string' ? Number.parseInt(opts.workers, 10) : opts.workers),
-        onDemandSites,
-        verbose: opts.verbose ?? true,
-      })
-      // Block until the daemon shuts down (via SIGINT/SIGTERM).
+      const onDemandSites = opts.onDemand ? await resolveOnDemandSitesConfig(opts.roots, opts.config ? resolve(originalCwd, opts.config) : undefined) : undefined
+      const handle = await runDaemon({ rpxDir: opts.rpxDir, registryDir: opts.registryDir, httpsPort: gatewayPort(opts.httpsPort), httpPort: gatewayPort(opts.httpPort), hostname: opts.hostname, productionCerts: opts.certsDir ? { certsDir: opts.certsDir } : undefined, workers: daemonWorkers(opts.workers), listenPortStart: listenPortStart(opts.listenPortStart), onDemandSites, onDemand: opts.onDemand, verbose: opts.verbose ?? true })
       await handle.done
       process.exit(0)
     }
-    catch (err) {
-      console.error(`Failed to start rpx daemon: ${(err as Error).message}`)
+    catch (error) {
+      console.error('Failed to start rpx daemon: ' + (error as Error).message)
       process.exit(1)
     }
   })
-
-cli
-  .command('daemon:stop', 'Stop the running rpx daemon (SIGTERM, escalates to SIGKILL)')
+cli.command('daemon:stop', 'Stop the running rpx daemon (SIGTERM, escalates to SIGKILL)')
   .option('--rpx-dir <path>', 'Override the rpx state dir (default ~/.stacks/rpx)')
   .option('--timeout <ms>', 'Max ms to wait for graceful shutdown', { default: 5000 })
   .option('--no-force', 'Do not escalate to SIGKILL after timeout')
   .option('--verbose', 'Enable verbose logging')
   .action(async (opts: { rpxDir?: string, timeout?: number | string, force?: boolean, verbose?: boolean }) => {
-    const timeoutMs = typeof opts.timeout === 'string' ? Number.parseInt(opts.timeout, 10) : opts.timeout
-    const result = await stopDaemon({
-      rpxDir: opts.rpxDir,
-      timeoutMs,
-      forceAfterTimeout: opts.force !== false,
-      verbose: opts.verbose,
-    })
-    if (!result.stopped && result.pid === null) {
-      console.log('rpx daemon is not running')
-      return
-    }
-    if (!result.stopped) {
-      console.log(`rpx daemon pid=${result.pid} was already gone (cleaned stale lock)`)
-      return
-    }
+    const result = await stopDaemon({ rpxDir: opts.rpxDir, timeoutMs: opts.timeout === undefined ? undefined : Number.parseInt(String(opts.timeout), 10), forceAfterTimeout: opts.force !== false, verbose: opts.verbose })
+    if (!result.stopped) { console.log(result.pid === null ? 'rpx daemon is not running' : `rpx daemon pid=${result.pid} was already gone (cleaned stale lock)`); return }
     console.log(`rpx daemon pid=${result.pid} stopped${result.forced ? ' (SIGKILL)' : ''}`)
   })
-
-cli
-  .command('daemon:status', 'Print daemon state and currently registered hosts')
+cli.command('daemon:status', 'Print daemon state and currently registered hosts')
   .option('--rpx-dir <path>', 'Override the rpx state dir (default ~/.stacks/rpx)')
   .option('--registry-dir <path>', 'Override the registry dir (default <rpx-dir>/registry.d)')
   .option('--json', 'Emit machine-readable JSON instead of a human summary')
-  .action(async (opts: { rpxDir?: string, registryDir?: string, json?: boolean }) => {
-    const rpxDir = opts.rpxDir ?? getDaemonRpxDir()
+  .action(async (opts: ServiceOptions & { json?: boolean }) => {
+    const { rpxDir, registryDir } = paths(opts)
     const pid = await readDaemonPid(rpxDir)
     const running = await isDaemonRunning(rpxDir)
-    const registryDir = opts.registryDir
-    const entries = await readAll(registryDir).catch(() => [])
-
-    if (opts.json) {
-      console.log(JSON.stringify({
-        running,
-        pid,
-        pidFile: getDaemonPidPath(rpxDir),
-        rpxDir,
-        registryDir: registryDir ?? getRegistryDir(),
-        entries,
-      }, null, 2))
-      return
-    }
-
+    const entries = await registryRecords(registryDir)
+    if (opts.json) { console.log(JSON.stringify({ running, pid, pidFile: getDaemonPidPath(rpxDir), rpxDir, registryDir, entries: entries.map(({ command: _command, env: _env, ...entry }) => entry) }, null, 2)); return }
     if (!running) {
       console.log('rpx daemon: not running')
-      if (pid !== null)
-        console.log(`(stale pid file at ${getDaemonPidPath(rpxDir)} → pid ${pid})`)
+      if (pid !== null) console.log('(stale pid file at ' + getDaemonPidPath(rpxDir) + ' → pid ' + pid + ')')
     }
     else {
-      console.log(`rpx daemon: running (pid=${pid})`)
-      console.log(`pid file: ${getDaemonPidPath(rpxDir)}`)
+      console.log('rpx daemon: running (pid=' + pid + ')')
+      console.log('pid file: ' + getDaemonPidPath(rpxDir))
     }
-    console.log(`registry: ${registryDir ?? getRegistryDir()}`)
-    if (entries.length === 0) {
-      console.log('no registered hosts')
-      return
-    }
-    console.log(`registered hosts (${entries.length}):`)
-    for (const e of entries) {
-      const ownerSuffix = e.pid !== undefined ? `, pid=${e.pid}` : ''
-      console.log(`  https://${e.to}  →  ${e.from}  (id=${e.id}${ownerSuffix})`)
+    console.log('registry: ' + registryDir)
+    if (!entries.length) { console.log('no registered hosts'); return }
+    console.log('registered hosts (' + entries.length + '):')
+    for (const entry of entries) {
+      const url = entry.to ? 'https://' + entry.to : entry.listen && entry.listen.resolvedAddress && entry.listen.resolvedPort ? (entry.listen.protocol ?? 'https') + '://' + entry.listen.resolvedAddress + ':' + entry.listen.resolvedPort : '-'
+      console.log('  ' + url + '  →  ' + (entry.from ?? '-') + '  (id=' + (entry.id ?? '-') + (entry.pid !== undefined ? ', pid=' + entry.pid : '') + ')')
     }
   })
-
-// ---------------------------------------------------------------------------
-// register / unregister — writer-side. Used by `./buddy dev` to advertise an
-// app to the daemon. Lazy-spawns the daemon on first register.
-// ---------------------------------------------------------------------------
-
-interface RegisterOptions {
-  id?: string
-  from?: string
-  to?: string
-  cwd?: string
-  cleanUrls?: boolean
-  changeOrigin?: boolean
-  rpxDir?: string
-  registryDir?: string
-  skipSpawn?: boolean
-  verbose?: boolean
-}
-
-cli
-  .command('register', 'Register an upstream app with the rpx daemon')
-  .option('--id <id>', 'Unique id for this entry (a-z, 0-9, dot, dash, underscore)')
-  .option('--from <host:port>', 'Upstream host:port (e.g. localhost:5173)')
-  .option('--to <host>', 'Public hostname (e.g. pet-store.localhost)')
-  .option('--cwd <path>', 'Working directory of the upstream (informational)')
-  .option('--clean-urls', 'Strip .html and 301 to the clean URL')
-  .option('--change-origin', 'Rewrite Origin to the upstream')
-  .option('--rpx-dir <path>', 'Override the rpx state dir (default ~/.stacks/rpx)')
-  .option('--registry-dir <path>', 'Override the registry dir (default <rpx-dir>/registry.d)')
-  .option('--skip-spawn', 'Do not lazy-spawn the daemon if it is not already running')
+cli.command('dns:reconcile', 'Remove stale macOS DNS overrides')
+  .option('--rpx-dir <path>', 'Override the rpx state dir')
   .option('--verbose', 'Enable verbose logging')
-  .example('rpx register --id pet-store --from localhost:5173 --to pet-store.localhost')
-  .action(async (opts: RegisterOptions) => {
-    if (!opts.id || !opts.from || !opts.to) {
-      console.error('rpx register requires --id, --from, and --to')
-      process.exit(1)
-    }
-    if (!isValidId(opts.id)) {
-      console.error(`invalid id: ${JSON.stringify(opts.id)} (must match /^[a-zA-Z0-9._-]+$/, ≤128 chars)`)
-      process.exit(1)
-    }
-
-    try {
-      // No pid: `rpx register` is a fire-and-forget CLI invocation. The entry
-      // persists until explicit `rpx unregister`. Long-running consumers (e.g.
-      // `./buddy dev`) that want PID-GC should use `runViaDaemon` from the
-      // library, which keeps the parent alive for the entry's lifetime.
-      await writeEntry({
-        id: opts.id,
-        from: opts.from,
-        to: opts.to,
-        cwd: opts.cwd,
-        createdAt: new Date().toISOString(),
-        cleanUrls: opts.cleanUrls,
-        changeOrigin: opts.changeOrigin,
-      }, opts.registryDir, opts.verbose)
-    }
-    catch (err) {
-      console.error(`failed to write registry entry: ${(err as Error).message}`)
-      process.exit(1)
-    }
-
-    if (opts.skipSpawn) {
-      console.log(`registered ${opts.to} → ${opts.from} (daemon spawn skipped)`)
-      return
-    }
-
-    try {
-      const result = await ensureDaemonRunning({
-        rpxDir: opts.rpxDir,
-        verbose: opts.verbose,
-      })
-      const action = result.spawned ? 'spawned' : 'attached to'
-      console.log(`registered https://${opts.to} → ${opts.from} (${action} daemon pid=${result.pid})`)
-    }
-    catch (err) {
-      console.error(`registered entry but daemon spawn failed: ${(err as Error).message}`)
-      console.error('the entry remains in the registry; start the daemon manually with `rpx daemon:start`')
-      process.exit(1)
-    }
-  })
-
-cli
-  .command('unregister <id>', 'Remove a previously registered app from the rpx daemon')
-  .option('--registry-dir <path>', 'Override the registry dir (default ~/.stacks/rpx/registry.d)')
-  .option('--verbose', 'Enable verbose logging')
-  .action(async (id: string, opts: { registryDir?: string, verbose?: boolean }) => {
-    if (!isValidId(id)) {
-      console.error(`invalid id: ${JSON.stringify(id)}`)
-      process.exit(1)
-    }
-    const existing = await readEntry(id, opts.registryDir, opts.verbose)
-    if (!existing) {
-      console.log(`no registry entry for id=${id}`)
-      return
-    }
-    await removeEntry(id, opts.registryDir, opts.verbose)
-    console.log(`unregistered ${existing.to} (id=${id})`)
-  })
-
-cli
-  .command('dns:reconcile', 'Remove stale macOS DNS overrides left by crashed dev sessions')
-  .option('--rpx-dir <path>', 'Override the rpx state dir (default ~/.stacks/rpx)')
-  .option('--verbose', 'Enable verbose logging')
-  .action(async (opts: { rpxDir?: string, verbose?: boolean }) => {
-    const rpxDir = opts.rpxDir ?? getDaemonRpxDir()
-    if (await isDaemonRunning(rpxDir)) {
-      console.log('rpx daemon is running — DNS overrides are managed by the daemon')
-      return
-    }
+  .action(async (opts: ServiceOptions) => {
+    const { rpxDir } = paths(opts)
+    if (await isDaemonRunning(rpxDir)) { console.log('rpx daemon is running — DNS overrides are managed by the daemon'); return }
     await reconcileDevelopmentDnsOnIdle({ rpxDir, verbose: opts.verbose })
     console.log('DNS reconcile complete')
   })
-
-cli
-  .command('sites', 'List the on-demand sites rpx can boot (and which are currently live)')
-  .option('--roots <dirs>', 'Comma-separated roots to scan (overrides config; default ~/Code)')
-  .option('--registry-dir <path>', 'Override the registry dir (default ~/.stacks/rpx/registry.d)')
-  .option('--json', 'Emit machine-readable JSON')
-  .action(async (opts: { roots?: string, registryDir?: string, json?: boolean }) => {
-    const onDemand = await resolveOnDemandSitesConfig(opts.roots)
-    const sites = listDiscoverableSites(onDemand)
-    const entries = await readAll(opts.registryDir).catch(() => [])
-    const liveHosts = new Set(entries.map(e => e.to))
-
-    const rows = sites.map(s => ({
-      host: s.host,
-      dir: s.dir,
-      command: s.command,
-      source: s.source,
-      live: liveHosts.has(s.host),
-    }))
+cli.command('dashboard', 'Print dashboard console URLs and a QR code')
+  .option('--rpx-dir <path>', 'Override the rpx state dir (default ~/.stacks/rpx)')
+  .option('--registry-dir <path>', 'Override the registry dir (default <rpx-dir>/registry.d)')
+  .option('--open', 'Open the management console in the default browser')
+  .option('--json', 'Emit machine-readable JSON instead of a QR code')
+  .action(async (opts: ServiceOptions & { open?: boolean, json?: boolean }) => {
+    const { rpxDir } = paths(opts)
+    const publicationFile = join(rpxDir, 'dashboard.json')
+    const publication = await readFile(publicationFile, 'utf8').then(JSON.parse).catch(() => null) as null | {
+      sitePath?: string
+      management?: { urls?: string[] }
+    }
+    if (!publication?.management?.urls?.length) {
+      console.error('rpx dashboard is not available — start an on-demand daemon (`rpx daemon:start --on-demand`) or check dashboard config')
+      process.exit(1)
+    }
+    const urls = publication.management.urls
+    const view = await snapshot(opts).catch(() => null)
+    const sitePath = publication.sitePath ?? '/__rpx__'
+    const sites = (view?.services ?? [])
+      .filter(service => service.to)
+      .map(service => ({
+        uid: service.uid,
+        id: service.id,
+        host: service.to!,
+        url: `https://${service.to}${sitePath}/`,
+      }))
 
     if (opts.json) {
-      console.log(JSON.stringify(rows, null, 2))
-      return
+      console.log(JSON.stringify({ management: { urls }, sites }, null, 2))
+    }
+    else {
+      console.log('rpx dashboard console:')
+      for (const url of urls)
+        console.log(`  ${url}`)
+      if (sites.length) {
+        console.log(`\nsite panels (${sites.length}):`)
+        for (const site of sites)
+          console.log(`  ${site.url}${site.id ? `  (${site.id})` : ''}`)
+      }
+      console.log('')
+      console.log(renderQrTerminal(urls[0]!))
+      console.log(`CA download: ${urls[0]}/ca.crt · trust help: ${urls[0]}/trust`)
     }
 
-    const roots = onDemand.roots ?? ['~/Code']
-    if (rows.length === 0) {
-      console.log('no on-demand sites found')
-      console.log(`scanned roots: ${roots.join(', ')}`)
-      console.log('start the daemon with `rpx daemon:start --on-demand` to serve them')
-      return
-    }
-
-    console.log(`on-demand sites (${rows.length}) — scanned ${roots.join(', ')}:`)
-    for (const r of rows) {
-      console.log(`  ${r.live ? '●' : '○'} https://${r.host}  ${r.live ? '(live)' : '(idle)'}`)
-      console.log(`      ${r.command}  ${r.dir}`)
-    }
+    if (opts.open)
+      openInBrowser(urls[0]!)
   })
-
-cli
-  .command('logs <host>', "Show an on-demand site's boot log (e.g. rpx logs myapp.localhost)")
-  .option('--rpx-dir <path>', 'Override the rpx state dir (default ~/.stacks/rpx)')
-  .option('--lines <n>', 'Show only the last N lines (default: all)')
-  .action(async (host: string, opts: { rpxDir?: string, lines?: number | string }) => {
-    const { readFile } = await import('node:fs/promises')
-    const { join } = await import('node:path')
-    const rpxDir = opts.rpxDir ?? getDaemonRpxDir()
-    const logPath = join(rpxDir, 'sites', `${siteIdForHost(host.split(':')[0]!)}.log`)
-    let text: string
-    try {
-      text = await readFile(logPath, 'utf8')
-    }
-    catch {
-      console.log(`no log for ${host} (it may not have been booted yet) — looked in ${logPath}`)
-      return
-    }
-    const n = opts.lines === undefined ? undefined : (typeof opts.lines === 'string' ? Number.parseInt(opts.lines, 10) : opts.lines)
-    const lines = text.split('\n')
-    process.stdout.write((n && n > 0 ? lines.slice(-n) : lines).join('\n'))
-  })
-
-cli.command('version', 'Show the version of the Reverse Proxy CLI').action(() => {
-  console.log(version)
-})
-
+cli.command('version', 'Show the CLI version').action(() => { console.log(version) })
 cli.version(version)
 cli.help()
-cli.run()
+cli.run().catch((error: unknown) => {
+  console.error(error instanceof Error ? error.message : String(error))
+  process.exit(1)
+})

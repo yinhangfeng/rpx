@@ -1,4 +1,4 @@
-import type { TlsConfig } from '@stacksjs/rpx'
+import type { TlsConfig } from '@vuact/rpx'
 
 export interface VitePluginRpxOptions {
   /**

@@ -46,7 +46,7 @@ jobs:
           sleep 5
 
 # Start rpx
-          bunx @stacksjs/rpx --from localhost:3000 --to app.localhost &
+          bunx @vuact/rpx --from localhost:3000 --to app.localhost &
           sleep 2
 
 # Run tests
@@ -99,7 +99,7 @@ jobs:
           }
           EOF
 
-          bunx @stacksjs/rpx start &
+          bunx @vuact/rpx start &
           sleep 5
 
       - name: Run E2E tests
@@ -142,7 +142,7 @@ jobs:
       - name: Setup rpx
 
         run: |
-          bunx @stacksjs/rpx \
+          bunx @vuact/rpx \
             --from localhost:3000 \
             --to app.localhost &
           sleep 5
@@ -171,7 +171,7 @@ test:
     - bun install
     - bun run dev &
     - sleep 5
-    - bunx @stacksjs/rpx --from localhost:3000 --to app.localhost &
+    - bunx @vuact/rpx --from localhost:3000 --to app.localhost &
     - sleep 2
     - bun test
 
@@ -216,7 +216,7 @@ test:
       }
       EOF
 
-    - bunx @stacksjs/rpx start &
+    - bunx @vuact/rpx start &
     - sleep 5
 
 # Run tests
@@ -262,7 +262,7 @@ jobs:
 
           name: Start rpx
           command: |
-            bunx @stacksjs/rpx \
+            bunx @vuact/rpx \
               --from localhost:3000 \
               --to app.localhost &
             sleep 2
@@ -301,7 +301,7 @@ export default defineConfig({
   },
 
   webServer: {
-    command: 'bunx @stacksjs/rpx start',
+    command: 'bunx @vuact/rpx start',
     url: 'https://app.localhost',
     reuseExistingServer: !process.env.CI,
     ignoreHTTPSErrors: true,
@@ -323,7 +323,7 @@ export default defineConfig({
     setupNodeEvents(on, config) {
       // Start rpx before tests
       on('before:run', async () => {
-        const { startProxy } = await import('@stacksjs/rpx')
+        const { startProxy } = await import('@vuact/rpx')
         await startProxy({
           from: 'localhost:3000',
           to: 'app.localhost',
@@ -347,7 +347,7 @@ export default defineConfig({
 })
 
 // test/setup.ts
-import { startProxy } from '@stacksjs/rpx'
+import { startProxy } from '@vuact/rpx'
 
 let proxy
 
@@ -379,7 +379,7 @@ RUN bun install
 COPY . .
 
 # Install rpx globally
-RUN bun add -g @stacksjs/rpx
+RUN bun add -g @vuact/rpx
 
 # Start script that runs rpx and tests
 CMD ["sh", "-c", "rpx start & sleep 5 && bun test"]
@@ -404,7 +404,7 @@ services:
 
   proxy:
     image: oven/bun:latest
-    command: bunx @stacksjs/rpx --from app:3000 --to app.localhost
+    command: bunx @vuact/rpx --from app:3000 --to app.localhost
     depends_on:
 
       - app
@@ -458,7 +458,7 @@ jobs:
           sleep 5
 
 # Test with rpx
-          bunx @stacksjs/rpx \
+          bunx @vuact/rpx \
             --from localhost:4173 \
             --to staging.myapp.com &
           sleep 2
@@ -496,7 +496,7 @@ staging:
     - name: Verify with rpx
 
       run: |
-        bunx @stacksjs/rpx \
+        bunx @vuact/rpx \
           --from staging.internal:3000 \
           --to staging.myapp.com &
         sleep 5
@@ -516,7 +516,7 @@ staging:
 
   run: |
     cp .ci/rpx.config.ts ./rpx.config.ts
-    bunx @stacksjs/rpx start &
+    bunx @vuact/rpx start &
 ```
 
 ### 2. Wait for Services
@@ -576,7 +576,7 @@ strategy:
 
 steps:
 
-  - run: bunx @stacksjs/rpx --from localhost:${{ matrix.port }}
+  - run: bunx @vuact/rpx --from localhost:${{ matrix.port }}
 
 ```
 

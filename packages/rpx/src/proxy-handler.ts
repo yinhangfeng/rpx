@@ -20,10 +20,11 @@ import type { UpstreamPool, UpstreamState } from './load-balancer'
 import type { ResolvedRedirect } from './redirect'
 import type { ResolvedStaticRoute } from './static-files'
 import type { PathRewrite } from './types'
+import type { RouteActivity } from './site-activity'
 import { enforceBasicAuth } from './auth'
 import { applyImgxTransform } from './imgx'
 import { markFailure, markSuccess, selectUpstream } from './load-balancer'
-import { connectionOptions, FALLBACK, POOL_BUSY, proxyViaPool, TIMEOUT } from './proxy-pool'
+import { FALLBACK, POOL_BUSY, proxyViaPool, TIMEOUT } from './proxy-pool'
 import { buildRedirectLocation } from './redirect'
 import { serveStaticFile } from './static-files'
 import { debugLog, resolvePathRewrite } from './utils'
@@ -85,6 +86,8 @@ export interface ProxyRoute {
    * WebSocket, or proxy handling so every transport is protected.
    */
   auth?: ResolvedAuth
+  /** Optional managed-site lifecycle accounting. */
+  activity?: RouteActivity
 }
 
 /**
@@ -171,6 +174,7 @@ function peerAddress(req: Request, server?: ProxyServer): string {
 interface WsData {
   targetUrl: string
   forwardHeaders: Record<string, string>
+  activity?: RouteActivity
 }
 
 /** Per-socket state: the upstream client + a buffer for early client frames. */
@@ -180,6 +184,7 @@ interface WsState {
   pending: Array<string | ArrayBufferLike | Uint8Array>
   /** Running byte total of {@link pending}, bounded by {@link MAX_WS_PENDING_BYTES}. */
   pendingBytes: number
+  activityClosed: boolean
 }
 
 /**
@@ -206,17 +211,6 @@ const HOP_BY_HOP = new Set([
   'sec-websocket-version',
   'sec-websocket-extensions',
 ])
-
-/** Strip upstream connection metadata before sending a fetch fallback response. */
-function forwardFetchResponse(response: Response): Response {
-  const headers = new Headers(response.headers)
-  for (const field of connectionOptions(headers.get('connection') ?? ''))
-    headers.delete(field)
-  for (const field of HOP_BY_HOP)
-    headers.delete(field)
-  headers.delete('proxy-connection')
-  return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
-}
 
 const COMPRESSIBLE_RESPONSE_TYPES = [
   'text/',
@@ -298,11 +292,6 @@ export function compressResponseForClient(request: Request, response: Response):
     return response
 
   const contentType = response.headers.get('content-type')?.toLowerCase() ?? ''
-  // Event streams must deliver small frames while the response stays open.
-  // CompressionStream buffers them until its block fills or the stream ends,
-  // hiding heartbeats and leaving an otherwise healthy connection idle.
-  if (contentType.split(';', 1)[0]?.trim() === 'text/event-stream')
-    return response
   if (!COMPRESSIBLE_RESPONSE_TYPES.some(type => contentType.startsWith(type)))
     return response
 
@@ -423,7 +412,7 @@ function splitPathQuery(rawUrl: string): { pathname: string, search: string } {
  * traffic is handled by the `websocket` handler from {@link createProxyWebSocketHandler}.
  */
 export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, onNoRoute?: OnNoRoute): ProxyFetchHandler {
-  const inner = async (req: Request, server?: ProxyServer): Promise<Response | undefined> => {
+  const inner = async (req: Request, server?: ProxyServer, onRoute?: (route: ProxyRoute) => void): Promise<Response | undefined> => {
     const { pathname, search } = splitPathQuery(req.url)
     const hostname = extractHostname(req)
     // Resolved once, here: the socket may be gone by the time a fallback or
@@ -445,6 +434,7 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
       debugLog('request', `No route found for host: ${hostname}`, verbose)
       return new Response(`No proxy configured for ${hostname}`, { status: 404 })
     }
+    onRoute?.(route)
 
     // HTTP Basic auth gate — enforced before any transport so static, WebSocket,
     // and proxied responses are all protected. ACME challenges are exempt.
@@ -501,7 +491,7 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
       forwardHeaders['x-forwarded-proto'] = 'https'
       forwardHeaders['x-forwarded-host'] = hostname
 
-      const data: WsData = { targetUrl, forwardHeaders }
+      const data: WsData = { targetUrl, forwardHeaders, activity: route.activity }
       const ok = server.upgrade(req, { data })
       if (ok) {
         debugLog('ws', `upgraded ${hostname}${targetPath} → ${targetUrl}`, verbose)
@@ -593,13 +583,10 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
             headers,
             body: req.body,
             redirect: 'manual',
-            // Forward the encoded wire body with its Content-Encoding header.
-            // Bun otherwise decodes it here and the client tries to decode it again.
-            decompress: false,
           })
           if (pool)
             markSuccess(pool, upstream)
-          return await applyImgxTransform(req, pathname, search, route.imgx, forwardFetchResponse(res), verbose)
+          return await applyImgxTransform(req, pathname, search, route.imgx, res, verbose)
         }
         catch (fetchErr) {
           debugLog('request', `Proxy error for ${hostname}: ${fetchErr}`, verbose)
@@ -625,11 +612,45 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
   // Wrap the whole pipeline so a routing bug, a malformed request, or a static
   // helper that throws always degrades to a 502 instead of a dropped connection.
   return async (req: Request, server?: ProxyServer): Promise<Response | undefined> => {
+    const websocket = req.headers.get('upgrade')?.toLowerCase() === 'websocket'
+    let activity: RouteActivity | undefined
+    let opened = false
+    let closed = false
+    const closeActivity = () => {
+      if (!opened || closed) return
+      closed = true
+      activity?.httpClose()
+    }
     try {
-      const response = await inner(req, server)
-      return response ? compressResponseForClient(req, response) : response
+      const response = await inner(req, server, (route) => {
+        if (!websocket && route.activity) {
+          activity = route.activity
+          activity.httpOpen()
+          opened = true
+        }
+      })
+      const output = response ? compressResponseForClient(req, response) : response
+      if (!output?.body)
+        closeActivity()
+      else if (activity) {
+        const reader = output.body.getReader()
+        const stream = new ReadableStream({
+          async pull(controller) {
+            try {
+              const chunk = await reader.read()
+              if (chunk.done) { closeActivity(); controller.close() }
+              else controller.enqueue(chunk.value)
+            }
+            catch (error) { closeActivity(); controller.error(error) }
+          },
+          cancel(reason) { closeActivity(); return reader.cancel(reason) },
+        })
+        return new Response(stream, { status: output.status, statusText: output.statusText, headers: output.headers })
+      }
+      return output
     }
     catch (err) {
+      closeActivity()
       debugLog('request', `Unhandled proxy handler error: ${err}`, verbose)
       return new Response('Bad Gateway', { status: 502 })
     }
@@ -663,8 +684,9 @@ export function createProxyWebSocketHandler(verbose?: boolean) {
         return
       }
       upstream.binaryType = 'arraybuffer'
-      const st: WsState = { upstream, upstreamOpen: false, pending: [], pendingBytes: 0 }
+      const st: WsState = { upstream, upstreamOpen: false, pending: [], pendingBytes: 0, activityClosed: false }
       state.set(ws, st)
+      ws.data.activity?.websocketOpen()
 
       upstream.addEventListener('open', () => {
         st.upstreamOpen = true
@@ -674,6 +696,7 @@ export function createProxyWebSocketHandler(verbose?: boolean) {
         st.pendingBytes = 0
       })
       upstream.addEventListener('message', (ev: MessageEvent) => {
+        ws.data.activity?.websocketMessage()
         // Forward both binary (ArrayBuffer) and text frames to the client.
         // `binaryType` is 'arraybuffer', so `ev.data` is `string | ArrayBuffer`.
         ws.send(ev.data as string | ArrayBuffer)
@@ -690,6 +713,7 @@ export function createProxyWebSocketHandler(verbose?: boolean) {
     },
 
     message(ws: ServerWebSocket<WsData>, message: string | Buffer): void {
+      ws.data.activity?.websocketMessage()
       const st = state.get(ws)
       if (!st)
         return
@@ -707,6 +731,7 @@ export function createProxyWebSocketHandler(verbose?: boolean) {
         catch { /* already closing */ }
         try { st.upstream.close(1011, 'client buffer overflow') }
         catch { /* already closing */ }
+        if (!st.activityClosed) { st.activityClosed = true; ws.data.activity?.websocketClose() }
         state.delete(ws)
         return
       }
@@ -714,10 +739,22 @@ export function createProxyWebSocketHandler(verbose?: boolean) {
       st.pendingBytes += size
     },
 
+    ping(ws: ServerWebSocket<WsData>): void {
+      ws.data.activity?.websocketMessage()
+    },
+
+    pong(ws: ServerWebSocket<WsData>): void {
+      ws.data.activity?.websocketMessage()
+    },
+
     close(ws: ServerWebSocket<WsData>, code: number, reason: string): void {
       const st = state.get(ws)
       if (!st)
         return
+      if (!st.activityClosed) {
+        st.activityClosed = true
+        ws.data.activity?.websocketClose()
+      }
       state.delete(ws)
       try { st.upstream.close(code || 1000, reason || '') }
       catch { /* already closed */ }

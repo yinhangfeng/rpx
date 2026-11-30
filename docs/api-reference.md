@@ -9,7 +9,7 @@ This page documents the available APIs, functions, and types in the rpx library.
 Starts a single reverse proxy.
 
 ```ts
-import { startProxy } from '@stacksjs/rpx'
+import { startProxy } from '@vuact/rpx'
 
 startProxy({
   from: 'localhost:3000',
@@ -23,7 +23,7 @@ startProxy({
 Starts multiple reverse proxies.
 
 ```ts
-import { startProxies } from '@stacksjs/rpx'
+import { startProxies } from '@vuact/rpx'
 
 startProxies({
   https: true,
@@ -42,7 +42,7 @@ listeners are bound, then serves until `SIGINT` or `SIGTERM`. See
 [Gateway mode](/config#gateway-mode).
 
 ```ts
-import { startGateway } from '@stacksjs/rpx'
+import { startGateway } from '@vuact/rpx'
 
 await startGateway({
   sitesDir: '/etc/rpx/sites.d',
@@ -65,7 +65,7 @@ entries, the default TLS context, the expiry, and why the leaf was re-minted.
 See [`localCa`](/config#localca).
 
 ```ts
-import { ensureLocalCa } from '@stacksjs/rpx'
+import { ensureLocalCa } from '@vuact/rpx'
 
 const material = await ensureLocalCa({
   dir: '/etc/rpx/local-ca',
@@ -80,7 +80,7 @@ const material = await ensureLocalCa({
 Cleans up resources like hosts file entries and certificates.
 
 ```ts
-import { cleanup } from '@stacksjs/rpx'
+import { cleanup } from '@vuact/rpx'
 
 // Clean up everything
 cleanup({
@@ -98,7 +98,7 @@ cleanup({
 Adds entries to the hosts file.
 
 ```ts
-import { addHosts } from '@stacksjs/rpx'
+import { addHosts } from '@vuact/rpx'
 
 // Add entries to the hosts file
 await addHosts(['myapp.test', 'api.myapp.test'], true)
@@ -109,7 +109,7 @@ await addHosts(['myapp.test', 'api.myapp.test'], true)
 Removes entries from the hosts file.
 
 ```ts
-import { removeHosts } from '@stacksjs/rpx'
+import { removeHosts } from '@vuact/rpx'
 
 // Remove entries from the hosts file
 await removeHosts(['myapp.test', 'api.myapp.test'], true)
@@ -120,7 +120,7 @@ await removeHosts(['myapp.test', 'api.myapp.test'], true)
 Checks if hosts exist in the hosts file.
 
 ```ts
-import { checkHosts } from '@stacksjs/rpx'
+import { checkHosts } from '@vuact/rpx'
 
 // Check if hosts exist in the hosts file
 const exists = await checkHosts(['myapp.test', 'api.myapp.test'], true)
@@ -132,7 +132,7 @@ const exists = await checkHosts(['myapp.test', 'api.myapp.test'], true)
 Generates SSL certificates for the given domains.
 
 ```ts
-import { generateCertificate } from '@stacksjs/rpx'
+import { generateCertificate } from '@vuact/rpx'
 
 // Generate certificates
 await generateCertificate({
@@ -149,7 +149,7 @@ await generateCertificate({
 Cleans up certificates for a specific domain.
 
 ```ts
-import { cleanupCertificates } from '@stacksjs/rpx'
+import { cleanupCertificates } from '@vuact/rpx'
 
 // Clean up certificates
 await cleanupCertificates('myapp.test', true)

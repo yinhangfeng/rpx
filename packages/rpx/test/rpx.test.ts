@@ -7,7 +7,7 @@ import { DefaultPortManager, findAvailablePort, isPortInUse, portManager } from 
 import { cleanup, startProxies, startProxy } from '../src/start'
 import { extractHostname, getPrimaryDomain, isMultiProxyConfig, isSingleProxyConfig } from '../src/utils'
 
-describe('@stacksjs/rpx', () => {
+describe('@vuact/rpx', () => {
   beforeAll(() => {
     process.env.APP_ENV = 'test'
   })

@@ -1,6 +1,8 @@
 import type { ResolvedSite, SiteResolver } from '../src/site-resolver'
-import type { SiteLauncher, SiteProcessHandle } from '../src/site-supervisor'
+import type { SiteLauncher, SiteProcessHandle, SiteSnapshot } from '../src/site-supervisor'
 import type { RegistryEntry } from '../src/registry'
+import type { NormalizedManagedServiceInput } from '../src/managed-site'
+import type { ServiceUid } from '../src/service-identity'
 import { afterEach, describe, expect, it, spyOn } from 'bun:test'
 import * as fsp from 'node:fs/promises'
 import * as os from 'node:os'
@@ -29,6 +31,10 @@ function fakeProc(pid: number): { handle: SiteProcessHandle, signals: NodeJS.Sig
 }
 
 const stacksSite = (overrides: Partial<ResolvedSite> = {}): ResolvedSite => ({
+  uid: PERSISTENT_UID,
+  persistence: 'persistent',
+  definition: managedDefinition({ id: 'myapp.localhost', to: 'myapp.localhost', cwd: '/home/dev/Code/myapp', command: ['./buddy', 'dev'] }),
+  publicEntry: { id: 'myapp.localhost', to: 'myapp.localhost' },
   host: 'myapp.localhost',
   id: 'myapp.localhost',
   dir: '/home/dev/Code/myapp',
@@ -43,10 +49,29 @@ const stacksSite = (overrides: Partial<ResolvedSite> = {}): ResolvedSite => ({
   idleTimeoutMs: 60_000,
   source: 'discovered',
   ...overrides,
-})
+} as ResolvedSite)
+
+const EPHEMERAL_UID = '22222222222222222222222222222222' as ServiceUid
+const PERSISTENT_UID = '33333333333333333333333333333333' as ServiceUid
+
+function managedDefinition(overrides: Partial<NormalizedManagedServiceInput> = {}): NormalizedManagedServiceInput {
+  return {
+    id: 'ephemeral-api',
+    to: 'ephemeral-api.localhost',
+    cwd: '/srv/ephemeral-api',
+    command: ['bun', 'run', 'dev'],
+    idleTimeoutMs: 25,
+    checkCwdOnIdle: false,
+    ...overrides,
+  }
+}
 
 function resolverFor(site: ResolvedSite | null): SiteResolver {
-  return { resolve: host => (site && host === site.host ? site : null) }
+  return {
+    resolve: host => (site && host === site.host ? site : null),
+    resolveId: id => (site && id === site.id ? site : null),
+    list: () => site ? [site] : [],
+  }
 }
 
 describe('SiteSupervisor', () => {
@@ -65,6 +90,96 @@ describe('SiteSupervisor', () => {
     return rpxDir
   }
 
+  it('does not publish a readiness probe that finishes after the stop barrier', async () => {
+    await mkdir()
+    const proc = fakeProc(4242)
+    let release!: (ready: boolean) => void
+    let published = 0
+    const sup = new SiteSupervisor({
+      resolver: resolverFor(stacksSite({ routes: [{ portEnv: 'PORT', readyGate: true }] })), rpxDir,
+      launcher: () => proc.handle, pickPort: async () => 3000,
+      probePort: () => new Promise(resolve => { release = resolve }),
+      publishRuntime: async () => { published++ }, clearRuntimeAndRoutes: async () => {},
+    })
+    supervisors.push(sup)
+    await sup.startByUid(PERSISTENT_UID)
+    await waitFor(() => !!release)
+    await sup.stopByUid(PERSISTENT_UID, { explicit: true })
+    release(true)
+    await new Promise(resolve => setTimeout(resolve, 5))
+    expect(published).toBe(0)
+    expect(sup.list()[0]?.state).toBe('sleeping')
+  })
+
+  for (const nextGeneration of ['sleeping', 'wake', 'restart'] as const) {
+    it(`discards late same-number validation after stop with ${nextGeneration} generation`, async () => {
+      await mkdir()
+      const first = fakeProc(4242)
+      const second = fakeProc(4243)
+      const pending: Array<() => void> = []
+      const published: Array<number | undefined> = []
+      const completed: number[] = []
+      const check = async (pid: number) => {
+        await new Promise<void>(resolve => { pending.push(resolve) })
+        completed.push(pid)
+      }
+      let launches = 0
+      const sup = new SiteSupervisor({
+        resolver: resolverFor(stacksSite({
+          upstreamPort: 3000, listen: { port: 'upstream', resolvedAddress: '127.0.0.2' },
+          routes: [{ portEnv: 'PORT', readyGate: true }],
+        })), rpxDir,
+        assertSameNumberUpstreamIsLoopback: check,
+        launcher: () => launches++ === 0 ? first.handle : second.handle,
+        probePort: async () => true,
+        publishRuntime: async (_site, runtime) => { published.push(runtime.pid) },
+        clearRuntimeAndRoutes: async () => {},
+      })
+      supervisors.push(sup)
+      try {
+        await sup.startByUid(PERSISTENT_UID)
+        await waitFor(() => pending.length === 1)
+        await sup.stopByUid(PERSISTENT_UID, { explicit: true })
+        if (nextGeneration === 'wake')
+          await sup.onRequest('myapp.localhost')
+        else if (nextGeneration === 'restart')
+          await sup.restartByUid(PERSISTENT_UID)
+        if (nextGeneration !== 'sleeping') {
+          await waitFor(() => pending.length === 2)
+          pending[1]!()
+          await waitFor(() => sup.list()[0]?.state === 'running')
+        }
+        pending[0]!()
+        await waitFor(() => completed.includes(4242))
+        await new Promise(resolve => setTimeout(resolve, 5))
+        expect(published).toHaveLength(nextGeneration === 'sleeping' ? 0 : 1)
+        expect(published).toStrictEqual(nextGeneration === 'sleeping' ? [] : [4243])
+        expect(sup.list()[0]?.state).toBe(nextGeneration === 'sleeping' ? 'sleeping' : 'running')
+      }
+      finally {
+        for (const release of pending) release()
+        await sup.stopAll()
+      }
+    })
+  }
+
+  it('treats detach as intentional and never clears runtime twice on process exit', async () => {
+    await mkdir()
+    const proc = fakeProc(4242)
+    const calls: string[] = []
+    const sup = new SiteSupervisor({
+      resolver: resolverFor(stacksSite({ generation: 1 })), rpxDir,
+      launcher: () => proc.handle, pickPort: async preferred => preferred, probePort: async () => true,
+      publishRuntime: async () => {}, clearRuntimeAndRoutes: async () => { calls.push('clear') },
+    })
+    supervisors.push(sup)
+    await sup.startByUid(PERSISTENT_UID)
+    await waitFor(() => sup.list()[0]?.state === 'running')
+    await sup.detachByUid(PERSISTENT_UID, 1)
+    await Promise.resolve()
+    expect(calls).toEqual(['clear'])
+  })
+
   it('returns unknown for a host that resolves to no site', async () => {
     await mkdir()
     const sup = new SiteSupervisor({ resolver: resolverFor(null), rpxDir, registryDir: rpxDir })
@@ -74,7 +189,7 @@ describe('SiteSupervisor', () => {
 
   it('boots a site on first request and reports starting', async () => {
     await mkdir()
-    const launched: string[] = []
+    const launched: Array<string | string[]> = []
     const activating: string[] = []
     const proc = fakeProc(4242)
     const launcher: SiteLauncher = (spec) => {
@@ -136,6 +251,59 @@ describe('SiteSupervisor', () => {
     expect(captured.RPX_SITE_HOST).toBe('myapp.localhost')
   })
 
+  it('starts a registry-owned site by id once and executes argv directly', async () => {
+    await mkdir()
+    const proc = fakeProc(313)
+    const launches: Array<string | string[]> = []
+    const site = stacksSite({
+      id: 'managed',
+      command: ['pnpm', 'dev'] as unknown as string,
+      source: 'registry' as ResolvedSite['source'],
+      generation: 3,
+    })
+    const sup = new SiteSupervisor({
+      resolver: resolverFor(site),
+      rpxDir,
+      registryDir: rpxDir,
+      launcher: (spec) => { launches.push(spec.command); return proc.handle },
+      pickPort: async preferred => preferred,
+      probePort: async () => false,
+      clearRuntimeAndRoutes: async () => undefined,
+      pollIntervalMs: 5,
+    })
+    supervisors.push(sup)
+
+    expect((await sup.startById('managed')).kind).toBe('starting')
+    expect((await sup.startById('managed')).kind).toBe('starting')
+    expect(launches).toEqual([['pnpm', 'dev']])
+    expect(sup.list()).toEqual([expect.objectContaining({
+      id: 'managed', source: 'registry', status: 'starting', pid: 313, activeConnections: 0,
+    })])
+  })
+
+  it('stops a registry-owned site by id without deleting its definition', async () => {
+    await mkdir()
+    const proc = fakeProc(314)
+    const removed: string[] = []
+    const site = stacksSite({ id: 'managed', source: 'registry' as ResolvedSite['source'] })
+    const sup = new SiteSupervisor({
+      resolver: resolverFor(site),
+      rpxDir,
+      registryDir: rpxDir,
+      launcher: () => proc.handle,
+      pickPort: async preferred => preferred,
+      probePort: async () => false,
+      removeEntry: async id => { removed.push(id) },
+      pollIntervalMs: 5,
+    })
+    supervisors.push(sup)
+
+    await sup.startById('managed')
+    await sup.stopById('managed')
+    expect(proc.signals).toContain('SIGTERM')
+    expect(removed).toEqual([])
+  })
+
   it('publishes a registry entry with pathRewrites once the ready gate passes', async () => {
     await mkdir()
     const proc = fakeProc(777)
@@ -174,6 +342,34 @@ describe('SiteSupervisor', () => {
     await waitFor(async () => (await sup.onRequest('myapp.localhost')).kind === 'ready')
   })
 
+  it('does not create a config-owned runtime projection for a dedicated input', async () => {
+    await mkdir()
+    const proc = fakeProc(778)
+    const written: RegistryEntry[] = []
+    const site = stacksSite({
+      id: 'config-dedicated',
+      host: 'config-dedicated',
+      source: 'config',
+      listen: { protocol: 'http', address: '127.0.0.2', port: 8443, resolvedAddress: '127.0.0.2', resolvedPort: 8443 },
+      routes: [{ path: '/', portEnv: 'PORT', defaultPort: 3000, readyGate: true }],
+    })
+    const sup = new SiteSupervisor({
+      resolver: resolverFor(site),
+      rpxDir,
+      registryDir: rpxDir,
+      launcher: () => proc.handle,
+      pickPort: async preferred => preferred,
+      probePort: async () => true,
+      writeEntry: async entry => { written.push(entry) },
+      pollIntervalMs: 5,
+    })
+    supervisors.push(sup)
+
+    await sup.startById(site.id!)
+
+    expect(written).toEqual([])
+  })
+
   it('fails the site when the process exits before becoming ready', async () => {
     await mkdir()
     const proc = fakeProc(9)
@@ -192,6 +388,65 @@ describe('SiteSupervisor', () => {
     await waitFor(async () => (await sup.onRequest('myapp.localhost')).kind === 'failed', 2000)
     const status = await sup.onRequest('myapp.localhost')
     expect(status.kind).toBe('failed')
+  })
+
+  it('moves a site to failed when readiness validation throws', async () => {
+    await mkdir()
+    const proc = fakeProc(10)
+    const site = stacksSite({ id: 'managed', source: 'registry', generation: 1 })
+    const sup = new SiteSupervisor({
+      resolver: resolverFor(site),
+      rpxDir,
+      registryDir: rpxDir,
+      launcher: () => proc.handle,
+      pickPort: async preferred => preferred,
+      probePort: async () => true,
+      updateManagedRuntime: async () => { throw new Error('unsafe bind') },
+      clearRuntimeAndRoutes: async () => undefined,
+      pollIntervalMs: 5,
+    })
+    supervisors.push(sup)
+
+    await sup.startById('managed')
+    await waitFor(() => sup.statusById('managed').kind === 'failed')
+    expect(sup.statusById('managed')).toMatchObject({ kind: 'failed', error: expect.stringContaining('unsafe bind') })
+  })
+
+  it('uses generation-safe removal when a sleeping managed CWD disappears', async () => {
+    await mkdir()
+    const removed: Array<[string, number]> = []
+    const site = stacksSite({
+      id: 'missing-cwd', source: 'registry', generation: 7, dir: path.join(rpxDir, 'missing'), checkCwdOnIdle: true,
+    })
+    const sup = new SiteSupervisor({
+      resolver: resolverFor(site),
+      rpxDir,
+      registryDir: rpxDir,
+      removePersistentService: async (uid, generation) => { removed.push([uid, generation]) },
+      reapIntervalMs: 5,
+    })
+    supervisors.push(sup)
+
+    await waitFor(() => removed.length > 0)
+    expect(removed).toEqual([[PERSISTENT_UID, 7]])
+  })
+
+  it('reaps a uid-only persistent service when its CWD disappears', async () => {
+    await mkdir()
+    const removed: Array<[string, number]> = []
+    const site = stacksSite({
+      id: undefined, uid: PERSISTENT_UID, source: 'registry', generation: 8,
+      dir: path.join(rpxDir, 'missing'), checkCwdOnIdle: true,
+    })
+    const sup = new SiteSupervisor({
+      resolver: resolverFor(site), rpxDir, registryDir: rpxDir,
+      removePersistentService: async (uid, generation) => { removed.push([uid, generation]) },
+      reapIntervalMs: 5,
+    })
+    supervisors.push(sup)
+
+    await waitFor(() => removed.length > 0)
+    expect(removed).toEqual([[PERSISTENT_UID, 8]])
   })
 
   it('reaps an idle site, signalling and removing its routes', async () => {
@@ -318,6 +573,417 @@ describe('SiteSupervisor', () => {
     finally {
       warnSpy.mockRestore()
     }
+  })
+})
+
+describe('SiteSupervisor uid lifecycle', () => {
+  let rpxDir: string
+  const supervisors: SiteSupervisor[] = []
+
+  afterEach(async () => {
+    await Promise.all(supervisors.map(supervisor => supervisor.stopAll()))
+    supervisors.length = 0
+    if (rpxDir)
+      await fsp.rm(rpxDir, { recursive: true, force: true }).catch(() => {})
+  })
+
+  async function mkdir(): Promise<string> {
+    rpxDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'rpx-uid-sites-'))
+    return rpxDir
+  }
+
+  for (const mode of ['spawn', 'readiness', 'exit', 'success'] as const) {
+    it(`waits for control readiness and rejects ${mode} failures`, async () => {
+      await mkdir()
+      const proc = fakeProc(990)
+      let ready = false
+      const supervisor = new SiteSupervisor({
+        resolver: resolverFor(stacksSite({ uid: PERSISTENT_UID, persistence: 'persistent', source: 'registry', generation: 1 })),
+        rpxDir, registryDir: rpxDir,
+        launcher: () => { if (mode === 'spawn') throw new Error('spawn failed'); return proc.handle },
+        probePort: async () => ready, pickPort: async preferred => preferred,
+        publishRuntime: async () => undefined, clearRuntimeAndRoutes: async () => undefined,
+        startupTimeoutMs: 50, pollIntervalMs: 5, killGraceMs: 5,
+      })
+      supervisors.push(supervisor)
+      await supervisor.startByUid(PERSISTENT_UID)
+      const pending = supervisor.waitUntilRunning(PERSISTENT_UID)
+      if (mode === 'exit') proc.exit(1)
+      if (mode === 'success') {
+        ready = true
+        expect(await pending).toMatchObject({ state: 'running' })
+      }
+      else {
+        await expect(pending).rejects.toThrow(mode === 'spawn' ? /spawn failed/ : /ready|timed out/)
+        expect(supervisor.list()[0]).toMatchObject({ state: 'failed' })
+      }
+    })
+  }
+
+  it('keeps an ephemeral definition and listener after idle sleep', async () => {
+    await mkdir()
+    const launches: number[] = []
+    const closedListeners: ServiceUid[] = []
+    const procs = [fakeProc(901), fakeProc(902)]
+    let now = 1_000
+    const supervisor = new SiteSupervisor({
+      resolver: resolverFor(null),
+      rpxDir,
+      registryDir: rpxDir,
+      launcher: () => {
+        const proc = procs[launches.length]!
+        launches.push(proc.handle.pid)
+        return proc.handle
+      },
+      generateUid: () => EPHEMERAL_UID,
+      probePort: async () => true,
+      pickPort: async preferred => preferred,
+      now: () => now,
+      bindListener: async () => undefined,
+      closeListener: async uid => { closedListeners.push(uid) },
+      publishRuntime: async () => undefined,
+      clearRuntimeAndRoutes: async () => undefined,
+      reapIntervalMs: 60_000,
+    })
+    supervisors.push(supervisor)
+
+    const created = await supervisor.createEphemeral(managedDefinition({ upstreamPort: 3000 }))
+    await waitFor(() => supervisor.list()[0]?.state === 'running')
+    now += 26
+    await supervisor.reapIdleNow()
+
+    expect(supervisor.list()).toContainEqual(expect.objectContaining({ uid: created.uid, persistence: 'ephemeral', state: 'sleeping' }))
+    expect(closedListeners).not.toContain(created.uid)
+    await supervisor.startByUid(created.uid)
+    await waitFor(() => supervisor.list()[0]?.state === 'running')
+    expect(launches).toHaveLength(2)
+  })
+
+  it('deletes an ephemeral definition on explicit stop after clearing public runtime', async () => {
+    await mkdir()
+    const closedListeners: ServiceUid[] = []
+    const events: string[] = []
+    const supervisor = new SiteSupervisor({
+      resolver: resolverFor(null),
+      rpxDir,
+      registryDir: rpxDir,
+      launcher: () => fakeProc(903).handle,
+      generateUid: () => EPHEMERAL_UID,
+      probePort: async () => true,
+      pickPort: async preferred => preferred,
+      publishRuntime: async () => { events.push('publish') },
+      clearRuntimeAndRoutes: async () => { events.push('clear') },
+      bindListener: async () => undefined,
+      closeListener: async uid => { events.push('close'); closedListeners.push(uid) },
+      onEphemeralSetChanged: async () => { events.push('changed') },
+    })
+    supervisors.push(supervisor)
+
+    const created = await supervisor.createEphemeral(managedDefinition())
+    await supervisor.stopByUid(created.uid, { explicit: true })
+
+    expect(supervisor.list().some(service => service.uid === created.uid)).toBe(false)
+    expect(closedListeners).toContain(created.uid)
+    expect(events.indexOf('clear')).toBeLessThan(events.indexOf('close'))
+    expect(events).toContain('changed')
+  })
+
+  it('keeps persistent definitions sleeping on explicit stop and keys single flight by uid', async () => {
+    await mkdir()
+    const launches: number[] = []
+    const site = stacksSite({ uid: PERSISTENT_UID, persistence: 'persistent', source: 'registry', generation: 2 })
+    const proc = fakeProc(904)
+    const supervisor = new SiteSupervisor({
+      resolver: resolverFor(site),
+      rpxDir,
+      registryDir: rpxDir,
+      launcher: () => { launches.push(1); return proc.handle },
+      probePort: async () => false,
+      pickPort: async preferred => preferred,
+      clearRuntimeAndRoutes: async () => undefined,
+    })
+    supervisors.push(supervisor)
+
+    await Promise.all([supervisor.startByUid(PERSISTENT_UID), supervisor.startByUid(PERSISTENT_UID)])
+    await supervisor.stopByUid(PERSISTENT_UID, { explicit: true })
+
+    expect(launches).toHaveLength(1)
+    expect(supervisor.list()).toContainEqual(expect.objectContaining({ uid: PERSISTENT_UID, persistence: 'persistent', state: 'sleeping' }))
+  })
+
+  it('keeps a ready persistent service sleeping after an explicit stop and restarts it', async () => {
+    await mkdir()
+    const procs = [fakeProc(908), fakeProc(909)]
+    const site = stacksSite({ uid: PERSISTENT_UID, persistence: 'persistent', source: 'registry', generation: 2 })
+    const supervisor = new SiteSupervisor({
+      resolver: resolverFor(site),
+      rpxDir,
+      registryDir: rpxDir,
+      launcher: () => procs.shift()!.handle,
+      probePort: async () => true,
+      pickPort: async preferred => preferred,
+      publishRuntime: async () => undefined,
+      clearRuntimeAndRoutes: async () => undefined,
+    })
+    supervisors.push(supervisor)
+
+    await supervisor.startByUid(PERSISTENT_UID)
+    await waitFor(() => supervisor.list()[0]?.state === 'running')
+    await supervisor.stopByUid(PERSISTENT_UID, { explicit: true })
+
+    expect(supervisor.list()).toContainEqual(expect.objectContaining({ uid: PERSISTENT_UID, state: 'sleeping' }))
+    await supervisor.startByUid(PERSISTENT_UID)
+    await waitFor(() => supervisor.list()[0]?.state === 'running')
+    expect(supervisor.list()).toContainEqual(expect.objectContaining({ uid: PERSISTENT_UID, state: 'running' }))
+  })
+
+  it('does not reap a starting service before its startup timeout', async () => {
+    await mkdir()
+    const proc = fakeProc(910)
+    let now = 1_000
+    const site = stacksSite({ uid: PERSISTENT_UID, persistence: 'persistent', source: 'registry', generation: 2, idleTimeoutMs: 25, checkCwdOnIdle: false })
+    const supervisor = new SiteSupervisor({
+      resolver: resolverFor(site),
+      rpxDir,
+      registryDir: rpxDir,
+      launcher: () => proc.handle,
+      probePort: async () => false,
+      pickPort: async preferred => preferred,
+      now: () => now,
+      startupTimeoutMs: 100,
+      clearRuntimeAndRoutes: async () => undefined,
+    })
+    supervisors.push(supervisor)
+
+    await supervisor.startByUid(PERSISTENT_UID)
+    now += 26
+    await supervisor.reapIdleNow()
+
+    expect(proc.signals).toEqual([])
+    expect(supervisor.list()).toContainEqual(expect.objectContaining({ uid: PERSISTENT_UID, state: 'starting' }))
+  })
+
+  it('retries a failed start after the restart delay', async () => {
+    await mkdir()
+    const recovered = fakeProc(911)
+    let now = 1_000
+    let attempts = 0
+    const site = stacksSite({ uid: PERSISTENT_UID, persistence: 'persistent', source: 'registry', generation: 2 })
+    const supervisor = new SiteSupervisor({
+      resolver: resolverFor(site),
+      rpxDir,
+      registryDir: rpxDir,
+      launcher: () => {
+        attempts++
+        if (attempts === 1)
+          throw new Error('first launch fails')
+        return recovered.handle
+      },
+      probePort: async () => true,
+      pickPort: async preferred => preferred,
+      now: () => now,
+      restartDelayMs: 25,
+      clearRuntimeAndRoutes: async () => undefined,
+    })
+    supervisors.push(supervisor)
+
+    await supervisor.startByUid(PERSISTENT_UID)
+    now += 26
+    await supervisor.startByUid(PERSISTENT_UID)
+
+    expect(attempts).toBe(2)
+    expect(supervisor.list()).toContainEqual(expect.objectContaining({ uid: PERSISTENT_UID, state: 'starting' }))
+  })
+
+  it('rejects a static definition passed to the managed ephemeral API', async () => {
+    await mkdir()
+    const supervisor = new SiteSupervisor({ resolver: resolverFor(null), rpxDir, registryDir: rpxDir })
+    supervisors.push(supervisor)
+
+    await expect(supervisor.createEphemeral({ ...managedDefinition(), kind: 'static' } as never)).rejects.toThrow(/managed/i)
+  })
+
+  it('keeps an identity-free ephemeral definition free of a public id', async () => {
+    await mkdir()
+    const supervisor = new SiteSupervisor({
+      resolver: resolverFor(null), rpxDir, registryDir: rpxDir, generateUid: () => EPHEMERAL_UID,
+      launcher: () => fakeProc(914).handle, probePort: async () => false, pickPort: async preferred => preferred,
+    })
+    supervisors.push(supervisor)
+
+    const created = await supervisor.createEphemeral(managedDefinition({ id: undefined, to: undefined }))
+
+    expect(created.id).toBeUndefined()
+    expect(supervisor.list()).toContainEqual(expect.objectContaining({ uid: EPHEMERAL_UID, id: undefined }))
+  })
+
+  it('cleans every runtime and ephemeral listener during shutdown', async () => {
+    await mkdir()
+    const persistent = stacksSite({ uid: PERSISTENT_UID, persistence: 'persistent', source: 'registry', generation: 2 })
+    const proc = fakeProc(912)
+    const closed: ServiceUid[] = []
+    const supervisor = new SiteSupervisor({
+      resolver: resolverFor(persistent),
+      rpxDir, registryDir: rpxDir,
+      launcher: () => proc.handle, probePort: async () => false, pickPort: async preferred => preferred,
+      generateUid: () => EPHEMERAL_UID,
+      closeListener: async uid => { closed.push(uid) },
+      clearRuntimeAndRoutes: async () => undefined,
+    })
+    supervisors.push(supervisor)
+
+    await supervisor.startByUid(PERSISTENT_UID)
+    await supervisor.createEphemeral(managedDefinition())
+    await supervisor.stopAll()
+
+    expect(proc.signals).toContain('SIGTERM')
+    expect(supervisor.list()).toEqual([])
+    expect(closed).toEqual([EPHEMERAL_UID])
+  })
+
+  it('clears runtime before signalling and closing an ephemeral listener during shutdown', async () => {
+    await mkdir()
+    const events: string[] = []
+    let finishClear!: () => void
+    const clearComplete = new Promise<void>((resolve) => { finishClear = resolve })
+    const proc = fakeProc(913)
+    proc.handle.stop = (signal = 'SIGTERM') => {
+      events.push(signal)
+      proc.signals.push(signal)
+      proc.exit(null)
+    }
+    const supervisor = new SiteSupervisor({
+      resolver: resolverFor(null),
+      rpxDir, registryDir: rpxDir, generateUid: () => EPHEMERAL_UID,
+      launcher: () => proc.handle, probePort: async () => false, pickPort: async preferred => preferred,
+      clearRuntimeAndRoutes: async () => {
+        events.push('clear start')
+        await clearComplete
+        events.push('clear complete')
+      },
+      closeListener: async () => { events.push('listener close') },
+    })
+    supervisors.push(supervisor)
+
+    await supervisor.createEphemeral(managedDefinition())
+    const shutdown = supervisor.stopAll()
+    finishClear()
+    await shutdown
+
+    expect(events).toEqual(['clear start', 'clear complete', 'SIGTERM', 'listener close'])
+  })
+
+  it('surfaces shutdown cleanup failures after attempting every cleanup', async () => {
+    await mkdir()
+    const site = stacksSite({ uid: EPHEMERAL_UID, persistence: 'ephemeral', source: 'registry', generation: 2 })
+    const proc = fakeProc(913)
+    const closed: ServiceUid[] = []
+    const supervisor = new SiteSupervisor({
+      resolver: resolverFor(site),
+      rpxDir, registryDir: rpxDir, launcher: () => proc.handle,
+      probePort: async () => false, pickPort: async preferred => preferred,
+      clearRuntimeAndRoutes: async () => { throw new Error('clear failed') },
+      closeListener: async uid => { closed.push(uid) },
+    })
+    supervisors.push(supervisor)
+
+    await supervisor.startByUid(EPHEMERAL_UID)
+    await expect(supervisor.stopAll()).rejects.toThrow(/clear failed/)
+    expect(proc.signals).toContain('SIGTERM')
+    expect(closed).toEqual([EPHEMERAL_UID])
+    expect(supervisor.list()).toEqual([])
+  })
+
+  it('accepts every public lifecycle state in the snapshot contract', () => {
+    const active: SiteSnapshot['state'] = 'active'
+    expect(active).toBe('active')
+  })
+
+  it('projects an internal ready site as the public running state', async () => {
+    await mkdir()
+    const supervisor = new SiteSupervisor({
+      resolver: resolverFor(null), rpxDir, registryDir: rpxDir, generateUid: () => EPHEMERAL_UID,
+      launcher: () => fakeProc(915).handle, probePort: async () => true, pickPort: async preferred => preferred,
+      publishRuntime: async () => undefined,
+    })
+    supervisors.push(supervisor)
+
+    await supervisor.createEphemeral(managedDefinition({ upstreamPort: 3000 }))
+    await waitFor(() => supervisor.list()[0]?.state === 'running')
+
+    expect(supervisor.list()[0]).toMatchObject({ state: 'running', status: 'ready' })
+  })
+
+  it('detaches a persistent runtime when its uid generation is replaced', async () => {
+    await mkdir()
+    const proc = fakeProc(907)
+    let current = stacksSite({ uid: PERSISTENT_UID, persistence: 'persistent', source: 'registry', generation: 2 })
+    const resolver: SiteResolver = {
+      resolve: () => current,
+      resolveId: () => current,
+      list: () => [current],
+    }
+    const supervisor = new SiteSupervisor({
+      resolver,
+      rpxDir,
+      registryDir: rpxDir,
+      launcher: () => proc.handle,
+      probePort: async () => false,
+      pickPort: async preferred => preferred,
+      clearRuntimeAndRoutes: async () => undefined,
+    })
+    supervisors.push(supervisor)
+
+    await supervisor.startByUid(PERSISTENT_UID)
+    current = stacksSite({ uid: PERSISTENT_UID, persistence: 'persistent', source: 'registry', generation: 3 })
+    await supervisor.reconcileDefinitions()
+
+    expect(proc.signals).toContain('SIGTERM')
+    expect(supervisor.list()).toEqual([])
+  })
+
+  it('uses uid log paths and publishes ready services as running', async () => {
+    await mkdir()
+    const proc = fakeProc(905)
+    const supervisor = new SiteSupervisor({
+      resolver: resolverFor(null),
+      rpxDir,
+      registryDir: rpxDir,
+      launcher: () => proc.handle,
+      generateUid: () => EPHEMERAL_UID,
+      probePort: async () => true,
+      pickPort: async preferred => preferred,
+      publishRuntime: async () => undefined,
+    })
+    supervisors.push(supervisor)
+
+    await supervisor.createEphemeral(managedDefinition({ upstreamPort: 3000 }))
+    await waitFor(() => supervisor.list()[0]?.state === 'running')
+    expect(await fsp.stat(path.join(rpxDir, 'sites', `${EPHEMERAL_UID}.log`))).toBeDefined()
+  })
+
+  it('escalates to SIGKILL only after the SIGTERM grace period', async () => {
+    await mkdir()
+    const signals: NodeJS.Signals[] = []
+    let resolveExit!: (code: number | null) => void
+    const supervisor = new SiteSupervisor({
+      resolver: resolverFor(null),
+      rpxDir,
+      registryDir: rpxDir,
+      generateUid: () => EPHEMERAL_UID,
+      launcher: () => ({ pid: 906, exited: new Promise(resolve => { resolveExit = resolve }), stop: signal => { signals.push(signal ?? 'SIGTERM') } }),
+      probePort: async () => false,
+      pickPort: async preferred => preferred,
+      killGraceMs: 5,
+    })
+    supervisors.push(supervisor)
+
+    const created = await supervisor.createEphemeral(managedDefinition())
+    const stopping = supervisor.stopByUid(created.uid, { explicit: true })
+    await new Promise(resolve => setTimeout(resolve, 10))
+    resolveExit(null)
+    await stopping
+    expect(signals).toEqual(['SIGTERM', 'SIGKILL'])
   })
 })
 

@@ -3,32 +3,12 @@ import { describe, expect, it, spyOn } from 'bun:test'
 import * as utils from '../src/utils'
 
 describe('utils', () => {
-  describe('proxyMaxRequestBodySize', () => {
-    it('defaults to a bounded 512 MiB and validates operator overrides', () => {
-      const original = process.env.RPX_MAX_REQUEST_BODY_SIZE
-      try {
-        delete process.env.RPX_MAX_REQUEST_BODY_SIZE
-        expect(utils.proxyMaxRequestBodySize()).toBe(512 * 1024 * 1024)
-        process.env.RPX_MAX_REQUEST_BODY_SIZE = '301989888'
-        expect(utils.proxyMaxRequestBodySize()).toBe(301989888)
-        for (const value of ['0', '-1', 'NaN', 'Infinity', '1.5', '9007199254740992']) {
-          process.env.RPX_MAX_REQUEST_BODY_SIZE = value
-          expect(() => utils.proxyMaxRequestBodySize()).toThrow('positive safe integer')
-        }
-      }
-      finally {
-        if (original === undefined)
-          delete process.env.RPX_MAX_REQUEST_BODY_SIZE
-        else
-          process.env.RPX_MAX_REQUEST_BODY_SIZE = original
-      }
-    })
-  })
-
   describe('authorizeSystemAccess', () => {
     it('accepts cached sudo credentials without prompting', () => {
       const commands: string[] = []
       const authorized = utils.authorizeSystemAccess({
+        isProcessElevated: () => false,
+        getSudoPassword: () => undefined,
         exec: ((command: string) => {
           commands.push(command)
           return Buffer.from('')
@@ -42,6 +22,8 @@ describe('utils', () => {
     it('fails immediately for non-interactive callers without cached credentials', () => {
       const commands: string[] = []
       const authorized = utils.authorizeSystemAccess({
+        isProcessElevated: () => false,
+        getSudoPassword: () => undefined,
         exec: ((command: string) => {
           commands.push(command)
           throw new Error('sudo password required')
@@ -56,6 +38,8 @@ describe('utils', () => {
       const commands: string[] = []
       const authorized = utils.authorizeSystemAccess({
         interactive: true,
+        isProcessElevated: () => false,
+        getSudoPassword: () => undefined,
         exec: ((command: string) => {
           commands.push(command)
           if (command === 'sudo -n true')
@@ -93,67 +77,6 @@ describe('utils', () => {
       expect(utils.shouldReusePort()).toBe(false)
       process.env.RPX_REUSE_PORT = '0'
       expect(utils.shouldReusePort()).toBe(false)
-      restore()
-    })
-  })
-
-  describe('shouldServeHttp2', () => {
-    const original = process.env.RPX_HTTP2
-    const restore = () => {
-      if (original === undefined)
-        delete process.env.RPX_HTTP2
-      else
-        process.env.RPX_HTTP2 = original
-    }
-
-    it('is off by default and adds nothing to the listener', () => {
-      delete process.env.RPX_HTTP2
-      expect(utils.shouldServeHttp2()).toBe(false)
-      expect(utils.http2ServeOptions({ cert: 'c', key: 'k' })).toEqual({})
-      restore()
-    })
-
-    it('opts in on "1" or "true" only, and only for a TLS listener', () => {
-      process.env.RPX_HTTP2 = '1'
-      expect(utils.shouldServeHttp2()).toBe(true)
-      expect(utils.http2ServeOptions({ cert: 'c', key: 'k' })).toEqual({ http2: true })
-      expect(utils.http2ServeOptions([{ serverName: 'a.test', cert: 'c', key: 'k' }])).toEqual({ http2: true })
-      expect(utils.http2ServeOptions(null)).toEqual({})
-      expect(utils.http2ServeOptions(undefined)).toEqual({})
-      process.env.RPX_HTTP2 = 'true'
-      expect(utils.shouldServeHttp2()).toBe(true)
-      process.env.RPX_HTTP2 = 'yes'
-      expect(utils.shouldServeHttp2()).toBe(false)
-      process.env.RPX_HTTP2 = '0'
-      expect(utils.shouldServeHttp2()).toBe(false)
-      restore()
-    })
-  })
-
-  describe('proxyIdleTimeout', () => {
-    const original = process.env.RPX_IDLE_TIMEOUT
-    const restore = () => {
-      if (original === undefined)
-        delete process.env.RPX_IDLE_TIMEOUT
-      else
-        process.env.RPX_IDLE_TIMEOUT = original
-    }
-
-    it('gives an upstream two minutes to answer, not Bun\'s ten seconds', () => {
-      delete process.env.RPX_IDLE_TIMEOUT
-      expect(utils.proxyIdleTimeout()).toBe(120)
-      restore()
-    })
-
-    it('takes RPX_IDLE_TIMEOUT, within what Bun accepts', () => {
-      process.env.RPX_IDLE_TIMEOUT = '30'
-      expect(utils.proxyIdleTimeout()).toBe(30)
-      process.env.RPX_IDLE_TIMEOUT = '0'
-      expect(utils.proxyIdleTimeout()).toBe(0)
-      process.env.RPX_IDLE_TIMEOUT = '900'
-      expect(utils.proxyIdleTimeout()).toBe(255)
-      process.env.RPX_IDLE_TIMEOUT = 'soon'
-      expect(utils.proxyIdleTimeout()).toBe(120)
       restore()
     })
   })

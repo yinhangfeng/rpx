@@ -16,22 +16,35 @@
  * paths are reachable without touching `~/.stacks/rpx` or :443.
  */
 /* eslint-disable no-console */
-import type { LocalCaConfig, OnDemandSitesConfig, OnDemandTlsConfig, ProductionTlsConfig, ProxyOptions, SSLConfig, TlsOption } from './types'
+import type { LocalCaConfig, OnDemandSitesConfig, OnDemandTlsConfig, PathRewrite, ProductionTlsConfig, ProxyOptions, SSLConfig, TlsOption } from './types'
 import type { DefaultTlsContext } from './sni'
 import type { OnNoRoute, ProxyRoute, ProxyServer as ProxyServerLike } from './proxy-handler'
 import { spawn as nodeSpawn } from 'node:child_process'
+import { AsyncResource } from 'node:async_hooks'
+import { randomUUID } from 'node:crypto'
 import * as fsp from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { isIP } from 'node:net'
+import { homedir, networkInterfaces } from 'node:os'
 import * as path from 'node:path'
 import * as process from 'node:process'
+import { loadDashboardConfig } from './dashboard-config'
+import type { DashboardConfig, DashboardOptions } from './dashboard-config'
+import { loadMachineConfig } from './machine-config'
+import { createDashboardSiteMiddleware, startManagementListener } from './dashboard-server'
+import type { ActionResult, ActionVerb, ManagementListenerHandle } from './dashboard-server'
+import { buildGlobalStatus, buildSiteStatus } from './dashboard-status'
+import type { GlobalStatusDto, SiteStatusDto } from './dashboard-status'
+import { version } from './version'
 import { log } from './logger'
 import {
   buildRegistryTlsProxyOptions,
   certIncludesSanHostnames,
+  certIncludesSanIps,
   checkExistingCertificates,
   clearSslConfigCache,
   devSslToSniEntries,
   generateCertificate,
+  localMachineIps,
   SHARED_DEV_HOST_CERT_PATH,
 } from './https'
 import { createUpstreamPool, primaryUpstreamUrl, resolveUpstreamUrls, startHealthChecks, stopHealthChecks } from './load-balancer'
@@ -39,30 +52,47 @@ import type { UpstreamPool } from './load-balancer'
 import { createProxyFetchHandler, createProxyWebSocketHandler } from './proxy-handler'
 import { resolveImgx } from './imgx'
 import { readAcmeChallenge } from './acme-challenge'
-import { matchesWildcard, reactiveIssuanceAllowed } from './host-match'
 import { buildHostRoutes, matchHostList, matchHostRoute, normalizePathPrefix } from './host-routes'
 import type { HostRoutes } from './host-routes'
-import { buildListenerTls, buildSniTlsConfig, capTlsContexts, fallbackTlsContext, withLowMemoryTls } from './sni'
+import { buildListenerTls, buildSniTlsConfig, capTlsContexts, withLowMemoryTls } from './sni'
+import type { SniTlsEntry } from './sni'
+import { chownToInvokingUser } from './file-owner'
 import { ensureLocalCa, resolveLocalCaConfig } from './local-ca'
 import { OnDemandCertManager, resolveCertificateReloadStrategy } from './on-demand'
-import { createSiteResolver } from './site-resolver'
+import { createManagedSiteResolver, createSiteResolver } from './site-resolver'
+import type { ResolvedSite } from './site-resolver'
+import type { ServiceUid } from './service-identity'
+import { generateServiceUid } from './service-identity'
+import { findAvailablePort } from './port-manager'
+import type { ServiceView } from './service-selector'
+import type { SiteSupervisorOptions } from './site-supervisor'
 import { SiteSupervisor } from './site-supervisor'
 import type { SiteSnapshot } from './site-supervisor'
 import { renderFailedPage, renderStartingPage } from './site-splash'
 import { resolveStaticRoute } from './static-files'
 import { resolveAuth } from './auth'
-import { gcStaleEntries, getRegistryDir, isPidAlive, readAll, watchRegistry } from './registry'
-import type { RegistryEntry } from './registry'
+import { gcStaleEntries, getRegistryDir, isManagedEntry, isPidAlive, isRoutableEntry, readAll, readEntry, updatePersistentRuntime, withRegistryTransaction, watchRegistry } from './registry'
+import type { ListenerTarget, RegistryEntry } from './registry'
 import { removeStaleRpxHosts } from './hosts'
 import {
   reconcileStaleDevelopmentDns,
   syncDevelopmentDnsFromRegistry,
   tearDownDevelopmentDns,
 } from './dns'
-import { debugLog, execSudoSync, http2ServeOptions, proxyMaxRequestBodySize, shouldReusePort } from './utils'
+import { debugLog, execSudoSync, shouldReusePort } from './utils'
+import { applyControlRequest, claimControlRequestExecution, completeControlRequestExecution, listControlRequests, removeControlRequest, recoverControlRequestsForOtherDaemonInstances, removeDaemonState, writeDaemonState } from './daemon-control'
+import { DedicatedListenerRegistry } from './dedicated-listeners'
+import type { DedicatedListenerHandle, ListenerTargetDeps } from './dedicated-listeners'
+import type { ProxyFetchHandler } from './proxy-handler'
+import { removeEphemeralClaims, writeEphemeralClaims } from './daemon-control'
 
 export interface DaemonOptions {
   verbose?: boolean
+  listenerFactory?: (uid: ServiceUid, target: ListenerTarget, fetch: ProxyFetchHandler) => Promise<DedicatedListenerHandle>
+  listenerTargetDeps?: ListenerTargetDeps
+  /** Default first port for automatic dedicated listeners. */
+  listenPortStart?: number
+  supervisorOptions?: Pick<SiteSupervisorOptions, 'launcher' | 'probePort' | 'pickPort' | 'discoverPorts' | 'reapIntervalMs' | 'pollIntervalMs' | 'restartDelayMs' | 'killGraceMs' | 'now'>
   /** Override `~/.stacks/rpx`. Used by tests to avoid touching the real dir. */
   rpxDir?: string
   /** Override the registry directory. Defaults to `<rpxDir>/registry.d`. */
@@ -73,6 +103,12 @@ export interface DaemonOptions {
   httpPort?: number
   /** Listener bind address. Defaults to `0.0.0.0`. */
   hostname?: string
+  /**
+   * Override the machine-level dashboard config (default `<rpxDir>/config.json`,
+   * dashboard enabled). `false` disables every dashboard surface. Tests inject
+   * high-port configs; embedders do not need to author a config file.
+   */
+  dashboard?: DashboardConfig
   /**
    * TLS bootstrap options forwarded to httpsConfig. `false` runs the daemon as
    * a plain-HTTP gateway: the proxy handler is served on `httpPort` and nothing
@@ -106,6 +142,8 @@ export interface DaemonOptions {
    * Only honored by the single-process daemon (ignored when `workers > 1`).
    */
   onDemandSites?: OnDemandSitesConfig
+  /** Enable persistent registry-owned process management. */
+  onDemand?: boolean
   /**
    * Directory an external ACME client (e.g. a `tlsx acme:renew --webroot <dir>`
    * cron) drops http-01 challenge tokens into. When set, the `:80` listener
@@ -208,6 +246,8 @@ export async function acquireDaemonLock(rpxDir: string = getDaemonRpxDir()): Pro
       finally {
         await fh.close()
       }
+      await chownToInvokingUser(rpxDir)
+      await chownToInvokingUser(pidPath)
       return pidPath
     }
     catch (err) {
@@ -274,7 +314,7 @@ function poolMatchesFrom(pool: UpstreamPool, from: RegistryEntry['from']): boole
  * Exported for tests, which exercise the entry-id-keyed pool cache/reconcile
  * logic directly rather than through a full daemon + live HTTP round trip.
  */
-export function entryToRoute(entry: RegistryEntry): ProxyRoute {
+export function entryToRoute(entry: RegistryEntry, activity?: ProxyRoute['activity']): ProxyRoute {
   const cleanUrls = entry.cleanUrls ?? false
   const basePath = normalizePathPrefix(entry.path)
   const auth = resolveAuth(entry.auth)
@@ -285,13 +325,17 @@ export function entryToRoute(entry: RegistryEntry): ProxyRoute {
       imgx: resolveImgx(entry.imgx),
       basePath,
       auth,
+      activity,
     }
   }
   const from = entry.from ?? 'localhost:1'
   const primaryFrom = primaryUpstreamUrl(from)
   const fromUrl = new URL(primaryFrom.startsWith('http') ? primaryFrom : `http://${primaryFrom}`)
 
-  let pool = registryUpstreamPools.get(entry.id)
+  const entryKey = entry.uid ?? entry.id
+  if (!entryKey)
+    throw new Error('registry route requires uid or id')
+  let pool = registryUpstreamPools.get(entryKey)
   // A registry entry keeps its `id` across in-place edits (e.g. `from` gets
   // updated to add/remove/replace an upstream). A cached pool that no longer
   // matches the entry's current upstream list is stale — rebuild it rather
@@ -303,7 +347,7 @@ export function entryToRoute(entry: RegistryEntry): ProxyRoute {
   if (!pool) {
     pool = createUpstreamPool(from, entry.loadBalancer)
     startHealthChecks(pool)
-    registryUpstreamPools.set(entry.id, pool)
+    registryUpstreamPools.set(entryKey, pool)
   }
 
   return {
@@ -315,6 +359,7 @@ export function entryToRoute(entry: RegistryEntry): ProxyRoute {
     pathRewrites: entry.pathRewrites,
     basePath,
     auth,
+    activity,
   }
 }
 
@@ -336,21 +381,34 @@ async function bootstrapTls(opts: DaemonOptions, registryDir: string, extraHosts
   // `extraHosts` covers on-demand sites that are booting but haven't published a
   // registry route yet — so their "starting…" splash is served with a cert that
   // already names them (no browser warning before the app even loads).
-  const registryHosts = [...new Set([...entries.map(e => e.to).filter(Boolean), ...extraHosts])]
+  const registryHosts = [...new Set([...entries.map(e => e.to).filter((host): host is string => Boolean(host)), ...extraHosts])]
   const primary = pickPrimaryRegistryHost(registryHosts)
   const hostnames = [...new Set([primary, ...registryHosts, 'rpx.localhost'])]
 
   const proxyOpts = buildRegistryTlsProxyOptions(registryHosts, primary, opts.verbose)
   if (typeof opts.https === 'object' && typeof proxyOpts.https === 'object')
     proxyOpts.https = { ...proxyOpts.https, ...opts.https }
+  // The IPs the leaf must answer for (every local/LAN address), so
+  // `https://<ip>:port` is trusted without per-IP config. Read back from the
+  // resolved options in case an `opts.https` override changed them, and keep
+  // only real IPs so a stray '' / non-IP override can't force endless regen.
+  const wantIps = (typeof proxyOpts.https === 'object'
+    && proxyOpts.https.altNameIPs?.filter((ip): ip is string => typeof ip === 'string' && isIP(ip) !== 0)) || []
 
   let sslConfig = await checkExistingCertificates(proxyOpts)
   // `force` regenerates even when the coverage check passes — needed for on-demand
   // hosts, because the dev cert's `*.localhost` wildcard makes the check think a
   // new `<app>.localhost` is already covered, yet Chrome rejects `*.localhost` and
   // demands an EXPLICIT per-host SAN. Forcing adds the host name literally.
-  if (sslConfig && (force || !certIncludesSanHostnames(SHARED_DEV_HOST_CERT_PATH, hostnames))) {
-    debugLog('daemon', `regenerating shared cert for host(s): ${hostnames.join(', ')}`, opts.verbose)
+  //
+  // The IP check is separate: tlsx's hostname SAN matcher never matches an
+  // iPAddress SAN, so a cert minted before this box grew a new NIC (or before
+  // rpx started covering LAN IPs at all) would silently miss it. Re-mint so
+  // `https://<new-ip>:port` is trusted too.
+  const coversHosts = certIncludesSanHostnames(SHARED_DEV_HOST_CERT_PATH, hostnames)
+  const coversIps = certIncludesSanIps(SHARED_DEV_HOST_CERT_PATH, wantIps)
+  if (sslConfig && (force || !coversHosts || !coversIps)) {
+    debugLog('daemon', `regenerating shared cert for host(s): ${hostnames.join(', ')}${coversIps ? '' : `; new IP SAN(s): ${wantIps.join(', ')}`}`, opts.verbose)
     clearSslConfigCache()
     sslConfig = null
   }
@@ -490,38 +548,13 @@ function installDaemonCrashGuards(): void {
 }
 
 /**
- * The daemon's gate for reactive issuance from a plaintext hit: the same
- * {@link reactiveIssuanceAllowed} the gateway (`startProxies`) applies, so a
- * host covered by a loaded wildcard route certificate (deeper names included)
- * never spends the domain's Let's Encrypt quota, and an unrouted host is not
- * issued for. One difference: with on-demand sites an unrouted host may be a
- * site about to boot, so it stays eligible unless a wildcard route covers it.
- */
-export function daemonReactiveIssuanceAllowed(
-  hostname: string,
-  routeHosts: Set<string>,
-  hasServerName: (name: string) => boolean,
-  onDemandSites = false,
-): boolean {
-  if (reactiveIssuanceAllowed(hostname, routeHosts, hasServerName))
-    return true
-  return onDemandSites && ![...routeHosts].some(pattern => matchesWildcard(hostname, pattern))
-}
-
-/**
  * The shared `:80` handler: serve ACME http-01 challenges, kick off on-demand
  * issuance for an approved-but-uncovered host, then 301 to HTTPS. The request
  * target is parsed defensively — scanners constantly send malformed/relative
  * targets, and a thrown `new URL` would reject the fetch handler and make Bun
  * drop the connection with no response. A bad target becomes a 400 instead.
- * `shouldEnsureCert` gates that issuance (see {@link daemonReactiveIssuanceAllowed}).
  */
-export function handleHttpRedirect(
-  req: Request,
-  onDemand: OnDemandCertManager | null,
-  acmeChallengeWebroot?: string,
-  shouldEnsureCert?: (host: string) => boolean,
-): Response {
+export function handleHttpRedirect(req: Request, onDemand: OnDemandCertManager | null, acmeChallengeWebroot?: string): Response {
   let u: URL
   try {
     u = new URL(req.url)
@@ -552,7 +585,7 @@ export function handleHttpRedirect(
 
   // First plaintext hit for an approved-but-uncovered host: kick off issuance so
   // the cert exists for the subsequent HTTPS request (don't block the redirect).
-  if (onDemand && !onDemand.hasCert(host) && (!shouldEnsureCert || shouldEnsureCert(host)))
+  if (onDemand && !onDemand.hasCert(host))
     onDemand.ensureCert(host).catch(() => {})
 
   return new Response(null, {
@@ -569,10 +602,24 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   const verbose = opts.verbose ?? false
   const rpxDir = opts.rpxDir ?? getDaemonRpxDir()
   const registryDir = opts.registryDir ?? path.join(rpxDir, 'registry.d')
-  const httpsPort = opts.httpsPort ?? 443
-  const httpPort = opts.httpPort ?? 80
+  // Machine-level config (<rpxDir>/config.json): shared ports + dashboard.
+  // Read once; explicit opts override the file (CLI flags/tests/embedders).
+  const machineConfig = await loadMachineConfig(rpxDir)
+  const httpsPort = opts.httpsPort ?? machineConfig.daemon.httpsPort
+  const httpPort = opts.httpPort ?? machineConfig.daemon.httpPort
   // `https: false`: plain HTTP on `httpPort`, nothing on `httpsPort`.
   const plainHttp = opts.https === false
+  // Whether a shared gateway listener is planned. In HTTPS mode this is the
+  // shared :443 (0 disables it); in plain-HTTP mode the proxy handler itself
+  // is the gateway, and port 0 means an ephemeral port (not "disabled").
+  // Flipped to false if the bind itself fails below, so hostname routes never
+  // pretend to be reachable.
+  let sharedGatewayAvailable = plainHttp || httpsPort > 0
+  const startedAt = Date.now()
+  // `DaemonOptions.dashboard` overrides the file (tests/embedders); the
+  // RPX_DISABLE_DASHBOARD=1 env is the operator/test kill switch.
+  const dashboardConfig = opts.dashboard
+    ?? (process.env.RPX_DISABLE_DASHBOARD === '1' ? false : machineConfig.dashboard)
   // Config validation before the lock, the ports, or any cert work.
   if (opts.localCa)
     resolveLocalCaConfig(opts.localCa, opts.onDemandTls)
@@ -620,8 +667,8 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   if (workers > 1) {
     if (plainHttp)
       throw new Error('rpx daemon: https: false is not supported with workers > 1 (the cluster shares the HTTPS port only); run a single process')
-    if (opts.onDemandSites?.enabled)
-      log.warn('rpx: on-demand sites are not supported in cluster mode (workers > 1); ignoring')
+    if (opts.onDemand || opts.onDemandSites?.enabled)
+      throw new Error('rpx daemon: on-demand process management requires workers=1')
     return runDaemonCoordinator(opts, { rpxDir, registryDir, httpsPort, httpPort, hostname, verbose, gcIntervalMs, workers })
   }
 
@@ -633,14 +680,43 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   // most-specific `*.suffix` wildcard (see `matchHostList`); within a host the
   // longest matching path prefix wins (see `matchHostRoute`).
   let routingTable: HostRoutes<ProxyRoute> = new Map()
+  let supervisor: SiteSupervisor | null = null
+  let stopped = false
+  const daemonInstanceId = randomUUID()
+  const live = new Map<ServiceUid, RegistryEntry>()
+  const ephemeral = new Map<ServiceUid, RegistryEntry>()
+  const detached = new Map<ServiceUid, number>()
+  const blocked = new Set<ServiceUid>()
+  const failedReplacements = new Map<ServiceUid, number>()
+  let operations: Promise<unknown> = Promise.resolve()
+  const lifecycleContext = new AsyncResource('rpx-daemon-lifecycle')
+  function serialize<T>(operation: () => Promise<T>): Promise<T> {
+    const next = lifecycleContext.runInAsyncScope(() => operations.then(operation))
+    operations = next.catch(() => {})
+    return next
+  }
   const getRoute = (host: string, pathname: string): ProxyRoute | undefined =>
     matchHostRoute(routingTable, host, pathname)
 
   function rebuild(entries: RegistryEntry[]): void {
+    if (!sharedGatewayAvailable) {
+      // Hostname (`--to`) routes live on the shared HTTPS listener. With it
+      // unavailable they can never be reached — warn naming the offenders so
+      // an old CLI or a hand-authored registry file doesn't fail silently.
+      const unreachable = entries
+        .filter((e): e is RegistryEntry & { to: string } => isRoutableEntry(e) && typeof e.to === 'string' && e.to.length > 0)
+        .map(e => e.to)
+      if (unreachable.length > 0)
+        log.warn(`warning: shared HTTPS gateway is disabled or failed to bind; hostname routes are unreachable: ${unreachable.join(', ')} (remove --to for IP:port access)`)
+    }
     routingTable = buildHostRoutes(
-      entries.map(e => ({ host: e.to, path: e.path, route: entryToRoute(e) })),
+      entries
+        // When the shared gateway is down, never install half-reachable hostname
+        // routes: every request would 502/503 against an absent listener.
+        .filter((e): e is RegistryEntry & { to: string } => sharedGatewayAvailable && isRoutableEntry(e) && typeof e.to === 'string' && e.to.length > 0)
+        .map(e => ({ host: e.to, path: e.path, route: entryToRoute(e, supervisor?.activityFor(e.uid!)) })),
     )
-    pruneRegistryUpstreamPools(new Set(entries.map(e => e.id)))
+    pruneRegistryUpstreamPools(new Set(entries.map(e => e.uid!)))
     const hosts = Array.from(routingTable.keys())
     debugLog('daemon', `routing table now covers ${hosts.length} host(s): ${hosts.join(', ') || '<empty>'}`, verbose)
   }
@@ -655,13 +731,20 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   await removeStaleRpxHosts({ verbose }).catch((err) => {
     debugLog('daemon', `stale hosts GC on start failed: ${err}`, verbose)
   })
-  const initialEntries = await readAll(registryDir, verbose)
+  let initialEntries = await readAll(registryDir, verbose)
+  if (opts.onDemand || opts.onDemandSites?.enabled) {
+    for (const entry of initialEntries) {
+      if (isManagedEntry(entry) && (entry.from !== undefined || entry.pid !== undefined))
+        await updatePersistentRuntime(entry.uid!, entry.generation, {}, { dir: registryDir, verbose })
+    }
+    initialEntries = await readAll(registryDir, verbose)
+  }
   rebuild(initialEntries)
 
   await reconcileStaleDevelopmentDns({ rpxDir, verbose }).catch((err) => {
     debugLog('daemon', `DNS reconcile on start failed: ${err}`, verbose)
   })
-  await syncDevelopmentDnsFromRegistry(initialEntries, { rpxDir, verbose, ownerPid: process.pid }).catch((err) => {
+  await syncDevelopmentDnsFromRegistry(initialEntries, { rpxDir, verbose, enabled: sharedGatewayAvailable, ownerPid: process.pid }).catch((err) => {
     debugLog('daemon', `DNS setup on start failed: ${err}`, verbose)
   })
 
@@ -686,10 +769,6 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     if (verbose)
       log.info(`Local CA: ${local.leafMinted ? `minted leaf (${local.renewalReason})` : 'reusing leaf'} for ${[...localHosts].join(', ')}; valid until ${local.notAfter.toISOString()}`)
   }
-  // Real certs: a name none of them matches gets a neutral certificate, never
-  // whichever tenant's certificate Bun would otherwise default to.
-  if (!defaultTls && !plainHttp && (sniTls.length > 0 || opts.onDemandTls?.enabled))
-    defaultTls = await fallbackTlsContext(verbose)
 
   // On-demand sites (opt-in): when a request finds no live route, resolve the
   // host to a project, boot its dev server, and hold the request behind a
@@ -697,15 +776,29 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   // Hosts whose on-demand site is booting (but hasn't published a route yet) —
   // included in the dev cert SAN so their splash has a valid certificate.
   const onDemandCertHosts = new Set<string>()
-  let supervisor: SiteSupervisor | null = null
+  const managedResolver = createManagedSiteResolver(initialEntries)
+  for (const entry of initialEntries) live.set(entry.uid!, entry)
+  const discoveryResolver = opts.onDemandSites?.enabled
+    ? createSiteResolver({ ...opts.onDemandSites, sites: [] })
+    : null
+  const resolver = {
+    resolve: (host: string) => managedResolver.resolve(host) ?? discoveryResolver?.resolve(host) ?? null,
+    resolveId: (id: string) => managedResolver.resolveId?.(id) ?? discoveryResolver?.resolveId?.(id) ?? null,
+    list: () => [...managedResolver.list!(), ...(discoveryResolver?.list?.() ?? [])],
+  }
   let onNoRoute: OnNoRoute | undefined
-  if (opts.onDemandSites?.enabled) {
+  if (opts.onDemand || opts.onDemandSites?.enabled) {
+    const startupTimeoutMs = opts.onDemandSites?.startupTimeoutMs
     supervisor = new SiteSupervisor({
-      resolver: createSiteResolver(opts.onDemandSites),
+      ...opts.supervisorOptions,
+      publishRuntime,
+      clearRuntimeAndRoutes,
+      closeListener: deleteEphemeral,
+      resolver,
       registryDir,
       rpxDir,
       verbose,
-      startupTimeoutMs: opts.onDemandSites.startupTimeoutMs,
+      startupTimeoutMs,
       // The routing table is rebuilt in place on every registry change; the
       // closure reads the current value so "is this host live yet?" stays fresh.
       isHostRoutable: host => matchHostList(routingTable, host) !== undefined,
@@ -713,7 +806,9 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       onSiteActivating: host => { void ensureHostInDevCert(host) },
     })
     onNoRoute = async (host) => {
-      const status = await supervisor!.onRequest(host)
+      const site = resolver.resolve(host)
+      if (site?.uid && blocked.has(site.uid)) return renderStartingPage({ host, sinceMs: 0, logTail: '' })
+      const status = await serialize(() => supervisor!.onRequest(host))
       switch (status.kind) {
         case 'ready':
           return { retry: true }
@@ -732,18 +827,400 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
 
   const fetchHandler = createProxyFetchHandler(getRoute, verbose, onNoRoute)
   const wsHandler = createProxyWebSocketHandler(verbose)
+  const dedicatedListeners = new DedicatedListenerRegistry()
+  const daemonListenPortStart = opts.listenPortStart ?? opts.onDemandSites?.listenPortStart ?? machineConfig.daemon.listenPortStart
+  const dedicatedRoutes = new Map<string, ProxyRoute>()
+  const dedicatedTls = new Map<string, { cert: string, key: string }>()
+  const dedicatedTlsIps = new Set<string>()
+
+  // ── dashboard ──────────────────────────────────────────────────────────
+  const dashOpts: DashboardOptions | null = dashboardConfig === false ? null : dashboardConfig
+  let managementListener: ManagementListenerHandle | null = null
+
+  function entriesForStatus(): RegistryEntry[] {
+    return [...live.values(), ...ephemeral.values()]
+  }
+
+  function entryForHost(host: string): RegistryEntry | undefined {
+    const normalized = host.toLowerCase().replace(/\.$/, '')
+    return entriesForStatus().find(entry => entry.to?.toLowerCase().replace(/\.$/, '') === normalized)
+  }
+
+  function entryForUid(uid: ServiceUid): RegistryEntry | undefined {
+    return live.get(uid) ?? ephemeral.get(uid)
+  }
+
+  function siteDtoForEntry(entry: RegistryEntry): SiteStatusDto {
+    const sites = supervisor?.list() ?? []
+    const site = sites.find(item => item.uid === entry.uid)
+    const activity = supervisor?.activitySnapshotFor(entry.uid!)
+    const managed = entry.kind !== 'static'
+    const state = site?.state ?? (managed ? 'sleeping' : 'active')
+    const running = state === 'running' || state === 'starting'
+    return buildSiteStatus({
+      entry,
+      site: site
+        ? { state: site.status, pid: site.pid, uptimeMs: site.uptimeMs, idleMs: site.idleMs, ports: site.ports, error: site.error }
+        : undefined,
+      activity,
+      capabilities: {
+        start: managed && !running,
+        restart: managed && running,
+        stop: managed && running,
+        logs: managed,
+      },
+    })
+  }
+
+  async function runDashboardAction(uid: ServiceUid, verb: ActionVerb): Promise<ActionResult> {
+    const entry = entryForUid(uid)
+    if (!entry)
+      return { status: 404, error: 'unknown service' }
+    if (entry.kind !== 'managed')
+      return { status: 400, error: 'static service has no managed process' }
+    if (!supervisor)
+      return { status: 503, error: 'daemon does not support service control; restart with --on-demand' }
+    if (startingServices.has(uid) && verb !== 'stop')
+      return { status: 409, error: 'service operation in progress' }
+    try {
+      if (verb === 'stop')
+        await serialize(() => supervisor!.stopByUid(uid, { explicit: true }))
+      else
+        await serialize(() => verb === 'restart' ? supervisor!.restartByUid(uid) : supervisor!.startByUid(uid))
+      return { ok: true }
+    }
+    catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      const status = /in progress/i.test(message) ? 409 : 500
+      return { status, error: message }
+    }
+  }
+
+  function siteLogPath(uid: ServiceUid): string | undefined {
+    return entryForUid(uid)?.kind === 'managed' ? path.join(rpxDir, 'sites', `${uid}.log`) : undefined
+  }
+
+  // Read-only inspection works even on a daemon without `--on-demand` (static
+  // routes only); actions simply fail when no supervisor exists.
+  const dashboardMiddleware = dashOpts
+    ? createDashboardSiteMiddleware({
+        config: dashOpts,
+        mode: 'daemon',
+        resolveSite: (host) => {
+          const entry = entryForHost(host)
+          return entry ? siteDtoForEntry(entry) : null
+        },
+        logPathFor: siteLogPath,
+        action: runDashboardAction,
+      })
+    : null
+
+  /** Wrap the proxy fetch with the reserved-prefix short-circuit. */
+  async function dashboardOrProxy(req: Request, server: ProxyServerLike): Promise<Response | undefined> {
+    try {
+      const dash = dashboardMiddleware ? await dashboardMiddleware(req) : null
+      if (dash)
+        return dash
+    }
+    catch (error) {
+      debugLog('dashboard', `site middleware error: ${(error as Error)?.message ?? error}`, verbose)
+      return new Response(JSON.stringify({ error: 'dashboard error' }), { status: 500, headers: { 'content-type': 'application/json' } })
+    }
+    return fetchHandler(req, server)
+  }
+  // ── dashboard end ──────────────────────────────────────────────────────
+
+
+  async function tlsForDedicated(target: ListenerTarget): Promise<Bun.TLSOptions | Bun.TLSOptions[]> {
+    const address = target.resolvedAddress!
+    let material = dedicatedTls.get(address)
+    if (!material) {
+      dedicatedTlsIps.add(address)
+      const dir = path.join(rpxDir, 'dedicated-ca')
+      const local = await ensureLocalCa({ dir, hosts: ['rpx.localhost'], ips: [...dedicatedTlsIps] }, { verbose })
+      material = { cert: local.cert, key: local.key }
+      dedicatedTls.set(address, material)
+    }
+    return buildListenerTls({
+      sni: [{ serverName: 'rpx.localhost', cert: material.cert, key: material.key } satisfies SniTlsEntry],
+      defaultTls: material,
+    })
+  }
+
+  function refreshRoutes(): void {
+    const entries = [...live.values(), ...ephemeral.values()]
+    managedResolver.replace(entries.filter(entry => !detached.has(entry.uid!)))
+    rebuild(entries.filter(entry => !blocked.has(entry.uid!) && !detached.has(entry.uid!)))
+    dedicatedRoutes.clear()
+    for (const entry of entries) {
+      if (entry.listen && entry.from && !blocked.has(entry.uid!) && !detached.has(entry.uid!))
+        dedicatedRoutes.set(entry.uid!, entryToRoute(entry, supervisor?.activityFor(entry.uid!)))
+    }
+  }
+
+  async function snapshotClaims(): Promise<void> {
+    await writeEphemeralClaims(rpxDir, {
+      version: 1, daemonInstanceId, updatedAt: new Date().toISOString(),
+      claims: dedicatedListeners.list().filter(item => ephemeral.has(item.uid)).map(({ uid, target }) => ({
+        uid, protocol: target.protocol!, address: target.resolvedAddress!, port: target.resolvedPort!,
+      })),
+    })
+  }
+
+  async function deleteEphemeral(uid: ServiceUid): Promise<void> {
+    if (stopped || !ephemeral.has(uid)) return
+    await withRegistryTransaction({ dir: registryDir }, async () => {
+      dedicatedListeners.close(uid)
+      ephemeral.delete(uid)
+      refreshRoutes()
+      await snapshotClaims()
+    })
+  }
+
+  async function clearRuntimeAndRoutes(site: ResolvedSite): Promise<void> {
+    const uid = site.uid!
+    if (site.source !== 'registry') {
+      const entry = ephemeral.get(uid)
+      if (entry) ephemeral.set(uid, { ...entry, from: undefined, pid: undefined })
+      refreshRoutes()
+      return
+    }
+    blocked.add(uid)
+    const map = site.persistence === 'ephemeral' ? ephemeral : live
+    const old = map.get(uid)
+    if (old) map.set(uid, { ...old, from: undefined, pid: undefined })
+    refreshRoutes()
+    try {
+      if (site.persistence !== 'ephemeral') {
+        await withRegistryTransaction({ dir: registryDir }, async transaction => {
+          const current = transaction.records.find(record => record.uid === uid)
+          if (current?.kind === 'managed' && current.generation === site.generation)
+            await transaction.updateRuntime(uid, current.generation, { listen: current.listen })
+        })
+      }
+    }
+    catch (error) {
+      if (old) map.set(uid, old)
+      blocked.delete(uid)
+      refreshRoutes()
+      throw error
+    }
+    blocked.delete(uid)
+  }
+
+  async function publishRuntime(site: ResolvedSite, runtime: { pid: number | undefined, ports: Record<string, number> }): Promise<void> {
+    const uid = site.uid!
+    if (site.source !== 'registry') {
+      const defaultRoute = site.routes.find(route => normalizePathPrefix(route.path) === '/') ?? site.routes[0]
+      const port = defaultRoute && runtime.ports[defaultRoute.portEnv]
+      const pathRewrites: PathRewrite[] = []
+      for (const route of site.routes) {
+        if (route === defaultRoute) continue
+        const routePort = runtime.ports[route.portEnv]
+        if (routePort === undefined) continue
+        pathRewrites.push({
+          from: normalizePathPrefix(route.path),
+          to: `127.0.0.1:${routePort}`,
+          stripPrefix: route.stripPrefix ?? false,
+        })
+      }
+      const entry: RegistryEntry = {
+        uid, kind: 'managed', persistence: 'ephemeral', id: site.id, to: site.host, cwd: site.dir,
+        command: Array.isArray(site.command) ? site.command : ['sh', '-c', site.command],
+        env: site.env, routes: site.routes, selfRegisters: site.selfRegisters,
+        idleTimeoutMs: site.idleTimeoutMs, checkCwdOnIdle: site.checkCwdOnIdle,
+        upstreamPort: site.upstreamPort, listen: site.listen, generation: site.generation ?? 1,
+        createdAt: new Date().toISOString(), pid: runtime.pid, from: port ? `127.0.0.1:${port}` : undefined,
+        pathRewrites: pathRewrites.length > 0 ? pathRewrites : undefined,
+      }
+      ephemeral.set(uid, entry)
+      refreshRoutes()
+      return
+    }
+    const map = site.persistence === 'ephemeral' ? ephemeral : live
+    const entry = map.get(uid)
+    if (stopped || blocked.has(uid) || !entry || entry.generation !== site.generation) return
+    const defaultRoute = site.routes.find(route => normalizePathPrefix(route.path) === '/') ?? site.routes[0]
+    const port = defaultRoute && runtime.ports[defaultRoute.portEnv]
+    const from = port ? `127.0.0.1:${port}` : undefined
+    const persisted = site.persistence !== 'ephemeral'
+      ? await updatePersistentRuntime(uid, entry.generation!, { from, pid: runtime.pid, listen: entry.listen }, { dir: registryDir })
+      : undefined
+    const pathRewrites = [...(persisted?.pathRewrites ?? [])]
+    for (const route of site.routes) {
+      const from = normalizePathPrefix(route.path)
+      if (route !== defaultRoute && !pathRewrites.some(rewrite => rewrite.from === from))
+        pathRewrites.push({ from, to: `127.0.0.1:${runtime.ports[route.portEnv]}`, stripPrefix: route.stripPrefix ?? false })
+    }
+    const next = { ...entry, pid: runtime.pid, from, pathRewrites }
+    if (stopped || blocked.has(uid) || map.get(uid) !== entry) return
+    map.set(uid, next)
+    refreshRoutes()
+  }
+
+  async function bindDedicated(uid: ServiceUid, target: ListenerTarget): Promise<DedicatedListenerHandle> {
+    const localFetch = createProxyFetchHandler(() => dedicatedRoutes.get(uid), verbose, async () => {
+      if (stopped || blocked.has(uid) || detached.has(uid)) return undefined
+      const status = await serialize(() => supervisor!.startByUid(uid))
+      if (status.state === 'running') return { retry: true }
+      if (status.state === 'failed') return renderFailedPage({ host: uid, error: status.error ?? 'failed', logTail: '' })
+      return renderStartingPage({ host: uid, sinceMs: 0, logTail: '' })
+    })
+    // A dedicated listener serves exactly one service, so its reserved
+    // /__rpx__ prefix shows that service's own panel (the IP:port equivalent
+    // of the per-host dashboard), falling through to the proxy otherwise.
+    const dedicatedDashboard = dashOpts
+      ? createDashboardSiteMiddleware({
+        config: dashOpts,
+        mode: 'daemon',
+        resolveSite: () => {
+          const entry = entryForUid(uid)
+          return entry ? siteDtoForEntry(entry) : null
+        },
+        logPathFor: siteLogPath,
+        action: runDashboardAction,
+      })
+      : null
+    const fetchHandler = async (req: Request, bunServer: unknown): Promise<Response | undefined> => {
+      if (dedicatedDashboard) {
+        try {
+          const dash = await dedicatedDashboard(req)
+          if (dash)
+            return dash
+        }
+        catch (error) {
+          debugLog('dashboard', `site middleware error: ${(error as Error)?.message ?? error}`, verbose)
+          return new Response(JSON.stringify({ error: 'dashboard error' }), { status: 500, headers: { 'content-type': 'application/json' } })
+        }
+      }
+      return localFetch(req, bunServer as ProxyServerLike)
+    }
+    if (opts.listenerFactory) return opts.listenerFactory(uid, target, fetchHandler)
+    const tls = target.protocol === 'https' ? await tlsForDedicated(target) : undefined
+    const server = Bun.serve({
+      hostname: target.resolvedAddress, port: target.resolvedPort!, tls,
+      fetch: (req: Request, bunServer: unknown) => fetchHandler(req, bunServer),
+      websocket: createProxyWebSocketHandler(verbose),
+    })
+    return { target, close: () => { server.stop(false) } }
+  }
+
+  async function installDefinition(entry: RegistryEntry, restartRunning = true): Promise<void> {
+    const uid = entry.uid!
+    const old = live.get(uid)
+    const changed = old && old.generation !== entry.generation
+    const wasRunning = supervisor?.list().some(site => site.uid === uid && (site.state === 'running' || site.state === 'starting'))
+    const prepared = await withRegistryTransaction({ dir: registryDir }, async transaction => {
+      const current = transaction.records.find(record => record.uid === uid)
+      if (!current || current.generation !== entry.generation) throw new Error('stale service generation')
+      const replacement = await dedicatedListeners.prepare(uid, entry, target => bindDedicated(uid, target), { ...opts.listenerTargetDeps, listenPortStart: opts.listenerTargetDeps?.listenPortStart ?? daemonListenPortStart }).catch(async error => {
+        if (current.pendingReplacement) {
+          const previous = current.pendingReplacement.previous
+          const adoptRuntime = old?.generation === previous.generation && wasRunning
+          const snapshot = adoptRuntime ? previous : {
+            ...previous,
+            pid: undefined,
+            ...(previous.kind === 'managed' ? { from: undefined } : {}),
+            listen: old?.generation === previous.generation && dedicatedListeners.get(uid)
+              ? dedicatedListeners.get(uid)!.target
+              : previous.listen ? { ...previous.listen, resolvedAddress: undefined, resolvedPort: undefined } : previous.listen,
+          }
+          await transaction.restore(uid, current.generation, snapshot)
+          failedReplacements.set(uid, current.generation)
+          const restored = transaction.records.find(record => record.uid === uid)!
+          if (old?.generation === previous.generation) {
+            supervisor?.adoptGeneration(uid, previous.generation, restored.generation)
+            live.set(uid, { ...old, ...restored } as RegistryEntry)
+            refreshRoutes()
+          }
+        }
+        throw Object.assign(new Error(error instanceof Error ? error.message : String(error)), { code: 'listener-preparation-failed' })
+      })
+      try {
+        if (replacement.target) {
+          await transaction.updateRuntime(uid, current.generation, { from: current.from, pid: current.pid, listen: replacement.target })
+          entry = { ...entry, listen: replacement.target }
+        }
+        return replacement
+      }
+      catch (error) { await replacement.rollback(); throw error }
+    })
+    try {
+      if (changed) await supervisor?.detachByUid(uid, old.generation!)
+    }
+    catch (error) { await prepared.rollback(); throw error }
+    const commit = () => {
+      live.set(uid, entry)
+      detached.delete(uid)
+      if (entry.generation !== (failedReplacements.get(uid) ?? -2) + 1) failedReplacements.delete(uid)
+      prepared.commit()
+      refreshRoutes()
+    }
+    if (entry.pendingReplacement) {
+      await withRegistryTransaction({ dir: registryDir }, async transaction => {
+        if (transaction.records.find(record => record.uid === uid)?.generation !== entry.generation) {
+          await prepared.rollback()
+          throw new Error('stale service generation')
+        }
+        commit()
+        await transaction.commitReplacement(uid, entry.generation!)
+      })
+    }
+    else commit()
+    if (restartRunning && changed && wasRunning && entry.kind === 'managed') await supervisor?.startByUid(uid)
+  }
+
+  async function reconcileDedicatedListeners(entries: RegistryEntry[]): Promise<void> {
+    for (const entry of entries) {
+      if (detached.get(entry.uid!) === entry.generation && !entry.pendingReplacement) continue
+      const old = live.get(entry.uid!)
+      if (!entry.pendingReplacement && old?.generation === entry.generation && (!entry.listen || dedicatedListeners.get(entry.uid!))) {
+        if (entry.kind === 'static') live.set(entry.uid!, entry)
+        continue
+      }
+      try { await installDefinition(entry) }
+      catch (error) {
+        const restored = await readEntry(entry.uid!, registryDir, verbose)
+        if (!entry.pendingReplacement || (error as { code?: string }).code !== 'listener-preparation-failed'
+          || !restored || restored.generation !== entry.generation! + 1 || restored.pendingReplacement) throw error
+        await installDefinition(restored)
+      }
+    }
+    for (const [uid, entry] of live) {
+      if (entries.some(candidate => candidate.uid === uid)) continue
+      await supervisor?.detachByUid(uid, entry.generation!)
+      dedicatedListeners.close(uid)
+      live.delete(uid)
+      detached.delete(uid)
+      failedReplacements.delete(uid)
+    }
+    refreshRoutes()
+  }
+
+  if (opts.onDemand || opts.onDemandSites?.enabled) {
+    try {
+      await reconcileDedicatedListeners(initialEntries)
+    }
+    catch (error) {
+      dedicatedListeners.closeAll()
+      await releaseDaemonLock(rpxDir)
+      throw error
+    }
+  }
 
   // Bootstrap the dev shared cert once when there's no real SNI set, so a single
   // SNI listener with on-demand can still answer hosts that aren't covered yet.
+  // Skipped in plain-HTTP mode and when the shared HTTPS listener is disabled —
+  // dedicated listeners mint their own certs on demand.
   let devSslConfig: SSLConfig | null = null
-  if (!plainHttp && sniTls.length === 0)
+  if (!plainHttp && sharedGatewayAvailable && sniTls.length === 0)
     devSslConfig = await bootstrapTls(opts, registryDir)
 
   // On-demand TLS manager (opt-in). Holds the live SNI set; lazily issues real
   // certs for approved unknown hosts via ACME http-01 served from our :80
   // listener (Bun can't issue at handshake time — see on-demand.ts header).
   const onDemandCfg = opts.onDemandTls
-  const onDemand: OnDemandCertManager | null = onDemandCfg?.enabled && !plainHttp
+  const onDemand: OnDemandCertManager | null = onDemandCfg?.enabled && !plainHttp && sharedGatewayAvailable
     ? new OnDemandCertManager({
         config: onDemandCfg,
         certsDir: onDemandCfg.certsDir ?? opts.productionCerts?.certsDir ?? path.join(rpxDir, 'on-demand-certs'),
@@ -801,19 +1278,15 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
 
   /** (Re)create the :443 listener. Factored so on-demand can rebuild it. */
   function serveHttps(entries: Array<{ serverName: string, cert: string, key: string }>): ReturnType<typeof Bun.serve> {
-    const tls = tlsFor(entries)
     return serveDualStack({
-      maxRequestBodySize: proxyMaxRequestBodySize(),
       port: httpsPort,
       hostname,
       // Opt-in (RPX_REUSE_PORT): multi-instance :443 sharing on Linux. Off by
       // default — see shouldReusePort(). rpx never spawns its own cluster.
       reusePort: shouldReusePort(),
-      tls,
-      // Opt-in (RPX_HTTP2): h2 over ALPN beside HTTP/1.1. See shouldServeHttp2().
-      ...http2ServeOptions(tls),
+      tls: tlsFor(entries),
       fetch(req: Request, server: unknown) {
-        return fetchHandler(req, server as ProxyServerLike)
+        return dashboardOrProxy(req, server as ProxyServerLike)
       },
       websocket: wsHandler,
       error(err: Error) {
@@ -824,7 +1297,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   }
 
   const registryHostsForTls = (entries: RegistryEntry[]) =>
-    [...new Set(entries.map(e => e.to).filter(Boolean))]
+    [...new Set(entries.map(e => e.to).filter((host): host is string => Boolean(host)))]
 
   const devTlsEntries = (entries: RegistryEntry[]) => {
     if (!devSslConfig)
@@ -832,13 +1305,23 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     return devSslToSniEntries([...registryHostsForTls(entries), ...onDemandCertHosts, 'rpx.localhost'], devSslConfig)
   }
 
-  let httpsServer: ReturnType<typeof Bun.serve> | null = plainHttp
-    ? null
-    : serveHttps(
+  let httpsServer: ReturnType<typeof Bun.serve> | null = null
+  if (!plainHttp && sharedGatewayAvailable) {
+    try {
+      httpsServer = serveHttps(
         onDemand
           ? onDemand.sniEntries()
           : (sniTls.length > 0 ? sniTls : devTlsEntries(initialEntries)),
       )
+    }
+    catch (error) {
+      // A busy/unavailable shared port must not kill the whole daemon:
+      // dedicated listeners (IP:port) keep working. Hostname (--to) routes are
+      // simply unreachable until the daemon is restarted with a free port.
+      sharedGatewayAvailable = false
+      log.warn(`warning: could not bind shared HTTPS on :${httpsPort} (${(error as Error).message}); hostname routes are disabled, dedicated listeners are unaffected`)
+    }
+  }
 
   /**
    * Bun has no working SNICallback and `server.reload({ tls })` does not update
@@ -903,43 +1386,141 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   if (plainHttp) {
     // Plain-HTTP gateway: the proxy handler itself answers on `httpPort` (0 =
     // an ephemeral port, reported through the handle). No redirect, no :443.
-    httpServer = serveDualStack({
-      maxRequestBodySize: proxyMaxRequestBodySize(),
-      port: httpPort,
-      hostname,
-      reusePort: shouldReusePort(),
-      fetch(req: Request, server: unknown) {
-        return fetchHandler(req, server as ProxyServerLike)
-      },
-      websocket: wsHandler,
-      error(err: Error) {
-        debugLog('daemon', `http server error: ${err}`, verbose)
-        return new Response(`Server Error: ${err.message}`, { status: 500 })
-      },
-    })
+    try {
+      httpServer = serveDualStack({
+        port: httpPort,
+        hostname,
+        reusePort: shouldReusePort(),
+        fetch(req: Request, server: unknown) {
+          return dashboardOrProxy(req, server as ProxyServerLike)
+        },
+        websocket: wsHandler,
+        error(err: Error) {
+          debugLog('daemon', `http server error: ${err}`, verbose)
+          return new Response(`Server Error: ${err.message}`, { status: 500 })
+        },
+      })
+    }
+    catch (error) {
+      // A busy shared port must not kill the whole daemon; dedicated
+      // listeners (IP:port) keep working.
+      sharedGatewayAvailable = false
+      log.warn(`warning: could not bind shared HTTP on :${httpPort} (${(error as Error).message}); hostname routes are disabled, dedicated listeners are unaffected`)
+    }
   }
   else if (httpPort > 0) {
-    httpServer = serveDualStack({
-      port: httpPort,
-      hostname,
-      fetch(req: Request) {
-        return handleHttpRedirect(req, onDemand, opts.acmeChallengeWebroot, host =>
-          daemonReactiveIssuanceAllowed(host, new Set(routingTable.keys()), name => !!onDemand?.hasServerName(name), !!supervisor))
+    try {
+      httpServer = serveDualStack({
+        port: httpPort,
+        hostname,
+        fetch(req: Request) {
+          return handleHttpRedirect(req, onDemand, opts.acmeChallengeWebroot)
+        },
+        error() {
+          return new Response('Bad Request', { status: 400 })
+        },
+      })
+    }
+    catch (error) {
+      // Most commonly another web server (e.g. system nginx) already owns :80.
+      // HTTPS direct access and dedicated listeners are unaffected — only the
+      // http→https redirect and ACME http-01 on this port are unavailable.
+      log.warn(`warning: could not bind shared HTTP on :${httpPort} (${(error as Error).message}); HTTP redirect and ACME http-01 are disabled, HTTPS and dedicated listeners are unaffected`)
+    }
+  }
+
+  if (verbose) {
+    if (plainHttp && httpServer)
+      log.success(`rpx daemon listening on http://${hostname}:${httpServer.port} (https disabled)`)
+    else if (sharedGatewayAvailable && httpsServer)
+      log.success(`rpx daemon listening on https://${hostname}:${httpsServer.port}${httpServer ? ` (http→https on :${httpServer.port})` : ''}`)
+    else
+      log.success(`rpx daemon running with dedicated listeners only (shared 80/443 gateway disabled)`)
+    log.info(`pid file: ${pidPath}`)
+    log.info(`registry: ${registryDir}`)
+  }
+
+  function globalStatus(): GlobalStatusDto {
+    const services = entriesForStatus().map(siteDtoForEntry)
+    const sharedPorts = [httpsServer?.port, httpServer?.port].filter((port): port is number => typeof port === 'number')
+    return buildGlobalStatus({
+      services,
+      listeners: dedicatedListeners.list(),
+      sharedPorts,
+      daemon: {
+        instanceId: daemonInstanceId,
+        version,
+        pid: process.pid,
+        hostname: hostname,
+        uptimeMs: Date.now() - startedAt,
+        rpxDir,
       },
-      error() {
-        return new Response('Bad Request', { status: 400 })
+      dashboard: {
+        sitePath: dashOpts!.sitePath,
+        management: managementListener ? { urls: managementListener.urls } : null,
+        ca: { url: '/ca.crt' },
+        tailLines: dashOpts!.tailLines,
       },
     })
   }
 
-  if (verbose) {
-    if (plainHttp)
-      log.success(`rpx daemon listening on http://${hostname}:${httpServer?.port ?? httpPort} (https disabled)`)
-    else
-      log.success(`rpx daemon listening on https://${hostname}:${httpsPort}${httpServer ? ` (http→https on :${httpPort})` : ''}`)
-    log.info(`pid file: ${pidPath}`)
-    log.info(`registry: ${registryDir}`)
+  // Bind the independent HTTPS management console. Failure here must never
+  // take down proxying: log it, retry once after a short delay, then give up.
+  async function startDashboardConsole(): Promise<void> {
+    if (!dashOpts || dashOpts.management === false || dashOpts.management.enabled === false)
+      return
+    const ips = new Set<string>(['127.0.0.1', '::1'])
+    for (const values of Object.values(networkInterfaces())) {
+      for (const value of values ?? []) {
+        if (value.family === 'IPv4' && !value.internal)
+          ips.add(value.address)
+      }
+    }
+    const local = await ensureLocalCa(
+      { dir: path.join(rpxDir, 'dashboard-ca'), hosts: ['localhost', 'rpx-dashboard.localhost'], ips: [...ips] },
+      { verbose },
+    )
+    managementListener = await startManagementListener({
+      config: dashOpts,
+      tls: { cert: local.cert, key: local.key },
+      globalStatus: async () => globalStatus(),
+      siteStatus: async (uid) => {
+        const entry = entryForUid(uid)
+        return entry ? siteDtoForEntry(entry) : null
+      },
+      logPathFor: siteLogPath,
+      action: runDashboardAction,
+      caCertPem: local.caCert,
+    })
+    const publication = {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      daemonInstanceId,
+      sitePath: dashOpts.sitePath,
+      management: {
+        protocol: 'https',
+        host: dashOpts.management.host,
+        port: managementListener.actualPort,
+        urls: managementListener.urls,
+      },
+      ca: { url: '/ca.crt' },
+    }
+    await fsp.writeFile(path.join(rpxDir, 'dashboard.json'), `${JSON.stringify(publication, null, 2)}\n`, 'utf8')
+    if (verbose)
+      log.success(`rpx dashboard console: ${managementListener.urls.join(', ')}`)
   }
+
+  startDashboardConsole().catch((error) => {
+    debugLog('dashboard', `management listener failed (retrying once): ${(error as Error)?.message ?? error}`, verbose)
+    setTimeout(() => {
+      // Release any partially bound listener before retrying.
+      managementListener?.stop()
+      managementListener = null
+      startDashboardConsole().catch((retryError) => {
+        log.error(`rpx dashboard console unavailable; proxying continues: ${(retryError as Error)?.message ?? retryError}`)
+      })
+    }, 500)
+  })
 
   async function syncDevTlsWithRegistry(entries: RegistryEntry[]): Promise<void> {
     if (stopped || sniTls.length > 0 || onDemand || !devSslConfig)
@@ -980,15 +1561,187 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   }
 
   const watcher = watchRegistry(
-    (entries) => {
-      rebuild(entries)
-      void syncDevTlsWithRegistry(entries)
-      syncDevelopmentDnsFromRegistry(entries, { rpxDir, verbose, ownerPid: process.pid }).catch((err) => {
-        debugLog('daemon', `DNS sync on registry change failed: ${err}`, verbose)
+    async () => {
+      await serialize(async () => {
+        if (stopped) return
+        const entries = await readAll(registryDir, verbose)
+        if (supervisor) await reconcileDedicatedListeners(entries)
+        else rebuild(entries)
+        void syncDevTlsWithRegistry(entries)
+        void syncDevelopmentDnsFromRegistry(entries, { rpxDir, verbose, enabled: sharedGatewayAvailable, ownerPid: process.pid }).catch(err => {
+          debugLog('daemon', `DNS sync on registry change failed: ${err}`, verbose)
+        })
       })
     },
     { dir: registryDir, verbose },
   )
+
+  const controlDir = path.join(rpxDir, 'control.d')
+  if (opts.onDemand) {
+    const gatewayServer = plainHttp ? httpServer : httpsServer
+    await recoverControlRequestsForOtherDaemonInstances(controlDir, daemonInstanceId)
+    await withRegistryTransaction({ dir: registryDir }, async () => {
+      await snapshotClaims()
+      await writeDaemonState({ rpxDir, instanceId: daemonInstanceId, pid: process.pid, onDemand: true, sharedPorts: [httpsServer?.port, httpServer?.port].filter((port): port is number => typeof port === 'number'), sharedGatewayPort: gatewayServer && typeof gatewayServer.port === 'number' ? gatewayServer.port : null, startupTimeoutMs: opts.onDemandSites?.startupTimeoutMs ?? 120_000, listenPortStart: daemonListenPortStart })
+    })
+  }
+
+  const pendingCompletions = new Map<string, Promise<void>>()
+  const startingServices = new Set<ServiceUid>()
+  const rejectControl = async (request: Parameters<typeof applyControlRequest>[0]['request'], error: unknown) => {
+    await applyControlRequest({ controlDir, request, daemonInstanceId,
+      reject: { code: (error as { code?: string })?.code ?? 'service-operation-failed', message: error instanceof Error ? error.message : String(error) },
+    }).catch(err => debugLog('daemon', `cannot write control rejection: ${err}`, verbose))
+  }
+  let controlBusy = false
+  const controlInterval = opts.onDemand ? setInterval(() => {
+    if (controlBusy || !supervisor)
+      return
+    controlBusy = true
+    void (async () => {
+      for (const request of await listControlRequests(controlDir)) {
+        if (pendingCompletions.has(request.requestId)) continue
+        // Instance isolation is the protocol gate: never dispatch a stale request,
+        // including requests whose action is not implemented by this daemon.
+        if (request.daemonInstanceId !== daemonInstanceId) {
+          await applyControlRequest({ controlDir, request, daemonInstanceId })
+          continue
+        }
+        // A hostname request is rejected immediately when no shared gateway is
+        // bound; the rest of this action assumes an identity-free IP:port shape.
+        if (request.action === 'create-ephemeral' && request.definition.to && !sharedGatewayAvailable) {
+          try {
+            await applyControlRequest({ controlDir, request, daemonInstanceId,
+              reject: { code: 'shared-gateway-unavailable', message: 'shared HTTPS gateway is disabled or failed to bind; hostname (--to) routes are unavailable — omit "to" for IP:port access' } })
+          }
+          catch (error) { await rejectControl(request, error) }
+          continue
+        }
+        try {
+          let acknowledgeReady: (() => Promise<void>) | undefined
+          let startingUid: ServiceUid | undefined
+          await serialize(async () => {
+            if (stopped) throw new Error('daemon is shutting down')
+            if (request.action === 'status') {
+              const sites = supervisor!.list()
+              const services = [...live.values(), ...ephemeral.values()].map(entry => {
+                const { source: _source, pendingReplacement: _pending, ...record } = entry
+                return { ...record, state: sites.find(site => site.uid === entry.uid)?.state ?? (entry.kind === 'static' ? 'active' : 'sleeping') } as ServiceView
+              })
+              const sharedPorts = [httpsServer?.port, httpServer?.port].filter((port): port is number => typeof port === 'number')
+              await applyControlRequest({ controlDir, request, daemonInstanceId, status: { sites, listeners: dedicatedListeners.list(), services, sharedPorts } })
+              return
+            }
+            const execution = await claimControlRequestExecution(controlDir, request)
+            if (execution.kind === 'completed') {
+              await removeControlRequest(controlDir, request.requestId)
+              return
+            }
+            if (execution.kind === 'existing') {
+              await completeControlRequestExecution({ controlDir, request, daemonInstanceId,
+                reject: { code: 'control-request-recovery-required', message: 'claimed request cannot be safely replayed' },
+              })
+              return
+            }
+            if (request.action === 'create-ephemeral') {
+              const uid = generateServiceUid()
+              let entry = { ...request.definition, uid, kind: 'managed', persistence: 'ephemeral', generation: 1, createdAt: new Date().toISOString() } as RegistryEntry
+              await withRegistryTransaction({ dir: registryDir }, async transaction => {
+                const prepared = await dedicatedListeners.prepare(uid, entry, async target => {
+                  const claims = [...transaction.records.flatMap(record => record.pendingReplacement ? [record, record.pendingReplacement.previous] : [record]), ...ephemeral.values()]
+                  if (claims.some(record => record.listen && (record.listen.resolvedAddress ?? record.listen.address) === target.resolvedAddress
+                    && (record.listen.resolvedPort ?? record.listen.port) === target.resolvedPort)) throw new Error('listener claim conflict')
+                  return bindDedicated(uid, target)
+                }, {
+                  ...opts.listenerTargetDeps,
+                  listenPortStart: request.definition.listenPortStart ?? opts.listenerTargetDeps?.listenPortStart ?? daemonListenPortStart,
+                  pickPort: async (preferred, address) => {
+                    const claims = [...transaction.records.flatMap(record => record.pendingReplacement ? [record, record.pendingReplacement.previous] : [record]), ...ephemeral.values()]
+                    const pick = opts.listenerTargetDeps?.pickPort ?? findAvailablePort
+                    let port = await pick(preferred, address ?? '127.0.0.1')
+                    while (claims.some(record => record.listen && (record.listen.resolvedAddress ?? record.listen.address) === address
+                      && (record.listen.resolvedPort ?? record.listen.port) === port)) {
+                      if (port >= 65535) throw new Error('no unclaimed listener port available')
+                      port = await pick(port + 1, address ?? '127.0.0.1')
+                    }
+                    return port
+                  },
+                })
+                entry = { ...entry, listen: prepared.target }
+                ephemeral.set(uid, entry)
+                prepared.commit()
+                try { await snapshotClaims() }
+                catch (error) { ephemeral.delete(uid); dedicatedListeners.close(uid); throw error }
+                refreshRoutes()
+              })
+              await supervisor!.startByUid(uid)
+              startingUid = uid
+              startingServices.add(uid)
+              acknowledgeReady = async () => {
+                const site = await supervisor!.waitUntilRunning(uid)
+                const target = dedicatedListeners.get(uid)!.target
+                const address = target.resolvedAddress!.includes(':') ? `[${target.resolvedAddress}]` : target.resolvedAddress
+                const service = { ...entry, state: site.state, publicUrl: `${target.protocol}://${address}:${target.resolvedPort}` } as ServiceView
+                await applyControlRequest({ controlDir, request, daemonInstanceId, service })
+              }
+              return
+            }
+            const entry = ephemeral.get(request.uid) ?? await readEntry(request.uid, registryDir, verbose)
+            if (!entry || entry.generation !== request.generation) {
+              if (failedReplacements.get(request.uid) === request.generation && ['start', 'restart', 'reconcile'].includes(request.action))
+                throw Object.assign(new Error('listener replacement was rolled back'), { code: 'listener-preparation-failed' })
+              await applyControlRequest({ controlDir, request, daemonInstanceId,
+                reject: { code: 'stale-service-generation', message: 'control request does not match the persisted generation' },
+              })
+              return
+            }
+            if (startingServices.has(request.uid) && request.action !== 'stop' && request.action !== 'detach')
+              throw Object.assign(new Error('service startup is already in progress'), { code: 'service-operation-in-progress' })
+            if (request.action !== 'detach' && request.action !== 'reconcile' && entry.kind !== 'managed') throw new Error('static service has no managed process')
+            if (entry.persistence !== 'ephemeral' && (live.get(entry.uid!)?.generation !== entry.generation || detached.has(entry.uid!)))
+              await installDefinition(entry, false)
+            const uid = request.uid
+            if (request.action === 'reconcile') {
+              await applyControlRequest({ controlDir, request, daemonInstanceId })
+              return
+            }
+            if (request.action === 'detach') {
+              await supervisor!.detachByUid(uid, request.generation)
+              detached.set(uid, request.generation)
+              dedicatedListeners.close(uid)
+              refreshRoutes()
+            }
+            else if (request.action === 'stop') {
+              await supervisor!.stopByUid(uid, { explicit: true })
+              await deleteEphemeral(uid)
+            }
+            else {
+              const status = request.action === 'restart' ? await supervisor!.restartByUid(uid) : await supervisor!.startByUid(uid)
+              startingUid = uid
+              startingServices.add(uid)
+              acknowledgeReady = async () => {
+                await supervisor!.waitUntilRunning(status.uid)
+                await applyControlRequest({ controlDir, request, daemonInstanceId })
+              }
+              return
+            }
+            await applyControlRequest({ controlDir, request, daemonInstanceId })
+          })
+          if (acknowledgeReady) {
+            const completion = acknowledgeReady().catch(error => rejectControl(request, error)).finally(() => {
+              pendingCompletions.delete(request.requestId)
+              startingServices.delete(startingUid!)
+            })
+            pendingCompletions.set(request.requestId, completion)
+          }
+        }
+        catch (error) {
+          await rejectControl(request, error)
+        }
+      }
+    })().catch(err => debugLog('daemon', `control request failed: ${err}`, verbose)).finally(() => { controlBusy = false })
+  }, 50) : null
+  controlInterval?.unref?.()
 
   const gcInterval = setInterval(() => {
     gcStaleEntries(registryDir, verbose)
@@ -1012,7 +1765,6 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   if (typeof gcInterval.unref === 'function')
     gcInterval.unref()
 
-  let stopped = false
   let resolveDone!: () => void
   const done = new Promise<void>((r) => { resolveDone = r })
 
@@ -1021,23 +1773,36 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       return done
     stopped = true
     clearInterval(gcInterval)
+    if (controlInterval)
+      clearInterval(controlInterval)
     watcher.close()
-    // Stop any on-demand sites we booted (and deregister their routes) before
-    // tearing the listeners down.
-    await supervisor?.stopAll().catch((err) => {
-      debugLog('daemon', `site supervisor stopAll failed: ${err}`, verbose)
-    })
-    // `stop(false)` lets in-flight requests drain before closing the listener.
-    httpsServer?.stop(false)
-    httpServer?.stop(false)
+    await operations
+    const failures: unknown[] = []
+    const cleanup = async (operation: () => unknown) => {
+      try { await operation() }
+      catch (error) { failures.push(error) }
+    }
+    await cleanup(() => managementListener?.stop())
+    await cleanup(() => fsp.rm(path.join(rpxDir, 'dashboard.json'), { force: true }))
+    await cleanup(() => supervisor?.stopAll())
+    await Promise.all(pendingCompletions.values())
+    for (const uid of dedicatedListeners.ids()) await cleanup(() => dedicatedListeners.close(uid))
+    await cleanup(() => httpsServer?.stop(false))
+    await cleanup(() => httpServer?.stop(false))
     await tearDownDevelopmentDns({ rpxDir, verbose }).catch((err) => {
       debugLog('daemon', `DNS teardown failed: ${err}`, verbose)
     })
     pruneRegistryUpstreamPools(new Set())
-    await releaseDaemonLock(rpxDir)
+    await cleanup(() => removeEphemeralClaims(rpxDir, daemonInstanceId))
+    ephemeral.clear()
+    await cleanup(() => removeDaemonState(rpxDir))
+    await cleanup(() => releaseDaemonLock(rpxDir))
+    process.removeListener('SIGINT', onSignal)
+    process.removeListener('SIGTERM', onSignal)
     if (verbose)
       log.info('rpx daemon stopped')
     resolveDone()
+    if (failures.length) throw new AggregateError(failures, `daemon shutdown failed: ${failures.map(String).join('; ')}`)
     return done
   }
 
@@ -1138,6 +1903,45 @@ function workerSpawnCommand(): string[] {
  * the coordinator-published file on `SIGHUP`. It owns none of the singletons
  * (lock, DNS, hosts, :80, ACME issuance) — the coordinator does.
  */
+/**
+ * Cluster workers have no supervisor or registry writer. They still own the
+ * shared :443 socket, so they answer the reserved dashboard prefix themselves
+ * (never proxy it to an upstream app) and point callers at the coordinator's
+ * management console via `dashboard.json`.
+ */
+export async function createWorkerDashboardGuard(rpxDir: string): Promise<(req: Request) => Promise<Response | null>> {
+  const config = await loadDashboardConfig(rpxDir)
+  if (config === false)
+    return async () => null
+  const sitePath = config.sitePath
+  return async (req: Request) => {
+    let pathname: string
+    try {
+      pathname = new URL(req.url).pathname
+    }
+    catch {
+      return null
+    }
+    if (pathname !== sitePath && !pathname.startsWith(`${sitePath}/`))
+      return null
+    const hint = await fsp.readFile(path.join(rpxDir, 'dashboard.json'), 'utf8').catch(() => null)
+    let urls: string[] = []
+    if (hint) {
+      try {
+        urls = (JSON.parse(hint).management?.urls as string[] | undefined) ?? []
+      }
+      catch {
+        urls = []
+      }
+    }
+    const where = urls.length ? ` Use the management console: ${urls.join(', ')}` : ''
+    return new Response(`dashboard is served by the daemon coordinator.${where}`, {
+      status: 503,
+      headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+    })
+  }
+}
+
 export async function runDaemonWorker(ctx: WorkerCtx): Promise<DaemonHandle> {
   installDaemonCrashGuards()
   const { rpxDir, registryDir, httpsPort, hostname, verbose } = ctx
@@ -1146,24 +1950,33 @@ export async function runDaemonWorker(ctx: WorkerCtx): Promise<DaemonHandle> {
   const getRoute = (host: string, pathname: string): ProxyRoute | undefined =>
     matchHostRoute(routingTable, host, pathname)
   const rebuild = (entries: RegistryEntry[]): void => {
-    routingTable = buildHostRoutes(entries.map(e => ({ host: e.to, path: e.path, route: entryToRoute(e) })))
-    pruneRegistryUpstreamPools(new Set(entries.map(e => e.id)))
+    routingTable = buildHostRoutes(
+      entries
+        .filter((e): e is RegistryEntry & { to: string } => isRoutableEntry(e) && typeof e.to === 'string' && e.to.length > 0)
+        .map(e => ({ host: e.to, path: e.path, route: entryToRoute(e) })),
+    )
+    pruneRegistryUpstreamPools(new Set(entries.map(e => e.uid!)))
   }
   rebuild(await readAll(registryDir, verbose))
 
   const fetchHandler = createProxyFetchHandler(getRoute, verbose)
   const wsHandler = createProxyWebSocketHandler(verbose)
 
+  const workerDashboardGuard = await createWorkerDashboardGuard(rpxDir)
+
+  async function workerDashboardOrProxy(req: Request, server: ProxyServerLike): Promise<Response | undefined> {
+    const guarded = await workerDashboardGuard(req).catch(() => null)
+    return guarded ?? fetchHandler(req, server)
+  }
+
   let stopped = false
-  const serve = (cfg: ClusterSni, tls = clusterTlsFor(cfg)): ReturnType<typeof Bun.serve> => Bun.serve({
-    maxRequestBodySize: proxyMaxRequestBodySize(),
+  const serve = (cfg: ClusterSni): ReturnType<typeof Bun.serve> => Bun.serve({
     port: httpsPort,
     hostname,
     reusePort: true, // workers share :443; the kernel load-balances (on Linux)
-    tls,
-    ...http2ServeOptions(tls),
+    tls: clusterTlsFor(cfg),
     fetch(req: Request, server: unknown) {
-      return fetchHandler(req, server as ProxyServerLike)
+      return workerDashboardOrProxy(req, server as ProxyServerLike)
     },
     websocket: wsHandler,
     error(err: Error) {
@@ -1271,8 +2084,6 @@ async function runDaemonCoordinator(opts: DaemonOptions, ctx: CoordinatorCtx): P
     sniTls = [...local.entries, ...sniTls.filter(e => !localHosts.has(e.serverName))]
     defaultTls = local.defaultTls
   }
-  if (!defaultTls && (sniTls.length > 0 || opts.onDemandTls?.enabled))
-    defaultTls = await fallbackTlsContext(verbose)
   let devSslConfig: SSLConfig | null = null
   if (sniTls.length === 0)
     devSslConfig = await bootstrapTls(opts, registryDir)
@@ -1319,8 +2130,6 @@ async function runDaemonCoordinator(opts: DaemonOptions, ctx: CoordinatorCtx): P
 
   // DNS + hosts + registry GC (workers handle routing themselves).
   const initialEntries = await readAll(registryDir, verbose)
-  // Routed hosts, for the reactive-issuance gate on :80 (workers route).
-  let routeHosts = new Set(initialEntries.map(e => e.to).filter(Boolean))
   await reconcileStaleDevelopmentDns({ rpxDir, verbose }).catch((err) => {
     debugLog('daemon', `DNS reconcile on start failed: ${err}`, verbose)
   })
@@ -1331,7 +2140,6 @@ async function runDaemonCoordinator(opts: DaemonOptions, ctx: CoordinatorCtx): P
   await removeStaleRpxHosts({ verbose }).catch(() => {})
   const watcher = watchRegistry(
     (entries) => {
-      routeHosts = new Set(entries.map(e => e.to).filter(Boolean))
       syncDevelopmentDnsFromRegistry(entries, { rpxDir, verbose, ownerPid: process.pid }).catch((err) => {
         debugLog('daemon', `DNS sync on registry change failed: ${err}`, verbose)
       })
@@ -1351,8 +2159,7 @@ async function runDaemonCoordinator(opts: DaemonOptions, ctx: CoordinatorCtx): P
       port: httpPort,
       hostname,
       fetch(req: Request) {
-        return handleHttpRedirect(req, onDemand, opts.acmeChallengeWebroot, host =>
-          daemonReactiveIssuanceAllowed(host, routeHosts, name => !!onDemand?.hasServerName(name)))
+        return handleHttpRedirect(req, onDemand, opts.acmeChallengeWebroot)
       },
       error() {
         return new Response('Bad Request', { status: 400 })
@@ -1505,6 +2312,10 @@ export function defaultDaemonSpawnCommand(): string[] {
   if (isInterpreter && process.argv[1])
     return [exec, process.argv[1], 'daemon:start']
   return [exec, 'daemon:start']
+}
+
+export function defaultOnDemandDaemonSpawnCommand(): string[] {
+  return [...defaultDaemonSpawnCommand(), '--on-demand']
 }
 
 /**

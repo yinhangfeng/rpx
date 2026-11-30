@@ -1,11 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
 import * as fsp from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import * as process from 'node:process'
-import { deriveIdFromTarget, runViaDaemon } from '../src/daemon-runner'
+import { runViaDaemon } from '../src/daemon-runner'
 import { getDaemonPidPath, isDaemonRunning } from '../src/daemon'
-import { readAll, readEntry } from '../src/registry'
+import { gcStaleEntries, readAll, withRegistryTransaction } from '../src/registry'
 
 let rpxDir: string
 let registryDir: string
@@ -17,6 +17,7 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  mock.restore()
   for (const pid of adoptedPids) {
     try { process.kill(pid, 'SIGKILL') }
     catch {}
@@ -36,30 +37,6 @@ setInterval(() => {}, 60_000)
 `, 'utf8')
   return scriptPath
 }
-
-describe('deriveIdFromTarget', () => {
-  it('passes valid hostnames through unchanged', () => {
-    expect(deriveIdFromTarget('pet-store.localhost')).toBe('pet-store.localhost')
-    expect(deriveIdFromTarget('training.localhost')).toBe('training.localhost')
-    expect(deriveIdFromTarget('a.b.c.localhost')).toBe('a.b.c.localhost')
-  })
-
-  it('replaces path separators with dashes', () => {
-    expect(deriveIdFromTarget('mysite.localhost/api')).toBe('mysite.localhost-api')
-    expect(deriveIdFromTarget('a/b/c')).toBe('a-b-c')
-  })
-
-  it('trims dashes and falls back to "rpx" when nothing usable', () => {
-    expect(deriveIdFromTarget('---')).toBe('rpx')
-    expect(deriveIdFromTarget('')).toBe('rpx')
-    expect(deriveIdFromTarget('///')).toBe('rpx')
-  })
-
-  it('caps to 128 chars', () => {
-    const long = 'a'.repeat(500)
-    expect(deriveIdFromTarget(long).length).toBeLessThanOrEqual(128)
-  })
-})
 
 describe('runViaDaemon', () => {
   it('writes one registry entry per proxy and ensures the daemon', async () => {
@@ -88,12 +65,11 @@ describe('runViaDaemon', () => {
     expect(await isDaemonRunning(rpxDir)).toBe(true)
   })
 
-  it('uses an explicit id when provided, otherwise derives from `to`', async () => {
+  it('registers daemon-runner proxies by fresh uid without deriving an id', async () => {
     const script = await writeFakeDaemon(rpxDir)
-    await runViaDaemon({
+    const services = await runViaDaemon({
       proxies: [
-        { id: 'custom-id', from: 'localhost:1', to: 'a.localhost' },
-        { from: 'localhost:2', to: 'b.localhost' },
+        { from: 'localhost:1', to: 'demo.localhost' },
       ],
       registryDir,
       rpxDir,
@@ -105,30 +81,129 @@ describe('runViaDaemon', () => {
     const pidNum = Number.parseInt((await fsp2.readFile(getDaemonPidPath(rpxDir), 'utf8')).trim(), 10)
     adoptedPids.add(pidNum)
 
-    const a = await readEntry('custom-id', registryDir)
-    const b = await readEntry('b.localhost', registryDir)
-    expect(a?.to).toBe('a.localhost')
-    expect(b?.from).toBe('localhost:2')
+    expect(services).toEqual([expect.objectContaining({
+      uid: expect.stringMatching(/^[0-9a-f]{32}$/),
+      id: undefined,
+      to: 'demo.localhost',
+    })])
+    expect((await readAll(registryDir))[0]).toMatchObject({ uid: services[0].uid, to: 'demo.localhost' })
+    expect((await readAll(registryDir))[0]?.id).toBeUndefined()
   })
 
-  it('throws on duplicate ids before any registry write', async () => {
+  it('keeps caller supplied ids as optional aliases', async () => {
+    const script = await writeFakeDaemon(rpxDir)
+    const [service] = await runViaDaemon({
+      proxies: [{ id: 'custom-alias', from: 'localhost:1', to: 'alias.localhost' }],
+      registryDir,
+      rpxDir,
+      detached: true,
+      spawnCommand: [process.execPath, script, getDaemonPidPath(rpxDir)],
+    })
+
+    const pidNum = Number.parseInt((await fsp.readFile(getDaemonPidPath(rpxDir), 'utf8')).trim(), 10)
+    adoptedPids.add(pidNum)
+    expect(service).toMatchObject({ id: 'custom-alias', to: 'alias.localhost' })
+    expect(service.uid).toMatch(/^[0-9a-f]{32}$/)
+    expect((await readAll(registryDir))[0]).toMatchObject({ uid: service.uid, id: 'custom-alias' })
+  })
+
+  it('rejects two path routes that try to split one hostname across services atomically', async () => {
     await expect(
       runViaDaemon({
         proxies: [
-          { from: 'localhost:1', to: 'shared.localhost' },
-          { from: 'localhost:2', to: 'shared.localhost' },
+          { from: 'localhost:1', to: 'shared.localhost', path: '/api' },
+          { from: 'localhost:2', to: 'shared.localhost', path: '/docs' },
         ],
         registryDir,
         rpxDir,
         detached: true,
         spawnCommand: ['/never/runs'],
       }),
-    ).rejects.toThrow(/duplicate registry id/)
+    ).rejects.toThrow(/claim.*hostname|hostname.*claim/i)
 
-    // No partial write — daemon never spawned, registry stays empty
+    // The failed batch must not leave the first route behind.
     const entries = await readAll(registryDir)
     expect(entries).toEqual([])
     expect(await isDaemonRunning(rpxDir)).toBe(false)
+  })
+
+  it('rolls back process-owned records when daemon startup fails', async () => {
+    await expect(runViaDaemon({
+      proxies: [{ from: 'localhost:1', to: 'startup-failure.localhost' }],
+      registryDir,
+      rpxDir,
+      detached: true,
+      spawnCommand: ['/not/a/real/rpx-daemon'],
+      startupTimeoutMs: 100,
+    })).rejects.toThrow()
+
+    expect(await readAll(registryDir)).toEqual([])
+  })
+
+  it('retains explicitly persistent records when daemon startup fails', async () => {
+    await expect(runViaDaemon({
+      proxies: [{ from: 'localhost:1', to: 'persistent-startup-failure.localhost' }],
+      registryDir,
+      rpxDir,
+      detached: true,
+      persistent: true,
+      spawnCommand: ['/not/a/real/rpx-daemon'],
+      startupTimeoutMs: 100,
+    })).rejects.toThrow()
+
+    const retained = await readAll(registryDir)
+    expect(retained).toHaveLength(1)
+    expect(retained[0]).toMatchObject({ to: 'persistent-startup-failure.localhost' })
+    expect(retained[0]?.pid).toBeUndefined()
+  })
+
+  it('PID-GCs a stale daemon-runner record stored under its uid filename', async () => {
+    const script = await writeFakeDaemon(rpxDir)
+    const [service] = await runViaDaemon({
+      proxies: [{ from: 'localhost:1', to: 'stale.localhost' }],
+      registryDir,
+      rpxDir,
+      detached: true,
+      spawnCommand: [process.execPath, script, getDaemonPidPath(rpxDir)],
+    })
+    const pidNum = Number.parseInt((await fsp.readFile(getDaemonPidPath(rpxDir), 'utf8')).trim(), 10)
+    adoptedPids.add(pidNum)
+
+    await withRegistryTransaction({ dir: registryDir }, async (transaction) => {
+      const current = transaction.records.find(record => record.uid === service.uid)!
+      await transaction.replace(service.uid, current.generation, { ...current, pid: 2_000_000_000 })
+    })
+    expect(await gcStaleEntries(registryDir)).toBe(1)
+    expect(await readAll(registryDir)).toEqual([])
+  })
+
+  it('cleans up registered proxy records by uid on shutdown', async () => {
+    const script = await writeFakeDaemon(rpxDir)
+    let onSignal: ((signal: NodeJS.Signals) => void) | undefined
+    spyOn(process, 'once').mockImplementation(((event: string, listener: (...args: any[]) => void) => {
+      if (event === 'SIGINT') onSignal = listener as (signal: NodeJS.Signals) => void
+      return process
+    }) as typeof process.once)
+    spyOn(process, 'exit').mockImplementation(() => undefined as never)
+
+    void runViaDaemon({
+      proxies: [{ from: 'localhost:1', to: 'cleanup.localhost' }],
+      registryDir,
+      rpxDir,
+      spawnCommand: [process.execPath, script, getDaemonPidPath(rpxDir)],
+    })
+    for (let i = 0; !onSignal && i < 20; i++)
+      await Bun.sleep(25)
+    const pidNum = Number.parseInt((await fsp.readFile(getDaemonPidPath(rpxDir), 'utf8')).trim(), 10)
+    adoptedPids.add(pidNum)
+    const [beforeCleanup] = await readAll(registryDir)
+
+    onSignal!('SIGINT')
+    for (let i = 0; i < 20 && (await readAll(registryDir)).length > 0; i++)
+      await Bun.sleep(25)
+
+    expect(beforeCleanup.uid).toMatch(/^[0-9a-f]{32}$/)
+    expect(await readAll(registryDir)).toEqual([])
   })
 
   it('throws when proxies is empty', async () => {
