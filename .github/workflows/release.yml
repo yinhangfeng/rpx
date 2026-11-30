@@ -6,54 +6,111 @@ on:
       - 'v*'
   workflow_dispatch:
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   npm:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # npm 可信发布（Trusted Publishing）：用 GitHub 的 OIDC token 换发行凭据，
+      # 不需要 NPM_TOKEN，也不需要人工 OTP。
       id-token: write
 
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        # provenance 需要完整历史来关联 commit
         with:
           fetch-depth: 0
 
-      - name: Setup Pantry
-        uses: home-lang/pantry/packages/action@main
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      # 可信发布需要 npm >= 11.6；runner 自带的往往更旧。
+      - name: Ensure npm supports trusted publishing
+        run: |
+          npm install -g npm@latest
+          npm --version
 
       - name: Install Dependencies
         run: bun install
 
-      # The release has advertised these five zips since the workflow was
-      # written, but nothing produced them: action-releaser skips missing files
-      # without complaint, so every release shipped an empty downloads section
-      # and no job ever failed. The Linux binaries are what ts-cloud boxes and
-      # the Raspberry Pi gateway download, so they must fail the release loudly
-      # (no continue-on-error) rather than vanish again. Runs BEFORE publish so
-      # a broken build leaves nothing half-released.
+      # 发布前必须先把二进制编译进平台包，否则平台包会发出空的 bin/。
       - name: Compile Linux binaries
         run: bun run build:binaries linux-x64 linux-arm64
 
-      # Cross-compiling the macOS and Windows binaries pulls those Bun runtimes
-      # from the network; a hiccup there is a warning, not a blocked release.
       - name: Compile macOS and Windows binaries
         continue-on-error: true
         run: bun run build:binaries windows-x64 darwin-x64 darwin-arm64
 
-      - name: Publish
-        run: pantry publish --npm --access public
-        env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Stage binaries into platform packages
+        run: bun scripts/sync-platform-packages.ts
+
+      - name: Resolve version and dist-tag
+        id: version
+        run: |
+          version=$(node -p "require('./packages/rpx/package.json').version")
+          case "$version" in
+            *-*) tag=next ;;
+            *)   tag=latest ;;
+          esac
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.event_name }}" = "push" ]; then
+            expected="v$version"
+            if [ "$expected" != "${GITHUB_REF_NAME}" ]; then
+              echo "tag ${GITHUB_REF_NAME} does not match package version $expected" >&2
+              exit 1
+            fi
+          fi
+
+      # 平台分包先发：主包的 optionalDependencies 指向它们。
+      # 已发布过的版本直接跳过，tag 重跑不会失败。
+      - name: Publish platform packages
+        run: |
+          tag='${{ steps.version.outputs.tag }}'
+          for dir in rpx-linux-x64 rpx-linux-arm64 rpx-darwin-x64 rpx-darwin-arm64; do
+            name=$(node -p "require('./packages/$dir/package.json').name")
+            version=$(node -p "require('./packages/$dir/package.json').version")
+            if npm view "$name@$version" version >/dev/null 2>&1; then
+              echo "$name@$version already published, skipping"
+              continue
+            fi
+            echo "publishing $name@$version (dist-tag: $tag)"
+            ( cd "packages/$dir" && npm publish --provenance --access public --tag "$tag" )
+          done
+
+      - name: Publish @vuact/rpx
+        run: |
+          tag='${{ steps.version.outputs.tag }}'
+          version='${{ steps.version.outputs.version }}'
+          if npm view "@vuact/rpx@$version" version >/dev/null 2>&1; then
+            echo "@vuact/rpx@$version already published, skipping"
+          else
+            ( cd packages/rpx && npm publish --provenance --access public --tag "$tag" )
+          fi
 
       - name: Create GitHub Release
-        uses: stacksjs/action-releaser@v1.2.9
-        with:
-          files: |
-            ./packages/rpx/bin/rpx-linux-x64.zip
-            ./packages/rpx/bin/rpx-linux-arm64.zip
-            ./packages/rpx/bin/rpx-windows-x64.zip
-            ./packages/rpx/bin/rpx-darwin-x64.zip
-            ./packages/rpx/bin/rpx-darwin-arm64.zip
+        if: github.event_name == 'push'
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          files=()
+          for zip in packages/rpx/bin/rpx-*.zip; do
+            [ -e "$zip" ] && files+=("$zip")
+          done
+          gh release create "${GITHUB_REF_NAME}" \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes \
+            "${files[@]}"

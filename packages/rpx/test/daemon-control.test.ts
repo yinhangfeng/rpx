@@ -43,12 +43,12 @@ describe('daemon state', () => {
       instanceId: 'current',
       pid: process.pid,
       onDemand: true,
-      version: '0.12.0-vuact.0',
+      version: '0.11.54',
       buildId: '846995832fce',
     })
-    expect(current.version).toBe('0.12.0-vuact.0')
+    expect(current.version).toBe('0.11.54')
     expect(current.buildId).toBe('846995832fce')
-    expect((await readDaemonState(tmpDir))?.version).toBe('0.12.0-vuact.0')
+    expect((await readDaemonState(tmpDir))?.version).toBe('0.11.54')
     expect((await readDaemonState(tmpDir))?.buildId).toBe('846995832fce')
 
     await fsp.writeFile(daemonStatePath(tmpDir), JSON.stringify({
@@ -76,7 +76,7 @@ describe('daemon state', () => {
     await fsp.writeFile(daemonStatePath(tmpDir), JSON.stringify({
       instanceId: 'invalid-build',
       pid: process.pid,
-      version: '0.12.0-vuact.0',
+      version: '0.11.54',
       buildId: 'not-a-build-id',
       onDemand: true,
       createdAt: '2026-09-21T00:00:00.000Z',

@@ -4,7 +4,7 @@ import { localInstallVersion } from './local-install-version'
 
 describe('localInstallVersion', () => {
   test('adds a commit-derived local build suffix', () => {
-    expect(localInstallVersion('0.12.0-vuact.0', '846995832fce')).toBe('0.12.0-vuact.0+local.846995832fce')
+    expect(localInstallVersion('0.11.54-vuact.28', '846995832fce')).toBe('0.11.54-vuact.28+local.846995832fce')
   })
 
   test.each([

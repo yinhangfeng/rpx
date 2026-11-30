@@ -98,25 +98,25 @@ describe('renderDashboardHtml', () => {
   it('renders daemon version on global and daemon-owned site Dashboards', async () => {
     const globalHtml = await htmlOf(renderDashboardHtml({
       scope: 'global',
-      bootstrap: { scope: 'global', status: { daemon: { version: '0.12.0-vuact.0' }, services: [], sharedPorts: [] } },
+      bootstrap: { scope: 'global', status: { daemon: { version: '0.11.54-vuact.28' }, services: [], sharedPorts: [] } },
       sitePath: '/__rpx__',
     }))
     const siteHtml = await htmlOf(renderDashboardHtml({
       scope: 'site',
-      bootstrap: { ...siteBootstrap, daemonVersion: '0.12.0-vuact.0' },
+      bootstrap: { ...siteBootstrap, daemonVersion: '0.11.54-vuact.28' },
       sitePath: '/__rpx__',
     }))
 
-    expect(globalHtml).toContain('<span id="global-daemon-version" class="daemon-version">rpx v0.12.0-vuact.0 · </span>')
+    expect(globalHtml).toContain('<span id="global-daemon-version" class="daemon-version">rpx v0.11.54-vuact.28 · </span>')
     expect(globalHtml).toContain("setText(el('global-daemon-version'), status.daemon && status.daemon.version ? 'rpx v' + status.daemon.version + ' · ' : '')")
     expect(siteHtml).toContain('id="site-daemon-version"')
-    expect(siteHtml).toContain('rpx v0.12.0-vuact.0')
+    expect(siteHtml).toContain('rpx v0.11.54-vuact.28')
   })
 
   it('renders a same-tab Home link to the management dashboard on a normal site page', async () => {
     const html = await htmlOf(renderDashboardHtml({
       scope: 'site',
-      bootstrap: { ...siteBootstrap, managementUrl: 'https://127.0.0.1:7778/', daemonVersion: '0.12.0-vuact.0' },
+      bootstrap: { ...siteBootstrap, managementUrl: 'https://127.0.0.1:7778/', daemonVersion: '0.11.54-vuact.28' },
       sitePath: '/__rpx__',
     }))
 
@@ -135,7 +135,7 @@ describe('renderDashboardHtml', () => {
   it('hides Home when no management URL is available', async () => {
     const html = await htmlOf(renderDashboardHtml({
       scope: 'site',
-      bootstrap: { ...siteBootstrap, daemonVersion: '0.12.0-vuact.0' },
+      bootstrap: { ...siteBootstrap, daemonVersion: '0.11.54-vuact.28' },
       sitePath: '/__rpx__',
     }))
 
@@ -147,7 +147,7 @@ describe('renderDashboardHtml', () => {
   it('hides Home in boot mode', async () => {
     const html = await htmlOf(renderDashboardHtml({
       scope: 'site',
-      bootstrap: { ...siteBootstrap, managementUrl: 'https://127.0.0.1:7778/', daemonVersion: '0.12.0-vuact.0' },
+      bootstrap: { ...siteBootstrap, managementUrl: 'https://127.0.0.1:7778/', daemonVersion: '0.11.54-vuact.28' },
       sitePath: '/__rpx__',
       boot: true,
     }))

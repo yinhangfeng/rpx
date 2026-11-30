@@ -12,7 +12,7 @@ function daemonState(pid = 4242): DaemonState {
   return {
     instanceId: 'instance-' + pid,
     pid,
-    version: '0.12.0-vuact.0',
+    version: '0.11.54-vuact.31',
     onDemand: true,
     createdAt: '2026-09-23T00:00:00.000Z',
   }
