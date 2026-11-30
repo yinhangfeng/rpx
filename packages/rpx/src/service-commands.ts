@@ -1,12 +1,12 @@
+import type { DaemonRuntimeStatus } from './daemon-control'
+import type { NormalizedManagedServiceInput } from './managed-site'
+import type { ListenerTarget } from './registry'
+import type { DefinitionLocator, PersistentServiceRecord, ServiceClaim, ServiceUid } from './service-identity'
 import * as fsp from 'node:fs/promises'
 import { join } from 'node:path'
-import type { DaemonRuntimeStatus } from './daemon-control'
 import { daemonStatePath, readDaemonState, readEphemeralClaims, waitForControlResult, writeControlRequest } from './daemon-control'
-import type { NormalizedManagedServiceInput } from './managed-site'
 import { isPidAlive, withRegistryTransaction } from './registry'
-import type { ListenerTarget } from './registry'
 import { definitionLocator, generateServiceUid, normalizeCwdKey, normalizeServiceHostname } from './service-identity'
-import type { DefinitionLocator, PersistentServiceRecord, ServiceClaim, ServiceUid } from './service-identity'
 
 export interface NormalizedStaticServiceInput {
   id?: string
@@ -26,9 +26,9 @@ export interface NormalizedStaticServiceInput {
   pid?: number
 }
 
-export type DefinitionCommand =
-  | { verb: 'register' | 'start', force: boolean, uid?: ServiceUid, input: NormalizedManagedServiceInput }
-  | { verb: 'register-static', force: boolean, uid?: ServiceUid, input: NormalizedStaticServiceInput }
+export type DefinitionCommand = 
+| { verb: 'register' | 'start', force: boolean, uid?: ServiceUid, input: NormalizedManagedServiceInput }
+| { verb: 'register-static', force: boolean, uid?: ServiceUid, input: NormalizedStaticServiceInput }
 
 export interface DefinitionCommandResult {
   ok: boolean
@@ -64,6 +64,7 @@ export interface ServiceCommandDeps {
 const CHANGED_FIELDS = [
   'kind', 'id', 'to', 'from', 'path', 'pathRewrites', 'cleanUrls', 'changeOrigin', 'imgx', 'static', 'auth', 'loadBalancer',
   'cwd', 'cwdKey', 'command', 'env', 'idleTimeoutMs', 'checkCwdOnIdle', 'upstreamPort', 'routes', 'selfRegisters', 'listen',
+  'dependsOn', 'dependsOnSelector',
 ] as const
 
 function equal(left: unknown, right: unknown): boolean { return JSON.stringify(left) === JSON.stringify(right) }
@@ -109,8 +110,19 @@ function definitionValue(field: typeof CHANGED_FIELDS[number], value: Persistent
   return requested
 }
 
+function comparableFieldValue(field: typeof CHANGED_FIELDS[number], value: PersistentServiceRecord): unknown {
+  const raw = definitionValue(field, value)
+  // Dependency edges are sets: compare in a canonical order so merely
+  // reordering declarations does not trigger a restart.
+  if (field === 'dependsOn' && Array.isArray(raw))
+    return [...raw].sort((a, b) => a.uid.localeCompare(b.uid) || (a.alias ?? '').localeCompare(b.alias ?? ''))
+  if (field === 'dependsOnSelector' && Array.isArray(raw))
+    return [...raw].sort((a, b) => a.selector.localeCompare(b.selector) || (a.alias ?? '').localeCompare(b.alias ?? ''))
+  return raw
+}
+
 function changedFields(current: PersistentServiceRecord, requested: PersistentServiceRecord): string[] {
-  return CHANGED_FIELDS.filter(field => !equal(definitionValue(field, current), definitionValue(field, requested)))
+  return CHANGED_FIELDS.filter(field => !equal(comparableFieldValue(field, current), comparableFieldValue(field, requested)))
 }
 
 async function daemonStateIsAbsent(rpxDir: string): Promise<boolean> {

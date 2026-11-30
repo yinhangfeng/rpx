@@ -32,6 +32,8 @@ export const DAEMON_HTTPS_PORT_DISABLED = 0
 
 const MIN_LISTEN_PORT_START = 1024
 const MAX_PORT = 65535
+/** Default long-idle threshold for deleting sleeping registry definitions: 10 days. */
+export const DEFAULT_REAP_IDLE_DEFINITIONS_AFTER_MS: number = 10 * 24 * 60 * 60_000
 
 export interface DaemonMachineConfig {
   /** Shared HTTP redirect/ACME port. 0 disables the listener (default 80). */
@@ -40,6 +42,20 @@ export interface DaemonMachineConfig {
   httpsPort: number
   /** Default first port for automatic dedicated listeners. */
   listenPortStart?: number
+  /**
+   * Machine default for removing a registry-owned service once its cwd no
+   * longer exists. Per-service definitions may explicitly opt in or out.
+   * Default `false`.
+   */
+  checkCwdOnIdle: boolean
+  /**
+   * Delete persistent registry definitions after they have been sleeping
+   * (process stopped, no traffic) for {@link reapIdleDefinitionsAfterMs}.
+   * Default `true`.
+   */
+  reapIdleDefinitions: boolean
+  /** Sleeping duration (ms) before an idle definition is reaped. Default 10 days. */
+  reapIdleDefinitionsAfterMs: number
 }
 
 export interface MachineConfig {
@@ -71,8 +87,26 @@ function asListenPortStart(value: unknown): number {
   return value
 }
 
+function asBoolean(value: unknown, where: string): boolean {
+  if (typeof value !== 'boolean')
+    throw new Error(`daemon config: ${where} must be a boolean`)
+  return value
+}
+
+function asPositiveDurationMs(value: unknown, where: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0)
+    throw new Error(`daemon config: ${where} must be a positive number of milliseconds`)
+  return value
+}
+
 export function defaultDaemonMachineConfig(): DaemonMachineConfig {
-  return { httpPort: 80, httpsPort: 443 }
+  return {
+    httpPort: 80,
+    httpsPort: 443,
+    checkCwdOnIdle: false,
+    reapIdleDefinitions: true,
+    reapIdleDefinitionsAfterMs: DEFAULT_REAP_IDLE_DEFINITIONS_AFTER_MS,
+  }
 }
 
 export function defaultMachineConfig(): MachineConfig {
@@ -87,11 +121,16 @@ export function resolveDaemonMachineConfig(input: unknown): DaemonMachineConfig 
   if (!isPlainObject(input))
     throw new Error('daemon config: daemon must be an object')
 
-  onlyKeys(input, ['httpPort', 'httpsPort', 'listenPortStart'], 'daemon')
+  onlyKeys(input, ['httpPort', 'httpsPort', 'listenPortStart', 'checkCwdOnIdle', 'reapIdleDefinitions', 'reapIdleDefinitionsAfterMs'], 'daemon')
   return {
     httpPort: input.httpPort === undefined ? defaults.httpPort : asSharedPort(input.httpPort, 'httpPort'),
     httpsPort: input.httpsPort === undefined ? defaults.httpsPort : asSharedPort(input.httpsPort, 'httpsPort'),
     ...(input.listenPortStart === undefined ? {} : { listenPortStart: asListenPortStart(input.listenPortStart) }),
+    checkCwdOnIdle: input.checkCwdOnIdle === undefined ? defaults.checkCwdOnIdle : asBoolean(input.checkCwdOnIdle, 'checkCwdOnIdle'),
+    reapIdleDefinitions: input.reapIdleDefinitions === undefined ? defaults.reapIdleDefinitions : asBoolean(input.reapIdleDefinitions, 'reapIdleDefinitions'),
+    reapIdleDefinitionsAfterMs: input.reapIdleDefinitionsAfterMs === undefined
+      ? defaults.reapIdleDefinitionsAfterMs
+      : asPositiveDurationMs(input.reapIdleDefinitionsAfterMs, 'reapIdleDefinitionsAfterMs'),
   }
 }
 

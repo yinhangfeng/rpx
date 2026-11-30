@@ -43,6 +43,17 @@ describe('normalizeManagedServiceInput', () => {
     expect(fromConfig[0]?.cwd).toBe('/repo/app')
   })
 
+  it('leaves cwd lifecycle checking unset so it inherits the machine default', async () => {
+    const normalized = await normalizeManagedServiceInput({
+      cwd: '/repo/app',
+      command: ['pnpm', 'dev'],
+    }, {
+      realpath: async value => value,
+    })
+
+    expect(normalized.checkCwdOnIdle).toBeUndefined()
+  })
+
   it('normalizes relative cwd against cwdBase and defaults listener identity for identity-free inputs', async () => {
     const normalized = await normalizeManagedServiceInput({
       cwd: './apps/demo',

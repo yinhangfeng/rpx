@@ -1,0 +1,154 @@
+import { describe, expect, it } from 'bun:test'
+import { UnresolvedDependencyError, renderDependencyEnv } from '../src/dependency-env'
+import type { PersistentServiceRecord } from '../src/service-identity'
+
+const apiUid = 'a'.repeat(32)
+const authUid = 'c'.repeat(32)
+const webUid = 'b'.repeat(32)
+
+function record(partial: Partial<PersistentServiceRecord>): PersistentServiceRecord {
+  return {
+    uid: 'x'.repeat(32),
+    kind: 'managed',
+    persistence: 'persistent',
+    cwd: '/tmp',
+    command: ['echo'],
+    generation: 1,
+    createdAt: new Date().toISOString(),
+    ...partial,
+  } as PersistentServiceRecord
+}
+
+const api = record({
+  uid: apiUid,
+  id: 'api',
+  listen: { protocol: 'http', address: '127.0.0.1', port: 8201, resolvedAddress: '127.0.0.1', resolvedPort: 8201 },
+})
+const web = record({
+  uid: webUid,
+  id: 'web',
+  listen: { protocol: 'http', address: '127.0.0.1', port: 8200, resolvedAddress: '127.0.0.1', resolvedPort: 8200 },
+  dependsOn: [{ uid: apiUid, alias: 'api' }],
+})
+
+describe('dependency environment rendering', () => {
+  it('renders alias url, host, and port from the public listener', () => {
+    const env = renderDependencyEnv({
+      owner: web,
+      records: [api, web],
+      env: {
+        API_BASE: '${api.url}',
+        API_HOST: '${api.host}',
+        API_PORT: '${api.port}',
+      },
+    })
+    expect(env).toEqual({
+      API_BASE: 'http://localhost:8201',
+      API_HOST: 'localhost',
+      API_PORT: '8201',
+    })
+  })
+
+  it('renders https and non-loopback listeners', () => {
+    const secure = record({
+      uid: apiUid,
+      listen: { protocol: 'https', resolvedAddress: '192.168.1.10', resolvedPort: 443 },
+    })
+    const owner = record({ uid: webUid, dependsOn: [{ uid: apiUid }] })
+    const env = renderDependencyEnv({ owner, records: [secure, owner], env: { X: '${dep.url}' } })
+    expect(env.X).toBe('https://192.168.1.10:443')
+  })
+
+  it('renders the sole dependency through dep, with or without alias', () => {
+    const noAlias = record({ uid: webUid, dependsOn: [{ uid: apiUid }] })
+    expect(renderDependencyEnv({ owner: noAlias, records: [api, noAlias], env: { X: '${dep.url}' } }).X)
+      .toBe('http://localhost:8201')
+    expect(renderDependencyEnv({ owner: web, records: [api, web], env: { X: '${dep.url}' } }).X)
+      .toBe('http://localhost:8201')
+  })
+
+  it('fails dep sugar with zero or multiple dependencies', () => {
+    const none = record({ uid: webUid })
+    const many = record({
+      uid: webUid,
+      dependsOn: [{ uid: apiUid }, { uid: authUid }],
+    })
+    const auth = record({ uid: authUid, listen: { resolvedAddress: '127.0.0.1', resolvedPort: 8202 } })
+    expect(() => renderDependencyEnv({ owner: none, records: [none], env: { X: '${dep.url}' } }))
+      .toThrow(/no dependency|dep/)
+    expect(() => renderDependencyEnv({ owner: many, records: [api, auth, many], env: { X: '${dep.url}' } }))
+      .toThrow(/multiple|ambigu|dep/)
+  })
+
+  it('renders uid and uid-prefix references', () => {
+    const env = renderDependencyEnv({
+      owner: web,
+      records: [api, web],
+      env: { A: `\${${apiUid}.url}`, B: `\${${apiUid.slice(0, 8)}.port}` },
+    })
+    expect(env).toEqual({ A: 'http://localhost:8201', B: '8201' })
+  })
+
+  it('supports several references inside one value', () => {
+    const env = renderDependencyEnv({
+      owner: web,
+      records: [api, web],
+      env: { X: '${api.host}:${api.port}' },
+    })
+    expect(env.X).toBe('localhost:8201')
+  })
+
+  it('passes literal values through unchanged', () => {
+    const env = renderDependencyEnv({
+      owner: web,
+      records: [api, web],
+      env: { LITERAL: 'http://example.com', NO_TEMPLATE: 'plain text' },
+    })
+    expect(env).toEqual({ LITERAL: 'http://example.com', NO_TEMPLATE: 'plain text' })
+  })
+
+  it('never uses the internal upstream port', () => {
+    const target = record({
+      uid: apiUid,
+      upstreamPort: 9999,
+      listen: { protocol: 'http', resolvedAddress: '127.0.0.1', resolvedPort: 8201 },
+    })
+    const owner = record({ uid: webUid, dependsOn: [{ uid: apiUid, alias: 'api' }] })
+    const env = renderDependencyEnv({ owner, records: [target, owner], env: { X: '${api.url}' } })
+    expect(env.X).toBe('http://localhost:8201')
+  })
+
+  it('renders a dangling selector that currently resolves', () => {
+    const owner = record({
+      uid: webUid,
+      dependsOnSelector: [{ selector: 'id:api', alias: 'api' }],
+    })
+    const env = renderDependencyEnv({ owner, records: [api, owner], env: { X: '${api.url}' } })
+    expect(env.X).toBe('http://localhost:8201')
+  })
+
+  it('throws a typed error for unresolved template references', () => {
+    const owner = record({
+      uid: webUid,
+      dependsOnSelector: [{ selector: 'id:future', alias: 'future' }],
+    })
+    try {
+      renderDependencyEnv({ owner, records: [owner], env: { API_BASE: '${future.url}' } })
+      throw new Error('expected throw')
+    }
+    catch (error) {
+      expect(error).toBeInstanceOf(UnresolvedDependencyError)
+      expect((error as UnresolvedDependencyError).envKey).toBe('API_BASE')
+      expect((error as UnresolvedDependencyError).selector).toBe('id:future')
+    }
+  })
+
+  it('rejects unknown aliases, helpers, and ambiguous uid prefixes', () => {
+    expect(() => renderDependencyEnv({ owner: web, records: [api, web], env: { X: '${unknown.url}' } }))
+      .toThrow(/unknown|resolve/)
+    expect(() => renderDependencyEnv({ owner: web, records: [api, web], env: { X: '${api.bogus}' } }))
+      .toThrow(/helper|bogus/)
+    expect(() => renderDependencyEnv({ owner: web, records: [api, web], env: { X: '${aaa.url}' } }))
+      .toThrow(/ambigu|multiple|prefix/)
+  })
+})

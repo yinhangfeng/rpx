@@ -24,34 +24,30 @@
  * registry writes, the routability check — is dependency-injected so the whole
  * state machine is unit-testable without spawning a process or binding a port.
  */
+import type { DependencyRecordView } from './dependency-selectors'
 import type { NormalizedManagedServiceInput } from './managed-site'
-import type { ResolvedSite, SiteResolver } from './site-resolver'
 import type { RegistryEntry } from './registry'
 import type { PersistentServiceRecord, ServiceLifecycleState, ServicePersistence, ServiceUid } from './service-identity'
-import type { PathRewrite } from './types'
 import type { RouteActivity, SiteActivitySnapshot } from './site-activity'
-import { closeSync, openSync, readFileSync } from 'node:fs'
+import type { ResolvedSite, SiteResolver } from './site-resolver'
+import type { PathRewrite } from './types'
 import * as fsp from 'node:fs/promises'
-import { spawn } from 'node:child_process'
-import { homedir } from 'node:os'
 import * as path from 'node:path'
 import * as process from 'node:process'
-import { normalizePathPrefix } from './host-routes'
-import { findAvailablePort } from './port-manager'
-import {
-  getRegistryDir,
-  removePersistentService as defaultRemovePersistentService,
-  removeEntry as defaultRemoveEntry,
-  removeManagedEntry as defaultRemoveManagedEntry,
-  updateManagedRuntime as defaultUpdateManagedRuntime,
-  writeEntry as defaultWriteEntry,
-} from './registry'
-import { debugLog } from './utils'
-import { log } from './logger'
-import { chownToInvokingUser, invokingUser } from './file-owner'
-import { discoverChildHttpPorts } from './socket-discovery'
+import { spawn } from 'node:child_process'
+import { closeSync, openSync, readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { assertSameNumberUpstreamIsLoopback } from './dedicated-listeners'
+import { renderDependencyEnv, UnresolvedDependencyError } from './dependency-env'
+import { dependencyStartupOrder } from './dependency-selectors'
+import { chownToInvokingUser, invokingUser } from './file-owner'
+import { normalizePathPrefix } from './host-routes'
+import { log } from './logger'
+import { findAvailablePort } from './port-manager'
+import { getRegistryDir, readAll, removeEntry as defaultRemoveEntry, removeManagedEntry as defaultRemoveManagedEntry, removePersistentService as defaultRemovePersistentService, updateManagedRuntime as defaultUpdateManagedRuntime, updatePersistentRuntime as defaultUpdatePersistentRuntime, writeEntry as defaultWriteEntry } from './registry'
 import { generateServiceUid } from './service-identity'
+import { discoverChildHttpPorts } from './socket-discovery'
+import { debugLog } from './utils'
 
 /** A launched site process, abstracted so tests can inject a fake. */
 export interface SiteProcessHandle {
@@ -71,11 +67,11 @@ export type SiteLauncher = (spec: {
   logPath: string
 }) => SiteProcessHandle
 
-export type SiteRequestStatus =
-  | { kind: 'unknown' }
-  | { kind: 'starting', host: string, sinceMs: number, source: ResolvedSite['source'], logTail: string }
-  | { kind: 'ready', host: string }
-  | { kind: 'failed', host: string, error: string, logTail: string }
+export type SiteRequestStatus = 
+| { kind: 'unknown' }
+| { kind: 'starting', host: string, sinceMs: number, source: ResolvedSite['source'], logTail: string }
+| { kind: 'ready', host: string }
+| { kind: 'failed', host: string, error: string, logTail: string }
 
 /** A point-in-time view of one supervised site, for `rpx sites` / status. */
 export interface SiteSnapshot {
@@ -112,6 +108,12 @@ export interface SiteSupervisorOptions {
   restartDelayMs?: number
   /** Grace before SIGTERM escalates to SIGKILL when stopping a site. Default 4s. */
   killGraceMs?: number
+  /** Machine default for cwd-existence reaping when the service definition does not decide explicitly. Default false. */
+  checkCwdOnIdleDefault?: boolean
+  /** Delete sleeping registry definitions after {@link reapIdleDefinitionsAfterMs}. Default true. */
+  reapIdleDefinitions?: boolean
+  /** Sleeping duration (ms) before an idle registry definition is deleted. Default 10 days. */
+  reapIdleDefinitionsAfterMs?: number
   // ── injection seams ──
   launcher?: SiteLauncher
   /** Probe whether a TCP port answers. Default {@link testPortConnectivity}. */
@@ -134,6 +136,8 @@ export interface SiteSupervisorOptions {
   removeManagedEntry?: typeof defaultRemoveManagedEntry
   removePersistentService?: typeof defaultRemovePersistentService
   updateManagedRuntime?: typeof defaultUpdateManagedRuntime
+  /** Persist when a registry-owned service became sleeping; defaults to a uid/generation runtime update. */
+  markSleepingSince?: (site: ResolvedSite, sleptAt: string) => Promise<void>
   generateUid?: () => ServiceUid
   publishRuntime?: (site: ResolvedSite, runtime: { pid: number | undefined, ports: Record<string, number> }) => Promise<void>
   clearRuntimeAndRoutes?: (site: ResolvedSite) => Promise<void>
@@ -176,6 +180,8 @@ const DEFAULT_POLL_INTERVAL_MS = 200
 const DEFAULT_REAP_INTERVAL_MS = 30_000
 const DEFAULT_RESTART_DELAY_MS = 3_000
 const KILL_GRACE_MS = 4_000
+/** Default sleeping duration before a registry definition is deleted: 10 days. */
+const DEFAULT_REAP_IDLE_DEFINITIONS_AFTER_MS = 10 * 24 * 60 * 60_000
 
 export class SiteSupervisor {
   private readonly resolver: SiteResolver
@@ -199,12 +205,16 @@ export class SiteSupervisor {
   private readonly removeManagedEntry: typeof defaultRemoveManagedEntry
   private readonly removePersistentService: typeof defaultRemovePersistentService
   private readonly updateManagedRuntime: typeof defaultUpdateManagedRuntime
+  private readonly markSleepingSince: (site: ResolvedSite, sleptAt: string) => Promise<void>
   private readonly generateUid: () => ServiceUid
   private readonly publishRuntimeCallback?: SiteSupervisorOptions['publishRuntime']
   private readonly clearRuntimeAndRoutesCallback?: SiteSupervisorOptions['clearRuntimeAndRoutes']
   private readonly bindListener?: SiteSupervisorOptions['bindListener']
   private readonly closeListener?: SiteSupervisorOptions['closeListener']
   private readonly onEphemeralSetChanged?: SiteSupervisorOptions['onEphemeralSetChanged']
+  private readonly checkCwdOnIdleDefault: boolean
+  private readonly reapIdleDefinitions: boolean
+  private readonly reapIdleDefinitionsAfterMs: number
 
   private readonly sites = new Map<ServiceUid, SiteState>()
   private readonly startFlights = new Map<ServiceUid, Promise<SiteState>>()
@@ -234,12 +244,19 @@ export class SiteSupervisor {
     this.removeManagedEntry = opts.removeManagedEntry ?? defaultRemoveManagedEntry
     this.removePersistentService = opts.removePersistentService ?? defaultRemovePersistentService
     this.updateManagedRuntime = opts.updateManagedRuntime ?? defaultUpdateManagedRuntime
+    this.markSleepingSince = opts.markSleepingSince ?? (async (site, sleptAt) => {
+      if (site.uid && site.generation)
+        await defaultUpdatePersistentRuntime(site.uid, site.generation, { sleepingSinceAt: sleptAt }, { dir: this.registryDir, verbose: this.verbose })
+    })
     this.generateUid = opts.generateUid ?? generateServiceUid
     this.publishRuntimeCallback = opts.publishRuntime
     this.clearRuntimeAndRoutesCallback = opts.clearRuntimeAndRoutes
     this.bindListener = opts.bindListener
     this.closeListener = opts.closeListener
     this.onEphemeralSetChanged = opts.onEphemeralSetChanged
+    this.checkCwdOnIdleDefault = opts.checkCwdOnIdleDefault ?? false
+    this.reapIdleDefinitions = opts.reapIdleDefinitions ?? true
+    this.reapIdleDefinitionsAfterMs = opts.reapIdleDefinitionsAfterMs ?? DEFAULT_REAP_IDLE_DEFINITIONS_AFTER_MS
 
     const reapInterval = opts.reapIntervalMs ?? DEFAULT_REAP_INTERVAL_MS
     this.reaper = setInterval(() => { void this.reapIdle() }, reapInterval)
@@ -315,6 +332,8 @@ export class SiteSupervisor {
   async createEphemeral(definition: NormalizedManagedServiceInput): Promise<SiteSnapshot> {
     if ('kind' in definition && definition.kind !== undefined)
       throw new Error('createEphemeral only accepts managed definitions')
+    if (definition.dependsOn?.length || definition.dependsOnSelector?.length)
+      throw new Error('ephemeral services cannot declare dependencies')
     const site = this.siteFromDefinition(this.generateUid(), definition, 'ephemeral')
     const state = await this.startFlight(site)
     await this.bindListener?.(site)
@@ -376,6 +395,10 @@ export class SiteSupervisor {
     state.status = 'sleeping'
     state.handle = null
     state.routeIds = []
+    if (state.site.source === 'registry' && state.site.persistence !== 'ephemeral')
+      await this.markSleepingSince(state.site, new Date(this.now()).toISOString()).catch((error) => {
+      debugLog('sites', `failed to record sleeping timestamp for ${uid}: ${error}`, this.verbose)
+    })
     return this.snapshotFor(state)
   }
 
@@ -487,14 +510,45 @@ export class SiteSupervisor {
     await fsp.chmod(logPath, 0o600).catch(() => {})
     await chownToInvokingUser(logPath)
 
-    const env = this.buildEnv(site, ports)
-    let handle: SiteProcessHandle | null = null
+    // Render dependency references in env against the current registry. An
+    // unresolved template is a hard spawn blocker (the address is unknown);
+    // ordering-only dangling dependencies do not block.
+    let env = this.buildEnv(site, ports)
     let startError: string | undefined
-    try {
-      handle = this.launch({ command: site.command, cwd: site.dir, env, logPath })
+    if (site.persistence === 'persistent' && site.uid && Object.keys(site.env).length > 0) {
+      try {
+        const records = await this.dependencyRecordViews()
+        let owner = records.find(record => record.uid === site.uid)
+        if (!owner) {
+          const depFields = this.dependencyFields(site.definition)
+          owner = {
+            uid: site.uid,
+            id: site.id,
+            cwd: site.dir,
+            listen: site.listen,
+            ...depFields,
+          }
+          records.push(owner)
+        }
+        const rendered = renderDependencyEnv({ owner, records, env: site.env })
+        env = { ...env, ...rendered }
+      }
+      catch (error) {
+        if (error instanceof UnresolvedDependencyError)
+          startError = `unresolved dependency for env ${error.envKey} (${error.selector})`
+        else
+          throw error
+      }
     }
-    catch (err) {
-      startError = `failed to spawn: ${(err as Error).message}`
+
+    let handle: SiteProcessHandle | null = null
+    if (!startError) {
+      try {
+        handle = this.launch({ command: site.command, cwd: site.dir, env, logPath })
+      }
+      catch (err) {
+        startError = `failed to spawn: ${(err as Error).message}`
+      }
     }
 
     const state: SiteState = {
@@ -545,9 +599,86 @@ export class SiteSupervisor {
     const current = this.startFlights.get(site.uid)
     if (current)
       return current
-    const next = this.start(site).finally(() => this.startFlights.delete(site.uid))
+    const next = this.startWithDependencies(site).finally(() => this.startFlights.delete(site.uid))
     this.startFlights.set(site.uid, next)
     return next
+  }
+
+  private dependencyFields(definition: RuntimeResolvedSite['definition']): { dependsOn?: NormalizedManagedServiceInput['dependsOn'], dependsOnSelector?: NormalizedManagedServiceInput['dependsOnSelector'] } {
+    if (!('dependsOn' in definition) && !('dependsOnSelector' in definition))
+      return {}
+    const fields = definition as Partial<NormalizedManagedServiceInput>
+    return { dependsOn: fields.dependsOn, dependsOnSelector: fields.dependsOnSelector }
+  }
+
+  /**
+   * Record views for dependency resolution: persisted records plus any
+   * resolver-provided sites that have no persisted file yet (tests / config
+   * parameter collections). Persisted records win for the same uid.
+   */
+  private async dependencyRecordViews(): Promise<DependencyRecordView[]> {
+    let records: DependencyRecordView[] = []
+    try {
+      records = (await readAll(this.registryDir, this.verbose)) as unknown as DependencyRecordView[]
+    }
+    catch {
+      records = []
+    }
+    const known = new Set(records.map(record => record.uid))
+    for (const resolved of this.resolver.list?.() ?? []) {
+      if (!resolved.uid || known.has(resolved.uid))
+        continue
+      known.add(resolved.uid)
+      const definition = resolved.definition
+      const depFields = definition ? this.dependencyFields(definition) : {}
+      records.push({
+        uid: resolved.uid,
+        id: resolved.id,
+        to: resolved.publicEntry?.to,
+        cwd: resolved.dir,
+        listen: definition?.listen === false ? false : (definition?.listen ?? resolved.listen),
+        ...depFields,
+      })
+    }
+    return records
+  }
+
+  /**
+   * Boot dependency services before this site. The dependency closure is
+   * spawned in topological order; readiness is not awaited and a dependency
+   * failure does not block the dependent, but a cycle in the effective graph
+   * is rejected outright (otherwise the start flights would deadlock).
+   */
+  private async ensureDependencies(site: RuntimeResolvedSite): Promise<void> {
+    if (site.persistence === 'ephemeral' || !site.uid)
+      return
+
+    const records = await this.dependencyRecordViews()
+    const owner = records.find(record => record.uid === site.uid)
+    if (!owner)
+      return
+    const hasEdges = (owner.dependsOn?.length ?? 0) > 0 || (owner.dependsOnSelector?.length ?? 0) > 0
+    if (!hasEdges)
+      return
+
+    const order = dependencyStartupOrder(site.uid, records)
+      .filter(uid => uid !== site.uid)
+
+    for (const depUid of order) {
+      const existing = this.sites.get(depUid)
+      // Ready, currently booting, or intentionally running states do not need
+      // another spawn; sleeping/failed deps must be (re)started before the owner.
+      if (existing && (existing.status === 'ready' || existing.status === 'starting'))
+        continue
+      const depSite = (this.resolver.list?.() ?? []).find(candidate => candidate.uid === depUid)
+      if (depSite)
+        await this.startFlight(this.runtimeSite(depSite)).catch(() => { /* weak guarantee: dependent spawns anyway */ })
+    }
+  }
+
+  private async startWithDependencies(site: RuntimeResolvedSite): Promise<SiteState> {
+    await this.ensureDependencies(site)
+    return this.start(site)
   }
 
   private async discoverAndDriveReadiness(state: SiteState): Promise<void> {
@@ -741,6 +872,8 @@ export class SiteSupervisor {
     log.warn(`rpx: site ${state.site.host} failed — ${error}`)
     // Tear the process down so a retry starts clean.
     state.cleanup = this.killProcess(state)
+    if (state.site.source === 'registry' && state.site.persistence !== 'ephemeral')
+      void this.markSleepingSince(state.site, new Date(this.now()).toISOString()).catch(() => {})
   }
 
   statusById(id: string): SiteRequestStatus {
@@ -826,11 +959,36 @@ export class SiteSupervisor {
       return
     const now = this.now()
     for (const site of this.resolver.list?.() ?? []) {
-      if (site.source === 'registry' && site.uid && site.checkCwdOnIdle !== false) {
-        const reapKey = `${site.uid}:${site.generation ?? 0}`
-        if (this.reapedDefinitions.has(reapKey)) continue
+      if (site.source !== 'registry' || !site.uid)
+        continue
+      const reapKey = `${site.uid}:${site.generation ?? 0}`
+      if (this.reapedDefinitions.has(reapKey))
+        continue
+      const active = this.sites.get(site.uid)
+      const checkCwd = site.checkCwdOnIdle ?? this.checkCwdOnIdleDefault
+      if (checkCwd) {
         const exists = await fsp.stat(site.dir).then(stat => stat.isDirectory()).catch(() => false)
         if (!exists) {
+          this.reapedDefinitions.add(reapKey)
+          await this.stopByUid(site.uid, { explicit: true })
+          try {
+            if (site.generation)
+              await this.removePersistentService(site.uid, site.generation, { dir: this.registryDir, verbose: this.verbose })
+            else if (site.id)
+              await this.removeEntry(site.id, this.registryDir, this.verbose)
+          }
+          catch {
+            this.reapedDefinitions.delete(reapKey)
+          }
+          continue
+        }
+      }
+      // Long-idle definition GC: only definitions that are genuinely sleeping
+      // (no supervised running/starting process) and carry a sleeping timestamp.
+      if (this.reapIdleDefinitions && site.persistence !== 'ephemeral'
+        && (!active || active.status === 'sleeping') && site.sleepingSinceAt) {
+        const sleptAt = Date.parse(site.sleepingSinceAt)
+        if (Number.isFinite(sleptAt) && now - sleptAt > this.reapIdleDefinitionsAfterMs) {
           this.reapedDefinitions.add(reapKey)
           await this.stopByUid(site.uid, { explicit: true })
           try {
@@ -926,7 +1084,7 @@ export class SiteSupervisor {
       persistence: 'ephemeral',
       definition: {
         id: site.id, to: site.host, cwd: site.dir, command: Array.isArray(site.command) ? site.command : ['sh', '-c', site.command],
-        env: site.env, idleTimeoutMs: site.idleTimeoutMs, checkCwdOnIdle: site.checkCwdOnIdle ?? true,
+        env: site.env, idleTimeoutMs: site.idleTimeoutMs, checkCwdOnIdle: site.checkCwdOnIdle,
         upstreamPort: site.upstreamPort, listenPortStart: site.listenPortStart, routes: site.routes, selfRegisters: site.selfRegisters, listen: site.listen,
       } as NormalizedManagedServiceInput,
     }

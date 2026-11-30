@@ -17,7 +17,7 @@ import { normalizeManagedServiceInput } from '../src/managed-site'
 import type { DaemonControlResult, DaemonRuntimeStatus, DaemonState, WriteControlRequestOptions } from '../src/daemon-control'
 import { readDaemonState, removeControlRequest, waitForControlResult, writeControlRequest } from '../src/daemon-control'
 import {
-  defaultOnDemandDaemonSpawnCommand, ensureDaemonRunning, getDaemonPidPath, getDaemonRpxDir,
+  defaultDaemonSpawnCommand, defaultOnDemandDaemonSpawnCommand, ensureDaemonRunning, getDaemonPidPath, getDaemonRpxDir,
   isDaemonRunning, readDaemonPid, reconcileDevelopmentDnsOnIdle, runDaemon, stopDaemon,
 } from '../src/daemon'
 import { processManager } from '../src/process-manager'
@@ -88,6 +88,7 @@ interface ServiceOptions {
   lines?: string | number
   follow?: boolean
   f?: boolean
+  dependsOn?: string[]
 }
 
 function rawValues(name: string, optional = false): Array<string | null> {
@@ -110,6 +111,16 @@ function cwdKey(): string | null | undefined {
   const value = values[0]
   if (value !== undefined) normalizeCwdKey(originalCwd, value)
   return value
+}
+
+/** Tri-state cwd lifecycle choice: undefined inherits the daemon machine default. */
+function checkCwdChoice(): boolean | undefined {
+  const enabled = rawValues('check-cwd').length > 0
+  const disabled = rawValues('no-check-cwd').length > 0
+  if (enabled && disabled) throw new Error('--check-cwd and --no-check-cwd are mutually exclusive')
+  if (enabled) return true
+  if (disabled) return false
+  return undefined
 }
 
 function parsePort(value: number | string | undefined): number | undefined {
@@ -146,6 +157,19 @@ function parseEnv(): Record<string, string> | undefined {
   }))
 }
 
+async function parseDependencyRefs(registryDir: string): Promise<{ dependsOn?: import('../src/types').ResolvedDependency[], dependsOnSelector?: import('../src/types').SelectorDependency[] }> {
+  const values = rawValues('depends-on')
+  if (!values.length)
+    return {}
+  const { parseDependencyValue, resolveDependencyRefs } = await import('../src/dependencies')
+  const parsed = values.map(value => parseDependencyValue(value!))
+  const resolved = await resolveDependencyRefs(parsed, await registryRecords(registryDir), { baseCwd: originalCwd })
+  return {
+    dependsOn: resolved.dependsOn.length ? resolved.dependsOn : undefined,
+    dependsOnSelector: resolved.dependsOnSelector.length ? resolved.dependsOnSelector : undefined,
+  }
+}
+
 function duration(value?: string): number | undefined {
   if (value === undefined) return undefined
   if (value === '0') return 0
@@ -166,12 +190,12 @@ async function registryRecords(registryDir: string): Promise<PersistentServiceRe
 
 async function ensureServiceDaemon(opts: ServiceOptions): Promise<DaemonState> {
   const { rpxDir, registryDir } = paths(opts)
-  const ensured = await ensureDaemonRunning({ rpxDir, spawnCommand: [...defaultOnDemandDaemonSpawnCommand(), '--rpx-dir', rpxDir, '--registry-dir', registryDir], spawnCwd: originalCwd, verbose: opts.verbose })
+  const ensured = await ensureDaemonRunning({ rpxDir, spawnCommand: [...defaultOnDemandDaemonSpawnCommand(), '--rpx-dir', rpxDir, '--registry-dir', registryDir], spawnCwd: originalCwd, waitForState: true, startupTimeoutMs: 15_000, verbose: opts.verbose })
   const deadline = Date.now() + 5000
   do {
     const state = await readDaemonState(rpxDir)
     if (state?.pid === ensured.pid) {
-      if (!state.onDemand) throw new Error('daemon does not support service control; restart with `rpx daemon:start --on-demand`')
+      if (!state.onDemand) throw new Error('daemon does not support service control; restart it with `rpx daemon:stop && rpx daemon:start` (legacy --no-on-demand daemon is running)')
       return state
     }
     await Bun.sleep(25)
@@ -299,7 +323,7 @@ async function manage(verb: 'start' | 'stop' | 'restart' | 'logs' | 'unregister'
   if (cli.args.length > 1) throw new Error('only one selector is allowed')
   if (separator >= 0) throw new Error(`${verb} does not accept command argv`)
   if (verb === 'start') {
-    const definitionOnly = ['force', 'env', 'idle-timeout', 'upstream-port', 'listen-address', 'listen-protocol', 'no-listen', 'no-check-cwd', 'skip-spawn']
+    const definitionOnly = ['force', 'env', 'idle-timeout', 'upstream-port', 'listen-address', 'listen-protocol', 'no-listen', 'check-cwd', 'no-check-cwd', 'skip-spawn']
     if (definitionOnly.some(name => optionArgs.some(arg => arg === `--${name}` || arg.startsWith(`--${name}=`)))) throw new Error('definition options require a command after --')
   }
   const { rpxDir, registryDir } = paths(opts)
@@ -321,10 +345,22 @@ async function manage(verb: 'start' | 'stop' | 'restart' | 'logs' | 'unregister'
   if (verb === 'unregister' && service.persistence === 'ephemeral') throw new Error(`ephemeral service ${label} is not registered; use stop`)
   if (verb !== 'unregister' && service.kind === 'static') throw new Error('static service has no managed process')
   if (!view.runtime && (verb !== 'unregister' || view.state || await isDaemonRunning(rpxDir))) throw new Error(`daemon_unavailable: ${view.unavailable}`)
+  if (verb === 'unregister') {
+    // Reference scan BEFORE daemon detach: a failure here must leave the
+    // running service intact rather than half-detached.
+    const { hasDependentReferences } = await import('../src/dependencies')
+    const dependents = hasDependentReferences(service.uid, await registryRecords(registryDir))
+    if (dependents.length > 0)
+      throw new Error(`cannot unregister ${label}: referenced by ${dependents.map(uid => uid.slice(0, 8)).join(', ')}`)
+  }
   if (view.runtime && view.state) {
     requireApplied(await controlResult({ controlDir: join(rpxDir, 'control.d'), daemonInstanceId: view.state.instanceId, action: verb === 'unregister' ? 'detach' : verb, uid: service.uid, generation: service.generation }))
   }
-  if (verb === 'unregister') await removePersistentService(service.uid, service.generation, { dir: registryDir })
+  if (verb === 'unregister') {
+    // Transaction re-checks references atomically against any promotion that
+    // raced between the scan and the remove.
+    await removePersistentService(service.uid, service.generation, { dir: registryDir })
+  }
   console.log(`${{ start: 'started', stop: 'stopped', restart: 'restarted', unregister: 'unregistered' }[verb]} ${label}`)
 }
 
@@ -351,9 +387,9 @@ async function define(verb: 'start' | 'register', token: string | undefined, opt
   cwdKey()
   if (cli.args.length > 1) throw new Error('only one selector is allowed')
   if (!opts.from && (opts.cleanUrls || opts.changeOrigin)) throw new Error('--clean-urls and --change-origin require static --from registration')
-  if (opts.from && (rawValues('env').length || opts.idleTimeout !== undefined || opts.upstreamPort !== undefined || opts.checkCwd === false)) throw new Error('managed process options are not valid for static registration')
+  if (opts.from && (rawValues('env').length || opts.idleTimeout !== undefined || opts.upstreamPort !== undefined || checkCwdChoice() !== undefined)) throw new Error('managed process options are not valid for static registration')
   if (opts.config && separator >= 0) throw new Error('--config and a command after -- are mutually exclusive')
-  if (opts.config && (token || opts.uid || opts.to || opts.cwd || cwdKey() !== undefined || opts.from || rawValues('env').length || opts.listenPort !== undefined || opts.listenPortStart !== undefined || opts.listenProtocol !== undefined || opts.listenAddress !== undefined || opts.listen === false || opts.idleTimeout !== undefined || opts.upstreamPort !== undefined || opts.checkCwd === false)) throw new Error('--config accepts only --id filtering and --force, not definition overrides')
+  if (opts.config && (token || opts.uid || opts.to || opts.cwd || cwdKey() !== undefined || opts.from || rawValues('env').length || rawValues('depends-on').length || opts.listenPort !== undefined || opts.listenPortStart !== undefined || opts.listenProtocol !== undefined || opts.listenAddress !== undefined || opts.listen === false || opts.idleTimeout !== undefined || opts.upstreamPort !== undefined || checkCwdChoice() !== undefined)) throw new Error('--config accepts only --id filtering and --force, not definition overrides')
   if (verb === 'start' && !opts.config && separator < 0 && !opts.from) return manage('start', token, opts)
   if (opts.from && (verb !== 'register' || separator >= 0 || !opts.to)) throw new Error('static registration requires --from and --to without command argv')
   if (!opts.from && !opts.config && commandArgv.length === 0) throw new Error('register requires a command after -- or --config')
@@ -419,7 +455,8 @@ async function define(verb: 'start' | 'register', token: string | undefined, opt
     const upstreamPort = opts.upstreamPort === undefined ? undefined : listenerPort(opts.upstreamPort)
     const serviceListenPortStart = listenPortStart(opts.listenPortStart)
     if (upstreamPort !== undefined && typeof upstreamPort !== 'number') throw new Error('upstream port must be numeric')
-    const input = await normalizeInput({ id: opts.id, to: opts.to, cwd: opts.cwd ?? originalCwd, cwdBase: originalCwd, cwdKey: cwdKey(), rawCwdKeys: rawValues('cwd-key', true), command: commandArgv, env: parseEnv(), idleTimeoutMs: duration(opts.idleTimeout), checkCwdOnIdle: opts.checkCwd, upstreamPort, listen: listener(opts), listenPortStart: serviceListenPortStart })
+    const dependencyRefs = await parseDependencyRefs(registryDir)
+    const input = await normalizeInput({ id: opts.id, to: opts.to, cwd: opts.cwd ?? originalCwd, cwdBase: originalCwd, cwdKey: cwdKey(), rawCwdKeys: rawValues('cwd-key', true), command: commandArgv, env: parseEnv(), idleTimeoutMs: duration(opts.idleTimeout), checkCwdOnIdle: checkCwdChoice(), upstreamPort, listen: listener(opts), listenPortStart: serviceListenPortStart, ...dependencyRefs })
     definition = { verb, uid, force: opts.force === true, input }
   }
   if (definition.input.to && !opts.skipSpawn) {
@@ -458,9 +495,10 @@ for (const verb of ['start', 'register'] as const) {
     .option('--listen-address <address>', 'Dedicated listener address')
     .option('--listen-port-start <port>', 'Start automatic listener allocation at this port')
     .option('--env <KEY=VALUE>', 'Process environment (repeatable)')
+    .option('--depends-on <selector>', 'Dependency selector, optionally alias=selector (repeatable)')
     .option('--idle-timeout <duration>', 'Idle timeout: ms, s, m, h; 0 disables')
     .option('--upstream-port <port>', 'Fixed upstream port')
-    .option('--no-check-cwd', 'Keep registration after cwd disappears')
+    .option('--check-cwd', 'Remove the registration when its cwd disappears (off by default)')
     .option('--clean-urls', 'Static route clean URLs')
     .option('--change-origin', 'Static route Origin rewriting')
     .option('--skip-spawn', 'Do not spawn the daemon for registration')
@@ -489,6 +527,8 @@ function serviceRows(view: Snapshot) {
       uid: service.uid, id: service.id ?? null, cwdKey: service.cwdKey ?? null,
       kind: service.kind, persistence: service.persistence, state: state === 'ready' ? 'running' : state ?? null,
       cwd: service.cwd ?? null, to: service.to ?? null, listen,
+      dependsOn: service.dependsOn ?? null,
+      dependsOnSelector: service.dependsOnSelector ?? null,
       upstream: live ? service.from ?? null : null, publicUrl: live ? publicUrl(service) ?? null : null,
       pid: live ? site?.pid ?? service.pid ?? null : null, idleTimeoutMs: service.idleTimeoutMs ?? null,
       activeConnections: live ? site?.activeConnections ?? 0 : null,
@@ -498,9 +538,23 @@ function serviceRows(view: Snapshot) {
 
 type ServiceRow = ReturnType<typeof serviceRows>[number]
 
+function formatDependencyRow(row: ServiceRow): string {
+  const resolved = row.dependsOn?.map(edge => edge.alias ?? edge.uid.slice(0, 8)) ?? []
+  const dangling = row.dependsOnSelector?.map(entry => entry.alias ? `${entry.alias}=${entry.selector}` : entry.selector) ?? []
+  if (resolved.length === 0 && dangling.length === 0)
+    return 'depends=-'
+  const parts: string[] = []
+  if (resolved.length)
+    parts.push(`depends=${resolved.join(',')}`)
+  if (dangling.length)
+    parts.push(`pending=${dangling.join(',')}`)
+  return parts.join('  ')
+}
+
 function printServiceRow(row: ServiceRow, view: Snapshot, long?: boolean) {
   console.log(`${long ? row.uid : shortUid(row.uid, view.services)}  id=${row.id ?? '-'}  cwd-key=${row.cwdKey ?? '-'}  ${row.kind}/${row.persistence}  ${row.state ?? 'unavailable'}`)
   console.log(`  cwd=${row.cwd ?? '-'}  url=${row.publicUrl ?? '-'}  pid=${row.pid ?? '-'}  upstream=${row.upstream ?? '-'}  idle=${row.idleTimeoutMs === 0 ? 'off' : row.idleTimeoutMs ?? '-'}  active=${row.activeConnections ?? '-'}`)
+  console.log(`  ${formatDependencyRow(row)}`)
 }
 
 // Build a selector only from explicit signals so a bare `sites` still lists all
@@ -661,10 +715,13 @@ interface DaemonStartOptions extends ServiceOptions {
   hostname?: string
   certsDir?: string
   onDemand?: boolean
+  foreground?: boolean
   roots?: string
+  config?: string
   workers?: number | string
+  verbose?: boolean
 }
-cli.command('daemon:start', 'Start the rpx daemon in the foreground (binds :443 + :80)')
+cli.command('daemon:start', 'Start the rpx daemon as a background process (binds :443 + :80, on-demand service control)')
   .option('--rpx-dir <path>', 'Override the rpx state dir (default ~/.stacks/rpx)')
   .option('--registry-dir <path>', 'Override the registry dir (default <rpx-dir>/registry.d)')
   .option('--https-port <port>', 'HTTPS port (default: 443, or daemon.httpPort/httpsPort in <rpxDir>/config.json)')
@@ -672,18 +729,92 @@ cli.command('daemon:start', 'Start the rpx daemon in the foreground (binds :443 
   .option('--hostname <host>', 'Bind address (default 0.0.0.0)', { default: '0.0.0.0' })
   .option('--listen-port-start <port>', 'Default starting port for automatic dedicated listeners (1024-65535; default from <rpxDir>/config.json)')
   .option('--certs-dir <path>', 'Directory of real PEM certs for per-domain SNI')
-  .option('--workers <n>', 'Run as a multi-core cluster of N worker processes')
-  .option('--on-demand', 'Enable managed service control')
+  .option('--workers <n>', 'Run as a multi-core cluster of N worker processes (requires --no-on-demand)')
+  .option('--foreground', 'Run attached to this terminal instead of spawning the background daemon (logs stay on stdout/stderr)')
+  .option('--no-on-demand', 'Legacy plain-proxy mode: no service control channel, no site supervision (on-demand is the default)')
   .option('--config <path>', 'Explicit on-demand config')
   .option('--roots <dirs>', 'Comma-separated discovery roots')
   .option('--verbose', 'Enable verbose logging')
-  .example('rpx daemon:start --on-demand')
-  .example('rpx daemon:start --on-demand --roots ~/Code,~/work')
+  .example('rpx daemon:start')
+  .example('rpx daemon:start --roots ~/Code,~/work')
+  .example('rpx daemon:start --foreground')
   .action(async (opts: DaemonStartOptions) => {
     try {
-      const onDemandSites = opts.onDemand ? await resolveOnDemandSitesConfig(opts.roots, opts.config ? resolve(originalCwd, opts.config) : undefined) : undefined
-      const handle = await runDaemon({ rpxDir: opts.rpxDir, registryDir: opts.registryDir, httpsPort: gatewayPort(opts.httpsPort), httpPort: gatewayPort(opts.httpPort), hostname: opts.hostname, productionCerts: opts.certsDir ? { certsDir: opts.certsDir } : undefined, workers: daemonWorkers(opts.workers), listenPortStart: listenPortStart(opts.listenPortStart), onDemandSites, onDemand: opts.onDemand, verbose: opts.verbose ?? true })
-      await handle.done
+      // Defaults: detached background process + on-demand service control.
+      const onDemand = opts.onDemand !== false
+      const workers = daemonWorkers(opts.workers)
+      const httpsPort = gatewayPort(opts.httpsPort)
+      const httpPort = gatewayPort(opts.httpPort)
+      const listenStart = listenPortStart(opts.listenPortStart)
+      if ((workers ?? 1) > 1 && onDemand)
+        throw new Error('on-demand service control requires a single worker; pass --no-on-demand for cluster mode')
+      if (!onDemand && (opts.roots || opts.config))
+        throw new Error('--roots / --config require on-demand mode (drop --no-on-demand)')
+
+      const { rpxDir, registryDir } = paths(opts)
+
+      // Foreground: serve inside this process. RPX_DAEMON_FOREGROUND survives
+      // the sudo re-exec (the elevation path forwards RPX_* env) so the
+      // elevated copy serves instead of detaching again.
+      if (opts.foreground || process.env.RPX_DAEMON_FOREGROUND === '1') {
+        process.env.RPX_DAEMON_FOREGROUND = '1'
+        // Importing gateway (top-level CLI import) pulls in start.ts, which
+        // registers its own SIGINT/SIGTERM handlers for legacy standalone
+        // proxy mode. Its cleanup() ends in a synchronous process.exit(0),
+        // racing the daemon's async shutdown (pid lock release, state
+        // removal, DNS teardown) and leaving stale files behind. The daemon
+        // process must have exactly one signal owner: runDaemon below.
+        process.removeAllListeners('SIGINT')
+        process.removeAllListeners('SIGTERM')
+        const onDemandSites = onDemand
+          ? await resolveOnDemandSitesConfig(opts.roots, opts.config ? resolve(originalCwd, opts.config) : undefined)
+          : undefined
+        const handle = await runDaemon({ rpxDir, registryDir, httpsPort, httpPort, hostname: opts.hostname, productionCerts: opts.certsDir ? { certsDir: opts.certsDir } : undefined, workers, listenPortStart: listenStart, onDemandSites, onDemand, verbose: opts.verbose ?? true })
+        await handle.done
+        process.exit(0)
+      }
+
+      // Detached: re-invoke THIS cli in foreground mode and let
+      // ensureDaemonRunning supervise the spawn (detached + unref, pid/state
+      // readiness, daemon.log-tail quoting on startup failure).
+      // defaultDaemonSpawnCommand() ends in `daemon:start --foreground`.
+      const spawnCommand = [...defaultDaemonSpawnCommand(),
+        '--rpx-dir', rpxDir, '--registry-dir', registryDir,
+        '--hostname', opts.hostname ?? '0.0.0.0',
+        onDemand ? '--on-demand' : '--no-on-demand',
+      ]
+      if (httpsPort !== undefined) spawnCommand.push('--https-port', String(httpsPort))
+      if (httpPort !== undefined) spawnCommand.push('--http-port', String(httpPort))
+      if (listenStart !== undefined) spawnCommand.push('--listen-port-start', String(listenStart))
+      if (opts.certsDir) spawnCommand.push('--certs-dir', opts.certsDir)
+      if (workers !== undefined) spawnCommand.push('--workers', String(workers))
+      if (opts.roots) spawnCommand.push('--roots', opts.roots)
+      if (opts.config) spawnCommand.push('--config', resolve(originalCwd, opts.config))
+      if (opts.verbose !== false) spawnCommand.push('--verbose')
+
+      const ensured = await ensureDaemonRunning({
+        rpxDir,
+        spawnCommand,
+        spawnCwd: originalCwd,
+        waitForState: onDemand,
+        startupTimeoutMs: 15_000,
+        verbose: opts.verbose,
+      })
+
+      // An already-running daemon may be a legacy instance without service
+      // control (no state file, or onDemand:false). The waitForState poll
+      // covers freshly spawned children; the early-return path for an
+      // existing pid does not wait, so check explicitly here.
+      if (onDemand && !ensured.spawned) {
+        const state = await readDaemonState(rpxDir).catch(() => null)
+        if (!state || state.pid !== ensured.pid || !state.onDemand)
+          throw new Error('the running daemon does not support service control; restart it with `rpx daemon:stop && rpx daemon:start`')
+      }
+
+      if (ensured.spawned)
+        console.log(`rpx daemon started (pid=${ensured.pid}) — logs: ${join(rpxDir, 'daemon.log')}; stop with \`rpx daemon:stop\``)
+      else
+        console.log(`rpx daemon already running (pid=${ensured.pid})`)
       process.exit(0)
     }
     catch (error) {
@@ -718,6 +849,7 @@ cli.command('daemon:status', 'Print daemon state and currently registered hosts'
     else {
       console.log('rpx daemon: running (pid=' + pid + ')')
       console.log('pid file: ' + getDaemonPidPath(rpxDir))
+      console.log('log file: ' + join(rpxDir, 'daemon.log'))
     }
     console.log('registry: ' + registryDir)
     if (!entries.length) { console.log('no registered hosts'); return }
@@ -749,7 +881,7 @@ cli.command('dashboard', 'Print dashboard console URLs and a QR code')
       management?: { urls?: string[] }
     }
     if (!publication?.management?.urls?.length) {
-      console.error('rpx dashboard is not available — start an on-demand daemon (`rpx daemon:start --on-demand`) or check dashboard config')
+      console.error('rpx dashboard is not available — start the daemon (`rpx daemon:start`) or check dashboard config')
       process.exit(1)
     }
     const urls = publication.management.urls

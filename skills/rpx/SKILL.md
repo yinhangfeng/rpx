@@ -54,22 +54,35 @@ rpx register --cwd ./ --cwd-key worker -- pnpm worker
 
 ## daemon 生命周期
 
-按需 daemon 只需启动一次（前台运行；绑定 :443 + :80）：
+daemon 默认以后台进程运行（detach；绑定 :443 + :80），开机或 daemon 挂掉后在任意目录执行一次即可，命令会等待 daemon 就绪（发布 `daemon.state.json`）再返回：
 
 ```bash
-rpx daemon:start --on-demand
-rpx daemon:start --on-demand --roots ~/Code,~/work
+rpx daemon:start
+rpx daemon:start --roots ~/Code,~/work
 ```
 
-`--on-demand`（是 `daemon:start` 的 flag，不是 `register`/`start` 的 flag）用于启用受管服务控制。rpx 没有 `daemon:install`/`daemon:uninstall`，也不会安装 systemd/launchd 单元；只有用户明确要求开机/登录自启时，才使用外部服务管理器。服务命令会在需要时自动拉起 daemon；如果已有 daemon 不支持服务控制，用 `rpx daemon:start --on-demand` 重启它。
+- 默认就是 **on-demand 受管服务控制**模式；重复执行幂等（daemon 存活时只报 already running，不会重复拉起）。
+- `--foreground` 以前台方式运行（日志留在终端），用于调试或 systemd/pm2/k8s 等**进程管理器**——管理器场景必须显式带 `--foreground`，否则它会认为进程立即退出。
+- `--no-on-demand` 选择遗留纯代理模式（无控制通道、无站点监管）；`--workers <n>` 多核集群（n>1）必须与 `--no-on-demand` 组合。
+- rpx 没有 `daemon:install`/`daemon:uninstall`，也不会安装 systemd/launchd 单元；只有用户明确要求开机/登录自启时，才使用外部服务管理器（ExecStart 用 `rpx daemon:start --foreground`）。
+- 服务命令会在需要时自动拉起 daemon；如果已有 daemon 是遗留模式（不支持服务控制），用 `rpx daemon:stop && rpx daemon:start` 重启。
 
-`daemon:start` 的其他常用选项：`--roots <dirs>`（逗号分隔的发现根目录）、`--config <path>`（显式 on-demand 配置）、`--listen-port-start <port>`（自动专用监听器的默认起始端口）、`--https-port`/`--http-port`/`--hostname`（网关绑定，`--http-port 0` 关闭 HTTP 重定向）、`--certs-dir <path>`（按域名 SNI 的真实 PEM 证书目录）、`--workers <n>`（多核集群）。
+`daemon:start` 的其他常用选项：`--roots <dirs>`（逗号分隔的发现根目录）、`--config <path>`（显式 on-demand 配置）、`--listen-port-start <port>`（自动专用监听器的默认起始端口）、`--https-port`/`--http-port`/`--hostname`（网关绑定，`--http-port 0` 关闭 HTTP 重定向，两个共享端口都传 0 则只跑专用监听器，适合非 root 调试）、`--certs-dir <path>`（按域名 SNI 的真实 PEM 证书目录）。
 
 ```bash
-rpx daemon:status
+rpx daemon:status          # pid、pid 文件、daemon.log 路径、已注册主机
 rpx daemon:status --json
-rpx daemon:stop
+rpx daemon:stop            # SIGTERM，超时升级 SIGKILL
 ```
+
+### daemon 日志
+
+daemon 自身日志（启动、端口绑定、控制通道、证书与错误）写入 `<rpx-dir>/daemon.log`（默认 `~/.stacks/rpx/daemon.log`），由 daemon 进程自己维护，前台运行时额外镜像到终端：
+
+- 按大小轮转：单文件默认 5 MiB，超限滚为 `daemon.log.1`、`daemon.log.2`，最旧一代被覆盖（总上限约 15 MiB）。
+- `RPX_DAEMON_LOG_MAX_BYTES` / `RPX_DAEMON_LOG_KEEP` 调整上限与保留代数；`RPX_DAEMON_LOG=0` 关闭文件日志。
+- 受管站点自己的输出仍在 `~/.stacks/rpx/sites/<uid>.log`（见下文 `rpx logs`），与 daemon.log 是两条线。
+- `daemon:start` 拉起失败（端口冲突、权限失败等）会立即退出并在报错里附上 daemon.log 尾部，不要忽略。
 
 ## 选择工作流
 
@@ -170,7 +183,7 @@ rpx register --id demo \
 只通过显式路径加载配置；不会搜索 cwd/父目录。
 
 ```bash
-rpx daemon:start --on-demand --config ./rpx.config.ts
+rpx daemon:start --config ./rpx.config.ts
 rpx register --config ./rpx.config.ts            # 持久化全部 item
 rpx register --config ./rpx.config.ts --id demo  # 按 id 过滤
 rpx start --config ./rpx.config.ts
@@ -244,11 +257,14 @@ rpx sites --uid a3f0b2c1 --json
 单独查看 daemon 状态和日志：
 
 ```bash
-rpx daemon:status
+rpx daemon:status          # 含 daemon.log 路径
+rpx daemon:stop            # 停止后台 daemon
 rpx logs demo               # ~/.stacks/rpx/sites/<uid>.log 的末尾若干行
 rpx logs demo --lines 100
 rpx logs demo --follow      # 或 -f：先打印最后 15 行，再持续跟随追加（Ctrl-C 退出）
 ```
+
+daemon 自身的启动/控制日志看 `~/.stacks/rpx/daemon.log`（5MiB × 3 代轮转，见上文「daemon 日志」）；受管站点的 stdout/stderr 才走 `rpx logs` 的 `sites/<uid>.log`。
 
 ## Web dashboard
 
@@ -277,7 +293,7 @@ rpx dashboard --json     # 机器可读输出
 --listen-port <number>|auto|upstream
 --listen-port-start <port>      自动分配尝试的起始端口（仅 port: auto）
 --env KEY=VALUE                 可重复
---no-check-cwd                  cwd 消失后仍保留注册
+--check-cwd                    cwd 消失后删除注册（默认关闭，需显式开启）
 --from <upstream>               静态路由上游（仅 register；配合 --to）
 --clean-urls                    仅静态路由
 --change-origin                 仅静态路由
@@ -302,10 +318,11 @@ rpx dashboard --json     # 机器可读输出
 - 启动时等待配置的 readiness；未提供 `--upstream-port` 时，在 Linux 上探测唯一一个 HTTP 监听器。
 - HTTP、SSE 和 WebSocket 活动会阻止 idle 关停。
 - idle 关停会先移除实时路由，再终止进程组。
-- CWD 缺失时默认删除注册表拥有的定义；`--no-check-cwd` 会保留它。
+- CWD 缺失是否删除注册：注册时未指定则跟随机器配置 `<rpx-dir>/config.json` 的 `daemon.checkCwdOnIdle`（默认 `false`）；`--check-cwd`/`--no-check-cwd`（或服务配置 `checkCwdOnIdle`）显式覆盖。
+- 长空闲回收：机器配置 `daemon.reapIdleDefinitions`（默认 `true`）会删除持续沉睡超过 `daemon.reapIdleDefinitionsAfterMs`（默认 10 天）的持久化注册定义；时间戳 `sleepingSinceAt` 在进程停为 sleeping 时写入、再次运行时清除，running 服务永不因此被回收；daemon 重启会为旧记录补写时间戳。
 - daemon 重启会把受管定义恢复为 `sleeping`，且不接管过期 PID；ephemeral 服务不会在 daemon 关停后存活。
 - 运行中的受管定义发生变更会重启（含 `register --force`）；未变更则为 no-op。
-- 持久化按需进程管理需要一个 daemon worker。
+- 持久化按需进程管理是 daemon 的默认模式（`--no-on-demand` 才是遗留纯代理模式），且只能单 worker（集群 `--workers > 1` 必须 `--no-on-demand`）。
 
 ## 排障
 
@@ -324,12 +341,24 @@ rpx sites <selector> --json
 
 ### 控制命令拒绝该 daemon
 
-在 on-demand 模式下显式重启：
+说明当前 daemon 是遗留纯代理模式（`--no-on-demand` 启动）或 daemon 已离线。用默认的 on-demand 模式重启：
 
 ```bash
 rpx daemon:stop
-rpx daemon:start --on-demand
+rpx daemon:start
 ```
+
+### daemon 启动失败 / 疑似崩溃
+
+`daemon:start` 失败时会直接打印 `~/.stacks/rpx/daemon.log` 的尾部。也可手动查看：
+
+```bash
+rpx daemon:status          # 确认 pid 是否存活、日志文件路径
+tail -n 100 ~/.stacks/rpx/daemon.log
+rpx daemon:stop && rpx daemon:start
+```
+
+常见原因：共享 80/443 被其他进程占用（hostname 路由不可用，专用监听器仍工作，日志里有 warning）、非 root 绑定特权端口、`--listen-port-start` 非法。非 root 环境调试可用 `--https-port 0 --http-port 0` 只跑专用监听器。
 
 ### 创建被报为冲突
 

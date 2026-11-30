@@ -307,10 +307,10 @@ listener. Point the daemon at a directory of PEM files following the convention
 the SNI server name `_.<apex>`:
 
 ```bash
-rpx daemon:start --certs-dir /etc/letsencrypt/rpx
+# Attached foreground daemon (e.g. under a process supervisor); it writes
+# daemon.log itself while mirroring lines to stdout/stderr.
+rpx daemon:start --foreground --certs-dir /etc/letsencrypt/rpx
 ```
-
-Programmatically (or via an explicit map):
 
 ```ts
 import { runDaemon } from '@vuact/rpx'
@@ -405,12 +405,20 @@ to the live app when it is ready. Idle services sleep and retain their identity
 and wake-up route.
 
 ```sh
-rpx daemon:start --on-demand
+# daemon:start spawns a detached background daemon by default and waits until
+# it publishes its state; a second invocation reuses the running daemon.
+rpx daemon:start
 rpx register --id myapp --to myapp.localhost --cwd ~/Code/myapp -- bun run dev
 
 # Open https://myapp.localhost to wake it; inspect its current state
 rpx sites
 ```
+
+The daemon logs to `~/.stacks/rpx/daemon.log` (size-capped, rotated to
+`daemon.log.1` / `daemon.log.2`; tune with `RPX_DAEMON_LOG_MAX_BYTES` and
+`RPX_DAEMON_LOG_KEEP`, or disable with `RPX_DAEMON_LOG=0`). Run
+`rpx daemon:start --foreground` to keep it attached to the terminal; stop it
+with `rpx daemon:stop`, inspect it with `rpx daemon:status`.
 
 The managed daemon resolves registered uid services, not projects discovered
 from directory names. Config entries become services only when explicitly
@@ -489,8 +497,9 @@ root it binds `:443`/`:80` without re-executing through `sudo`:
 
 ```ini
 # /etc/systemd/system/rpx.service
+# daemon:start detaches by default; systemd owns the process, so run --foreground.
 [Service]
-ExecStart=/usr/local/bin/rpx daemon:start --certs-dir /etc/letsencrypt/rpx
+ExecStart=/usr/local/bin/rpx daemon:start --foreground --certs-dir /etc/letsencrypt/rpx
 User=root
 Restart=always
 ```
@@ -616,7 +625,8 @@ any local workload — so single-process is the default. For production load on
 **Linux**, the daemon can run as a**multi-core cluster**:
 
 ```bash
-rpx daemon:start --workers 4     # or RPX_WORKERS=4
+# Cluster mode has no on-demand service control: keep the legacy proxy mode.
+rpx daemon:start --foreground --no-on-demand --workers 4     # or RPX_WORKERS=4
 ```
 
 A **coordinator** process owns the singletons — the lock, certs, on-demand ACME
@@ -736,9 +746,9 @@ is an optional, explicit alias, never derived from a hostname, listener, cwd,
 command, or uid. Persistent definitions and boot logs use `registry.d/<uid>.json`
 and `sites/<uid>.log` under `~/.stacks/rpx/`.
 
-Service commands start a managed-service daemon when needed. An existing daemon
-must support service control (`rpx daemon:start --on-demand`). In a project with
-a working `pnpm dev` server:
+Service commands start a managed-service daemon when needed; `rpx daemon:start`
+spawns that daemon detached with on-demand service control by default. In a
+project with a working `pnpm dev` server:
 
 ```bash
 rpx register --id web --to web.localhost -- pnpm dev

@@ -209,6 +209,83 @@ describe('daemon dashboard site prefix', () => {
       await daemon.stop()
     }
   }, 30_000)
+
+  it('serves the dashboard boot panel while a discovered site boots, with working status/log and non-HTML splash', async () => {
+    const projectRoot = path.join(rpxDir, 'projects')
+    const projectDir = path.join(projectRoot, 'booting')
+    await fsp.mkdir(projectDir, { recursive: true })
+    await fsp.writeFile(path.join(projectDir, 'package.json'), JSON.stringify({ scripts: { dev: 'serve' } }))
+    // Bind the "dev server" to a fixed free port; the injected pickPort hands
+    // that port to rpx, so once the gate opens traffic proxies to this server.
+    const upstreamPort = await freePort()
+    const upstream = Bun.serve({ hostname: '127.0.0.1', port: upstreamPort, fetch: () => new Response('booted-app') })
+    let gateOpen = false
+    let exit!: (code: number) => void
+    const exited = new Promise<number>(resolve => { exit = resolve })
+    const daemon = await startPlainDaemon({
+      onDemand: true,
+      onDemandSites: { enabled: true, roots: [projectRoot], tlds: ['localhost'] },
+      supervisorOptions: {
+        launcher: () => ({ pid: process.pid, exited, stop: () => exit(0) }),
+        pickPort: async () => upstreamPort,
+        probePort: async () => gateOpen,
+      },
+    })
+    try {
+      const base = `http://127.0.0.1:${daemon.httpPort}/`
+      const host = 'booting.localhost'
+
+      // Browser navigation: boot panel (200, dashboard HTML), not the 503 splash.
+      const panel = await fetch(base, { headers: { host, Accept: 'text/html,application/xhtml+xml' } })
+      expect(panel.status).toBe(200)
+      const panelHtml = await panel.text()
+      expect(panelHtml).toContain('id="boot-banner"')
+      expect(panelHtml).toContain('"boot":true')
+      // Starting banner title is filled client-side from the bootstrap DTO.
+      expect(panelHtml).toContain('boot-banner starting')
+      expect(panelHtml).toContain('"host":"booting.localhost"')
+      expect(panelHtml).toContain('Starting…')
+
+      // The panel's own data endpoints resolve the booting site even though it
+      // has no registry entry yet (supervisor fallback).
+      const status = await fetch(`http://127.0.0.1:${daemon.httpPort}/__rpx__/status.json`, { headers: { host } })
+      expect(status.status).toBe(200)
+      const dto = await status.json() as { state: string, host: string, capabilities: { canTailLogs: boolean } }
+      expect(dto.host).toBe(host)
+      expect(dto.state).toBe('starting')
+      expect(dto.capabilities.canTailLogs).toBe(true)
+
+      // Log SSE is available during the boot. Abort immediately: only the
+      // handshake is asserted, and an open event stream would hold the daemon
+      // connection until Bun's idle timeout.
+      const logAbort = new AbortController()
+      const logStream = await fetch(`http://127.0.0.1:${daemon.httpPort}/__rpx__/log`, { headers: { host }, signal: logAbort.signal })
+      expect(logStream.status).toBe(200)
+      expect(logStream.headers.get('content-type')).toContain('text/event-stream')
+      logAbort.abort()
+
+      // Non-HTML requests (fetch/XHR, the app's API calls) keep the 503 splash.
+      const xhr = await fetch(base, { headers: { host, Accept: 'application/json' } })
+      expect(xhr.status).toBe(503)
+      expect(xhr.headers.get('retry-after')).toBe('2')
+
+      // Open the gate: the site becomes ready and normal traffic proxies.
+      gateOpen = true
+      let proxied: Response | null = null
+      for (let i = 0; i < 100; i++) {
+        proxied = await fetch(base, { headers: { host, Accept: 'text/html' } })
+        if (proxied.status === 200 && (await proxied.text()) === 'booted-app')
+          break
+        proxied = null
+        await new Promise(r => setTimeout(r, 100))
+      }
+      expect(proxied).not.toBeNull()
+    }
+    finally {
+      await daemon.stop()
+      upstream.stop(true)
+    }
+  }, 30_000)
 })
 
 describe('daemon management console publication', () => {

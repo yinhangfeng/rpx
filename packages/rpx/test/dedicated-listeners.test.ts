@@ -110,6 +110,28 @@ describe('assertSameNumberUpstreamIsLoopback', () => {
     const lan = await procFixture('0200000A')
     await expect(assertSameNumberUpstreamIsLoopback(100, 8443, '10.0.0.2', lan)).rejects.toThrow(/loopback/i)
   })
+
+  it('sees descendants attached to a non-leader thread (pnpm 12 native launcher)', async () => {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'rpx-proc-'))
+    roots.push(root)
+    await fsp.mkdir(path.join(root, '100', 'fd'), { recursive: true })
+    await fsp.mkdir(path.join(root, '100', 'task', '100'), { recursive: true })
+    await fsp.mkdir(path.join(root, '100', 'task', '102'), { recursive: true })
+    await fsp.mkdir(path.join(root, '101', 'fd'), { recursive: true })
+    await fsp.mkdir(path.join(root, '101', 'task', '101'), { recursive: true })
+    await fsp.mkdir(path.join(root, 'net'), { recursive: true })
+    // Leader reports no children; the forking thread 102 reports child 101.
+    await fsp.writeFile(path.join(root, '100', 'task', '100', 'children'), '')
+    await fsp.writeFile(path.join(root, '100', 'task', '102', 'children'), '101\n')
+    await fsp.writeFile(path.join(root, '101', 'task', '101', 'children'), '')
+    await fsp.symlink('socket:[9002]', path.join(root, '101', 'fd', '3'))
+    const line = '  0: 00000000:20FB 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 9002 1'
+    await fsp.writeFile(path.join(root, 'net', 'tcp'), `sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n${line}\n`)
+    await fsp.writeFile(path.join(root, 'net', 'tcp6'), 'sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n')
+    // Wildcard bind must still be detected even though the child hides behind a
+    // non-leader thread; pre-fix this resolved (wrongly) to undefined.
+    await expect(assertSameNumberUpstreamIsLoopback(100, 8443, '10.0.0.2', root)).rejects.toThrow(/loopback/i)
+  })
 })
 
 describe('assertNoDedicatedListenerConflicts', () => {

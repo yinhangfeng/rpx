@@ -139,9 +139,10 @@ rpx --version
 Service `start` and `register` commands use the daemon, sharing `:443` + `:80`
 for hostname routes or allocating dedicated listeners. The daemon holds the
 shared Root CA and hot-reloads persistent definitions under `~/.stacks/rpx/`.
-Commands start it when needed; an existing daemon must support managed service
-control (`rpx daemon:start --on-demand`). Library `startProxy`/`startProxies`
-remain available for direct proxy serving.
+Commands start it when needed; `rpx daemon:start` spawns it as a detached
+background process with managed service control on by default (`--foreground`
+keeps it attached, `--no-on-demand` selects the legacy plain-proxy mode).
+Library `startProxy`/`startProxies` remain available for direct proxy serving.
 
 ### Quick start
 

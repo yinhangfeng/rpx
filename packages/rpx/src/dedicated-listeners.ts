@@ -3,6 +3,7 @@ import type { ListenerTarget, RegistryEntry } from './registry'
 import { networkInterfaces } from 'node:os'
 import * as fsp from 'node:fs/promises'
 import { findAvailablePort } from './port-manager'
+import { descendantPids } from './proc-tree'
 
 const VIRTUAL = /^(?:lo|docker|br-|veth|virbr|vmnet|utun|tailscale)/i
 
@@ -89,14 +90,7 @@ export async function assertSameNumberUpstreamIsLoopback(
   if (process.platform !== 'linux' && procRoot === '/proc')
     throw new Error('same-number listener validation is supported on Linux only')
   const owned = new Set<string>()
-  const queue = [pid]
-  const seen = new Set<number>()
-  while (queue.length > 0) {
-    const current = queue.shift()!
-    if (seen.has(current)) continue
-    seen.add(current)
-    const children = await fsp.readFile(`${procRoot}/${current}/task/${current}/children`, 'utf8').catch(() => '')
-    queue.push(...children.trim().split(/\s+/).filter(Boolean).map(Number))
+  for (const current of await descendantPids(pid, procRoot)) {
     for (const fd of await fsp.readdir(`${procRoot}/${current}/fd`).catch(() => [])) {
       const target = await fsp.readlink(`${procRoot}/${current}/fd/${fd}`).catch(() => '')
       const match = /^socket:\[(\d+)\]$/.exec(target)

@@ -65,8 +65,10 @@ export interface ResolvedSite {
   source: 'config' | 'discovered' | 'registry'
   /** Registry definition generation, when registry-owned. */
   generation?: number
-  /** Remove the definition after its CWD disappears. */
+  /** Effective cwd lifecycle choice; `undefined` inherits the daemon machine default. */
   checkCwdOnIdle?: boolean
+  /** ISO timestamp since which a registry-owned service is sleeping; absent while running. */
+  sleepingSinceAt?: string
   /** Fixed upstream requested by a registry definition. */
   upstreamPort?: number
   /** Optional dedicated public listener. */
@@ -475,6 +477,7 @@ export function resolvedSiteFromRegistry(entry: ManagedRegistryEntry): ResolvedS
       routes: entry.routes,
       selfRegisters: entry.selfRegisters,
       listen: entry.listen,
+      sleepingSinceAt: entry.sleepingSinceAt,
       generation: entry.generation,
       createdAt: entry.createdAt,
     },
@@ -489,7 +492,8 @@ export function resolvedSiteFromRegistry(entry: ManagedRegistryEntry): ResolvedS
     idleTimeoutMs: entry.listen === false ? 0 : (entry.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS),
     source: 'registry',
     generation: entry.generation,
-    checkCwdOnIdle: entry.checkCwdOnIdle ?? true,
+    checkCwdOnIdle: entry.checkCwdOnIdle,
+    sleepingSinceAt: entry.sleepingSinceAt,
     upstreamPort: entry.upstreamPort,
     listen: entry.listen,
   }

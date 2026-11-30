@@ -449,6 +449,153 @@ describe('SiteSupervisor', () => {
     expect(removed).toEqual([[PERSISTENT_UID, 8]])
   })
 
+  it('keeps a sleeping managed service whose CWD disappears when checking is not opted in', async () => {
+    await mkdir()
+    const removed: Array<[string, number]> = []
+    const site = stacksSite({
+      id: 'missing-cwd', source: 'registry', generation: 7,
+      dir: path.join(rpxDir, 'missing'), checkCwdOnIdle: false,
+    })
+    const sup = new SiteSupervisor({
+      resolver: resolverFor(site),
+      rpxDir,
+      registryDir: rpxDir,
+      removePersistentService: async (uid, generation) => { removed.push([uid, generation]) },
+      reapIntervalMs: 5,
+    })
+    supervisors.push(sup)
+
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(removed).toEqual([])
+  })
+
+  it('reaps a missing CWD when the machine default opts in and the service does not decide', async () => {
+    await mkdir()
+    const removed: Array<[string, number]> = []
+    const site = stacksSite({
+      id: 'missing-cwd', source: 'registry', generation: 3,
+      dir: path.join(rpxDir, 'missing'), checkCwdOnIdle: undefined,
+    })
+    const sup = new SiteSupervisor({
+      resolver: resolverFor(site),
+      rpxDir,
+      registryDir: rpxDir,
+      checkCwdOnIdleDefault: true,
+      reapIdleDefinitions: false,
+      removePersistentService: async (uid, generation) => { removed.push([uid, generation]) },
+      reapIntervalMs: 5,
+    })
+    supervisors.push(sup)
+
+    await waitFor(() => removed.length > 0)
+    expect(removed).toEqual([[PERSISTENT_UID, 3]])
+  })
+
+  it('deletes a sleeping registry definition older than the long-idle TTL and records the sleeping timestamp on stop', async () => {
+    await mkdir()
+    const removed: Array<[string, number]> = []
+    const marked: Array<[string, string | undefined]> = []
+    const sleptAt = new Date(Date.now() - 11 * 24 * 60 * 60_000).toISOString()
+    const site = stacksSite({
+      id: 'stale-sleeping', source: 'registry', generation: 2,
+      checkCwdOnIdle: false, sleepingSinceAt: sleptAt,
+    })
+    const sup = new SiteSupervisor({
+      resolver: resolverFor(site),
+      rpxDir,
+      registryDir: rpxDir,
+      checkCwdOnIdleDefault: false,
+      reapIdleDefinitions: true,
+      reapIdleDefinitionsAfterMs: 10 * 24 * 60 * 60_000,
+      markSleepingSince: async (s, at) => { marked.push([s.uid!, at]) },
+      removePersistentService: async (uid, generation) => { removed.push([uid, generation]) },
+      reapIntervalMs: 5,
+    })
+    supervisors.push(sup)
+
+    await waitFor(() => removed.length > 0)
+    expect(removed).toEqual([[PERSISTENT_UID, 2]])
+  })
+
+  it('keeps a sleeping definition younger than the long-idle TTL', async () => {
+    await mkdir()
+    const removed: Array<[string, number]> = []
+    const sleptAt = new Date(Date.now() - 60_000).toISOString()
+    const site = stacksSite({
+      id: 'fresh-sleeping', source: 'registry', generation: 2,
+      checkCwdOnIdle: false, sleepingSinceAt: sleptAt,
+    })
+    const sup = new SiteSupervisor({
+      resolver: resolverFor(site),
+      rpxDir,
+      registryDir: rpxDir,
+      reapIdleDefinitions: true,
+      reapIdleDefinitionsAfterMs: 10 * 24 * 60 * 60_000,
+      removePersistentService: async (uid, generation) => { removed.push([uid, generation]) },
+      reapIntervalMs: 5,
+    })
+    supervisors.push(sup)
+
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(removed).toEqual([])
+  })
+
+  it('does not long-idle reap a running definition even with an old sleeping timestamp', async () => {
+    await mkdir()
+    const removed: Array<[string, number]> = []
+    const proc = fakeProc(56)
+    const sleptAt = new Date(Date.now() - 11 * 24 * 60 * 60_000).toISOString()
+    const site = stacksSite({ source: 'registry', generation: 2, checkCwdOnIdle: false, sleepingSinceAt: sleptAt })
+    const sup = new SiteSupervisor({
+      resolver: resolverFor(site),
+      rpxDir,
+      registryDir: rpxDir,
+      launcher: () => proc.handle,
+      pickPort: async preferred => preferred,
+      probePort: async () => true,
+      publishRuntime: async () => undefined,
+      clearRuntimeAndRoutes: async () => undefined,
+      reapIdleDefinitions: true,
+      reapIdleDefinitionsAfterMs: 10_000,
+      removePersistentService: async (uid, generation) => { removed.push([uid, generation]) },
+      pollIntervalMs: 5,
+      reapIntervalMs: 5,
+    })
+    supervisors.push(sup)
+
+    await sup.startByUid(PERSISTENT_UID)
+    await waitFor(() => sup.list()[0]?.state === 'running')
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(removed).toEqual([])
+  })
+
+  it('records a sleeping timestamp when a running site is stopped', async () => {
+    await mkdir()
+    const proc = fakeProc(57)
+    const marked: Array<[string, string | undefined]> = []
+    const site = stacksSite({ source: 'registry', generation: 2, checkCwdOnIdle: false })
+    const sup = new SiteSupervisor({
+      resolver: resolverFor(site),
+      rpxDir,
+      registryDir: rpxDir,
+      launcher: () => proc.handle,
+      pickPort: async preferred => preferred,
+      probePort: async () => true,
+      publishRuntime: async () => undefined,
+      clearRuntimeAndRoutes: async () => undefined,
+      markSleepingSince: async (s, at) => { marked.push([s.uid!, at]) },
+      pollIntervalMs: 5,
+    })
+    supervisors.push(sup)
+
+    await sup.startByUid(PERSISTENT_UID)
+    await waitFor(() => sup.list()[0]?.state === 'running')
+    await sup.stopByUid(PERSISTENT_UID, { explicit: false })
+    expect(marked).toHaveLength(1)
+    expect(marked[0]?.[0]).toBe(PERSISTENT_UID)
+    expect(Number.isFinite(Date.parse(marked[0]?.[1] ?? ''))).toBe(true)
+  })
+
   it('reaps an idle site, signalling and removing its routes', async () => {
     await mkdir()
     const proc = fakeProc(55)

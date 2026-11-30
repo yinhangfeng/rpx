@@ -93,6 +93,23 @@ export interface BuildSiteStatusInput {
   publicUrl?: string
 }
 
+/**
+ * Public URL a user can open in a browser: hostname-based routes ride the
+ * shared gateway on https; listener-only services (`to` absent) are reachable
+ * only through their dedicated listener address. Returns undefined when
+ * neither is known yet.
+ */
+export function publicUrlForEntry(entry: Pick<RegistryEntry, 'to' | 'listen'>): string | undefined {
+  if (entry.to)
+    return `https://${entry.to}`
+  const listener = entry.listen
+  if (listener && typeof listener === 'object' && listener.resolvedAddress && listener.resolvedPort !== undefined) {
+    const address = listener.resolvedAddress.includes(':') ? `[${listener.resolvedAddress}]` : listener.resolvedAddress
+    return `${listener.protocol ?? 'https'}://${address}:${listener.resolvedPort}`
+  }
+  return undefined
+}
+
 function hostOf(entry: RegistryEntry, publicUrl?: string): string {
   if (entry.to)
     return entry.to

@@ -1,14 +1,15 @@
 import type { PersistentServiceRecord, ServiceClaim, ServiceUid } from './service-identity'
-import { AsyncLocalStorage } from 'node:async_hooks'
 import type { BasicAuthConfig, ImgxOptions, LoadBalancerConfig, PathRewrite, ProxyFrom, SiteRouteTemplate, StaticRouteConfig } from './types'
 import * as fs from 'node:fs'
 import * as fsp from 'node:fs/promises'
-import { randomUUID } from 'node:crypto'
-import { homedir } from 'node:os'
 import * as path from 'node:path'
 import * as process from 'node:process'
-import { claimsForService, generateServiceUid, isServiceUid } from './service-identity'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { randomUUID } from 'node:crypto'
+import { homedir } from 'node:os'
+import { DANGLING_SELECTOR_KINDS, hasDependentReferences, parseDependencySelector, resolveSelector } from './dependency-selectors'
 import { chownToInvokingUser } from './file-owner'
+import { claimsForService, generateServiceUid, isServiceUid } from './service-identity'
 import { debugLog } from './utils'
 
 export interface RegistryEntry {
@@ -34,10 +35,13 @@ export interface RegistryEntry {
   routes?: SiteRouteTemplate[]
   selfRegisters?: boolean
   idleTimeoutMs?: number
+  /** `undefined` inherits the daemon machine default; `true`/`false` are explicit per-service choices. */
   checkCwdOnIdle?: boolean
   upstreamPort?: number
   generation?: number
   pendingReplacement?: PersistentServiceRecord['pendingReplacement']
+  /** ISO timestamp recorded when the process becomes sleeping; cleared when it runs or the definition changes. */
+  sleepingSinceAt?: string
   listen?: false | ListenerTarget
   /** Starting port for automatic listener allocation; not a claim or selector. */
   listenPortStart?: number
@@ -64,6 +68,7 @@ export interface ServiceRuntimeFields {
   pid?: RegistryEntry['pid']
   to?: RegistryEntry['to']
   listen?: RegistryEntry['listen']
+  sleepingSinceAt?: string
 }
 
 export interface RegistryTransactionOptions {
@@ -88,10 +93,112 @@ export interface RegistryTransaction {
   remove(uid: ServiceUid, expectedGeneration: number): Promise<void>
   restore(uid: ServiceUid, expectedGeneration: number, snapshot: PersistentServiceRecord): Promise<boolean>
   updateRuntime(uid: ServiceUid, expectedGeneration: number, runtime: ServiceRuntimeFields): Promise<PersistentServiceRecord>
+  /**
+   * Move dangling selector edges to resolved uid edges WITHOUT bumping
+   * generation: promotion changes future spawn ordering/env, but must not
+   * restart an already-running dependent.
+   */
+  promoteDependencies?(uid: ServiceUid, fields: { dependsOn?: import('./types').ResolvedDependency[], dependsOnSelector?: import('./types').SelectorDependency[] }): Promise<PersistentServiceRecord>
 }
 
 export interface WatchHandle {
   close: () => void
+}
+
+const DEPENDENCY_ALIAS_RE = /^[a-zA-Z0-9._-]{1,128}$/
+
+function assertDependencyAlias(value: string | undefined): void {
+  if (value === undefined)
+    return
+  if (!DEPENDENCY_ALIAS_RE.test(value))
+    throw new Error(`invalid dependency alias: ${JSON.stringify(value)}`)
+  if (value === 'dep')
+    throw new Error('invalid dependency alias: "dep" is reserved')
+}
+
+/**
+ * Validate dependency edges across all records:
+ * uid existence, per-record alias uniqueness, dangling-selector storage
+ * policy, and acyclicity of the effective graph.
+ *
+ * A dangling selector that currently resolves to MULTIPLE services is not a
+ * storage error: the reference stays dangling (ambiguous) so later registry
+ * changes cannot poison every write. Only uid edges and structural validity
+ * are hard errors here. Ambiguity warnings are a presentation concern.
+ */
+export function validateDependencyEdges(records: readonly PersistentServiceRecord[]): void {
+  const byUid = new Map(records.map(record => [record.uid, record]))
+  const effective = new Map<ServiceUid, Set<ServiceUid>>()
+
+  for (const record of records) {
+    const edges = new Set<ServiceUid>()
+    const aliases = new Set<string>()
+    const resolved = record.dependsOn ?? []
+    const dangling = record.dependsOnSelector ?? []
+
+    const seenResolvedUids = new Set<ServiceUid>()
+    for (const edge of resolved) {
+      assertDependencyAlias(edge.alias)
+      if (edge.alias) {
+        if (aliases.has(edge.alias))
+          throw new Error(`duplicate dependency alias ${JSON.stringify(edge.alias)} on ${record.uid}`)
+        aliases.add(edge.alias)
+      }
+      if (!isServiceUid(edge.uid))
+        throw new Error(`invalid dependsOn uid: ${JSON.stringify(edge.uid)} on ${record.uid}`)
+      if (edge.uid === record.uid)
+        throw new Error(`invalid self dependency on ${record.uid}`)
+      if (!byUid.has(edge.uid))
+        throw new Error(`dependsOn target ${edge.uid} is missing (from ${record.uid})`)
+      if (seenResolvedUids.has(edge.uid))
+        throw new Error(`duplicate dependsOn uid ${edge.uid} on ${record.uid}`)
+      seenResolvedUids.add(edge.uid)
+      edges.add(edge.uid)
+    }
+
+    const seenSelectors = new Set<string>()
+    for (const entry of dangling) {
+      assertDependencyAlias(entry.alias)
+      if (entry.alias) {
+        if (aliases.has(entry.alias))
+          throw new Error(`duplicate dependency alias ${JSON.stringify(entry.alias)} on ${record.uid}`)
+        aliases.add(entry.alias)
+      }
+      const parsed = parseDependencySelector(entry.selector)
+      if (!DANGLING_SELECTOR_KINDS.has(parsed.kind))
+        throw new Error(`dangling dependency selector not permitted for kind ${parsed.kind}: ${entry.selector} (on ${record.uid})`)
+      const dedupeKey = `${parsed.kind}:${parsed.value}#${parsed.cwdKey ?? ''}`
+      if (seenSelectors.has(dedupeKey))
+        throw new Error(`duplicate dependsOnSelector ${entry.selector} on ${record.uid}`)
+      seenSelectors.add(dedupeKey)
+
+      // Only a UNIQUE current match participates in the effective graph.
+      // Zero matches stays pending; multiple matches remain visibly dangling.
+      const resolution = resolveSelector(records, parsed)
+      if (resolution.kind === 'match' && resolution.record.uid) {
+        if (resolution.record.uid === record.uid)
+          throw new Error(`invalid self dependency on ${record.uid}`)
+        edges.add(resolution.record.uid)
+      }
+    }
+
+    effective.set(record.uid, edges)
+  }
+
+  const marks = new Map<ServiceUid, 0 | 1>()
+  const visit = (uid: ServiceUid, trail: ServiceUid[]): void => {
+    const mark = marks.get(uid)
+    if (mark === 1)
+      throw new Error(`dependency cycle detected: ${[...trail, uid].join(' -> ')}`)
+    if (mark === 0)
+      return
+    marks.set(uid, 1)
+    for (const target of effective.get(uid) ?? [])
+      visit(target, [...trail, uid])
+    marks.set(uid, 0)
+  }
+  for (const uid of effective.keys())
+    visit(uid, [])
 }
 
 export interface WatchOptions {
@@ -190,6 +297,7 @@ function commonFieldValidation(value: Partial<PersistentServiceRecord> & Pick<Pa
   const idleOk = value.idleTimeoutMs === undefined
     || (typeof value.idleTimeoutMs === 'number' && Number.isFinite(value.idleTimeoutMs) && value.idleTimeoutMs >= 0)
   const checkCwdOk = value.checkCwdOnIdle === undefined || typeof value.checkCwdOnIdle === 'boolean'
+  const sleepingSinceOk = value.sleepingSinceAt === undefined || typeof value.sleepingSinceAt === 'string'
   const routesOk = value.routes === undefined || (Array.isArray(value.routes) && value.routes.every(route => route && typeof route.portEnv === 'string'))
   const selfRegistersOk = value.selfRegisters === undefined || typeof value.selfRegisters === 'boolean'
   const upstreamPortOk = value.upstreamPort === undefined
@@ -197,8 +305,12 @@ function commonFieldValidation(value: Partial<PersistentServiceRecord> & Pick<Pa
   const listenPortStartOk = value.listenPortStart === undefined
     || (typeof value.listenPortStart === 'number' && Number.isInteger(value.listenPortStart) && value.listenPortStart >= 1024 && value.listenPortStart <= 65535)
   const listenOk = value.listen === undefined || value.listen === false || isListenerTarget(value.listen)
+  const dependsOnOk = value.dependsOn === undefined
+    || (Array.isArray(value.dependsOn) && value.dependsOn.every(item => item && typeof item.uid === 'string'))
+  const dependsOnSelectorOk = value.dependsOnSelector === undefined
+    || (Array.isArray(value.dependsOnSelector) && value.dependsOnSelector.every(item => item && typeof item.selector === 'string'))
 
-  return pidOk && pathOk && envOk && idleOk && checkCwdOk && routesOk && selfRegistersOk && upstreamPortOk && listenPortStartOk && listenOk
+  return pidOk && pathOk && envOk && idleOk && checkCwdOk && sleepingSinceOk && routesOk && selfRegistersOk && upstreamPortOk && listenPortStartOk && listenOk && dependsOnOk && dependsOnSelectorOk
 }
 
 function isValidEntry(value: unknown): value is RegistryEntry {
@@ -227,14 +339,14 @@ function isValidManagedEntry(value: Partial<RegistryEntry>): value is ManagedReg
     && value.generation > 0
   return (
     typeof value.id === 'string'
-    && isValidId(value.id)
-    && typeof value.createdAt === 'string'
-    && isNonEmptyStringArray(value.command)
-    && typeof value.cwd === 'string'
-    && value.cwd.length > 0
-    && commonFieldValidation(value)
-    && generationOk
-    && !(value.to && hasActiveListenerRoute(value.listen))
+      && isValidId(value.id)
+      && typeof value.createdAt === 'string'
+      && isNonEmptyStringArray(value.command)
+      && typeof value.cwd === 'string'
+      && value.cwd.length > 0
+      && commonFieldValidation(value)
+      && generationOk
+      && !(value.to && hasActiveListenerRoute(value.listen))
   )
 }
 
@@ -268,9 +380,9 @@ function isValidPersistentRecord(value: unknown): value is PersistentServiceReco
   if (record.kind === 'managed') {
     return (
       isNonEmptyStringArray(record.command)
-      && typeof record.cwd === 'string'
-      && record.cwd.length > 0
-      && !(record.to && hasActiveListenerRoute(record.listen))
+        && typeof record.cwd === 'string'
+        && record.cwd.length > 0
+        && !(record.to && hasActiveListenerRoute(record.listen))
     )
   }
 
@@ -446,6 +558,7 @@ function compatToPersistentRecord(entry: RegistryEntry, uid: ServiceUid): Persis
     listenPortStart: entry.listenPortStart,
     generation: entry.generation ?? 1,
     listen: entry.listen,
+    sleepingSinceAt: entry.sleepingSinceAt,
   }
 }
 
@@ -466,6 +579,7 @@ function stripRuntimeFields(record: PersistentServiceRecord): PersistentServiceR
     ...record,
     from: undefined,
     pid: undefined,
+    sleepingSinceAt: undefined,
   }
 }
 
@@ -511,9 +625,9 @@ function claimsForRecord(record: PersistentServiceRecord): ServiceClaim[] {
   if (record.listen !== undefined && record.listen !== false) {
     const protocol = record.listen.protocol ?? 'https'
     const address = record.listen.resolvedAddress
-      ?? (typeof record.listen.address === 'string' && record.listen.address !== 'auto' ? record.listen.address : undefined)
+    ?? (typeof record.listen.address === 'string' && record.listen.address !== 'auto' ? record.listen.address : undefined)
     const port = record.listen.resolvedPort
-      ?? (typeof record.listen.port === 'number' ? record.listen.port : undefined)
+    ?? (typeof record.listen.port === 'number' ? record.listen.port : undefined)
     if (address && port !== undefined && !claims.some(claim => claim.kind === 'listener' && claim.protocol === protocol && claim.address === address && claim.port === port)) {
       claims.push({ kind: 'listener', protocol, address, port })
     }
@@ -671,6 +785,21 @@ export async function withRegistryTransaction<T>(
 
     const currentRecords = () => sortRecords([...state.values()])
 
+    const assertDependencyIntegrity = (prospective?: PersistentServiceRecord, replaceUid?: ServiceUid): void => {
+      const records = currentRecords()
+      const effective = replaceUid
+        ? records.map(item => item.uid === replaceUid ? prospective! : item)
+        : prospective
+        ? [...records, prospective]
+        : records
+      try {
+        validateDependencyEdges(effective)
+      }
+      catch (error) {
+        throw new Error(`dependency validation failed: ${(error as Error).message}`)
+      }
+    }
+
     const transaction: RegistryTransaction = {
       get records() {
         return currentRecords()
@@ -682,6 +811,7 @@ export async function withRegistryTransaction<T>(
         if (state.has(record.uid))
           throw new Error(`registry entry already exists for uid ${record.uid}`)
         assertUniqueClaims(record, currentRecords(), externalClaims)
+        assertDependencyIntegrity(record)
         await writePersistentRecord(record, dir, verbose, options.recordIO)
         state.set(record.uid, record)
         return record
@@ -699,6 +829,7 @@ export async function withRegistryTransaction<T>(
           next.push(record)
           seen.add(record.uid)
         }
+        validateDependencyEdges(next)
         const written: PersistentServiceRecord[] = []
         try {
           for (const record of records) {
@@ -748,6 +879,7 @@ export async function withRegistryTransaction<T>(
         if (!isValidPersistentRecord(next))
           throw new Error(`invalid persistent registry record: ${JSON.stringify(next)}`)
         assertUniqueClaims(next, currentRecords(), externalClaims, uid)
+        assertDependencyIntegrity(next, uid)
         await writePersistentRecord(next, dir, verbose, options.recordIO)
         state.set(uid, next)
         return next
@@ -767,6 +899,7 @@ export async function withRegistryTransaction<T>(
         if (snapshot.uid !== uid || !isValidPersistentRecord(snapshot)) throw new Error('invalid registry rollback snapshot')
         const restored = { ...snapshot, generation: expectedGeneration + 1 }
         assertUniqueClaims(restored, currentRecords(), externalClaims, uid)
+        assertDependencyIntegrity(restored, uid)
         await writePersistentRecord(restored, dir, verbose, options.recordIO)
         state.set(uid, restored)
         return true
@@ -779,6 +912,13 @@ export async function withRegistryTransaction<T>(
         if (current.generation !== expectedGeneration)
           throw new Error(`stale persistent remove for ${uid}: generation mismatch`)
         if (current.pendingReplacement) throw new Error('service replacement is already pending')
+        // Transaction-level deletion protection: a service referenced by a
+        // uid edge or a currently-resolvable selector cannot be removed. The
+        // CLI check runs before daemon detach; this closes the TOCTOU window
+        // and protects internal removal paths (reaper, GC).
+        const dependents = hasDependentReferences(uid, currentRecords())
+        if (dependents.length > 0)
+          throw new Error(`cannot remove ${uid}: referenced by ${dependents.map(dep => dep.slice(0, 8)).join(', ')}`)
         await removePersistentRecord(uid, dir, verbose)
         state.delete(uid)
       },
@@ -796,10 +936,32 @@ export async function withRegistryTransaction<T>(
           pid: runtime.pid,
           to: runtime.to ?? current.to,
           listen: runtime.listen ?? current.listen,
+          // `sleepingSinceAt` is a partial field: absent leaves it untouched,
+          // an explicit value (including undefined) overwrites/clears it.
+          ...('sleepingSinceAt' in runtime ? { sleepingSinceAt: runtime.sleepingSinceAt } : {}),
         }
         if (!isValidPersistentRecord(next))
           throw new Error(`invalid persistent runtime update for ${uid}`)
         assertUniqueClaims(next, currentRecords(), externalClaims, uid)
+        assertDependencyIntegrity(next, uid)
+        await writePersistentRecord(next, dir, verbose, options.recordIO)
+        state.set(uid, next)
+        return next
+      },
+
+      async promoteDependencies(uid, fields) {
+        const current = state.get(uid)
+        if (!current)
+          throw new Error(`registry entry ${uid} is missing`)
+        const next: PersistentServiceRecord = {
+          ...current,
+          dependsOn: fields.dependsOn ?? current.dependsOn,
+          dependsOnSelector: fields.dependsOnSelector ?? current.dependsOnSelector,
+        }
+        if (!isValidPersistentRecord(next))
+          throw new Error(`invalid persistent registry record: ${JSON.stringify(next)}`)
+        assertUniqueClaims(next, currentRecords(), externalClaims, uid)
+        assertDependencyIntegrity(next, uid)
         await writePersistentRecord(next, dir, verbose, options.recordIO)
         state.set(uid, next)
         return next
@@ -922,8 +1084,8 @@ export async function upsertManagedEntry(entry: RegistryEntry, dir: string = get
 
     const next = current
       ? await transaction.replace(current.uid, current.generation, {
-          ...requested, uid: current.uid, createdAt: current.createdAt, generation: current.generation,
-        })
+      ...requested, uid: current.uid, createdAt: current.createdAt, generation: current.generation,
+    })
       : await transaction.create(requested)
     return registryEntryFromRecord(next)
   })
@@ -945,8 +1107,8 @@ export async function replaceWithManagedEntry(entry: RegistryEntry, dir: string 
     }, uid))
     const next = current
       ? await transaction.replace(current.uid, current.generation, {
-          ...definition, uid: current.uid, createdAt: current.createdAt, generation: current.generation,
-        })
+      ...definition, uid: current.uid, createdAt: current.createdAt, generation: current.generation,
+    })
       : await transaction.create(definition)
     return registryEntryFromRecord(next)
   })
@@ -1076,35 +1238,35 @@ export function watchRegistry(
   let pollInFlight = false
 
   const signatureFor = (entries: RegistryEntry[]): string =>
-    JSON.stringify(
-      entries
-        .map(entry => ({
-          uid: entry.uid,
-          id: entry.id,
-          from: entry.from,
-          to: entry.to,
-          path: entry.path,
-          pid: entry.pid,
-          pathRewrites: entry.pathRewrites,
-          cleanUrls: entry.cleanUrls,
-          changeOrigin: entry.changeOrigin,
-          imgx: entry.imgx,
-          static: entry.static,
-          loadBalancer: entry.loadBalancer,
-          command: entry.command,
-          cwd: entry.cwd,
-          env: entry.env,
-          routes: entry.routes,
-          selfRegisters: entry.selfRegisters,
-          idleTimeoutMs: entry.idleTimeoutMs,
-          checkCwdOnIdle: entry.checkCwdOnIdle,
-          upstreamPort: entry.upstreamPort,
-          generation: entry.generation,
-          listen: entry.listen,
-          source: entry.source,
-        }))
-        .sort((left, right) => (left.id ?? left.uid ?? '').localeCompare(right.id ?? right.uid ?? '')),
-    )
+  JSON.stringify(
+    entries
+      .map(entry => ({
+      uid: entry.uid,
+      id: entry.id,
+      from: entry.from,
+      to: entry.to,
+      path: entry.path,
+      pid: entry.pid,
+      pathRewrites: entry.pathRewrites,
+      cleanUrls: entry.cleanUrls,
+      changeOrigin: entry.changeOrigin,
+      imgx: entry.imgx,
+      static: entry.static,
+      loadBalancer: entry.loadBalancer,
+      command: entry.command,
+      cwd: entry.cwd,
+      env: entry.env,
+      routes: entry.routes,
+      selfRegisters: entry.selfRegisters,
+      idleTimeoutMs: entry.idleTimeoutMs,
+      checkCwdOnIdle: entry.checkCwdOnIdle,
+      upstreamPort: entry.upstreamPort,
+      generation: entry.generation,
+      listen: entry.listen,
+      source: entry.source,
+    }))
+      .sort((left, right) => (left.id ?? left.uid ?? '').localeCompare(right.id ?? right.uid ?? '')),
+  )
 
   const fire = () => {
     pending = null
@@ -1112,12 +1274,12 @@ export function watchRegistry(
       return
     readAll(dir, verbose)
       .then((entries) => {
-        lastSignature = signatureFor(entries)
-        return onChange(entries)
-      })
+      lastSignature = signatureFor(entries)
+      return onChange(entries)
+    })
       .catch((err) => {
-        debugLog('registry', `watcher onChange failed: ${err}`, verbose)
-      })
+      debugLog('registry', `watcher onChange failed: ${err}`, verbose)
+    })
   }
 
   const schedule = () => {
@@ -1134,16 +1296,16 @@ export function watchRegistry(
     pollInFlight = true
     readAll(dir, verbose)
       .then((entries) => {
-        const signature = signatureFor(entries)
-        if (signature !== lastSignature)
-          schedule()
-      })
+      const signature = signatureFor(entries)
+      if (signature !== lastSignature)
+        schedule()
+    })
       .catch((err) => {
-        debugLog('registry', `watcher poll failed: ${err}`, verbose)
-      })
+      debugLog('registry', `watcher poll failed: ${err}`, verbose)
+    })
       .finally(() => {
-        pollInFlight = false
-      })
+      pollInFlight = false
+    })
   }
 
   const pollInterval = setInterval(poll, pollMs)

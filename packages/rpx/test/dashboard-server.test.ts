@@ -142,6 +142,28 @@ describe('createLogStreamResponse', () => {
     expect(new TextDecoder().decode(first.value)).toContain(': connected')
     await reader.cancel()
   })
+
+  it('emits the tail as default message events so EventSource.onmessage fires', async () => {
+    const dir = await tempDir()
+    const file = join(dir, 'site.log')
+    await fsp.writeFile(file, 'boot line\n')
+    const res = createLogStreamResponse({ logPath: file, tailLines: 10, signal: null })
+    const reader = res.body!.getReader()
+    let frame = ''
+    // Read frames until the tail line shows up (poll starts immediately, but
+    // scheduling across the microtask boundary may need a couple of reads).
+    for (let attempt = 0; attempt < 10 && !frame.includes('boot line'); attempt++) {
+      const { value, done } = await reader.read()
+      if (done)
+        break
+      frame += new TextDecoder().decode(value)
+    }
+    await reader.cancel()
+    expect(frame).toContain('data: boot line')
+    // Named events (e.g. `event: data`) are dispatched only to a matching
+    // addEventListener and never reach onmessage, which the dashboard uses.
+    expect(frame).not.toContain('event:')
+  })
 })
 
 describe('startManagementListener', () => {

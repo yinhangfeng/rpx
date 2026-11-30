@@ -52,6 +52,45 @@ describe('resolvedSiteFromRegistry', () => {
       definition: { uid: UID, kind: 'managed', persistence: 'persistent', id: 'api' },
       publicEntry: { id: 'api', to: 'api.localhost' },
     })
+    expect(resolvedSiteFromRegistry(entry).checkCwdOnIdle).toBeUndefined()
+    expect(resolvedSiteFromRegistry(entry).sleepingSinceAt).toBeUndefined()
+  })
+
+  it('projects the persisted sleeping timestamp for the idle-definition reaper', () => {
+    const entry: ManagedRegistryEntry = {
+      uid: UID,
+      kind: 'managed',
+      persistence: 'persistent',
+      id: 'api',
+      to: 'api.localhost',
+      cwd: '/srv/api',
+      command: ['bun', 'run', 'dev'],
+      sleepingSinceAt: '2026-09-01T00:00:00.000Z',
+      generation: 2,
+      createdAt: '2026-09-13T00:00:00.000Z',
+    }
+
+    expect(resolvedSiteFromRegistry(entry)).toMatchObject({
+      sleepingSinceAt: '2026-09-01T00:00:00.000Z',
+      definition: { sleepingSinceAt: '2026-09-01T00:00:00.000Z' },
+    })
+  })
+
+  it('honors an explicit checkCwdOnIdle opt-in from the registry record', () => {
+    const entry: ManagedRegistryEntry = {
+      uid: UID,
+      kind: 'managed',
+      persistence: 'persistent',
+      id: 'api',
+      to: 'api.localhost',
+      cwd: '/srv/api',
+      command: ['bun', 'run', 'dev'],
+      checkCwdOnIdle: true,
+      generation: 1,
+      createdAt: '2026-09-13T00:00:00.000Z',
+    }
+
+    expect(resolvedSiteFromRegistry(entry)).toMatchObject({ checkCwdOnIdle: true })
   })
 })
 

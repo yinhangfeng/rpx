@@ -100,9 +100,12 @@ An optional `id` is a globally unique, explicit alias, not something derived
 from the hostname, listener, cwd, command, or uid. Aliases use 1–128 characters
 from `a-z`, `A-Z`, `0-9`, `.`, `_`, and `-`.
 
-Service commands start the daemon when necessary. If a daemon is already running
-without service control, restart it with `rpx daemon:start --on-demand`. From a
-project with a working `pnpm dev` server:
+Service commands start the daemon when necessary. `rpx daemon:start` spawns a
+detached background daemon with on-demand service control by default (run it
+once after boot, or any time after the daemon dies; a second invocation reuses
+the running one). The legacy plain-proxy daemon is `rpx daemon:start
+--no-on-demand`, and `--foreground` keeps the daemon attached for debugging or
+a process supervisor. From a project with a working `pnpm dev` server:
 
 ```bash
 rpx register --id web --to web.localhost -- pnpm dev

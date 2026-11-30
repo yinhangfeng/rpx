@@ -15,6 +15,13 @@ export interface RenderDashboardOptions {
   bootstrap: unknown
   /** Reserved site prefix (site scope only; validated, safe charset). */
   sitePath: string
+  /**
+   * Boot (interstitial) mode, site scope only: the page stands in for the app
+   * while its dev server starts — a status banner sits above the detail card,
+   * incidental fields are hidden, and the page redirects to the app (the
+   * bootstrap's `returnTo`, default `/`) as soon as the service is running.
+   */
+  boot?: boolean
 }
 
 const STYLE = `
@@ -48,6 +55,8 @@ const STYLE = `
   .kv { display: grid; grid-template-columns: 130px 1fr; gap: .3rem .75rem; margin: .75rem 0 }
   .kv dt { color: #9aa1ad }
   .kv dd { margin: 0; overflow-wrap: anywhere }
+  .back { margin: 0 0 .5rem }
+  .open-link { margin-right: .5rem }
   .actions { display: flex; gap: .5rem; margin: .75rem 0 }
   button {
     background: #1d2230; color: #e7e9ee; border: 1px solid #323846; border-radius: 6px;
@@ -58,11 +67,31 @@ const STYLE = `
   .result { margin: .5rem 0; color: #9aa1ad; min-height: 1.2em }
   .result.error { color: #f87171 }
   pre.log {
-    margin: .5rem 0 0; padding: .75rem; height: 320px; overflow: auto;
+    margin: .5rem 0 0; padding: .75rem; height: clamp(360px, 60vh, 800px); overflow: auto;
     background: #0a0b0e; border: 1px solid #23262d; border-radius: 8px; white-space: pre-wrap;
   }
   .env-table td:first-child { color: #8ab4f8 }
   .hidden { display: none }
+  /* Boot (interstitial) mode: the dashboard stands in for the app while it
+     starts. A banner carries the boot state; incidental detail rows are hidden
+     via [data-boot-hide], leaving state, actions and the live log. */
+  .boot-banner {
+    display: flex; align-items: center; gap: .75rem; max-width: 980px;
+    margin: 0 0 1rem; padding: .9rem 1rem;
+    border: 1px solid #23262d; border-radius: 8px; background: #101216;
+  }
+  .boot-banner p { margin: 0 }
+  #boot-banner-sub { color: #9aa1ad; margin-top: .15rem }
+  .boot-banner .spinner {
+    width: 16px; height: 16px; flex: none; border-radius: 50%;
+    border: 2px solid #3a3f4b; border-top-color: #8ab4f8;
+    animation: spin .8s linear infinite;
+  }
+  .boot-banner .dot { width: 12px; height: 12px; flex: none; border-radius: 50%; background: #f87171 }
+  .boot-banner.running .dot { background: #4ade80 }
+  .boot-banner.sleeping .dot { background: #6b7280 }
+  @keyframes spin { to { transform: rotate(360deg) } }
+  body.boot-mode [data-boot-hide] { display: none }
 `
 
 /** Escape `<` so JSON embedded in <script> cannot close the script tag. */
@@ -80,7 +109,12 @@ const APP_SCRIPT = `
   var boot = window.__RPX__
   var scope = boot.scope
   var sitePath = boot.sitePath
-  var POLL_MS = 2500
+  // Boot/interstitial mode (site scope only): banner + auto-redirect once
+  // the supervised dev server is running.
+  var bootMode = !!boot.boot
+  var bootReturnTo = boot.returnTo || '/'
+  var bootRedirected = false
+  var POLL_MS = bootMode ? 1500 : 2500
   var MAX_LOG_LINES = 5000
   var pollTimer = null
   var logSource = null
@@ -112,47 +146,159 @@ const APP_SCRIPT = `
     return scope === 'global' ? '/api/sites/' + encodeURIComponent(uid) + '/log' : sitePath + '/log'
   }
 
-  function capabilities(s) {
-    var c = s.capabilities || {}
-    return '<div class="actions">'
-      + (c.canStart ? '<button data-action="start">Start</button>' : '')
-      + (c.canRestart ? '<button data-action="restart">Restart</button>' : '')
-      + (c.canStop ? '<button data-action="stop">Stop</button>' : '')
-      + '</div><div class="result"></div>'
+  // Polling must not destroy DOM the user is interacting with: skip a text
+  // update while the live selection lives inside its node.
+  function selectionWithin(node) {
+    if (!node) return false
+    var sel = document.getSelection()
+    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return false
+    var anchor = sel.anchorNode
+    return !!anchor && node.contains(anchor)
+  }
+  function setText(node, value) {
+    if (!node || selectionWithin(node)) return
+    var text = value == null ? '' : String(value)
+    if (node.textContent !== text) node.textContent = text
   }
 
-  function envRows(s) {
+  // Services without an explicit id fall back to a short uid so the ID column
+  // is never blank (listener-only services previously only exposed the uid
+  // through the Host column).
+  function displayId(s) { return s.id || (s.uid ? s.uid.slice(0, 8) : '') }
+  function publicUrlOf(s) {
+    if (s.publicUrl) return s.publicUrl
+    return s.host && s.host !== s.uid ? 'https://' + s.host : ''
+  }
+
+  // --- global services table: keyed reconciliation, rows are never rebuilt ---
+  function serviceRowHtml(s) {
+    return '<tr class="service-row" data-uid="' + esc(s.uid) + '">'
+      + '<td><span class="dot ' + esc(s.state) + '"></span></td>'
+      + '<td><code>' + esc(displayId(s)) + '</code></td>'
+      + '<td>' + esc(s.host) + '</td>'
+      + '<td>' + esc(s.kind) + '</td>'
+      + '<td>' + esc(s.upstream || (s.listener && s.listener.resolvedPort) || '-') + '</td>'
+      + '<td>' + esc(s.pid == null ? '-' : s.pid) + '</td>'
+      + '<td>' + esc(fmtMs(s.uptimeMs)) + '</td>'
+      + '<td>' + esc(fmtMs(s.idleMs)) + '</td>'
+      + '<td>' + esc((s.activity || {}).activeHttp || 0) + '/' + esc((s.activity || {}).activeWebSockets || 0) + '</td>'
+      + '</tr>'
+  }
+  function updateServiceRow(row, s) {
+    var cells = row.cells
+    var dot = cells[0] && cells[0].querySelector('.dot')
+    if (dot) dot.className = 'dot ' + s.state
+    var idCell = cells[1] && cells[1].querySelector('code')
+    setText(idCell || cells[1], displayId(s))
+    setText(cells[2], s.host)
+    setText(cells[3], s.kind)
+    setText(cells[4], s.upstream || (s.listener && s.listener.resolvedPort) || '-')
+    setText(cells[5], s.pid == null ? '-' : s.pid)
+    setText(cells[6], fmtMs(s.uptimeMs))
+    setText(cells[7], fmtMs(s.idleMs))
+    var a = s.activity || {}
+    setText(cells[8], (a.activeHttp || 0) + '/' + (a.activeWebSockets || 0))
+  }
+  function patchServices(services) {
+    var body = el('services-body')
+    if (!body) return
+    var existing = Object.create(null)
+    body.querySelectorAll('tr.service-row').forEach(function (row) { existing[row.dataset.uid] = row })
+    var seen = Object.create(null)
+    services.forEach(function (s, index) {
+      seen[s.uid] = true
+      var row = existing[s.uid]
+      if (!row) {
+        var holder = document.createElement('tbody')
+        holder.innerHTML = serviceRowHtml(s)
+        row = holder.firstChild
+      }
+      updateServiceRow(row, s)
+      // Move only when order actually changed; insertBefore on an existing
+      // node never recreates it, so selection and focus stay intact.
+      if (body.children[index] !== row)
+        body.insertBefore(row, body.children[index] || null)
+    })
+    Object.keys(existing).forEach(function (uid) {
+      if (!seen[uid]) existing[uid].remove()
+    })
+  }
+  function patchGlobalMeta(status) {
+    setText(el('global-meta'), (status.services || []).length + ' services · '
+      + (status.sharedPorts || []).join(', '))
+  }
+
+  // --- site detail: structure is built once, polls patch fields in place ---
+  function envRegionHtml(s) {
     if (!s.env || !Object.keys(s.env).length) return '<p class="meta">—</p>'
     var rows = Object.keys(s.env).sort().map(function (k) {
       return '<tr><td>' + esc(k) + '</td><td>' + esc(s.env[k]) + '</td></tr>'
     }).join('')
     return '<table class="env-table"><tbody>' + rows + '</tbody></table>'
   }
-
-  function renderDetail(s) {
+  function actionsSig(s) {
+    var c = s.capabilities || {}
+    return (c.canStart ? '1' : '0') + (c.canRestart ? '1' : '0')
+      + (c.canStop ? '1' : '0')
+  }
+  function actionsRegionHtml(s) {
+    var c = s.capabilities || {}
+    if (!c.canStart && !c.canRestart && !c.canStop) return ''
+    return '<h2>Actions</h2><div class="actions">'
+      + (c.canStart ? '<button data-action="start">Start</button>' : '')
+      + (c.canRestart ? '<button data-action="restart">Restart</button>' : '')
+      + (c.canStop ? '<button data-action="stop">Stop</button>' : '')
+      + '</div><div class="result"></div>'
+  }
+  function detailHtml(s) {
     var a = s.activity || {}
+    var back = scope === 'global'
+      ? '<p class="back"><a href="/" data-action="back">&larr; All services</a></p>'
+      : ''
     return '<div class="detail" id="site-detail" data-uid="' + esc(s.uid) + '">'
-      + '<h1>' + esc(s.id || s.host || s.uid.slice(0, 8)) + '</h1>'
-      + '<p class="meta">' + esc(s.publicUrl || (s.host ? 'https://' + s.host : '')) + '</p>'
+      + back
+      + '<h1 data-field="title">' + esc(displayId(s) || s.host) + '</h1>'
+      + '<p class="meta">'
+      + '<a class="open-link" data-field="open-link" target="_blank" rel="noopener noreferrer">Open service &#8599;</a>'
+      + '<span data-field="public-url"></span></p>'
       + '<dl class="kv">'
-      + '<dt>State</dt><dd><span class="dot ' + esc(s.state) + '"></span>' + esc(s.state) + (s.error ? ' — ' + esc(s.error) : '') + '</dd>'
-      + '<dt>PID</dt><dd>' + esc(s.pid == null ? '-' : s.pid) + '</dd>'
-      + '<dt>Uptime / idle</dt><dd>' + fmtMs(s.uptimeMs) + ' / ' + fmtMs(s.idleMs) + '</dd>'
-      + '<dt>Upstream</dt><dd>' + esc(s.upstream || s.upstreamPort || '-') + '</dd>'
-      + '<dt>Command</dt><dd><code>' + esc((s.command || []).join(' ')) + '</code></dd>'
-      + '<dt>CWD</dt><dd><code>' + esc(s.cwd || '-') + '</code></dd>'
-      + '<dt>Connections</dt><dd>HTTP ' + esc(a.activeHttp || 0) + ' · WS ' + esc(a.activeWebSockets || 0) + '</dd>'
+      + '<dt>State</dt><dd data-field="state"><span class="dot ' + esc(s.state) + '"></span> '
+      +   '<span data-field="state-text">' + esc(s.state) + '</span>'
+      +   '<span data-field="state-error">' + (s.error ? esc(' — ' + s.error) : '') + '</span></dd>'
+      + '<dt data-boot-hide>PID</dt><dd data-field="pid" data-boot-hide>' + esc(s.pid == null ? '-' : s.pid) + '</dd>'
+      + '<dt data-boot-hide>Uptime / idle</dt><dd data-field="uptime" data-boot-hide>' + fmtMs(s.uptimeMs) + ' / ' + fmtMs(s.idleMs) + '</dd>'
+      + '<dt data-boot-hide>Upstream</dt><dd data-field="upstream" data-boot-hide>' + esc(s.upstream || s.upstreamPort || '-') + '</dd>'
+      + '<dt>Command</dt><dd><code data-field="command">' + esc((s.command || []).join(' ')) + '</code></dd>'
+      + '<dt>CWD</dt><dd><code data-field="cwd">' + esc(s.cwd || '-') + '</code></dd>'
+      + '<dt data-boot-hide>Connections</dt><dd data-field="connections" data-boot-hide>HTTP ' + esc(a.activeHttp || 0) + ' · WS ' + esc(a.activeWebSockets || 0) + '</dd>'
       + '</dl>'
-      + '<h2>Environment</h2>' + envRows(s)
-      + (s.capabilities && (s.capabilities.canStart || s.capabilities.canRestart || s.capabilities.canStop) ? '<h2>Actions</h2>' + capabilities(s) : '')
-      + (s.capabilities && s.capabilities.canTailLogs ? '<h2>Logs</h2><pre class="log" id="log-region"></pre>' : '')
+      + '<h2 data-boot-hide>Environment</h2><div data-region="env" data-boot-hide>' + envRegionHtml(s) + '</div>'
+      + '<div data-region="actions" data-sig="' + esc(actionsSig(s)) + '">' + actionsRegionHtml(s) + '</div>'
+      + (s.capabilities && s.capabilities.canTailLogs
+        ? '<div data-region="log"><h2>Logs</h2><pre class="log" id="log-region"></pre></div>'
+        : '')
       + '</div>'
   }
+  function field(detail, name) { return detail.querySelector('[data-field="' + name + '"]') }
 
-  function bindDetail(container, s) {
-    container.querySelectorAll('button[data-action]').forEach(function (button) {
+  // Keep the "Open service" link and the plain-text URL in sync with the DTO.
+  function patchOpenLink(detail, s) {
+    if (!detail) return
+    var url = publicUrlOf(s)
+    var link = field(detail, 'open-link')
+    if (link) {
+      if (url) { link.setAttribute('href', url); link.classList.remove('hidden') }
+      else { link.classList.add('hidden'); link.removeAttribute('href') }
+    }
+    setText(field(detail, 'public-url'), url)
+  }
+
+  function bindActions(region, s) {
+    if (!region) return
+    region.querySelectorAll('button[data-action]').forEach(function (button) {
       button.addEventListener('click', function () {
-        var result = container.querySelector('.result')
+        var result = region.querySelector('.result')
+        if (!result) return
         result.className = 'result'; result.textContent = '…'
         fetch(actionUrl(s.uid, button.dataset.action), { method: 'POST', headers: { 'X-RPX-Action': '1' } })
           .then(async function (res) {
@@ -184,34 +330,94 @@ const APP_SCRIPT = `
     }
     source.onerror = function () { /* EventSource auto-reconnects */ }
   }
-
-  function renderSite(s) {
-    var container = el('detail-container')
-    if (!container) return
-    var hadLog = !!el('log-region')
-    container.innerHTML = renderDetail(s)
-    bindDetail(container, s)
-    if (s.capabilities && s.capabilities.canTailLogs && !hadLog) tailLogs(s)
+  // Logs stream independently of polling; only (re)connect when the
+  // capability itself changes, never on a plain status refresh.
+  function syncLogRegion(detail, s) {
+    var region = detail.querySelector('[data-region="log"]')
+    var canTail = !!(s.capabilities && s.capabilities.canTailLogs)
+    if (canTail && !region) {
+      var wrap = document.createElement('div')
+      wrap.setAttribute('data-region', 'log')
+      wrap.innerHTML = '<h2>Logs</h2><pre class="log" id="log-region"></pre>'
+      detail.appendChild(wrap)
+      tailLogs(s)
+    } else if (!canTail && region) {
+      if (logSource) { logSource.close(); logSource = null }
+      region.remove()
+    }
   }
 
-  function renderGlobal(status) {
-    var body = el('services-body')
-    body.innerHTML = (status.services || []).map(function (s) {
-      return '<tr class="service-row" data-uid="' + esc(s.uid) + '">'
-        + '<td><span class="dot ' + esc(s.state) + '"></span></td>'
-        + '<td>' + esc(s.id || '') + '</td>'
-        + '<td>' + esc(s.host) + '</td>'
-        + '<td>' + esc(s.kind) + '</td>'
-        + '<td>' + esc(s.upstream || (s.listener && s.listener.resolvedPort) || '-') + '</td>'
-        + '<td>' + esc(s.pid == null ? '-' : s.pid) + '</td>'
-        + '<td>' + fmtMs(s.uptimeMs) + '</td>'
-        + '<td>' + fmtMs(s.idleMs) + '</td>'
-        + '<td>' + esc((s.activity || {}).activeHttp || 0) + '/' + esc((s.activity || {}).activeWebSockets || 0) + '</td>'
-        + '</tr>'
-    }).join('')
-    var meta = el('global-meta')
-    if (meta) meta.textContent = (status.services || []).length + ' services · '
-      + (status.sharedPorts || []).join(', ')
+  function mountSite(s) {
+    if (logSource) { logSource.close(); logSource = null }
+    var container = el('detail-container')
+    if (!container) return
+    container.innerHTML = detailHtml(s)
+    patchOpenLink(container, s)
+    bindActions(container.querySelector('[data-region="actions"]'), s)
+    if (s.capabilities && s.capabilities.canTailLogs) tailLogs(s)
+    if (bootMode) patchBootBanner(s)
+  }
+  function patchSite(container, s) {
+    var detail = container && container.querySelector('#site-detail')
+    if (!detail || detail.dataset.uid !== s.uid) { mountSite(s); return }
+    setText(field(detail, 'title'), displayId(s) || s.host)
+    patchOpenLink(detail, s)
+    var stateNode = field(detail, 'state')
+    var stateDot = stateNode && stateNode.querySelector('.dot')
+    if (stateDot) stateDot.className = 'dot ' + s.state
+    setText(field(detail, 'state-text'), s.state)
+    setText(field(detail, 'state-error'), s.error ? ' — ' + s.error : '')
+    setText(field(detail, 'pid'), s.pid == null ? '-' : s.pid)
+    setText(field(detail, 'uptime'), fmtMs(s.uptimeMs) + ' / ' + fmtMs(s.idleMs))
+    setText(field(detail, 'upstream'), s.upstream || s.upstreamPort || '-')
+    setText(field(detail, 'command'), (s.command || []).join(' '))
+    setText(field(detail, 'cwd'), s.cwd || '-')
+    var a = s.activity || {}
+    setText(field(detail, 'connections'), 'HTTP ' + (a.activeHttp || 0) + ' · WS ' + (a.activeWebSockets || 0))
+    var envRegion = detail.querySelector('[data-region="env"]')
+    var nextEnv = envRegionHtml(s)
+    if (envRegion && envRegion.innerHTML !== nextEnv && !selectionWithin(envRegion))
+      envRegion.innerHTML = nextEnv
+    var actionsRegion = detail.querySelector('[data-region="actions"]')
+    var sig = actionsSig(s)
+    if (actionsRegion && actionsRegion.dataset.sig !== sig) {
+      actionsRegion.innerHTML = actionsRegionHtml(s)
+      actionsRegion.dataset.sig = sig
+      bindActions(actionsRegion, s)
+    }
+    syncLogRegion(detail, s)
+    if (bootMode) patchBootBanner(s)
+  }
+
+  // Boot mode banner: spinner + state line while starting, the failure reason
+  // when the boot failed. Once the service is running the page hands off to the
+  // real app automatically (returnTo, default /) — the route is live by
+  // then, so the replacement lands on the app instead of this panel.
+  function patchBootBanner(s) {
+    var banner = el('boot-banner')
+    if (!banner) return
+    banner.className = 'boot-banner ' + esc(s.state)
+    var icon = banner.querySelector('[data-field="boot-icon"]')
+    if (icon) icon.className = s.state === 'starting' ? 'spinner' : 'dot'
+    var title = banner.querySelector('[data-field="boot-title"]')
+    var sub = banner.querySelector('[data-field="boot-sub"]')
+    if (s.state === 'starting') {
+      setText(title, 'Starting ' + s.host + '…')
+      setText(sub, 'rpx is booting this dev server on demand. Live logs appear below — the page opens the app as soon as it is ready.')
+    } else if (s.state === 'failed') {
+      setText(title, s.host + ' failed to start')
+      setText(sub, s.error || 'Check the logs below, fix the cause, then restart.')
+    } else if (s.state === 'sleeping') {
+      setText(title, s.host + ' is not running')
+      setText(sub, 'Use Start below to boot it.')
+    } else {
+      setText(title, s.host + ' is ready')
+      setText(sub, 'Opening the app…')
+    }
+    if ((s.state === 'running' || s.state === 'active') && !bootRedirected) {
+      bootRedirected = true
+      window.location.replace(bootReturnTo)
+    }
   }
 
   function refresh() {
@@ -219,13 +425,15 @@ const APP_SCRIPT = `
       .then(function (res) { return res.json() })
       .then(function (status) {
         if (scope === 'global') {
-          renderGlobal(status)
-          if (expandedUid()) {
-            var s = (status.services || []).find(function (item) { return item.uid === expandedUid() })
-            if (s) renderSite(s)
+          patchServices(status.services || [])
+          patchGlobalMeta(status)
+          var uid = expandedUid()
+          if (uid) {
+            var s = (status.services || []).find(function (item) { return item.uid === uid })
+            if (s) patchSite(el('detail-container'), s)
           }
         } else {
-          renderSite(status)
+          patchSite(el('detail-container'), status)
         }
       })
       .catch(function () { /* keep last good render */ })
@@ -241,25 +449,52 @@ const APP_SCRIPT = `
     }, POLL_MS)
   }
 
+  function collapseDetail() {
+    _expandedUid = null
+    if (logSource) { logSource.close(); logSource = null }
+    var container = el('detail-container')
+    if (container) container.innerHTML = ''
+  }
+
   document.addEventListener('click', function (event) {
     if (scope !== 'global') return
+    var back = event.target.closest && event.target.closest('a[data-action="back"]')
+    if (back) {
+      // Collapse in place (no full reload); the href keeps a real fallback.
+      event.preventDefault()
+      collapseDetail()
+      return
+    }
     var row = event.target.closest && event.target.closest('tr.service-row')
     if (!row) return
     _expandedUid = _expandedUid === row.dataset.uid ? null : row.dataset.uid
-    if (!_expandedUid) { el('detail-container').innerHTML = ''; return }
-    fetch(statusUrl(_expandedUid)).then(function (r) { return r.json() }).then(renderSite)
+    if (!_expandedUid) {
+      collapseDetail()
+      return
+    }
+    fetch(statusUrl(_expandedUid)).then(function (r) { return r.json() }).then(mountSite)
   })
 
-  // First paint from the bootstrap, then take over with polling.
-  if (scope === 'global') { renderGlobal(boot.status); schedulePoll() }
-  else { renderSite(boot.status); schedulePoll() }
+  // First paint from the bootstrap, then polls patch in place.
+  if (scope === 'global') {
+    el('services-body').innerHTML = (boot.status.services || []).map(serviceRowHtml).join('')
+    patchGlobalMeta(boot.status)
+  } else {
+    mountSite(boot.status)
+  }
+  schedulePoll()
 })()
 `
 
 export function renderDashboardHtml(options: RenderDashboardOptions): Response {
-  const { scope, bootstrap, sitePath } = options
+  const { scope, bootstrap, sitePath, boot = false } = options
+  // Boot mode only makes sense for a single site's panel.
+  const bootMode = boot && scope === 'site'
   const statusLiteral = scope === 'global' ? '/status.json' : `${sitePath}/status.json`
-  const bootstrapWithMeta = { ...(bootstrap as Record<string, unknown>), scope, sitePath }
+  const bootstrapWithMeta = { ...(bootstrap as Record<string, unknown>), scope, sitePath, boot: bootMode }
+  const bootBanner = bootMode
+    ? `<div id="boot-banner" class="boot-banner starting"><span class="spinner" data-field="boot-icon"></span><p><strong data-field="boot-title">Starting…</strong><br><span id="boot-banner-sub" data-field="boot-sub"></span></p></div>`
+    : ''
   const globalSection = scope === 'global'
     ? `
     <h1>rpx dashboard</h1>
@@ -272,17 +507,17 @@ export function renderDashboardHtml(options: RenderDashboardOptions): Response {
       </table>
     </div>
     <div id="detail-container"></div>`
-    : `<div id="detail-container"></div>`
+    : `${bootBanner}<div id="detail-container"></div>`
 
   const html = `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>rpx dashboard</title>
+<title>${bootMode ? 'Starting service' : 'rpx dashboard'}</title>
 <style>${STYLE}</style>
 </head>
-<body>
+<body${bootMode ? ' class="boot-mode"' : ''}>
 ${globalSection}
 <!-- status endpoint: ${escapeHtml(statusLiteral)} -->
 <script>

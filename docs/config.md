@@ -41,7 +41,7 @@ overrides and command argv cannot be combined with `--config`.
 | `command: ['pnpm', 'dev']` | Command argv after `--` |
 | `env` | Repeated `--env KEY=VALUE` |
 | `idleTimeoutMs` | `--idle-timeout`, expressed in milliseconds; default 1800000 |
-| `checkCwdOnIdle: false` | `--no-check-cwd` |
+| `checkCwdOnIdle: true` | `--check-cwd` (opt-in; off by default) |
 | `upstreamPort` | `--upstream-port`, including identity-free ephemeral starts |
 | `listen: { protocol, address, port }` | Dedicated `--listen-protocol`, `--listen-address`, `--listen-port` |
 | `listenPortStart` | `--listen-port-start`, where to begin automatic port allocation |
@@ -65,7 +65,7 @@ item reports its result; earlier successes remain and the command exits non-zero
 on failure. A launch failure retains the failed persistent definition for retry.
 Resulting persistent services can be updated or unregistered through ordinary
 selectors, independently of the config file. Merely passing a file to
-`daemon:start --on-demand --config file` does not register its service items;
+`daemon:start --config file` does not register its service items;
 use `register --config` or `start --config`.
 
 Every service gets an immutable random uid; `id` is only an optional explicit
@@ -555,7 +555,10 @@ listener instead of a hostname.
   "daemon": {
     "httpPort": 0,
     "httpsPort": 0,
-    "listenPortStart": 8200
+    "listenPortStart": 8200,
+    "checkCwdOnIdle": false,
+    "reapIdleDefinitions": true,
+    "reapIdleDefinitionsAfterMs": 864000000
   }
 }
 ```
@@ -565,6 +568,9 @@ listener instead of a hostname.
 | `httpPort` | `80` | Shared HTTP redirect/ACME port. `0` disables the listener. |
 | `httpsPort` | `443` | Shared hostname/SNI gateway port. `0` disables the listener. |
 | `listenPortStart` | — | First port for automatic dedicated listeners (1024–65535) |
+| `checkCwdOnIdle` | `false` | Machine default for deleting a registry service whose cwd disappears. A per-service `--check-cwd`/`--no-check-cwd` (or `checkCwdOnIdle` in the service config) overrides it. |
+| `reapIdleDefinitions` | `true` | Delete persistent registry definitions after their process has been sleeping for `reapIdleDefinitionsAfterMs`. Running services are never reaped. |
+| `reapIdleDefinitionsAfterMs` | `864000000` (10 days) | Sleeping duration after which an idle definition is deleted. Must be a positive number of milliseconds. |
 
 Notes:
 
