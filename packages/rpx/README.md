@@ -144,6 +144,14 @@ background process with managed service control on by default (`--foreground`
 keeps it attached, `--no-on-demand` selects the legacy plain-proxy mode).
 Library `startProxy`/`startProxies` remain available for direct proxy serving.
 
+> **Shared `:80`/`:443` gateway is off by default.** Binding those privileged
+> ports needs root, and if the `sudo` elevation can't complete (no
+> `SUDO_PASSWORD`, no cached credential) the daemon logs a warning and keeps
+> running with the shared gateway disabled — dedicated IP:port listeners are
+> unaffected. To bring the shared gateway back, set `daemon.httpPort` /
+> `daemon.httpsPort` in `~/.stacks/rpx/config.json` (e.g. `80` / `443`) or pass
+> `--http-port` / `--https-port` to `rpx daemon:start`.
+
 ### Quick start
 
 ```bash

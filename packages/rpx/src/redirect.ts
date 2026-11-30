@@ -42,7 +42,7 @@ export function resolveRedirect(input: string | RedirectRouteConfig): ResolvedRe
   const cfg = typeof input === 'string' ? { to: input } : input
   let to = (cfg.to ?? '').trim()
   if (to && !/^[a-z][\w+.-]*:\/\//i.test(to))
-    to = `https://${to}`
+  to = `https://${to}`
   to = to.replace(/\/+$/, '')
   return {
     to,

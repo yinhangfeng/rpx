@@ -1,5 +1,5 @@
-import { dts } from 'bun-plugin-dtsx'
 import { chmod, readFile } from 'node:fs/promises'
+import { dts } from 'bun-plugin-dtsx'
 
 console.log('Building...')
 

@@ -12,9 +12,9 @@
  * and/or an Apache-style `htpasswd` file (bcrypt, apr1, SHA1, or plaintext lines).
  * All comparisons are constant-time to avoid leaking credentials via timing.
  */
+import type { BasicAuthConfig } from './types'
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import type { BasicAuthConfig } from './types'
 
 /** A resolved, ready-to-enforce auth policy for one route. */
 export interface ResolvedAuth {

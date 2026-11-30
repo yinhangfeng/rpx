@@ -1,6 +1,42 @@
 import * as fsp from 'node:fs/promises'
+import { execFile } from 'node:child_process'
 import { join } from 'node:path'
+import { promisify } from 'node:util'
 import { descendantPids } from './proc-tree'
+
+const execFileAsync = promisify(execFile)
+
+/** Run an external command and return stdout. Injected by tests. */
+export type RunCommand = (command: string, args: string[]) => Promise<string>
+
+const defaultRunCommand: RunCommand = async (command, args) => {
+  // `lsof`/`ps` exit non-zero when part of the pid list is gone; the partial
+  // stdout is still valid, so treat a populated stdout on error as success.
+  try {
+    const { stdout } = await execFileAsync(command, args, { maxBuffer: 8 * 1024 * 1024 })
+    return stdout
+  }
+  catch (error) {
+    const stdout = (error as { stdout?: string }).stdout
+    if (typeof stdout === 'string' && stdout.length > 0)
+      return stdout
+    throw error
+  }
+}
+
+const defaultProbe = async (port: number): Promise<boolean> => {
+  try { await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(500) }); return true }
+  catch { return false }
+}
+
+export interface DiscoverOptions {
+  /** Linux `/proc` root override (also the Linux test seam). */
+  procRoot?: string
+  /** External-command runner (the macOS `ps`/`lsof` test seam). */
+  runCommand?: RunCommand
+  /** HTTP liveness probe; defaults to a 500ms GET on loopback. */
+  probe?: (port: number) => Promise<boolean>
+}
 
 function parseListenSockets(text: string): Map<string, number> {
   const sockets = new Map<string, number>()
@@ -19,11 +55,8 @@ function parseListenSockets(text: string): Map<string, number> {
   return sockets
 }
 
-/** HTTP listeners owned by a process or its descendants (Linux `/proc`). */
-export async function discoverChildHttpPorts(rootPid: number, options: { procRoot?: string, probe?: (port: number) => Promise<boolean> } = {}): Promise<number[]> {
-  if (process.platform !== 'linux' && !options.procRoot)
-    throw new Error('automatic upstream discovery is supported on Linux only; provide --upstream-port')
-  const procRoot = options.procRoot ?? '/proc'
+/** HTTP listeners owned by a process or its descendants, via Linux `/proc`. */
+async function discoverViaProc(rootPid: number, procRoot: string): Promise<number[]> {
   const owned = new Set<string>()
   for (const pid of await descendantPids(rootPid, procRoot)) {
     const fdDir = join(procRoot, String(pid), 'fd')
@@ -40,11 +73,85 @@ export async function discoverChildHttpPorts(rootPid: number, options: { procRoo
     for (const [inode, port] of parseListenSockets(raw))
       sockets.set(inode, port)
   }
-  const ports = [...new Set([...owned].map(inode => sockets.get(inode)).filter((port): port is number => Boolean(port)))]
-  const probe = options.probe ?? (async (port: number) => {
-    try { await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(500) }); return true }
-    catch { return false }
-  })
+  return [...new Set([...owned].map(inode => sockets.get(inode)).filter((port): port is number => Boolean(port)))]
+}
+
+/** Parent → children map from `ps -axo pid=,ppid=` output. */
+function parseProcessTree(text: string): Map<number, number[]> {
+  const children = new Map<number, number[]>()
+  for (const line of text.trim().split('\n')) {
+    const [pid, ppid] = line.trim().split(/\s+/).map(Number)
+    if (!Number.isInteger(pid) || !Number.isInteger(ppid))
+      continue
+    const siblings = children.get(ppid!) ?? []
+    siblings.push(pid!)
+    children.set(ppid!, siblings)
+  }
+  return children
+}
+
+function descendantPidsFromTree(rootPid: number, children: Map<number, number[]>): Set<number> {
+  const seen = new Set<number>()
+  const queue = [rootPid]
+  while (queue.length) {
+    const pid = queue.shift()!
+    if (seen.has(pid))
+      continue
+    seen.add(pid)
+    for (const child of children.get(pid) ?? [])
+      if (!seen.has(child))
+        queue.push(child)
+  }
+  return seen
+}
+
+/** Listening TCP ports from `lsof -F pn` output, restricted to `owned` pids. */
+function parseLsofListeners(text: string, owned: Set<number>): number[] {
+  const ports = new Set<number>()
+  let current: number | null = null
+  for (const line of text.split('\n')) {
+    const tag = line[0]
+    const value = line.slice(1)
+    if (tag === 'p')
+      current = Number.parseInt(value, 10)
+    else if (tag === 'n' && current !== null && owned.has(current)) {
+      // `n` names look like `*:51286`, `127.0.0.1:9277`, or `[::1]:8080`.
+      const port = Number.parseInt(value.slice(value.lastIndexOf(':') + 1), 10)
+      if (Number.isInteger(port))
+        ports.add(port)
+    }
+  }
+  return [...ports]
+}
+
+/** HTTP listeners owned by a process or its descendants, via macOS `ps`/`lsof`. */
+async function discoverViaLsof(rootPid: number, run: RunCommand): Promise<number[]> {
+  const tree = parseProcessTree(await run('ps', ['-axo', 'pid=,ppid=']))
+  const owned = descendantPidsFromTree(rootPid, tree)
+  if (owned.size === 0)
+    return []
+  const stdout = await run('lsof', ['-nP', '-iTCP', '-sTCP:LISTEN', '-a', '-p', [...owned].join(','), '-F', 'pn'])
+    .catch(() => '')
+  return parseLsofListeners(stdout, owned)
+}
+
+/**
+ * HTTP listeners owned by a process or its descendants.
+ *
+ * Linux reads `/proc`; macOS shells out to `ps` + `lsof`. Both paths probe each
+ * candidate port with an HTTP GET so only live HTTP servers are returned.
+ */
+export async function discoverChildHttpPorts(rootPid: number, options: DiscoverOptions = {}): Promise<number[]> {
+  const useProc = options.procRoot !== undefined || (options.runCommand === undefined && process.platform === 'linux')
+  const useLsof = !useProc && (options.runCommand !== undefined || process.platform === 'darwin')
+  if (!useProc && !useLsof)
+    throw new Error('automatic upstream discovery is supported on Linux and macOS only; provide --upstream-port')
+
+  const ports = useProc
+    ? await discoverViaProc(rootPid, options.procRoot ?? '/proc')
+    : await discoverViaLsof(rootPid, options.runCommand ?? defaultRunCommand)
+
+  const probe = options.probe ?? defaultProbe
   const valid: number[] = []
   for (const port of ports) {
     if (await probe(port))

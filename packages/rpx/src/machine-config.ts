@@ -14,17 +14,18 @@
  * }
  * ```
  *
- * A missing file means built-in defaults: dashboard enabled and the classic
- * shared gateway on :80/:443. Malformed JSON or invalid values throw — this
- * file is machine-authored and small, so silent fallback would hide typos.
+ * A missing file means built-in defaults: dashboard enabled and the shared
+ * :80/:443 gateway *disabled* (`httpPort`/`httpsPort` both 0). Binding those
+ * privileged ports needs root — and on a dev box the daemon only ever serves
+ * dedicated IP:port listeners — so the gateway stays off unless a machine
+ * explicitly opts back in via `daemon.httpPort`/`daemon.httpsPort`. Malformed
+ * JSON or invalid values throw — this file is machine-authored and small, so
+ * silent fallback would hide typos.
  */
+import type { DashboardConfig } from './dashboard-config'
 import * as fsp from 'node:fs/promises'
 import * as path from 'node:path'
-import {
-  defaultDashboardOptions,
-  resolveDashboardConfig,
-  type DashboardConfig,
-} from './dashboard-config'
+import { defaultDashboardOptions, resolveDashboardConfig } from './dashboard-config'
 
 /** 0 means "do not bind this shared listener". */
 export const DAEMON_HTTP_PORT_DISABLED = 0
@@ -53,9 +54,9 @@ export interface DaemonOnDemandConfig {
 }
 
 export interface DaemonMachineConfig {
-  /** Shared HTTP redirect/ACME port. 0 disables the listener (default 80). */
+  /** Shared HTTP redirect/ACME port. 0 disables the listener (default 0 = off). */
   httpPort: number
-  /** Shared HTTPS gateway port. 0 disables the listener (default 443). */
+  /** Shared HTTPS gateway port. 0 disables the listener (default 0 = off). */
   httpsPort: number
   /** Default first port for automatic dedicated listeners. */
   listenPortStart?: number
@@ -155,8 +156,12 @@ function resolveDaemonOnDemandConfig(input: unknown): DaemonOnDemandConfig {
 
 export function defaultDaemonMachineConfig(): DaemonMachineConfig {
   return {
-    httpPort: 80,
-    httpsPort: 443,
+    // Shared :80/:443 gateway off by default: binding privileged ports needs
+    // root (a failed `sudo` elevation would otherwise abort daemon startup),
+    // and the common dev flow only uses dedicated IP:port listeners. Set
+    // `daemon.httpPort`/`daemon.httpsPort` in <rpxDir>/config.json to opt in.
+    httpPort: DAEMON_HTTP_PORT_DISABLED,
+    httpsPort: DAEMON_HTTPS_PORT_DISABLED,
     startupTimeoutMs: DEFAULT_DAEMON_STARTUP_TIMEOUT_MS,
     checkCwdOnIdle: false,
     reapIdleDefinitions: true,

@@ -18,8 +18,7 @@
  * matrix is unit-testable without a real filesystem.
  */
 import type { NormalizedManagedServiceInput } from './managed-site'
-import type { RegistryEntry } from './registry'
-import type { ListenerTarget, ManagedRegistryEntry } from './registry'
+import type { ListenerTarget, ManagedRegistryEntry, RegistryEntry } from './registry'
 import type { PersistentServiceRecord, ServicePersistence, ServiceUid } from './service-identity'
 import type { OnDemandSitesConfig, SiteConfig, SiteRouteTemplate } from './types'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'

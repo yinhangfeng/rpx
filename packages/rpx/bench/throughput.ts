@@ -49,7 +49,7 @@ async function ohaRun(target: BenchTarget, opts: ThroughputOptions): Promise<Thr
   const errors = Object.entries(codes)
     .filter(([code]) => !code.startsWith('2'))
     .reduce((a, [, n]) => a + (n as number), 0)
-    + Object.values(json.errorDistribution ?? {}).reduce((a: number, n) => a + (n as number), 0)
+  + Object.values(json.errorDistribution ?? {}).reduce((a: number, n) => a + (n as number), 0)
 
   return {
     name: target.name,
@@ -68,7 +68,7 @@ async function builtinRun(target: BenchTarget, opts: ThroughputOptions): Promise
   let issued = 0
 
   const worker = async () => {
-    for (;;) {
+    for (;; ) {
       if (issued >= opts.requests)
         return
       issued++
@@ -110,7 +110,7 @@ export async function runThroughput(targets: BenchTarget[], opts: ThroughputOpti
     // warm-up
     const warm = opts.warmup ?? Math.min(500, opts.requests)
     await Promise.all(Array.from({ length: Math.min(warm, 64) }, () =>
-      fetch(`${target.url}${opts.path}`).then(r => r.arrayBuffer()).catch(() => {})))
+    fetch(`${target.url}${opts.path}`).then(r => r.arrayBuffer()).catch(() => {})))
     const res = useOha ? await ohaRun(target, opts) : await builtinRun(target, opts)
     results.push(res)
     console.log(

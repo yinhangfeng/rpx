@@ -1,6 +1,6 @@
 import * as fsp from 'node:fs/promises'
-import { homedir } from 'node:os'
 import * as path from 'node:path'
+import { homedir } from 'node:os'
 
 export const DNS_STATE_VERSION = 1 as const
 export const RPX_DNS_STATE_FILE = 'dns-state.json'

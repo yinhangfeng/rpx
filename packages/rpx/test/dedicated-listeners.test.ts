@@ -91,9 +91,16 @@ describe('normalizeListenerTarget', () => {
 })
 
 describe('selectLanIPv4', () => {
+  const candidate = (address: string) => ({ address, family: 'IPv4' as const, internal: false, netmask: '255.255.255.0', mac: '00:00:00:00:00:00', cidr: `${address}/24` })
+
   it('rejects ambiguous non-virtual candidates', () => {
-    const candidate = (address: string) => ({ address, family: 'IPv4' as const, internal: false, netmask: '255.255.255.0', mac: '00:00:00:00:00:00', cidr: `${address}/24` })
     expect(() => selectLanIPv4({ eth0: [candidate('10.0.0.2')], wlan0: [candidate('192.168.1.2')] })).toThrow(/ambiguous/)
+  })
+
+  it('ignores macOS feth (fake ethernet) virtual interfaces', () => {
+    // A single physical NIC plus a `feth` virtual interface must resolve to the
+    // physical one, not throw "ambiguous LAN address".
+    expect(selectLanIPv4({ en0: [candidate('100.82.115.89')], feth4999: [candidate('172.22.48.83')] })).toBe('100.82.115.89')
   })
 })
 
@@ -147,6 +154,134 @@ describe('assertNoDedicatedListenerConflicts', () => {
       entry({ id: 'config', source: 'config', listen: { address: 'auto', port: 'auto', resolvedAddress: '10.0.0.2', resolvedPort: 8443 } }),
       entry({ id: 'registry', source: 'registry', listen: { address: '10.0.0.2', port: 8443 } }),
     ])).toThrow(/conflict/i)
+  })
+})
+
+describe('DedicatedListenerRegistry cold start', () => {
+  it('binds a persisted auto port without reallocating', async () => {
+    const registry = new DedicatedListenerRegistry()
+    const bound: ListenerTarget[] = []
+    const prepared = await registry.prepare('service-a', {
+      listen: {
+        protocol: 'https', address: 'auto', port: 'auto',
+        resolvedAddress: '127.0.0.1', resolvedPort: 8206,
+      },
+      listenPortStart: 8200,
+    }, async (target) => {
+      bound.push(target)
+      return { target, close() {} }
+    }, {
+      selectAddress: () => '127.0.0.1',
+      pickPort: async () => { throw new Error('pickPort must not run') },
+    })
+
+    expect(bound).toEqual([expect.objectContaining({ resolvedPort: 8206 })])
+    expect(prepared.target?.resolvedPort).toBe(8206)
+  })
+
+  it('binds the persisted auto address without selecting a new interface', async () => {
+    const bound: ListenerTarget[] = []
+    await new DedicatedListenerRegistry().prepare('service-a', {
+      listen: { protocol: 'https', address: 'auto', port: 'auto', resolvedAddress: '10.0.0.2', resolvedPort: 8206 },
+    }, async (target) => {
+      bound.push(target)
+      return { target, close() {} }
+    }, {
+      selectAddress: () => { throw new Error('selectAddress must not run') },
+      pickPort: async () => { throw new Error('pickPort must not run') },
+    })
+    expect(bound).toEqual([expect.objectContaining({ resolvedAddress: '10.0.0.2', resolvedPort: 8206 })])
+  })
+
+  it('reallocates a persisted auto port only after EADDRINUSE', async () => {
+    const registry = new DedicatedListenerRegistry()
+    const attempts: number[] = []
+    let picks = 0
+    const prepared = await registry.prepare('service-a', {
+      listen: {
+        protocol: 'https', address: 'auto', port: 'auto',
+        resolvedAddress: '127.0.0.1', resolvedPort: 8203,
+      },
+      listenPortStart: 8200,
+    }, async (target) => {
+      attempts.push(target.resolvedPort!)
+      if (target.resolvedPort === 8203)
+        throw Object.assign(new Error('occupied'), { code: 'EADDRINUSE' })
+      return { target, close() {} }
+    }, {
+      selectAddress: () => '127.0.0.1',
+      pickPort: async (preferred) => { picks++; expect(preferred).toBe(8200); return 8211 },
+    })
+
+    expect(attempts).toEqual([8203, 8211])
+    expect(picks).toBe(1)
+    expect(prepared.target?.resolvedPort).toBe(8211)
+  })
+
+  it('reallocates a persisted listener whose omitted port defaults to auto', async () => {
+    const attempts: number[] = []
+    const prepared = await new DedicatedListenerRegistry().prepare('service-a', {
+      listen: { protocol: 'https', address: '127.0.0.1', resolvedAddress: '127.0.0.1', resolvedPort: 8203 },
+      listenPortStart: 8200,
+    }, async (target) => {
+      attempts.push(target.resolvedPort!)
+      if (target.resolvedPort === 8203)
+        throw Object.assign(new Error('occupied'), { code: 'EADDRINUSE' })
+      return { target, close() {} }
+    }, { pickPort: async () => 8211 })
+
+    expect(attempts).toEqual([8203, 8211])
+    expect(prepared.target?.resolvedPort).toBe(8211)
+  })
+
+  for (const [name, requested] of [
+    ['fixed', { listen: { protocol: 'https' as const, address: '127.0.0.1', port: 8203, resolvedAddress: '127.0.0.1', resolvedPort: 8203 } }],
+    ['upstream', { upstreamPort: 8203, listen: { protocol: 'https' as const, address: '127.0.0.1', port: 'upstream' as const, resolvedAddress: '127.0.0.1', resolvedPort: 8203 } }],
+  ] as const) {
+    it(`does not reallocate a persisted ${name} port after EADDRINUSE`, async () => {
+      let picks = 0
+      await expect(new DedicatedListenerRegistry().prepare('service-a', requested, async () => {
+        throw Object.assign(new Error('occupied'), { code: 'EADDRINUSE' })
+      }, { pickPort: async () => { picks++; return 8211 } })).rejects.toThrow('occupied')
+      expect(picks).toBe(0)
+    })
+  }
+
+  it('does not reallocate an auto port after a non-address-in-use error', async () => {
+    let picks = 0
+    await expect(new DedicatedListenerRegistry().prepare('service-a', {
+      listen: { protocol: 'https', address: '127.0.0.1', port: 'auto', resolvedAddress: '127.0.0.1', resolvedPort: 8203 },
+    }, async () => { throw Object.assign(new Error('permission denied'), { code: 'EACCES' }) }, {
+      pickPort: async () => { picks++; return 8211 },
+    })).rejects.toThrow('permission denied')
+    expect(picks).toBe(0)
+  })
+
+  it('preserves persisted ports when cold-start order differs from port order', async () => {
+    const registry = new DedicatedListenerRegistry()
+    const claimed = new Set<number>()
+    let picks = 0
+    const ports = [8200, 8201, 8202, 8205, 8206, 8204, 8203]
+
+    for (const [index, port] of ports.entries()) {
+      const prepared = await registry.prepare(String(index).padStart(32, '0'), {
+        listen: { protocol: 'https', address: 'auto', port: 'auto', resolvedAddress: '127.0.0.1', resolvedPort: port },
+        listenPortStart: 8200,
+      }, async (target) => {
+        if (claimed.has(target.resolvedPort!))
+          throw Object.assign(new Error('duplicate socket'), { code: 'EADDRINUSE' })
+        claimed.add(target.resolvedPort!)
+        return { target, close: () => { claimed.delete(target.resolvedPort!) } }
+      }, {
+        selectAddress: () => '127.0.0.1',
+        pickPort: async () => { picks++; return 8999 },
+      })
+      prepared.commit()
+    }
+
+    expect(registry.list().map(item => item.target.resolvedPort)).toEqual(ports)
+    expect(picks).toBe(0)
+    registry.closeAll()
   })
 })
 

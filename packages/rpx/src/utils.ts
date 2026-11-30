@@ -1,6 +1,6 @@
 import type { MultiProxyConfig, PathRewrite, ProxyConfigs, ProxyOption, ProxyOptions, SingleProxyConfig } from './types'
-import { execSync } from 'node:child_process'
 import * as fs from 'node:fs/promises'
+import { execSync } from 'node:child_process'
 import { Logger } from '@stacksjs/clarity'
 
 const logger = new Logger('rpx', {

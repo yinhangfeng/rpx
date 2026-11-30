@@ -1,14 +1,22 @@
 {
   "compilerOptions": {
     "target": "esnext",
-    "lib": ["esnext"],
+    "lib": [
+      "esnext"
+    ],
     "moduleDetection": "force",
     "module": "esnext",
     "moduleResolution": "bundler",
     "paths": {
-      "bun-plugin-rpx": ["./packages/bun-plugin/src"],
-      "@vuact/rpx": ["./packages/rpx/src"],
-      "@vuact/rpx/*": ["./packages/rpx/src/*"]
+      "bun-plugin-rpx": [
+        "./packages/bun-plugin/src"
+      ],
+      "@vuact/rpx": [
+        "./packages/rpx/src"
+      ],
+      "@vuact/rpx/*": [
+        "./packages/rpx/src/*"
+      ]
     },
     "resolveJsonModule": true,
     "allowImportingTsExtensions": true,

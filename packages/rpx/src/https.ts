@@ -1,28 +1,16 @@
 import type { CAOptions } from '@stacksjs/tlsx'
 import type { ProxyConfigs, ProxyOption, ProxyOptions, SingleProxyConfig, SSLConfig, TlsConfig } from './types'
-import { execSync } from 'node:child_process'
 import fs from 'node:fs/promises'
 import * as os from 'node:os'
 import { homedir } from 'node:os'
 import * as path from 'node:path'
 import { join } from 'node:path'
 import * as process from 'node:process'
-import {
-  addCertToSystemTrustStoreAndSaveCert,
-  createRootCA,
-  generateCertificate as generateCert,
-} from '@stacksjs/tlsx'
-import { log } from './logger'
+import { execSync } from 'node:child_process'
+import { addCertToSystemTrustStoreAndSaveCert, createRootCA, generateCertificate as generateCert } from '@stacksjs/tlsx'
 import { config } from './config'
-import {
-  MACOS_CA_TRUST_FLAGS,
-  MACOS_SYSTEM_KEYCHAIN,
-  getMacosLoginKeychainPath,
-  isRootCaFingerprintInKeychains,
-  isRootCaTrustedForSsl,
-  pruneStaleRootCas,
-  trustRootCaForBrowsers,
-} from './macos-trust'
+import { log } from './logger'
+import { getMacosLoginKeychainPath, isRootCaFingerprintInKeychains, isRootCaTrustedForSsl, MACOS_CA_TRUST_FLAGS, MACOS_SYSTEM_KEYCHAIN, pruneStaleRootCas, trustRootCaForBrowsers } from './macos-trust'
 import { debugLog, execSudoSync, getPrimaryDomain, isMultiProxyConfig, isMultiProxyOptions, isSingleProxyOptions, isValidRootCA, safeDeleteFile } from './utils'
 
 export {

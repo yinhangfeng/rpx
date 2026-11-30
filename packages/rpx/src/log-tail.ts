@@ -7,8 +7,8 @@
  * follow. Timers are unref-able so an idle tail never keeps a shutting-down
  * daemon alive.
  */
-import { open, stat } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
+import { open, stat } from 'node:fs/promises'
 
 const READ_CHUNK = 65536
 const DEFAULT_POLL_MS = 100

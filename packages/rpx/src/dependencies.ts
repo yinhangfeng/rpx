@@ -1,4 +1,4 @@
-import type { DependencyRecordView, ParseDependencySelectorOptions, ParsedDependencySelector, ParsedDependencyValue } from './dependency-selectors'
+import type { DependencyRecordView, ParsedDependencySelector, ParsedDependencyValue, ParseDependencySelectorOptions } from './dependency-selectors'
 import type { PersistentServiceRecord, ServiceUid } from './service-identity'
 import type { ResolvedDependency, SelectorDependency } from './types'
 import { realpath as defaultRealpath } from 'node:fs/promises'

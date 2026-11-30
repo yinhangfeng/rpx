@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url'
 import { resolveCliPackageDirectory } from '../bin/runtime'
 import { applyControlRequest, listControlRequests, writeDaemonState, writeEphemeralClaims } from '../src/daemon-control'
 import { createPersistentService } from '../src/registry'
+import { version } from '../src/version'
 
 const CLI = join(import.meta.dir, '..', 'bin', 'cli.ts')
 let rpxDir: string
@@ -68,6 +69,19 @@ async function bootWithPorts(httpPort: number, httpsPort: number) {
   }
   throw new Error('test daemon did not start')
 }
+async function configureReplacementDaemon() {
+  await fsp.writeFile(join(rpxDir, 'config.json'), `${JSON.stringify({
+    daemon: { httpPort: 0, httpsPort: 0 },
+    dashboard: false,
+  }, null, 2)}\n`)
+}
+async function rewriteDaemonVersion(daemonVersion?: string) {
+  const statePath = join(rpxDir, 'daemon.state.json')
+  const state = JSON.parse(await fsp.readFile(statePath, 'utf8'))
+  if (daemonVersion === undefined) delete state.version
+  else state.version = daemonVersion
+  await fsp.writeFile(statePath, `${JSON.stringify(state, null, 2)}\n`)
+}
 const worker = ['--', process.execPath, '-e', 'console.log("worker-started"); Bun.serve({hostname: "127.0.0.1", port: Number(process.env.PORT), fetch: () => new Response("ok")})']
 const server = ['--', process.execPath, '-e', 'Bun.serve({hostname: "127.0.0.1", port: Number(process.env.PORT), fetch: () => new Response("ok")})']
 function freePort(): number {
@@ -100,6 +114,130 @@ describe('resolveCliPackageDirectory', () => {
   })
 })
 
+describe('CLI daemon auto-upgrade', () => {
+  afterEach(async () => {
+    const pid = Number.parseInt(await fsp.readFile(join(rpxDir, 'daemon.pid'), 'utf8').catch(() => ''), 10)
+    if (Number.isInteger(pid) && pid > 0 && pid !== process.pid)
+      spawnSync(process.execPath, [CLI, 'daemon:stop', '--rpx-dir', rpxDir], { encoding: 'utf8', cwd: rpxDir, timeout: 10_000 })
+  }, 20_000)
+
+  test('upgrades an idle outdated daemon before a connected command continues', async () => {
+    await configureReplacementDaemon()
+    await boot()
+    const before = JSON.parse(await fsp.readFile(join(rpxDir, 'daemon.state.json'), 'utf8'))
+    await rewriteDaemonVersion('0.0.1')
+
+    const result = run(['sites', '--json'])
+    expect(result.exitCode, result.stderr).toBe(0)
+
+    const after = JSON.parse(await fsp.readFile(join(rpxDir, 'daemon.state.json'), 'utf8'))
+    expect(after.pid).not.toBe(before.pid)
+    expect(after.instanceId).not.toBe(before.instanceId)
+    expect(after.version).toBe(version)
+  }, 20_000)
+
+  test('daemon:start upgrades an idle outdated daemon', async () => {
+    await configureReplacementDaemon()
+    await boot()
+    const before = JSON.parse(await fsp.readFile(join(rpxDir, 'daemon.state.json'), 'utf8'))
+    await rewriteDaemonVersion('0.0.1')
+
+    const result = run(['daemon:start', '--https-port', '0', '--http-port', '0'])
+    expect(result.exitCode, result.stderr).toBe(0)
+    const after = JSON.parse(await fsp.readFile(join(rpxDir, 'daemon.state.json'), 'utf8'))
+    expect(after.pid).not.toBe(before.pid)
+    expect(after.version).toBe(version)
+  }, 20_000)
+
+  test('daemon:status upgrades an idle outdated daemon without starting an absent one', async () => {
+    expect(run(['daemon:status']).stdout).toContain('rpx daemon: not running')
+    expect(await fsp.access(join(rpxDir, 'daemon.pid')).then(() => true).catch(() => false)).toBe(false)
+
+    await configureReplacementDaemon()
+    await boot()
+    const before = JSON.parse(await fsp.readFile(join(rpxDir, 'daemon.state.json'), 'utf8'))
+    await rewriteDaemonVersion('0.0.1')
+
+    const result = run(['daemon:status'])
+    expect(result.exitCode, result.stderr).toBe(0)
+    const after = JSON.parse(await fsp.readFile(join(rpxDir, 'daemon.state.json'), 'utf8'))
+    expect(after.pid).not.toBe(before.pid)
+    expect(after.version).toBe(version)
+  }, 20_000)
+
+  test('runs upgrade preflight before register mutates the persistent registry', async () => {
+    await boot()
+    await rewriteDaemonVersion('0.0.1')
+    await fsp.writeFile(join(rpxDir, 'config.json'), JSON.stringify({ daemon: { listenPortStart: 80 } }))
+
+    const result = run(['register', '--id', 'preflight', ...worker])
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stderr).toContain('listenPortStart')
+    expect(await fsp.readdir(registryDir).catch(() => [])).toEqual([])
+  }, 20_000)
+
+  test('keeps an outdated daemon while a managed service is running', async () => {
+    await configureReplacementDaemon()
+    await boot()
+    expect(run(['register', '--id', 'busy', ...worker]).exitCode).toBe(0)
+    const [registered] = sites()
+    expect(run(['start', registered.uid]).exitCode).toBe(0)
+    await waitForState(registered.uid, 'running')
+    const before = JSON.parse(await fsp.readFile(join(rpxDir, 'daemon.state.json'), 'utf8'))
+    await rewriteDaemonVersion('0.0.1')
+
+    const quiet = run(['sites', '--json'])
+    expect(quiet.exitCode, quiet.stderr).toBe(0)
+    expect(quiet.stderr).not.toContain('daemon upgrade skipped')
+    const verbose = run(['sites', '--json', '--verbose'])
+    expect(verbose.exitCode, verbose.stderr).toBe(0)
+    expect(verbose.stderr).toContain('daemon upgrade skipped: managed service is running or starting')
+
+    const after = JSON.parse(await fsp.readFile(join(rpxDir, 'daemon.state.json'), 'utf8'))
+    expect(after.pid).toBe(before.pid)
+    expect(after.instanceId).toBe(before.instanceId)
+  }, 20_000)
+
+  test('does not upgrade an outdated daemon for local logs', async () => {
+    await configureReplacementDaemon()
+    await boot()
+    expect(run(['register', '--id', 'logged', ...worker]).exitCode).toBe(0)
+    const [registered] = sites()
+    await fsp.mkdir(join(rpxDir, 'sites'), { recursive: true })
+    await fsp.writeFile(join(rpxDir, 'sites', `${registered.uid}.log`), 'local log\n')
+    const before = JSON.parse(await fsp.readFile(join(rpxDir, 'daemon.state.json'), 'utf8'))
+    await rewriteDaemonVersion('0.0.1')
+
+    const result = run(['logs', registered.uid, '--verbose'])
+    expect(result.exitCode, result.stderr).toBe(0)
+    expect(result.stdout).toContain('local log')
+    expect(result.stderr).not.toContain('daemon upgrade')
+    const after = JSON.parse(await fsp.readFile(join(rpxDir, 'daemon.state.json'), 'utf8'))
+    expect(after.pid).toBe(before.pid)
+  }, 20_000)
+
+  test('upgrades a legacy idle daemon and preserves persistent registrations', async () => {
+    await configureReplacementDaemon()
+    await boot()
+    expect(run(['register', '--id', 'sleeping', ...worker]).exitCode).toBe(0)
+    const [registered] = sites()
+    const recordPath = join(registryDir, `${registered.uid}.json`)
+    const beforeRecord = JSON.parse(await fsp.readFile(recordPath, 'utf8'))
+    const beforeState = JSON.parse(await fsp.readFile(join(rpxDir, 'daemon.state.json'), 'utf8'))
+    await rewriteDaemonVersion()
+
+    const result = run(['sites', '--json'])
+    expect(result.exitCode, result.stderr).toBe(0)
+    const afterState = JSON.parse(await fsp.readFile(join(rpxDir, 'daemon.state.json'), 'utf8'))
+    expect(afterState.pid).not.toBe(beforeState.pid)
+    expect(afterState.version).toBe(version)
+    const afterRecord = JSON.parse(await fsp.readFile(recordPath, 'utf8'))
+    const { sleepingSinceAt: _beforeSleeping, pid: _beforePid, from: _beforeFrom, ...beforeDefinition } = beforeRecord
+    const { sleepingSinceAt: _afterSleeping, pid: _afterPid, from: _afterFrom, ...afterDefinition } = afterRecord
+    expect(afterDefinition).toEqual(beforeDefinition)
+  }, 20_000)
+})
+
 describe('uid lifecycle CLI against real daemon', () => {
   test('register, start, restart, force update, stop and unregister use persistent uid', async () => {
     const port = freePort()
@@ -130,6 +268,32 @@ describe('uid lifecycle CLI against real daemon', () => {
     expect(run(['unregister', 'worker']).exitCode).toBe(0)
     expect(sites()).toEqual([])
   }, 30_000)
+
+  test('ps reports daemon and selected service process trees', async () => {
+    const port = freePort()
+    const command = ['--upstream-port', String(port), '--', process.execPath, '-e', `Bun.serve({hostname: "127.0.0.1", port: ${port}, fetch: () => new Response("ok")})`]
+    await boot()
+
+    const daemonResult = run(['ps', '--json'])
+    expect(daemonResult.exitCode, daemonResult.stderr).toBe(0)
+    const daemonResource = JSON.parse(daemonResult.stdout)
+    const daemonState = JSON.parse(await fsp.readFile(join(rpxDir, 'daemon.state.json'), 'utf8'))
+    expect(daemonResource.rootPid).toBe(daemonState.pid)
+    expect(typeof daemonResource.processCount).toBe('number')
+    expect(daemonResource.processCount).toBeGreaterThanOrEqual(1)
+    expect(Number.isFinite(daemonResource.cpuPercent) && daemonResource.cpuPercent >= 0).toBe(true)
+    expect(Number.isFinite(daemonResource.rssBytes) && daemonResource.rssBytes >= 0).toBe(true)
+    expect(daemonResource.sampleWindowMs).toBeGreaterThanOrEqual(500)
+
+    expect(run(['register', '--id', 'worker', ...command]).exitCode).toBe(0)
+    const [sleeping] = sites()
+    expect(run(['start', 'worker']).exitCode).toBe(0)
+    const running = await waitForState(sleeping.uid, 'running')
+    const serviceResult = run(['ps', 'worker', '--json'])
+    expect(serviceResult.exitCode, serviceResult.stderr).toBe(0)
+    expect(JSON.parse(serviceResult.stdout)).toMatchObject({ rootPid: running.pid, processCount: expect.any(Number) })
+    expect(run(['ps', 'worker']).stdout).toMatch(/worker\s+pid=\d+\s+children=\d+\s+cpu=\d+\.\d%\s+rss=/)
+  }, 20_000)
 
   test('ephemeral synchronous launch failure exits nonzero without a success message', async () => {
     await boot()
@@ -272,6 +436,7 @@ describe('detached daemon:start', () => {
       const state = JSON.parse(await fsp.readFile(join(rpxDir, 'daemon.state.json'), 'utf8'))
       expect(state.onDemand).toBe(true)
       expect(state.pid).toBeGreaterThan(0)
+      expect(state.version).toBe(version)
 
       const status = run(['daemon:status'])
       expect(status.exitCode).toBe(0)

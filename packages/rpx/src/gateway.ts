@@ -24,13 +24,13 @@
  *    fragments that agree on both (a disagreeing tenant's hosts stay
  *    unguarded rather than rejecting all of its traffic).
  */
-import type { LocalCaConfig, OnDemandTlsConfig, ProductionTlsConfig, ProxyOptions, ResolvedProxyOptions } from './types'
 import type { OriginGuardOptions } from './origin-guard'
-import { readdir, readFile } from 'node:fs/promises'
+import type { LocalCaConfig, OnDemandTlsConfig, ProductionTlsConfig, ProxyOptions, ResolvedProxyOptions } from './types'
 import * as path from 'node:path'
 import * as process from 'node:process'
-import { startProxies } from './start'
+import { readdir, readFile } from 'node:fs/promises'
 import { DEFAULT_DASHBOARD_SITE_PATH } from './dashboard-config'
+import { startProxies } from './start'
 import { debugLog } from './utils'
 
 /** Default directory on the box that holds real per-domain TLS certs. */

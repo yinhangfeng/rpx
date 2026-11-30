@@ -18,9 +18,9 @@ import type { ResolvedAuth } from './auth'
 import type { ResolvedImgxOptions } from './imgx'
 import type { UpstreamPool, UpstreamState } from './load-balancer'
 import type { ResolvedRedirect } from './redirect'
+import type { RouteActivity } from './site-activity'
 import type { ResolvedStaticRoute } from './static-files'
 import type { PathRewrite } from './types'
-import type { RouteActivity } from './site-activity'
 import { enforceBasicAuth } from './auth'
 import { applyImgxTransform } from './imgx'
 import { markFailure, markSuccess, selectUpstream } from './load-balancer'
@@ -280,16 +280,16 @@ function addVaryAcceptEncoding(headers: Headers): void {
 export function compressResponseForClient(request: Request, response: Response): Response {
   if (
     request.method === 'HEAD'
-    || response.status === 204
-    || response.status === 206
-    || response.status === 304
-    || !response.body
-    || response.headers.has('content-encoding')
-    || response.headers.get('cache-control')?.toLowerCase().includes('no-transform')
-    || request.headers.has('range')
-    || !acceptsGzip(request.headers.get('accept-encoding'))
+      || response.status === 204
+      || response.status === 206
+      || response.status === 304
+      || !response.body
+      || response.headers.has('content-encoding')
+      || response.headers.get('cache-control')?.toLowerCase().includes('no-transform')
+      || request.headers.has('range')
+      || !acceptsGzip(request.headers.get('accept-encoding'))
   )
-    return response
+  return response
 
   const contentType = response.headers.get('content-type')?.toLowerCase() ?? ''
   if (!COMPRESSIBLE_RESPONSE_TYPES.some(type => contentType.startsWith(type)))

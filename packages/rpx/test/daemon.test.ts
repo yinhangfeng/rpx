@@ -492,6 +492,41 @@ describe('runDaemon persistent on-demand listeners', () => {
     }
   })
 
+  it('keeps running with the shared gateway disabled when privileged-port elevation fails', async () => {
+    // A privileged shared port (443) would normally re-exec via sudo. When that
+    // elevation fails (no SUDO_PASSWORD / expired cache) the daemon must not
+    // abort startup: it degrades to dedicated listeners only. Inject a failing
+    // elevateToRoot so we exercise the degrade path without real sudo.
+    const registryDir = path.join(rpxDir, 'registry.d')
+    const publicPort = 18661
+    const listenPort = 18662
+    const appDir = path.join(rpxDir, 'app')
+    await fsp.mkdir(appDir, { recursive: true })
+    const fixture = path.join(appDir, 'server.ts')
+    await fsp.writeFile(fixture, "Bun.serve({ hostname: '127.0.0.1', port: Number(process.env.PORT), fetch: () => new Response('managed-ok') })")
+    await upsertManagedEntry({
+      id: 'degrade-elevate', command: [process.execPath, fixture], cwd: appDir, generation: 1,
+      createdAt: new Date().toISOString(), upstreamPort: publicPort, idleTimeoutMs: 0,
+      listen: { protocol: 'http', address: '127.0.0.1', port: listenPort }, source: 'registry',
+    }, registryDir)
+
+    let elevateCalls = 0
+    const daemon = await runDaemon({
+      rpxDir, registryDir, httpsPort: 443, httpPort: 0, hostname: '127.0.0.1', onDemand: true, gcIntervalMs: 60_000, verbose: false,
+      isRoot: () => false,
+      elevateToRoot: async () => { elevateCalls++; throw new Error('sudo exited 1') },
+    })
+    try {
+      // Elevation was attempted, failed, and startup continued anyway.
+      expect(elevateCalls).toBe(1)
+      // Shared gateway is unavailable but the dedicated listener still serves.
+      expect(await fetchUntil(`http://127.0.0.1:${listenPort}/`, 'managed-ok')).toBe('managed-ok')
+    }
+    finally {
+      await daemon.stop()
+    }
+  }, 15_000)
+
   it('boots and proxies a registry-owned service through its dedicated HTTP listener', async () => {
     const registryDir = path.join(rpxDir, 'registry.d')
     const publicPort = 18641

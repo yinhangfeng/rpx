@@ -917,7 +917,7 @@ async function readResponse(
   // are header-only and precede the real response on the same connection. (`101`
   // can't occur here — we decline upgrades up front.)
   let head: ParsedHead
-  for (;;) {
+  for (;; ) {
     const headerEnd = await waitForHead(conn)
     head = parseHead(conn.buf, conn.pos, headerEnd)
     conn.pos = headerEnd + 4
@@ -945,9 +945,9 @@ async function readResponse(
 
   if (head.chunked)
     return new Response(chunkedStream(pool, conn, head.closeConn, signal), {
-      status: head.status,
-      headers: responseHeaders,
-    })
+    status: head.status,
+    headers: responseHeaders,
+  })
 
   if (head.contentLength >= 0) {
     // Fast path: the whole body is already buffered — hand back bytes directly,
@@ -1035,7 +1035,7 @@ function fixedLengthStream(pool: UpstreamPool, conn: Conn, contentLength: number
         finish(controller)
     },
     async pull(controller) {
-      for (;;) {
+      for (;; ) {
         const q = conn.bodyQueue
         if (q && q.length > 0) {
           const out = q.shift()!
@@ -1072,7 +1072,7 @@ function untilCloseStream(conn: Conn): ReadableStream<Uint8Array> {
   conn.streamingBody = true // enable read backpressure for the close-delimited body
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
-      for (;;) {
+      for (;; ) {
         if (conn.len > conn.pos) {
           controller.enqueue(conn.buf.slice(conn.pos, conn.len))
           conn.pos = conn.len
@@ -1125,7 +1125,7 @@ function chunkedStream(
   async function readLine(allowCleanEof: true): Promise<string | null>
   async function readLine(allowCleanEof?: false): Promise<string>
   async function readLine(allowCleanEof = false): Promise<string | null> {
-    for (;;) {
+    for (;; ) {
       for (let i = conn.pos; i + 1 < conn.len; i++) {
         if (conn.buf[i] === 13 && conn.buf[i + 1] === 10) {
           const line = decoder.decode(conn.buf.subarray(conn.pos, i))
@@ -1156,7 +1156,7 @@ function chunkedStream(
     },
     async pull(controller) {
       try {
-        for (;;) {
+        for (;; ) {
           if (remaining > 0) {
             if (conn.len === conn.pos) {
               if (conn.closed) {
@@ -1198,7 +1198,7 @@ function chunkedStream(
           }
           if (size === 0) {
             // Consume optional trailers up to the final blank line.
-            for (;;) {
+            for (;; ) {
               const t = await readLine()
               if (t === '')
                 break
@@ -1253,8 +1253,8 @@ function serializeRequest(
   // fallback keeps the old value for callers that cannot name a peer.
   const peer = clientIp || '127.0.0.1'
   let head = `${method} ${path} HTTP/1.1\r\nhost: ${hostValue}\r\n`
-    + `x-forwarded-for: ${peer}\r\nx-real-ip: ${peer}\r\nx-forwarded-proto: https\r\n`
-    + `x-forwarded-host: ${forwardedHost}\r\n`
+  + `x-forwarded-for: ${peer}\r\nx-real-ip: ${peer}\r\nx-forwarded-proto: https\r\n`
+  + `x-forwarded-host: ${forwardedHost}\r\n`
   if (originOverride !== undefined)
     head += `origin: ${originOverride}\r\n`
 
@@ -1281,7 +1281,7 @@ async function readBodyCapped(body: ReadableStream<Uint8Array>): Promise<Uint8Ar
   const reader = body.getReader()
   const chunks: Uint8Array[] = []
   let total = 0
-  for (;;) {
+  for (;; ) {
     const { done, value } = await reader.read()
     if (done)
       break

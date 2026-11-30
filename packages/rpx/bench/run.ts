@@ -15,8 +15,8 @@
  */
 import type { BenchTarget } from './lib'
 import type { ThroughputResult } from './throughput'
-import { freePort } from './lib'
 import { runLatency } from './latency'
+import { freePort } from './lib'
 import { startOrigin } from './origin'
 import { startAllTargets } from './targets'
 import { runThroughput } from './throughput'

@@ -1,16 +1,8 @@
 import type { NormalizedConfigManagedSite, NormalizedManagedServiceInput } from './managed-site'
 import type { PersistentServiceRecord, ServiceClaim, ServiceUid } from './service-identity'
 import type { ResolvedDependency, SelectorDependency } from './types'
-import {
-  assertDependencyAcyclic,
-  canonicalizeCwdSelector,
-  isValidDependencyAlias,
-  matchesSelector,
-  parseDependencyValue,
-  resolveSelector,
-  serializeSelector,
-} from './dependency-selectors'
 import { resolveDependencyRefs } from './dependencies'
+import { assertDependencyAcyclic, canonicalizeCwdSelector, isValidDependencyAlias, matchesSelector, parseDependencyValue, resolveSelector, serializeSelector } from './dependency-selectors'
 import { findDefinitionRecord } from './service-commands'
 import { claimsForService, definitionLocator, generateServiceUid } from './service-identity'
 
@@ -284,9 +276,9 @@ export async function planConfigBatch(
   const commitItems = items
     .filter((item): item is ConfigBatchPlanItem & { uid: ServiceUid } => item.persistent && !!item.uid)
     .map(item => ({
-      record: virtual.find(record => record.uid === item.uid)!,
-      operation: item.existing ? 'replace' as const : 'create' as const,
-      ...(item.existing ? { expectedGeneration: item.existing.generation } : {}),
-    }))
+    record: virtual.find(record => record.uid === item.uid)!,
+    operation: item.existing ? 'replace' as const : 'create' as const,
+    ...(item.existing ? { expectedGeneration: item.existing.generation } : {}),
+  }))
   return { items, persistentRecords, commitItems, selectorAssumptions, startOrder: stableBatchOrder(items) }
 }

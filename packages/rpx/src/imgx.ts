@@ -157,9 +157,9 @@ export function resolveImgx(value: boolean | ImgxOptions | undefined): ResolvedI
     maxInputBytes: opts.maxInputBytes && opts.maxInputBytes > 0 ? opts.maxInputBytes : 32 * 1024 * 1024,
     cache: cacheEnabled
       ? new ImgxCache(
-          opts.cacheMaxBytes && opts.cacheMaxBytes > 0 ? opts.cacheMaxBytes : 64 * 1024 * 1024,
-          opts.cacheMaxEntries && opts.cacheMaxEntries > 0 ? opts.cacheMaxEntries : 500,
-        )
+      opts.cacheMaxBytes && opts.cacheMaxBytes > 0 ? opts.cacheMaxBytes : 64 * 1024 * 1024,
+      opts.cacheMaxEntries && opts.cacheMaxEntries > 0 ? opts.cacheMaxEntries : 500,
+    )
       : null,
   }
 }
@@ -468,19 +468,19 @@ function planResize(
 
   switch (t.fit) {
     case 'scale':
-      // Distort to the exact box.
-      break
+    // Distort to the exact box.
+    break
     case 'crop':
-      // Fill the box, cropping overflow at `position`.
-      return { width: dim(w), height: dim(h), fit: 'cover' }
+    // Fill the box, cropping overflow at `position`.
+    return { width: dim(w), height: dim(h), fit: 'cover' }
     case 'min': {
       // Like crop, but never enlarge beyond the source.
       const k = Math.min(srcW / w, srcH / h, 1)
       return { width: dim(w * k), height: dim(h * k), fit: 'cover' }
     }
     case 'fill':
-      // Letterbox to the exact box with `bg` padding.
-      return { width: dim(w), height: dim(h), fit: 'contain' }
+    // Letterbox to the exact box with `bg` padding.
+    return { width: dim(w), height: dim(h), fit: 'contain' }
     case 'max':
     case 'clip': {
       // Preserve AR inside the box; `max` additionally never enlarges.

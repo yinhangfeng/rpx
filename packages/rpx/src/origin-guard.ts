@@ -95,7 +95,7 @@ export function createOriginGuard(options: OriginGuardOptions): OriginGuard {
   }
   const exemptPaths = options.exemptPaths ?? DEFAULT_EXEMPT
   const forbidden = options.forbiddenMessage
-    ?? 'Forbidden: direct origin access is not allowed; requests must arrive via the CDN.\n'
+  ?? 'Forbidden: direct origin access is not allowed; requests must arrive via the CDN.\n'
 
   const protects = (hostname: string): boolean => {
     const h = normalizeHost(hostname)

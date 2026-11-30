@@ -194,12 +194,12 @@ export function selectUpstream(pool: UpstreamPool): UpstreamState | undefined {
 
   switch (pool.strategy) {
     case 'weighted-round-robin':
-      return selectWeightedRoundRobin(pool, candidates)
+    return selectWeightedRoundRobin(pool, candidates)
     case 'least-connections':
-      return selectLeastConnections(candidates)
+    return selectLeastConnections(candidates)
     case 'round-robin':
     default:
-      return selectRoundRobin(pool, candidates)
+    return selectRoundRobin(pool, candidates)
   }
 }
 

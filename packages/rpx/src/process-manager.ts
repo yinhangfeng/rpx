@@ -1,7 +1,7 @@
 import type { ChildProcess } from 'node:child_process'
 import type { StartOptions } from './types'
-import { spawn } from 'node:child_process'
 import * as process from 'node:process'
+import { spawn } from 'node:child_process'
 import { log } from './logger'
 import { debugLog, safeStringify } from './utils'
 
@@ -146,20 +146,20 @@ export class ProcessManager {
     debugLog('start', 'Stopping all processes', verbose)
 
     const promises = Array.from(this.processes.keys()).map(id =>
-      this.stopProcess(id, verbose).catch((err) => {
-        log.error(`Failed to stop process ${id}:`, err)
-      }),
-    )
+    this.stopProcess(id, verbose).catch((err) => {
+      log.error(`Failed to stop process ${id}:`, err)
+    }),
+  )
 
-    await Promise.allSettled(promises)
-    this.processes.clear()
-    this.isShuttingDown = false
-  }
+  await Promise.allSettled(promises)
+  this.processes.clear()
+  this.isShuttingDown = false
+}
 
-  isRunning(id: string): boolean {
-    const managed = this.processes.get(id)
-    return !!managed?.process && !managed.process.killed
-  }
+isRunning(id: string): boolean {
+  const managed = this.processes.get(id)
+  return !!managed?.process && !managed.process.killed
+}
 }
 
 export const processManager: ProcessManager = new ProcessManager()

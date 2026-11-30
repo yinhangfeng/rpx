@@ -1,8 +1,8 @@
-import { exec } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import * as process from 'node:process'
+import { exec } from 'node:child_process'
 import { promisify } from 'node:util'
 import { isPidAlive } from './registry'
 import { debugLog, getSudoPassword, isProcessElevated } from './utils'
@@ -394,12 +394,12 @@ export async function checkHosts(hosts: string[], verbose?: boolean): Promise<bo
     catch (sudoErr) {
       // Can't read hosts file - assume entries don't exist
       debugLog('hosts', `Cannot read hosts file, assuming entries don't exist: ${sudoErr}`, verbose)
-      return hosts.map(() => false)
-    }
-  }
+  return hosts.map(() => false)
+}
+}
 
-  const lines = content.split('\n')
-  return hosts.map(host => lines.some(line => hostsLineMapsHost(line, host)))
+const lines = content.split('\n')
+return hosts.map(host => lines.some(line => hostsLineMapsHost(line, host)))
 }
 
 /**
@@ -421,9 +421,9 @@ export async function findStaleRpxHosts(isAlive: (pid: number) => boolean = isPi
     const parsed = parseHostsLine(line)
     if (
       parsed?.rpxManaged
-      && parsed.rpxPid !== null
-      && LOOPBACK_ADDRESSES.has(parsed.address)
-      && !isAlive(parsed.rpxPid)
+        && parsed.rpxPid !== null
+        && LOOPBACK_ADDRESSES.has(parsed.address)
+        && !isAlive(parsed.rpxPid)
     ) {
       stale.push(...parsed.names)
     }

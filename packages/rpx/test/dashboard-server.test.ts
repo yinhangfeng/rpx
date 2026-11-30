@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { defaultDashboardOptions } from '../src/dashboard-config'
 import { ensureLocalCa } from '../src/local-ca'
 import type { GlobalStatusDto, SiteStatusDto } from '../src/dashboard-status'
+import { ProcessResourceError } from '../src/process-resources'
 import {
   ACTION_HEADER,
   createDashboardSiteMiddleware,
@@ -26,6 +27,7 @@ const site: SiteStatusDto = {
   capabilities: { canStart: true, canRestart: false, canStop: false, canTailLogs: true },
 }
 const staticSite: SiteStatusDto = { ...site, uid: 'b'.repeat(32), host: 'static.localhost', kind: 'static', state: 'active', capabilities: { canStart: false, canRestart: false, canStop: false, canTailLogs: false } }
+const resource = { rootPid: 123, cpuPercent: 38.4, rssBytes: 4096, processCount: 3, sampledAt: 1000, sampleWindowMs: 500 }
 
 let tempDirs: string[] = []
 async function tempDir(): Promise<string> {
@@ -77,6 +79,63 @@ describe('createDashboardSiteMiddleware', () => {
     expect(await ok?.json()).toMatchObject({ host: 'demo.localhost' })
     const missing = await mw(req('GET', 'https://other.localhost/__rpx__/status.json'))
     expect(missing?.status).toBe(404)
+  })
+
+  it('serves on-demand resources for the resolved service', async () => {
+    const requested: string[] = []
+    const mw = createDashboardSiteMiddleware({
+      config,
+      mode: 'daemon',
+      resolveSite: host => host === 'demo.localhost' ? { ...site, pid: 123, state: 'running' } : null,
+      resources: async (requestedUid) => { requested.push(requestedUid); return resource },
+    })
+
+    const ok = await mw(req('GET', 'https://demo.localhost/__rpx__/resources.json'))
+    expect(ok?.status).toBe(200)
+    expect(ok?.headers.get('cache-control')).toBe('no-store')
+    expect(await ok?.json()).toEqual(resource)
+    expect(requested).toEqual([uid])
+    expect((await mw(req('GET', 'https://other.localhost/__rpx__/resources.json')))?.status).toBe(404)
+  })
+
+  it('maps resource availability errors without affecting status routes', async () => {
+    const mw = createDashboardSiteMiddleware({
+      config,
+      mode: 'daemon',
+      resolveSite: () => site,
+      resources: async () => { throw new ProcessResourceError('target-unavailable', 'service has no live process') },
+    })
+
+    const unavailable = await mw(req('GET', 'https://demo.localhost/__rpx__/resources.json'))
+    expect(unavailable?.status).toBe(409)
+    expect(await unavailable?.json()).toEqual({ code: 'target-unavailable', error: 'service has no live process' })
+    expect((await mw(req('GET', 'https://demo.localhost/__rpx__/status.json')))?.status).toBe(200)
+  })
+
+  it.each([
+    ['unsupported-platform', 501],
+    ['sample-failed', 500],
+  ] as const)('maps %s resource errors to HTTP %d', async (code, expectedStatus) => {
+    const mw = createDashboardSiteMiddleware({
+      config,
+      mode: 'daemon',
+      resolveSite: () => site,
+      resources: async () => { throw new ProcessResourceError(code, code) },
+    })
+    expect((await mw(req('GET', 'https://demo.localhost/__rpx__/resources.json')))?.status).toBe(expectedStatus)
+  })
+
+  it('rejects invalid resource DTOs and hides resources in single-proxy mode', async () => {
+    const invalid = createDashboardSiteMiddleware({
+      config,
+      mode: 'daemon',
+      resolveSite: () => site,
+      resources: async () => ({ ...resource, cpuPercent: Number.NaN }),
+    })
+    expect((await invalid(req('GET', 'https://demo.localhost/__rpx__/resources.json')))?.status).toBe(500)
+
+    const single = createDashboardSiteMiddleware({ config, mode: 'single', resolveSite: () => site })
+    expect((await single(req('GET', 'https://demo.localhost/__rpx__/resources.json')))?.status).toBe(404)
   })
 
   it('rejects action requests without the custom header (CSRF barrier)', async () => {
@@ -188,6 +247,8 @@ describe('startManagementListener', () => {
       tls: { cert: caMaterial.cert, key: caMaterial.key },
       globalStatus: async () => globalStatus([`https://127.0.0.1:${blockedPort + 1}`]),
       siteStatus: async u => u === uid ? site : null,
+      globalResources: async () => resource,
+      siteResources: async u => u === uid ? resource : Promise.reject(new ProcessResourceError('target-unavailable', 'unknown service')),
       logPathFor: () => join(dir, 'missing.log'),
       action: async (_u, verb) => verb === 'stop' ? { status: 400, error: 'static service has no managed process' } : { ok: true },
       caCertPem: '-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n',
@@ -209,6 +270,12 @@ describe('startManagementListener', () => {
     expect(siteRes.status).toBe(200)
     expect((await siteRes.json() as { uid: string }).uid).toBe(uid)
     expect((await fetch(`${base}/api/sites/unknown/status.json`, tls)).status).toBe(404)
+
+    const globalResource = await fetch(`${base}/resources.json`, tls)
+    expect(await globalResource.json()).toEqual(resource)
+    const siteResource = await fetch(`${base}/api/sites/${uid}/resources.json`, tls)
+    expect(await siteResource.json()).toEqual(resource)
+    expect((await fetch(`${base}/api/sites/unknown/resources.json`, tls)).status).toBe(404)
 
     const ca = await fetch(`${base}/ca.crt`, tls)
     expect(ca.headers.get('content-type')).toBe('application/x-x509-ca-cert')

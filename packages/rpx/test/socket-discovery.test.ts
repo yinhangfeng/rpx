@@ -42,4 +42,38 @@ describe('discoverChildHttpPorts', () => {
     expect(await discoverChildHttpPorts(10, { procRoot: root, probe: async port => port === 5002 })).toEqual([5002])
     await fsp.rm(root, { recursive: true, force: true })
   })
+
+  describe('macOS ps/lsof backend', () => {
+    // Injecting `runCommand` selects the macOS path regardless of host platform.
+    const run = (psOut: string, lsofOut: string) => async (command: string): Promise<string> => {
+      if (command === 'ps') return psOut
+      if (command === 'lsof') return lsofOut
+      throw new Error(`unexpected command ${command}`)
+    }
+
+    it('discovers a listener owned by a descendant process', async () => {
+      const ps = '10 1\n11 10\n12 11\n99 1\n'
+      // pid 12 (a grandchild of 10) owns the listener; pid 99 is unrelated.
+      const lsof = 'p12\nf10\nn127.0.0.1:5173\np99\nf11\nn*:6000\n'
+      expect(await discoverChildHttpPorts(10, {
+        runCommand: run(ps, lsof), probe: async () => true,
+      })).toEqual([5173])
+    })
+
+    it('ignores ports owned by processes outside the tree and dedupes', async () => {
+      const ps = '10 1\n11 10\n'
+      const lsof = 'p11\nf10\nn*:8080\nf11\nn[::1]:8080\np50\nf3\nn127.0.0.1:9999\n'
+      expect(await discoverChildHttpPorts(10, {
+        runCommand: run(ps, lsof), probe: async () => true,
+      })).toEqual([8080])
+    })
+
+    it('drops candidates that fail the HTTP probe', async () => {
+      const ps = '10 1\n11 10\n'
+      const lsof = 'p11\nf10\nn*:5173\nf11\nn*:5999\n'
+      expect(await discoverChildHttpPorts(10, {
+        runCommand: run(ps, lsof), probe: async port => port === 5173,
+      })).toEqual([5173])
+    })
+  })
 })
