@@ -324,6 +324,16 @@ export interface SelectorDependency {
   alias?: string
 }
 
+export interface ConfigManagedSiteInput extends Omit<SiteConfig, 'dependsOn' | 'dependsOnSelector'> {
+  ref?: string
+  dependsOn?: string[]
+}
+
+/** Source shape accepted only while loading an explicit project config file. */
+export interface ProjectSitesConfig {
+  sites?: ConfigManagedSiteInput[]
+}
+
 /**
  * A lazily-booted project. The first request to {@link to} starts {@link command}
  * in {@link dir}; rpx holds the request behind a "starting…" splash until the

@@ -162,8 +162,9 @@ app.listen(port, () => {
 ### rpx Configuration
 
 ```ts
-// rpx.config.ts
-export default {
+import { startProxy } from '@vuact/rpx'
+
+await startProxy({
   from: 'localhost:3000',
   to: 'api.myapp.test',
   https: true,
@@ -175,7 +176,7 @@ export default {
       NODE_ENV: 'development'
     }
   }
-}
+})
 ```
 
 ## NestJS
@@ -197,8 +198,9 @@ bootstrap()
 ### rpx Configuration
 
 ```ts
-// rpx.config.ts
-export default {
+import { startProxy } from '@vuact/rpx'
+
+await startProxy({
   from: 'localhost:3000',
   to: 'api.myapp.test',
   https: true,
@@ -206,7 +208,7 @@ export default {
     command: 'npm run start:dev',
     cwd: process.cwd()
   }
-}
+})
 ```
 
 ## Vue CLI
@@ -226,13 +228,14 @@ module.exports = {
 ### rpx Configuration
 
 ```ts
-// rpx.config.ts
-export default {
+import { startProxy } from '@vuact/rpx'
+
+await startProxy({
   from: 'localhost:8080',
   to: 'vue-app.test',
   https: true,
   cleanup: { hosts: true }
-}
+})
 ```
 
 ## Angular
@@ -260,13 +263,14 @@ export default {
 ### rpx Configuration
 
 ```ts
-// rpx.config.ts
-export default {
+import { startProxy } from '@vuact/rpx'
+
+await startProxy({
   from: 'localhost:4200',
   to: 'angular-app.test',
   https: true,
   cleanup: { hosts: true }
-}
+})
 ```
 
 ## Multiple Frameworks
@@ -274,8 +278,9 @@ export default {
 When working with multiple frameworks (e.g., frontend and backend), configure rpx to handle both:
 
 ```ts
-// rpx.config.ts
-export default {
+import { startProxies } from '@vuact/rpx'
+
+await startProxies({
   https: true,
   cleanup: { hosts: true },
   proxies: [
@@ -288,7 +293,7 @@ export default {
       to: 'api.myproject.test'
     }
   ]
-}
+})
 ```
 
 ## Best Practices

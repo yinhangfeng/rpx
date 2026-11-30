@@ -2,20 +2,21 @@
 
 This guide covers advanced configuration options for rpx, including environment-specific settings, programmatic configuration, and optimization strategies.
 
-## Configuration File Locations
+## Programmatic Proxy Options
 
-rpx searches for configuration files in order:
+For managed-service imports, `rpx.config.ts` contains only top-level `sites`.
+Use `rpx register --config <path>` or `rpx start --config <path>`; the CLI never
+searches the current directory or parents for this file. Library proxy options
+are passed directly from application code to `startProxy` or `startProxies`.
+Daemon convention discovery is separate machine state in
+`<rpx-dir>/config.json` under `daemon.onDemand`.
 
-1. `rpx.config.ts` (TypeScript)
-2. `rpx.config.js` (JavaScript)
-3. `rpx.config.mjs` (ES Module)
-4. `rpx.config.cjs` (CommonJS)
-
-## Complete Configuration Reference
+## Complete Proxy Options Reference
 
 ```ts
-// rpx.config.ts
+// proxy-options.ts
 import type { ProxyOptions } from '@vuact/rpx'
+import { startProxy } from '@vuact/rpx'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -76,7 +77,7 @@ const config: ProxyOptions = {
   verbose: false,
 }
 
-export default config
+await startProxy(config)
 ```
 
 ## Environment-Specific Configuration
@@ -84,21 +85,23 @@ export default config
 ### Using Environment Variables
 
 ```ts
-// rpx.config.ts
+// application code
+import { startProxy } from '@vuact/rpx'
 const isDev = process.env.NODE_ENV !== 'production'
 
-export default {
+await startProxy({
   from: process.env.RPX_FROM || 'localhost:3000',
   to: process.env.RPX_TO || 'my-app.localhost',
   https: isDev,
   verbose: process.env.RPX_VERBOSE === 'true',
-}
+})
 ```
 
 ### Multiple Environments
 
 ```ts
-// rpx.config.ts
+// application code
+import { startProxy } from '@vuact/rpx'
 const configs = {
   development: {
     from: 'localhost:3000',
@@ -121,7 +124,7 @@ const configs = {
 }
 
 const env = process.env.APP_ENV || 'development'
-export default configs[env]
+await startProxy(configs[env])
 ```
 
 ## Environment Variable Reference
@@ -231,9 +234,10 @@ await startProxy(createProxy('frontend', 5173))
 ### Workspace Configuration
 
 ```ts
-// rpx.config.ts
+// application code
 import { readdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { startProxies } from '@vuact/rpx'
 
 // Auto-discover packages in monorepo
 const packagesDir = join(process.cwd(), 'packages')
@@ -249,11 +253,11 @@ const proxies = packages.map((pkg, index) => ({
   },
 }))
 
-export default {
+await startProxies({
   https: true,
   cleanup: { hosts: true },
   proxies,
-}
+})
 ```
 
 ### Shared Configuration
@@ -267,17 +271,18 @@ export const sharedHttps = {
   validityDays: 365,
 }
 
-// rpx.config.ts
+// application code
 import { sharedHttps } from './shared-config'
+import { startProxy } from '@vuact/rpx'
 
-export default {
+await startProxy({
   from: 'localhost:3000',
   to: 'my-app.localhost',
   https: {
     ...sharedHttps,
     domain: 'my-app.localhost',
   },
-}
+})
 ```
 
 ## Performance Tuning
@@ -461,16 +466,6 @@ DEBUG=rpx:_ rpx start
 
 # Enable specific debug output
 DEBUG=rpx:ssl,rpx:proxy rpx start
-```
-
-### Config Dump
-
-```bash
-# Print resolved configuration
-rpx config --print
-
-# Validate configuration
-rpx config --validate
 ```
 
 ## Next Steps

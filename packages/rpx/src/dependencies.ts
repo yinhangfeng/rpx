@@ -1,4 +1,4 @@
-import type { DependencyRecordView, ParsedDependencySelector, ParsedDependencyValue } from './dependency-selectors'
+import type { DependencyRecordView, ParseDependencySelectorOptions, ParsedDependencySelector, ParsedDependencyValue } from './dependency-selectors'
 import type { PersistentServiceRecord, ServiceUid } from './service-identity'
 import type { ResolvedDependency, SelectorDependency } from './types'
 import { realpath as defaultRealpath } from 'node:fs/promises'
@@ -8,6 +8,7 @@ export type {
   DependencyRecordView,
   ParsedDependencySelector,
   ParsedDependencyValue,
+  ParseDependencySelectorOptions,
 } from './dependency-selectors'
 export {
   assertDependencyAcyclic,
@@ -63,6 +64,8 @@ export async function resolveDependencyRefs(
   }
 
   for (const value of values) {
+    if (value.parsed.kind === 'ref')
+      throw new Error('config ref dependency must be resolved by the config batch planner')
     assertAlias(value.alias)
     const parsed = await canonicalizeCwdSelector(value.parsed, options.baseCwd, realpath)
     const selectorText = serializeSelector(parsed)

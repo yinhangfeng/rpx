@@ -165,21 +165,46 @@ describe('uid lifecycle CLI against real daemon', () => {
     const port = freePort()
     await boot(port)
     const configPath = join(rpxDir, 'batch.config.ts')
-    await fsp.writeFile(configPath, `export default { onDemand: { sites: [
+    await fsp.writeFile(configPath, `export default { sites: [
       { dir: '.', command: ${JSON.stringify(server.slice(1))}, env: { PORT: '${port}' }, listen: { protocol: 'http', port: 'auto' } },
       { id: 'broken', dir: '.', command: ['/not/a/real/executable'] },
       { id: 'never', dir: '.', command: ${JSON.stringify(worker.slice(1))} }
-    ] } }`)
+    ] }`)
     const result = run(['start', '--config', configPath])
     expect(result.exitCode).not.toBe(0)
     expect(result.stdout).toContain('started')
     expect(result.stderr).toContain('logs')
     const entries = sites()
-    expect(entries).toHaveLength(2)
+    // Config batches commit every persistent definition before issuing the
+    // ordered controls, so the unattempted trailing service remains sleeping.
+    expect(entries).toHaveLength(3)
     expect(entries.find((entry: any) => entry.id === 'broken')).toMatchObject({ persistence: 'persistent', state: 'failed' })
+    expect(entries.find((entry: any) => entry.id === 'never')).toMatchObject({ persistence: 'persistent', state: 'sleeping' })
     const ephemeral = entries.find((entry: { persistence: string }) => entry.persistence === 'ephemeral')
     expect(ephemeral).toBeDefined()
     expect((await waitForState(ephemeral.uid, 'running')).state).toBe('running')
+  }, 20_000)
+
+  test('config start launches a local ref prerequisite before its dependent', async () => {
+    const apiPort = freePort()
+    const webPort = freePort()
+    await boot()
+    const configPath = join(rpxDir, 'dependency-batch.config.ts')
+    const app = (port: number) => [process.execPath, '-e', 'Bun.serve({ hostname: "127.0.0.1", port: ' + port + ', fetch: () => new Response("ok") })']
+    await fsp.writeFile(configPath, `export default { sites: [
+      { ref: 'web', id: 'web', dir: '.', command: ${JSON.stringify(app(webPort))}, upstreamPort: ${webPort}, dependsOn: ['ref:api'] },
+      { ref: 'api', id: 'api', dir: '.', command: ${JSON.stringify(app(apiPort))}, upstreamPort: ${apiPort} }
+    ] }`)
+
+    const result = run(['start', '--config', configPath])
+    expect(result.exitCode, result.stderr).toBe(0)
+    expect(result.stdout.indexOf('(api [dependency])')).toBeLessThan(result.stdout.indexOf('(web)'))
+    const entries = sites()
+    const api = entries.find((entry: any) => entry.id === 'api')
+    const web = entries.find((entry: any) => entry.id === 'web')
+    expect(web?.dependsOn).toEqual([{ uid: api?.uid, alias: 'api' }])
+    await waitForState(api.uid, 'running')
+    await waitForState(web.uid, 'running')
   }, 20_000)
 
   test('includes active static routes in running output and rejects static process actions', async () => {
@@ -220,6 +245,19 @@ describe('detached daemon:start', () => {
       await Bun.sleep(25)
     }
   }
+
+  test('rejects removed config and roots flags without creating daemon state', async () => {
+    for (const args of [
+      ['daemon:start', '--config', join(rpxDir, 'rpx.config.ts')],
+      ['daemon:start', '--roots', rpxDir],
+    ]) {
+      const result = run(args)
+      expect(result.exitCode).not.toBe(0)
+      expect(result.stderr).toContain('Unknown option')
+      await expect(fsp.access(join(rpxDir, 'daemon.pid'))).rejects.toThrow()
+      await expect(fsp.access(join(rpxDir, 'daemon.state.json'))).rejects.toThrow()
+    }
+  })
 
   test('default daemon:start spawns a background on-demand daemon and is idempotent', async () => {
     try {

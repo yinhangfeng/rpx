@@ -44,7 +44,7 @@ const STYLE = `
   table { border-collapse: collapse; width: 100%; white-space: nowrap }
   th, td { text-align: left; padding: .45rem .7rem; border-bottom: 1px solid #1c1f26 }
   th { color: #9aa1ad; font-weight: 500; background: #101216; position: sticky; top: 0 }
-  tr.service-row { cursor: pointer }
+  tr.service-row a { display: block; color: inherit; text-decoration: none }
   tr.service-row:hover { background: #12151b }
   .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: .4rem }
   .dot.running, .dot.active { background: #4ade80 }
@@ -71,6 +71,12 @@ const STYLE = `
     background: #0a0b0e; border: 1px solid #23262d; border-radius: 8px; white-space: pre-wrap;
   }
   .env-table td:first-child { color: #8ab4f8 }
+  .relationship-list { margin: .5rem 0; padding: 0; list-style: none }
+  .relationship-row { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .65rem; padding: .4rem 0; border-bottom: 1px solid #1c1f26 }
+  .relationship-row:last-child { border-bottom: 0 }
+  .relationship-state { color: #9aa1ad; font-size: .9em }
+  .relationship-actions { display: inline-flex; gap: .5rem; margin-left: auto }
+  .relationship-unavailable { color: #6b7280; cursor: not-allowed }
   .hidden { display: none }
   /* Boot (interstitial) mode: the dashboard stands in for the app while it
      starts. A banner carries the boot state; incidental detail rows are hidden
@@ -133,6 +139,11 @@ const APP_SCRIPT = `
     var m = Math.floor(s / 60); s -= m * 60
     return (d ? d + 'd ' : '') + (h || d ? h + 'h ' : '') + (m || h || d ? m + 'm ' : '') + s + 's'
   }
+  function idleLabel(s) {
+    var a = s.activity || {}
+    var active = (a.activeHttp || 0) + (a.activeWebSockets || 0) > 0
+    return active ? 'active' : fmtMs(s.idleMs)
+  }
   function statusUrl(uid) {
     if (scope === 'global') return uid ? '/api/sites/' + encodeURIComponent(uid) + '/status.json' : '/status.json'
     return sitePath + '/status.json'
@@ -171,21 +182,39 @@ const APP_SCRIPT = `
   }
 
   // --- global services table: keyed reconciliation, rows are never rebuilt ---
+  function globalCell(s, value) {
+    var text = String(value == null ? '' : value)
+    return s.dashboardUrl
+      ? '<a class="service-row-link" href="' + esc(s.dashboardUrl) + '">' + esc(text) + '</a>'
+      : esc(text)
+  }
   function serviceRowHtml(s) {
-    return '<tr class="service-row" data-uid="' + esc(s.uid) + '">'
-      + '<td><span class="dot ' + esc(s.state) + '"></span></td>'
-      + '<td><code>' + esc(displayId(s)) + '</code></td>'
-      + '<td>' + esc(s.host) + '</td>'
-      + '<td>' + esc(s.kind) + '</td>'
-      + '<td>' + esc(s.upstream || (s.listener && s.listener.resolvedPort) || '-') + '</td>'
-      + '<td>' + esc(s.pid == null ? '-' : s.pid) + '</td>'
-      + '<td>' + esc(fmtMs(s.uptimeMs)) + '</td>'
-      + '<td>' + esc(fmtMs(s.idleMs)) + '</td>'
-      + '<td>' + esc((s.activity || {}).activeHttp || 0) + '/' + esc((s.activity || {}).activeWebSockets || 0) + '</td>'
+    var dashboardAttr = s.dashboardUrl ? ' data-dashboard-url="' + esc(s.dashboardUrl) + '"' : ''
+    var dot = '<span class="dot ' + esc(s.state) + '"></span>'
+    var linkedDot = s.dashboardUrl
+      ? '<a class="service-row-link" href="' + esc(s.dashboardUrl) + '">' + dot + '</a>'
+      : dot
+    return '<tr class="service-row" data-uid="' + esc(s.uid) + '"' + dashboardAttr + '>'
+      + '<td>' + linkedDot + '</td>'
+      + '<td>' + (s.dashboardUrl ? '<a class="service-row-link" href="' + esc(s.dashboardUrl) + '"><code>' + esc(displayId(s)) + '</code></a>' : '<code>' + esc(displayId(s)) + '</code>') + '</td>'
+      + '<td>' + globalCell(s, s.host) + '</td>'
+      + '<td>' + globalCell(s, s.kind) + '</td>'
+      + '<td>' + globalCell(s, s.upstream || (s.listener && s.listener.resolvedPort) || '-') + '</td>'
+      + '<td>' + globalCell(s, s.pid == null ? '-' : s.pid) + '</td>'
+      + '<td>' + globalCell(s, fmtMs(s.uptimeMs)) + '</td>'
+      + '<td>' + globalCell(s, idleLabel(s)) + '</td>'
+      + '<td>' + globalCell(s, ((s.activity || {}).activeHttp || 0) + '/' + ((s.activity || {}).activeWebSockets || 0)) + '</td>'
       + '</tr>'
   }
   function updateServiceRow(row, s) {
     var cells = row.cells
+    if (row.dataset.dashboardUrl !== (s.dashboardUrl || '')) {
+      var holder = document.createElement('tbody')
+      holder.innerHTML = serviceRowHtml(s)
+      var next = holder.firstChild
+      row.replaceWith(next)
+      return next
+    }
     var dot = cells[0] && cells[0].querySelector('.dot')
     if (dot) dot.className = 'dot ' + s.state
     var idCell = cells[1] && cells[1].querySelector('code')
@@ -195,9 +224,10 @@ const APP_SCRIPT = `
     setText(cells[4], s.upstream || (s.listener && s.listener.resolvedPort) || '-')
     setText(cells[5], s.pid == null ? '-' : s.pid)
     setText(cells[6], fmtMs(s.uptimeMs))
-    setText(cells[7], fmtMs(s.idleMs))
+    setText(cells[7], idleLabel(s))
     var a = s.activity || {}
     setText(cells[8], (a.activeHttp || 0) + '/' + (a.activeWebSockets || 0))
+    return row
   }
   function patchServices(services) {
     var body = el('services-body')
@@ -213,7 +243,7 @@ const APP_SCRIPT = `
         holder.innerHTML = serviceRowHtml(s)
         row = holder.firstChild
       }
-      updateServiceRow(row, s)
+      row = updateServiceRow(row, s)
       // Move only when order actually changed; insertBefore on an existing
       // node never recreates it, so selection and focus stay intact.
       if (body.children[index] !== row)
@@ -236,6 +266,48 @@ const APP_SCRIPT = `
     }).join('')
     return '<table class="env-table"><tbody>' + rows + '</tbody></table>'
   }
+  function registrationSignature(registration) { return JSON.stringify(registration || null) }
+  function registrationHtml(s) {
+    var registration = s.registration
+    if (!registration) return ''
+    return '<div data-region="registration" data-sig="' + esc(registrationSignature(registration)) + '">'
+      + '<h2>Registration</h2><pre class="log">' + esc(JSON.stringify(registration, null, 2)) + '</pre></div>'
+  }
+  function relationshipSignature(relationships) { return JSON.stringify(relationships || null) }
+  function relationshipLabel(target) { return target.id || target.host || (target.uid || '').slice(0, 8) }
+  function relationshipTargetHtml(target) {
+    var siteAction = target.siteUrl
+      ? '<a href="' + esc(target.siteUrl) + '" target="_blank" rel="noopener noreferrer">Open site</a>'
+      : '<span class="relationship-unavailable">Open site unavailable</span>'
+    var dashboardAction = target.dashboardUrl
+      ? '<a href="' + esc(target.dashboardUrl) + '" target="_blank" rel="noopener noreferrer">Open dashboard</a>'
+      : '<span class="relationship-unavailable">Open dashboard unavailable</span>'
+    var actions = '<span class="relationship-actions">' + siteAction + dashboardAction + '</span>'
+    return '<li class="relationship-row"><code>' + esc(relationshipLabel(target)) + '</code>'
+      + (target.alias ? '<span class="meta">as ' + esc(target.alias) + '</span>' : '')
+      + '<span class="relationship-state">' + esc(target.state) + '</span>' + actions + '</li>'
+  }
+  function relationshipsRegionHtml(relationships) {
+    if (!relationships) return ''
+    var dependencies = relationships.dependencies || []
+    var usedBy = relationships.usedBy || []
+    var unresolved = relationships.unresolvedDependencies || []
+    if (!dependencies.length && !usedBy.length && !unresolved.length) return ''
+    var html = '<div data-region="relationships" data-sig="' + esc(relationshipSignature(relationships)) + '">'
+    if (dependencies.length)
+      html += '<h2>Dependencies</h2><ul class="relationship-list">' + dependencies.map(relationshipTargetHtml).join('') + '</ul>'
+    if (unresolved.length) {
+      html += '<h2>Unresolved dependencies</h2><ul class="relationship-list">'
+      html += unresolved.map(function (dependency) {
+        return '<li class="relationship-row"><code>' + esc(dependency.selector) + '</code>'
+          + (dependency.alias ? '<span class="meta">as ' + esc(dependency.alias) + '</span>' : '')
+          + '<span class="relationship-state">' + esc(dependency.state) + '</span></li>'
+      }).join('') + '</ul>'
+    }
+    if (usedBy.length)
+      html += '<h2>Used by</h2><ul class="relationship-list">' + usedBy.map(relationshipTargetHtml).join('') + '</ul>'
+    return html + '</div>'
+  }
   function actionsSig(s) {
     var c = s.capabilities || {}
     return (c.canStart ? '1' : '0') + (c.canRestart ? '1' : '0')
@@ -252,9 +324,7 @@ const APP_SCRIPT = `
   }
   function detailHtml(s) {
     var a = s.activity || {}
-    var back = scope === 'global'
-      ? '<p class="back"><a href="/" data-action="back">&larr; All services</a></p>'
-      : ''
+    var back = ''
     return '<div class="detail" id="site-detail" data-uid="' + esc(s.uid) + '">'
       + back
       + '<h1 data-field="title">' + esc(displayId(s) || s.host) + '</h1>'
@@ -266,13 +336,15 @@ const APP_SCRIPT = `
       +   '<span data-field="state-text">' + esc(s.state) + '</span>'
       +   '<span data-field="state-error">' + (s.error ? esc(' — ' + s.error) : '') + '</span></dd>'
       + '<dt data-boot-hide>PID</dt><dd data-field="pid" data-boot-hide>' + esc(s.pid == null ? '-' : s.pid) + '</dd>'
-      + '<dt data-boot-hide>Uptime / idle</dt><dd data-field="uptime" data-boot-hide>' + fmtMs(s.uptimeMs) + ' / ' + fmtMs(s.idleMs) + '</dd>'
+      + '<dt data-boot-hide>Uptime / idle</dt><dd data-field="uptime" data-boot-hide>' + fmtMs(s.uptimeMs) + ' / ' + idleLabel(s) + '</dd>'
       + '<dt data-boot-hide>Upstream</dt><dd data-field="upstream" data-boot-hide>' + esc(s.upstream || s.upstreamPort || '-') + '</dd>'
       + '<dt>Command</dt><dd><code data-field="command">' + esc((s.command || []).join(' ')) + '</code></dd>'
       + '<dt>CWD</dt><dd><code data-field="cwd">' + esc(s.cwd || '-') + '</code></dd>'
       + '<dt data-boot-hide>Connections</dt><dd data-field="connections" data-boot-hide>HTTP ' + esc(a.activeHttp || 0) + ' · WS ' + esc(a.activeWebSockets || 0) + '</dd>'
       + '</dl>'
+      + relationshipsRegionHtml(s.relationships)
       + '<h2 data-boot-hide>Environment</h2><div data-region="env" data-boot-hide>' + envRegionHtml(s) + '</div>'
+      + registrationHtml(s)
       + '<div data-region="actions" data-sig="' + esc(actionsSig(s)) + '">' + actionsRegionHtml(s) + '</div>'
       + (s.capabilities && s.capabilities.canTailLogs
         ? '<div data-region="log"><h2>Logs</h2><pre class="log" id="log-region"></pre></div>'
@@ -291,6 +363,40 @@ const APP_SCRIPT = `
       else { link.classList.add('hidden'); link.removeAttribute('href') }
     }
     setText(field(detail, 'public-url'), url)
+  }
+  function patchRelationships(detail, relationships) {
+    var region = detail.querySelector('[data-region="relationships"]')
+    var html = relationshipsRegionHtml(relationships)
+    if (!html) {
+      if (region) region.remove()
+      return
+    }
+    var holder = document.createElement('div')
+    holder.innerHTML = html
+    var next = holder.firstChild
+    if (!region) {
+      var env = detail.querySelector('[data-region="env"]')
+      detail.insertBefore(next, env || null)
+    } else if (region.dataset.sig !== relationshipSignature(relationships)) {
+      region.replaceWith(next)
+    }
+  }
+  function patchRegistration(detail, registration) {
+    var region = detail.querySelector('[data-region="registration"]')
+    var html = registrationHtml({ registration: registration })
+    if (!html) {
+      if (region) region.remove()
+      return
+    }
+    if (region && region.dataset.sig === registrationSignature(registration)) return
+    var holder = document.createElement('div')
+    holder.innerHTML = html
+    var next = holder.firstChild
+    if (region) region.replaceWith(next)
+    else {
+      var actions = detail.querySelector('[data-region="actions"]')
+      detail.insertBefore(next, actions || null)
+    }
   }
 
   function bindActions(region, s) {
@@ -368,7 +474,7 @@ const APP_SCRIPT = `
     setText(field(detail, 'state-text'), s.state)
     setText(field(detail, 'state-error'), s.error ? ' — ' + s.error : '')
     setText(field(detail, 'pid'), s.pid == null ? '-' : s.pid)
-    setText(field(detail, 'uptime'), fmtMs(s.uptimeMs) + ' / ' + fmtMs(s.idleMs))
+    setText(field(detail, 'uptime'), fmtMs(s.uptimeMs) + ' / ' + idleLabel(s))
     setText(field(detail, 'upstream'), s.upstream || s.upstreamPort || '-')
     setText(field(detail, 'command'), (s.command || []).join(' '))
     setText(field(detail, 'cwd'), s.cwd || '-')
@@ -378,6 +484,8 @@ const APP_SCRIPT = `
     var nextEnv = envRegionHtml(s)
     if (envRegion && envRegion.innerHTML !== nextEnv && !selectionWithin(envRegion))
       envRegion.innerHTML = nextEnv
+    patchRelationships(detail, s.relationships)
+    patchRegistration(detail, s.registration)
     var actionsRegion = detail.querySelector('[data-region="actions"]')
     var sig = actionsSig(s)
     if (actionsRegion && actionsRegion.dataset.sig !== sig) {
@@ -421,17 +529,12 @@ const APP_SCRIPT = `
   }
 
   function refresh() {
-    fetch(statusUrl(scope === 'site' ? null : expandedUid()), { headers: { 'Accept': 'application/json' } })
+    fetch(statusUrl(null), { headers: { 'Accept': 'application/json' } })
       .then(function (res) { return res.json() })
       .then(function (status) {
         if (scope === 'global') {
           patchServices(status.services || [])
           patchGlobalMeta(status)
-          var uid = expandedUid()
-          if (uid) {
-            var s = (status.services || []).find(function (item) { return item.uid === uid })
-            if (s) patchSite(el('detail-container'), s)
-          }
         } else {
           patchSite(el('detail-container'), status)
         }
@@ -439,41 +542,12 @@ const APP_SCRIPT = `
       .catch(function () { /* keep last good render */ })
   }
 
-  var _expandedUid = null
-  function expandedUid() { return _expandedUid }
-
   function schedulePoll() {
     if (pollTimer) clearInterval(pollTimer)
     pollTimer = setInterval(function () {
       if (!document.hidden) refresh()
     }, POLL_MS)
   }
-
-  function collapseDetail() {
-    _expandedUid = null
-    if (logSource) { logSource.close(); logSource = null }
-    var container = el('detail-container')
-    if (container) container.innerHTML = ''
-  }
-
-  document.addEventListener('click', function (event) {
-    if (scope !== 'global') return
-    var back = event.target.closest && event.target.closest('a[data-action="back"]')
-    if (back) {
-      // Collapse in place (no full reload); the href keeps a real fallback.
-      event.preventDefault()
-      collapseDetail()
-      return
-    }
-    var row = event.target.closest && event.target.closest('tr.service-row')
-    if (!row) return
-    _expandedUid = _expandedUid === row.dataset.uid ? null : row.dataset.uid
-    if (!_expandedUid) {
-      collapseDetail()
-      return
-    }
-    fetch(statusUrl(_expandedUid)).then(function (r) { return r.json() }).then(mountSite)
-  })
 
   // First paint from the bootstrap, then polls patch in place.
   if (scope === 'global') {
@@ -506,7 +580,7 @@ export function renderDashboardHtml(options: RenderDashboardOptions): Response {
         <tbody id="services-body"></tbody>
       </table>
     </div>
-    <div id="detail-container"></div>`
+    `
     : `${bootBanner}<div id="detail-container"></div>`
 
   const html = `<!doctype html>
@@ -514,6 +588,7 @@ export function renderDashboardHtml(options: RenderDashboardOptions): Response {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
 <title>${bootMode ? 'Starting service' : 'rpx dashboard'}</title>
 <style>${STYLE}</style>
 </head>

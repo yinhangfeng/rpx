@@ -8,6 +8,7 @@ import type { PersistentServiceRecord } from '../src/service-identity'
 import { createPersistentService } from '../src/registry'
 
 const CLI = path.join(import.meta.dir, '..', 'bin', 'cli.ts')
+const SKILL = path.resolve(import.meta.dir, '..', '..', '..', 'skills', 'rpx', 'SKILL.md')
 let rpxDir: string
 let registryDir: string
 
@@ -199,28 +200,102 @@ const command = ['--', 'bun', 'dev']
 })
 
 describe('config parameter collection', () => {
-  it('normalizes config and inline identically with config-relative cwd and filters ids', async () => {
+  it('processes the full config and rejects config item filtering', async () => {
     const configPath = path.join(rpxDir, 'rpx.config.ts')
-    await fsp.writeFile(configPath, `export default { onDemand: { sites: [{ id: 'web', dir: '.', cwdKey: 'worker', command: ['bun', 'dev'] }, { id: 'other', dir: '.', command: ['bun', 'dev'] }] } }`)
-    expect(run(['register', '--config', configPath, '--id', 'web', '--skip-spawn']).exitCode).toBe(0)
-    const [configured] = await records()
-    expect(configured).toMatchObject({ id: 'web', cwd: rpxDir, cwdKey: 'worker', listen: { protocol: 'https', address: '127.0.0.1', port: 'auto' } })
-    expect(run(['register', '--force', '--id', 'web', '--cwd-key', 'worker', '--skip-spawn', ...command]).exitCode).toBe(0)
-    expect(await records()).toEqual([configured!])
-    expect(run(['register', '--config', configPath, '--id', 'missing', '--skip-spawn']).stderr).toContain('missing')
+    await fsp.writeFile(configPath, `export default { sites: [{ id: 'web', dir: '.', cwdKey: 'worker', command: ['bun', 'dev'] }, { id: 'other', dir: '.', command: ['bun', 'dev'] }] }`)
+    expect(run(['register', '--config', configPath, '--id', 'web', '--skip-spawn']).exitCode).not.toBe(0)
+    expect(run(['register', '--config', configPath, '--skip-spawn']).exitCode).toBe(0)
+    expect((await records()).map(record => record.id).sort()).toEqual(['other', 'web'])
     expect(run(['register', '--config', configPath, '--skip-spawn', ...command]).stderr).toContain('mutually exclusive')
+    expect(run(['start', '--config', configPath, '--skip-spawn']).exitCode).not.toBe(0)
   })
 
-  it('preserves declaration order and prior successes on collision or identity-free register', async () => {
-    for (const failure of [`{ id: 'first', dir: '.', command: ['bun', 'other'] }`, `{ dir: '.', command: ['bun', 'dev'] }`, `{ id: 'bad', dir: '.', cwdKey: '', command: ['bun', 'dev'] }`]) {
-      await fsp.rm(registryDir, { recursive: true, force: true })
-      const configPath = path.join(rpxDir, 'batch.config.ts')
-      await fsp.writeFile(configPath, `export default { onDemand: { sites: [{ id: 'first', dir: '.', command: ['bun', 'dev'] }, ${failure}, { id: 'last', dir: '.', command: ['bun', 'dev'] }] } }`)
-      const result = run(['register', '--config', configPath, '--skip-spawn'])
-      expect(result.exitCode).not.toBe(0)
-      expect(result.stdout).toContain('first')
-      expect(await records()).toEqual([expect.objectContaining({ id: 'first' })])
-    }
+  it('describes config as a complete batch in command help', () => {
+    const help = runStandalone(['register', '--help'])
+    expect(help.exitCode).toBe(0)
+    expect(help.stdout).toContain('Read all managed service parameters from a config batch')
+    expect(help.stdout).not.toContain('--id filters items')
+  })
+
+  it('rejects every config write before mutation when ref preflight fails', async () => {
+    const configPath = path.join(rpxDir, 'batch.config.ts')
+    await fsp.writeFile(configPath, `export default { sites: [{ ref: 'api', id: 'first', dir: '.', command: ['bun', 'dev'] }, { ref: 'api', id: 'last', dir: '.', command: ['bun', 'dev'] }] }`)
+    const result = run(['register', '--config', configPath, '--skip-spawn'])
+    expect(result.exitCode).not.toBe(0)
+    expect(await records()).toEqual([])
+  })
+
+  it('does not write a daemon control request for register config skip-spawn', async () => {
+    await fsp.mkdir(rpxDir, { recursive: true })
+    await fsp.writeFile(path.join(rpxDir, 'daemon.state.json'), JSON.stringify({
+      instanceId: 'existing-daemon', pid: process.pid, onDemand: true, createdAt: '2026-09-18T00:00:00.000Z',
+    }))
+    const configPath = path.join(rpxDir, 'offline.config.ts')
+    await fsp.writeFile(configPath, `export default { sites: [{ id: 'offline', dir: '.', command: ['bun', 'dev'] }] }`)
+
+    const result = run(['register', '--config', configPath, '--skip-spawn'])
+    expect(result.exitCode, result.stderr).toBe(0)
+    await expect(fsp.access(path.join(rpxDir, 'control.d'))).rejects.toThrow()
+  })
+
+  it('keeps create-only config conflicts atomic and force retains the matched uid', async () => {
+    const current = await seed('d'.repeat(32), { id: 'web' })
+    const configPath = path.join(rpxDir, 'force.config.ts')
+    await fsp.writeFile(configPath, `export default { sites: [{ id: 'web', dir: '.', command: ['bun', 'run', 'dev'] }] }`)
+
+    expect(run(['register', '--config', configPath, '--skip-spawn']).exitCode).not.toBe(0)
+    expect((await records()).find(record => record.uid === current.uid)).toMatchObject({ command: ['bun', 'dev'], generation: 1 })
+    expect(run(['register', '--force', '--config', configPath, '--skip-spawn']).exitCode).toBe(0)
+    expect((await records()).find(record => record.uid === current.uid)).toMatchObject({ command: ['bun', 'run', 'dev'], generation: 2 })
+  })
+
+  it('uses a hostname label when a persistent config site has no ref or id', async () => {
+    const configPath = path.join(rpxDir, 'hostname-label.config.ts')
+    await fsp.writeFile(configPath, `export default { sites: [{ to: 'named.localhost', dir: '.', command: ['bun', 'dev'] }] }`)
+
+    const result = run(['register', '--config', configPath, '--skip-spawn'])
+    expect(result.exitCode, result.stderr).toBe(0)
+    expect(result.stdout).toContain('(named.localhost)')
+    expect(result.stdout).not.toContain('(undefined)')
+  })
+
+  it('rejects legacy config before any registry mutation', async () => {
+    const configPath = path.join(rpxDir, 'legacy.config.ts')
+    await fsp.writeFile(configPath, `export default { onDemand: { sites: [{ id: 'web', dir: '.', command: ['bun', 'dev'] }] } }`)
+
+    const result = run(['register', '--config', configPath, '--skip-spawn'])
+
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stderr).toContain('move onDemand.sites to top-level sites')
+    expect(await records()).toEqual([])
+  })
+})
+
+describe('definition command json output', () => {
+  it('emits a single JSON record for register --json', () => {
+    const result = run(['register', '--id', 'web', '--to', 'web.localhost', '--skip-spawn', '--json', ...command])
+    expect(result.exitCode, result.stderr).toBe(0)
+    const row = JSON.parse(result.stdout)
+    expect(row).toMatchObject({ ok: true, verb: 'register', action: 'registered', id: 'web', skipSpawn: true })
+    expect(row.uid).toMatch(/^[a-f0-9]{32}$/)
+    expect(row.url).toBeNull()
+  })
+
+  it('emits a JSON array for register --config --json', async () => {
+    const configPath = path.join(rpxDir, 'json.config.ts')
+    await fsp.writeFile(configPath, `export default { sites: [{ id: 'web', dir: '.', command: ['bun', 'dev'] }, { id: 'other', dir: '.', command: ['bun', 'dev'] }] }`)
+    const result = run(['register', '--config', configPath, '--skip-spawn', '--json'])
+    expect(result.exitCode, result.stderr).toBe(0)
+    const rows = JSON.parse(result.stdout)
+    expect(rows).toBeArrayOfSize(2)
+    expect(rows.map((row: { id: string }) => row.id).sort()).toEqual(['other', 'web'])
+    expect(rows.every((row: { ok: boolean, verb: string }) => row.ok && row.verb === 'register')).toBe(true)
+  })
+
+  it('emits an error JSON record with nonzero exit on failure', () => {
+    const result = run(['register', '--skip-spawn', '--json', ...command])
+    expect(result.exitCode).toBe(1)
+    expect(JSON.parse(result.stdout)).toMatchObject({ ok: false, verb: 'register', code: 'persistent_identity_required' })
   })
 })
 
@@ -390,7 +465,19 @@ describe('offline selectors and normalized output', () => {
   })
 })
 
-describe('unrelated daemon, gateway, and watch commands', () => {
+describe('unrelated daemon and gateway commands', () => {
+  it('rejects removed daemon config and roots flags before startup', () => {
+    for (const args of [
+      ['daemon:start', '--config', 'rpx.config.ts', '--rpx-dir', rpxDir],
+      ['daemon:start', '--roots', '~/work', '--rpx-dir', rpxDir],
+    ]) {
+      const result = runStandalone(args)
+      expect(result.exitCode).not.toBe(0)
+      expect(result.stderr).toContain('Unknown option')
+      expect(result.stderr).not.toContain('Failed to start rpx daemon')
+    }
+  })
+
   it('keeps daemon status stale-pid, pid-file, and registered-host summaries', async () => {
     await seed('d'.repeat(32), { id: 'web', to: 'web.localhost', from: '127.0.0.1:5173' })
     await fsp.writeFile(path.join(rpxDir, 'daemon.pid'), '999999\n')
@@ -422,14 +509,22 @@ describe('unrelated daemon, gateway, and watch commands', () => {
     expect(invalid.stderr).toContain('Failed to start rpx daemon: invalid port: "not-a-port"')
   })
 
-  it('keeps gateway errors prefixed and watch errors contextual', () => {
+  it('keeps gateway errors prefixed', () => {
     const gateway = runStandalone(['gateway', '--http-port', 'not-a-port'])
     expect(gateway.exitCode).not.toBe(0)
     expect(gateway.stderr).toContain('Failed to start rpx gateway: invalid port: "not-a-port"')
+  })
 
-    const watch = runStandalone(['watch:start', 'missing-proxy'])
-    expect(watch.exitCode).not.toBe(0)
-    expect(watch.stderr).toContain('No watch configuration found for proxy: missing-proxy')
+  it('does not register legacy watch commands', () => {
+    for (const args of [
+      ['watch:start', 'docs'],
+      ['watch:stop', 'docs'],
+      ['watch:stopall'],
+    ]) {
+      const result = runStandalone(args)
+      expect(result.exitCode).not.toBe(0)
+      expect(result.stdout + result.stderr).toMatch(/not found|unknown/i)
+    }
   })
 
   it('rejects malformed and out-of-range gateway port tokens before starting', () => {
@@ -464,6 +559,68 @@ describe('unrelated daemon, gateway, and watch commands', () => {
       expect(daemon.exitCode).not.toBe(0)
       expect(daemon.stderr).toContain(`Failed to start rpx daemon: invalid workers: ${JSON.stringify(workers)}`)
     }
+  })
+})
+
+describe('rpx skill command', () => {
+  it('prints the canonical skill exactly and appears in help', async () => {
+    const expected = await fsp.readFile(SKILL, 'utf8')
+    const result = runStandalone(['skill'], rpxDir)
+
+    expect(result.exitCode).toBe(0)
+    expect(result.stderr).toBe('')
+    expect(result.stdout).toBe(expected)
+    expect(expected).toContain('顶层 `sites`')
+    expect(expected).not.toContain('watch:start')
+
+    const help = runStandalone(['--help'], rpxDir)
+    expect(help.exitCode).toBe(0)
+    expect(`${help.stdout}\n${help.stderr}`).toContain('Print instructions for AI coding agents to use rpx')
+  })
+
+  it('rejects positional arguments', () => {
+    const result = runStandalone(['skill', 'extra'], rpxDir)
+
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stdout).toBe('')
+    expect(result.stderr).toContain('skill does not accept arguments')
+  })
+
+  it('embeds the skill in bundled and standalone CLIs', async () => {
+    const expected = await fsp.readFile(SKILL, 'utf8')
+    const outdir = path.join(rpxDir, 'bundle')
+    const build = await Bun.build({
+      entrypoints: [CLI],
+      outdir,
+      format: 'esm',
+      target: 'node',
+      minify: true,
+      define: {
+        'process.env.NODE_ENV': '"production"',
+      },
+      banner: '#!/usr/bin/env bun',
+    })
+
+    expect(build.success).toBe(true)
+    const bundled = spawnSync(process.execPath, [path.join(outdir, 'cli.js'), 'skill'], {
+      encoding: 'utf8',
+      cwd: rpxDir,
+      timeout: 10_000,
+    })
+    expect(bundled.status).toBe(0)
+    expect(bundled.stderr).toBe('')
+    expect(bundled.stdout).toBe(expected)
+
+    const binary = path.join(rpxDir, 'rpx')
+    const compile = spawnSync(process.execPath, ['build', '--production', CLI, '--compile', '--outfile', binary], {
+      encoding: 'utf8',
+      timeout: 30_000,
+    })
+    expect(compile.status).toBe(0)
+    const standalone = spawnSync(binary, ['skill'], { encoding: 'utf8', cwd: rpxDir, timeout: 10_000 })
+    expect(standalone.status).toBe(0)
+    expect(standalone.stderr).toBe('')
+    expect(standalone.stdout).toBe(expected)
   })
 })
 

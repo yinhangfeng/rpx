@@ -80,11 +80,11 @@ const config: ProxyOptions = {
 startProxy(config)
 ```
 
-In case you are trying to start multiple proxies, you may use this configuration:
+For multiple proxies, pass this object directly to `startProxies`:
 
 ```ts
-// rpx.config.{ts,js}
 import type { ProxyOptions } from '@vuact/rpx'
+import { startProxies } from '@vuact/rpx'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -122,7 +122,7 @@ const config: ProxyOptions = {
   verbose: true,
 }
 
-export default config
+await startProxies(config)
 ```
 
 ### CLI
@@ -230,12 +230,12 @@ collision); `sites --long` and `sites --json` return full uids. `sites --running
 includes starting/running managed services and active static routes. Offline
 listing warns, marks runtime unavailable, and omits ephemeral services.
 
-Config items are equivalent parameter sets, not a service kind or owner.
-`start --config file` and `register --config file` read `onDemand.sites` in order;
-`--id` filters items. Identity-free items are ephemeral under `start` and rejected
-under `register`. Earlier successes remain if a later item fails. Config files
-must be explicitly named. Use `cwd` for the working directory (`dir` remains a
-deprecated config alias); see [service parameters](../../docs/config.md#service-parameters).
+Config items are one explicit additive batch, not a service kind or owner.
+`start --config file` and `register --config file` read every top-level `sites` item;
+`--id` filtering is unsupported. The batch preflights refs, selectors, and the full
+dependency graph before atomically writing definitions. Identity-free items are
+ephemeral only under `start`; config files must be explicitly named. Use `cwd` for
+the working directory (`dir` remains a deprecated alias); see [service parameters](../../docs/config.md#service-parameters).
 
 Breaking changes remove `--replace`, `--unique-by`, and implicit ids. Old
 `<id>.json` registry files are ignored with a warning and left untouched. There
@@ -245,6 +245,7 @@ is no migration command. See [the workflow reference](../../docs/usage.md#uid-se
 
 | Path                              | What                                                                 |
 | --------------------------------- | -------------------------------------------------------------------- |
+| `~/.stacks/rpx/config.json`       | Strict daemon-wide ports, lifecycle defaults, dashboard, and optional convention discovery policy |
 | `~/.stacks/rpx/daemon.pid`        | Single-instance lock (atomic `O_CREAT \| O_EXCL`)                    |
 | `~/.stacks/rpx/registry.d/<uid>.json` | One file per persistent service                                  |
 | `~/.stacks/rpx/sites/<uid>.log` | Managed-service boot log                                               |
@@ -289,48 +290,28 @@ await stopDaemon()
 
 ## Configuration
 
-Library proxy options can be supplied in a `rpx.config.ts` _(or `rpx.config.js`)_ file and passed to `startProxy` or `startProxies`. Service CLI configuration is loaded only with explicit `--config`; it reads `onDemand.sites`, not the library `proxies` array.
+`rpx.config.ts` is an explicit project-service file for `rpx register --config`
+and `rpx start --config`; it accepts only top-level `sites`. Library proxy
+options are passed directly to `startProxy` or `startProxies`. Daemon convention
+discovery is machine-wide configuration in
+`~/.stacks/rpx/config.json` (or `<rpx-dir>/config.json`), under
+`daemon.onDemand`; it is disabled when that object is absent.
 
 ```ts
-// rpx.config.{ts,js}
-import type { ProxyOptions } from '@vuact/rpx'
-import os from 'node:os'
-import path from 'node:path'
-
-const config: ProxyOptions = {
-  from: 'localhost:5173',
-  to: 'stacks.localhost',
-
-  https: {
-    domain: 'stacks.localhost',
-    hostCertCN: 'stacks.localhost',
-    caCertPath: path.join(os.homedir(), '.stacks', 'ssl', `stacks.localhost.ca.crt`),
-    certPath: path.join(os.homedir(), '.stacks', 'ssl', `stacks.localhost.crt`),
-    keyPath: path.join(os.homedir(), '.stacks', 'ssl', `stacks.localhost.crt.key`),
-    altNameIPs: ['127.0.0.1'],
-    altNameURIs: ['localhost'],
-    organizationName: 'stacksjs.org',
-    countryName: 'US',
-    stateName: 'California',
-    localityName: 'Playa Vista',
-    commonName: 'stacks.localhost',
-    validityDays: 180,
-    verbose: false,
-  },
-
-  verbose: false,
+export default {
+  sites: [
+    { id: 'web', to: 'web.localhost', cwd: '.', command: ['pnpm', 'dev'] },
+  ],
 }
-
-export default config
 ```
 
-Then run:
+For direct library use, pass options in application code:
 
 ```ts
-import { startProxy } from '@vuact/rpx'
-import config from './rpx.config'
+import { startProxy, type ProxyOptions } from '@vuact/rpx'
 
-await startProxy(config)
+const options: ProxyOptions = { from: 'localhost:5173', to: 'stacks.localhost' }
+await startProxy(options)
 ```
 
 To learn more, head over to the [documentation](https://reverse-proxy.sh/).

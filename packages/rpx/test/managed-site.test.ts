@@ -10,13 +10,11 @@ describe('normalizeManagedServiceInput', () => {
   it('normalizes config and equivalent CLI parameters identically', async () => {
     const configPath = '/repo/rpx.config.ts'
 
-    const fromConfig = await expandConfigServiceInputs(configPath, undefined, {
+    const fromConfig = await expandConfigServiceInputs(configPath, {
       tryLoadConfig: async () => ({
-        onDemand: {
-          sites: [
-            { id: 'web', to: 'WEB.localhost', dir: './app', command: ['pnpm', 'dev'] },
-          ],
-        },
+        sites: [
+          { id: 'web', to: 'WEB.localhost', dir: './app', command: ['pnpm', 'dev'] },
+        ],
       }),
       realpath: async value => value,
     })
@@ -35,8 +33,8 @@ describe('normalizeManagedServiceInput', () => {
   })
 
   it('accepts cwd as the canonical config field and resolves it from the config directory', async () => {
-    const fromConfig = await expandConfigServiceInputs('/repo/rpx.config.ts', undefined, {
-      config: { onDemand: { sites: [{ id: 'web', cwd: './app', command: ['pnpm', 'dev'] }] } },
+    const fromConfig = await expandConfigServiceInputs('/repo/rpx.config.ts', {
+      config: { sites: [{ id: 'web', cwd: './app', command: ['pnpm', 'dev'] }] },
       realpath: async value => value,
     })
 
@@ -203,21 +201,19 @@ describe('normalizeManagedServiceInput', () => {
   it('defaults identified services without hostnames to dedicated listeners', async () => {
     const normalized = await normalizeManagedServiceInput({ id: 'web', cwd: '/repo', command: ['bun', 'dev'] })
     expect(normalized.listen).toEqual({ protocol: 'https', address: '127.0.0.1', port: 'auto' })
-    await expect(expandConfigServiceInputs('/repo/rpx.config.ts', undefined, {
-      config: { onDemand: { sites: [{ id: 'worker', dir: '.', command: ['bun', 'dev'], listen: false as never }] } },
+    await expect(expandConfigServiceInputs('/repo/rpx.config.ts', {
+      config: { sites: [{ id: 'worker', dir: '.', command: ['bun', 'dev'], listen: false as never }] },
     })).rejects.toThrow(/listener/i)
   })
 })
 
 describe('expandConfigServiceInputs', () => {
   it('keeps an identity-free config item identity-free for ephemeral start', async () => {
-    const inputs = await expandConfigServiceInputs('/repo/rpx.config.ts', undefined, {
+    const inputs = await expandConfigServiceInputs('/repo/rpx.config.ts', {
       tryLoadConfig: async () => ({
-        onDemand: {
-          sites: [
-            { dir: './app', command: 'pnpm dev' },
-          ],
-        },
+        sites: [
+          { dir: './app', command: 'pnpm dev' },
+        ],
       }),
       realpath: async value => value,
     })
@@ -230,46 +226,13 @@ describe('expandConfigServiceInputs', () => {
     })
   })
 
-  it('selects only an explicitly matched config id', async () => {
-    const inputs = await expandConfigServiceInputs('/repo/rpx.config.ts', 'alpha', {
-      tryLoadConfig: async () => ({
-        onDemand: {
-          sites: [
-            { id: 'alpha', dir: './alpha', command: 'pnpm dev' },
-            { to: 'beta.localhost', dir: './beta', command: 'pnpm dev' },
-          ],
-        },
-      }),
-      realpath: async value => value,
-    })
-
-    expect(inputs).toHaveLength(1)
-    expect(inputs[0]?.id).toBe('alpha')
-    expect(inputs[0]?.cwd).toBe('/repo/alpha')
-  })
-
-  it('fails when a selected explicit id is absent', async () => {
-    await expect(expandConfigServiceInputs('/repo/rpx.config.ts', 'missing', {
-      tryLoadConfig: async () => ({
-        onDemand: {
-          sites: [
-            { id: 'alpha', dir: './alpha', command: 'pnpm dev' },
-          ],
-        },
-      }),
-      realpath: async value => value,
-    })).rejects.toThrow(/missing managed site id/i)
-  })
-
   it('keeps declaration order for config batches', async () => {
-    const inputs = await expandConfigServiceInputs('/repo/rpx.config.ts', undefined, {
+    const inputs = await expandConfigServiceInputs('/repo/rpx.config.ts', {
       tryLoadConfig: async () => ({
-        onDemand: {
-          sites: [
-            { id: 'alpha', dir: './alpha', command: 'pnpm alpha' },
-            { id: 'beta', dir: './beta', command: 'pnpm beta' },
-          ],
-        },
+        sites: [
+          { id: 'alpha', dir: './alpha', command: 'pnpm alpha' },
+          { id: 'beta', dir: './beta', command: 'pnpm beta' },
+        ],
       }),
       realpath: async value => value,
     })

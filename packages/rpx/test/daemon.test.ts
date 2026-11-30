@@ -34,6 +34,10 @@ afterEach(async () => {
   await fsp.rm(rpxDir, { recursive: true, force: true }).catch(() => {})
 })
 
+async function writeMachineConfig(daemon: Record<string, unknown>): Promise<void> {
+  await fsp.writeFile(path.join(rpxDir, 'config.json'), JSON.stringify({ daemon }), 'utf8')
+}
+
 describe('readDaemonPid', () => {
   it('returns null when no pid file exists', async () => {
     expect(await readDaemonPid(rpxDir)).toBeNull()
@@ -575,11 +579,11 @@ describe('runDaemon persistent on-demand listeners', () => {
     const fixture = path.join(appDir, 'server.ts')
     await fsp.writeFile(fixture, "Bun.serve({ hostname: '127.0.0.1', port: Number(process.env.PORT), fetch: () => new Response('config-ok') })")
 
-    const inputs = await expandConfigServiceInputs(path.join(rpxDir, 'rpx.config.ts'), undefined, {
-      config: { onDemand: { sites: [{
+    const inputs = await expandConfigServiceInputs(path.join(rpxDir, 'rpx.config.ts'), {
+      config: { sites: [{
         id: 'config-http', dir: appDir, command: [process.execPath, fixture], upstreamPort, idleTimeoutMs: 0,
         listen: { protocol: 'http', address: '127.0.0.2', port: publicPort },
-      }] } },
+      }] },
     })
     await createPersistentService({ ...inputs[0]!, uid: 'c'.repeat(32), kind: 'managed', persistence: 'persistent', generation: 1, createdAt: new Date().toISOString() }, { dir: registryDir })
     const daemon = await runDaemon({
@@ -965,16 +969,102 @@ describe('uid daemon composition', () => {
     finally { await h.daemon.stop(); upstream.stop(true) }
   })
 
-  it('ignores config-owned definitions until the command layer persists them', async () => {
-    const daemon = await runDaemon({ rpxDir, https: false, httpPort: 0, hostname: '127.0.0.1', onDemand: true,
-      onDemandSites: { enabled: true, sites: [{ id: 'config-only', to: 'config-only.localhost', dir: rpxDir, command: ['false'] }] },
+  it('does not discover projects without daemon.onDemand', async () => {
+    const projectRoot = path.join(rpxDir, 'projects')
+    const projectDir = path.join(projectRoot, 'ghost')
+    await fsp.mkdir(projectDir, { recursive: true })
+    await fsp.writeFile(path.join(projectDir, 'package.json'), JSON.stringify({ scripts: { dev: 'serve' } }))
+    let launches = 0
+    const daemon = await runDaemon({
+      rpxDir, https: false, httpPort: 0, hostname: '127.0.0.1', onDemand: true,
+      supervisorOptions: { launcher: () => { launches++; throw new Error('must not launch') } },
     })
     try {
-      const response = await fetch(`http://127.0.0.1:${daemon.httpPort}/`, { headers: { host: 'config-only.localhost' } })
+      const response = await fetch(`http://127.0.0.1:${daemon.httpPort}/`, { headers: { host: 'ghost.localhost' } })
       expect(response.status).toBe(404)
+      expect(launches).toBe(0)
       expect(daemon.listSites()).toEqual([])
     }
     finally { await daemon.stop() }
+  })
+
+  it('tolerates a missing discovery root without launching a service', async () => {
+    await writeMachineConfig({
+      onDemand: { roots: [path.join(rpxDir, 'missing-root')] },
+    })
+    let launches = 0
+    const daemon = await runDaemon({
+      rpxDir, https: false, httpPort: 0, hostname: '127.0.0.1', onDemand: true,
+      supervisorOptions: { launcher: () => { launches++; throw new Error('must not launch') } },
+    })
+    try {
+      const response = await fetch(`http://127.0.0.1:${daemon.httpPort}/`, { headers: { host: 'ghost.localhost' } })
+      expect(response.status).toBe(404)
+      expect(launches).toBe(0)
+    }
+    finally { await daemon.stop() }
+  })
+
+  it('keeps a registry route ahead of a same-name discovered project', async () => {
+    const projectRoot = path.join(rpxDir, 'projects')
+    const projectDir = path.join(projectRoot, 'web')
+    await fsp.mkdir(projectDir, { recursive: true })
+    await fsp.writeFile(path.join(projectDir, 'package.json'), JSON.stringify({ scripts: { dev: 'serve' } }))
+    await writeMachineConfig({ onDemand: { roots: [projectRoot], tlds: ['localhost'] } })
+    const upstream = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('registry-wins') })
+    await createPersistentService(record({
+      kind: 'static',
+      command: undefined,
+      listen: undefined,
+      to: 'web.localhost',
+      from: `127.0.0.1:${upstream.port}`,
+    }), { dir: path.join(rpxDir, 'registry.d') })
+    let launches = 0
+    const daemon = await runDaemon({
+      rpxDir, https: false, httpPort: 0, hostname: '127.0.0.1', onDemand: true,
+      supervisorOptions: { launcher: () => { launches++; throw new Error('must not launch') } },
+    })
+    try {
+      const response = await fetch(`http://127.0.0.1:${daemon.httpPort}/`, { headers: { host: 'web.localhost' } })
+      expect(await response.text()).toBe('registry-wins')
+      expect(launches).toBe(0)
+    }
+    finally { await daemon.stop(); upstream.stop(true) }
+  })
+
+  it('lets no-on-demand override configured discovery without changing config', async () => {
+    const projectRoot = path.join(rpxDir, 'projects')
+    const projectDir = path.join(projectRoot, 'disabled')
+    await fsp.mkdir(projectDir, { recursive: true })
+    await fsp.writeFile(path.join(projectDir, 'package.json'), JSON.stringify({ scripts: { dev: 'serve' } }))
+    await writeMachineConfig({ onDemand: { roots: [projectRoot], tlds: ['localhost'] } })
+    let launches = 0
+    const daemon = await runDaemon({
+      rpxDir, https: false, httpPort: 0, hostname: '127.0.0.1', onDemand: false,
+      supervisorOptions: { launcher: () => { launches++; throw new Error('must not launch') } },
+    })
+    try {
+      const response = await fetch(`http://127.0.0.1:${daemon.httpPort}/`, { headers: { host: 'disabled.localhost' } })
+      expect(response.status).toBe(404)
+      expect(launches).toBe(0)
+      await expect(fsp.access(path.join(rpxDir, 'daemon.state.json'))).rejects.toThrow()
+      expect(JSON.parse(await fsp.readFile(path.join(rpxDir, 'config.json'), 'utf8'))).toEqual({
+        daemon: { onDemand: { roots: [projectRoot], tlds: ['localhost'] } },
+      })
+    }
+    finally { await daemon.stop() }
+  })
+
+  it('publishes the machine startup timeout for every managed-service control request', async () => {
+    await writeMachineConfig({ startupTimeoutMs: 25 })
+    const h = await harness()
+    try {
+      expect(h.state.startupTimeoutMs).toBe(25)
+      const result = await h.send({ action: 'create-ephemeral', definition: definition() } as WriteControlRequestOptions)
+      expect(result.outcome).toBe('applied')
+      expect((await readDaemonState(rpxDir))?.startupTimeoutMs).toBe(25)
+    }
+    finally { await h.daemon.stop() }
   })
 
   it('keeps directory discovery available alongside registry-managed services', async () => {
@@ -982,13 +1072,13 @@ describe('uid daemon composition', () => {
     const projectDir = path.join(projectRoot, 'discovered')
     await fsp.mkdir(projectDir, { recursive: true })
     await fsp.writeFile(path.join(projectDir, 'package.json'), JSON.stringify({ scripts: { dev: 'serve' } }))
+    await writeMachineConfig({ onDemand: { roots: [projectRoot], tlds: ['localhost'] } })
     const upstream = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('discovered-live') })
     let launches = 0
     let exit!: (code: number) => void
     const exited = new Promise<number>(resolve => { exit = resolve })
     const daemon = await runDaemon({
       rpxDir, https: false, httpPort: 0, hostname: '127.0.0.1', onDemand: true,
-      onDemandSites: { enabled: true, roots: [projectRoot], tlds: ['localhost'] },
       supervisorOptions: {
         launcher: () => { launches++; return { pid: process.pid, exited, stop: () => exit(0) } },
         discoverPorts: async () => [upstream.port!], probePort: async () => true,
@@ -1012,12 +1102,12 @@ describe('uid daemon composition', () => {
     const projectDir = path.join(projectRoot, 'stack')
     await fsp.mkdir(projectDir, { recursive: true })
     await fsp.writeFile(path.join(projectDir, 'package.json'), JSON.stringify({ dependencies: { '@stacksjs/foo': '1' } }))
+    await writeMachineConfig({ onDemand: { roots: [projectRoot], tlds: ['localhost'] } })
     let exit!: (code: number) => void
     const exited = new Promise<number>(resolve => { exit = resolve })
     let nextPort = 26000
     const daemon = await runDaemon({
       rpxDir, https: false, httpPort: 0, hostname: '127.0.0.1', onDemand: true,
-      onDemandSites: { enabled: true, roots: [projectRoot], tlds: ['localhost'] },
       supervisorOptions: {
         launcher: () => ({ pid: process.pid, exited, stop: () => exit(0) }),
         pickPort: async () => ++nextPort, probePort: async () => true,

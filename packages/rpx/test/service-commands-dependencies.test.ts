@@ -12,7 +12,7 @@ const apiUid = 'a'.repeat(32)
 const webUid = 'b'.repeat(32)
 const uid = webUid
 
-function baseRecord(overrides: Partial<PersistentServiceRecord>): PersistentServiceRecord {
+function baseRecord(overrides: Partial<PersistentServiceRecord> = {}): PersistentServiceRecord {
   return {
     uid: webUid,
     kind: 'managed',

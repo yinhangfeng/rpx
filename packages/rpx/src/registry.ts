@@ -1,5 +1,5 @@
 import type { PersistentServiceRecord, ServiceClaim, ServiceUid } from './service-identity'
-import type { BasicAuthConfig, ImgxOptions, LoadBalancerConfig, PathRewrite, ProxyFrom, SiteRouteTemplate, StaticRouteConfig } from './types'
+import type { BasicAuthConfig, ImgxOptions, LoadBalancerConfig, PathRewrite, ProxyFrom, ResolvedDependency, SelectorDependency, SiteRouteTemplate, StaticRouteConfig } from './types'
 import * as fs from 'node:fs'
 import * as fsp from 'node:fs/promises'
 import * as path from 'node:path'
@@ -45,6 +45,10 @@ export interface RegistryEntry {
   listen?: false | ListenerTarget
   /** Starting port for automatic listener allocation; not a claim or selector. */
   listenPortStart?: number
+  /** Resolved service dependencies used for startup order and environment rendering. */
+  dependsOn?: ResolvedDependency[]
+  /** Dependency selectors that may resolve after registration. */
+  dependsOnSelector?: SelectorDependency[]
   /** @deprecated Compatibility-only marker. Persistent records never store source. */
   source?: 'registry' | 'config'
 }
@@ -88,6 +92,11 @@ export interface RegistryTransaction {
   readonly records: readonly PersistentServiceRecord[]
   create(record: PersistentServiceRecord): Promise<PersistentServiceRecord>
   createMany(records: PersistentServiceRecord[]): Promise<PersistentServiceRecord[]>
+  applyManagedBatch(items: Array<{
+    record: PersistentServiceRecord
+    operation: 'create' | 'replace'
+    expectedGeneration?: number
+  }>, verifyPlan?: (records: readonly PersistentServiceRecord[]) => void): Promise<PersistentServiceRecord[]>
   replace(uid: ServiceUid, expectedGeneration: number, definition: PersistentServiceRecord, reservePrevious?: boolean): Promise<PersistentServiceRecord>
   commitReplacement(uid: ServiceUid, expectedGeneration: number): Promise<void>
   remove(uid: ServiceUid, expectedGeneration: number): Promise<void>
@@ -556,6 +565,8 @@ function compatToPersistentRecord(entry: RegistryEntry, uid: ServiceUid): Persis
     checkCwdOnIdle: entry.checkCwdOnIdle,
     upstreamPort: entry.upstreamPort,
     listenPortStart: entry.listenPortStart,
+  dependsOn: entry.dependsOn,
+  dependsOnSelector: entry.dependsOnSelector,
     generation: entry.generation ?? 1,
     listen: entry.listen,
     sleepingSinceAt: entry.sleepingSinceAt,
@@ -856,6 +867,100 @@ export async function withRegistryTransaction<T>(
           throw error
         }
         return records
+      },
+
+      async applyManagedBatch(items, verifyPlan) {
+        const before = new Map(state)
+        const next = currentRecords()
+        const final: PersistentServiceRecord[] = []
+        const seen = new Set<ServiceUid>()
+        for (const item of items) {
+          const requested = item.record
+          if (requested.kind !== 'managed' || requested.persistence !== 'persistent' || !isValidPersistentRecord(requested))
+            throw new Error('managed config batch requires persistent managed records')
+          if (seen.has(requested.uid))
+            throw new Error(`registry batch contains duplicate uid ${requested.uid}`)
+          seen.add(requested.uid)
+
+          const current = state.get(requested.uid)
+          if (item.operation === 'create') {
+            if (current)
+              throw new Error(`registry entry already exists for uid ${requested.uid}`)
+            final.push(requested)
+            next.push(requested)
+            continue
+          }
+
+          if (!current)
+            throw new Error(`registry entry ${requested.uid} is missing`)
+          if (item.expectedGeneration === undefined || current.generation !== item.expectedGeneration)
+            throw new Error(`stale persistent replace for ${requested.uid}: generation mismatch`)
+          if (current.pendingReplacement)
+            throw new Error('service replacement is already pending')
+          const replacement: PersistentServiceRecord = {
+            ...stripRuntimeFields(requested),
+            uid: current.uid,
+            kind: 'managed',
+            persistence: 'persistent',
+            createdAt: current.createdAt,
+            generation: current.generation + 1,
+            listen: normalizeDefinitionListener(current.listen, requested.listen),
+            pendingReplacement: undefined,
+          }
+          if (!isValidPersistentRecord(replacement))
+            throw new Error(`invalid persistent registry record: ${JSON.stringify(replacement)}`)
+          const index = next.findIndex(record => record.uid === current.uid)
+          next[index] = replacement
+          final.push(replacement)
+        }
+
+        const finalUids = new Set(final.map(record => record.uid))
+        const stableRecords = next.filter(record => !finalUids.has(record.uid))
+        const plannedClaims = new Map<string, ServiceUid>()
+        for (const record of final) {
+          assertUniqueClaims(record, stableRecords, externalClaims)
+          for (const claim of claimsForRecord(record)) {
+            const key = claimKey(claim)
+            const owner = plannedClaims.get(key)
+            if (owner && owner !== record.uid)
+              throw new Error(`registry claim conflict on ${key} with ${owner}`)
+            plannedClaims.set(key, record.uid)
+          }
+        }
+        verifyPlan?.(next)
+        validateDependencyEdges(next)
+
+        const written: ServiceUid[] = []
+        try {
+          for (const record of final) {
+            await writePersistentRecord(record, dir, verbose, options.recordIO)
+            written.push(record.uid)
+            state.set(record.uid, record)
+          }
+        }
+        catch (error) {
+          const rollbackErrors: Error[] = []
+          for (const uid of written.reverse()) {
+            const previous = before.get(uid)
+            try {
+              if (previous) {
+                await writePersistentRecord(previous, dir, verbose, options.recordIO)
+                state.set(uid, previous)
+              }
+              else {
+                await removePersistentRecord(uid, dir, verbose, options.recordIO)
+                state.delete(uid)
+              }
+            }
+            catch (cause) {
+              rollbackErrors.push(new Error(`rollback failed for uid ${uid}`, { cause }))
+            }
+          }
+          if (rollbackErrors.length)
+            throw new AggregateError([error, ...rollbackErrors], 'registry managed batch rollback failed', { cause: error })
+          throw error
+        }
+        return final
       },
 
       async replace(uid, expectedGeneration, definition, reservePrevious = false) {

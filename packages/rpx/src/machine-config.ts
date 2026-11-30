@@ -1,8 +1,8 @@
 /**
  * Machine-level daemon configuration.
  *
- * Unlike the project-level `rpx.config.ts` (proxy/site options consumed by the
- * Vite plugin and `--config` service definitions), this file configures the
+ * Unlike the project-level `rpx.config.ts` (top-level `sites` consumed by
+ * explicit `--config` service imports), this file configures the
  * long-running daemon itself. It lives next to the daemon state:
  * `<rpxDir>/config.json` (default `~/.stacks/rpx/config.json`).
  *
@@ -29,11 +29,28 @@ import {
 /** 0 means "do not bind this shared listener". */
 export const DAEMON_HTTP_PORT_DISABLED = 0
 export const DAEMON_HTTPS_PORT_DISABLED = 0
+/** Default maximum wait for a daemon-managed service to become ready: 120 seconds. */
+export const DEFAULT_DAEMON_STARTUP_TIMEOUT_MS: number = 120_000
+/** Development suffixes used for convention discovery when `daemon.onDemand.tlds` is omitted. */
+export const DEFAULT_DISCOVERY_TLDS: string[] = ['localhost', 'test']
+/** Default idle sleep for convention-discovered projects: 30 minutes. */
+export const DEFAULT_DISCOVERY_IDLE_TIMEOUT_MS: number = 30 * 60_000
 
 const MIN_LISTEN_PORT_START = 1024
 const MAX_PORT = 65535
+const DEV_TLD_PATTERN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/
 /** Default long-idle threshold for deleting sleeping registry definitions: 10 days. */
 export const DEFAULT_REAP_IDLE_DEFINITIONS_AFTER_MS: number = 10 * 24 * 60 * 60_000
+
+/** Machine-wide convention-discovery policy. Its presence enables discovery. */
+export interface DaemonOnDemandConfig {
+  /** Ordered project roots; a missing directory is simply empty. */
+  roots: string[]
+  /** Development hostname suffixes used to derive a project directory name. */
+  tlds: string[]
+  /** Idle sleep duration for convention-discovered projects. Zero disables sleep. */
+  idleTimeoutMs: number
+}
 
 export interface DaemonMachineConfig {
   /** Shared HTTP redirect/ACME port. 0 disables the listener (default 80). */
@@ -42,6 +59,10 @@ export interface DaemonMachineConfig {
   httpsPort: number
   /** Default first port for automatic dedicated listeners. */
   listenPortStart?: number
+  /** Max milliseconds every daemon-managed service may take to become ready. */
+  startupTimeoutMs: number
+  /** Convention discovery is disabled when absent. */
+  onDemand?: DaemonOnDemandConfig
   /**
    * Machine default for removing a registry-owned service once its cwd no
    * longer exists. Per-service definitions may explicitly opt in or out.
@@ -99,10 +120,44 @@ function asPositiveDurationMs(value: unknown, where: string): number {
   return value
 }
 
+function asNonNegativeDurationMs(value: unknown, where: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0)
+    throw new Error(`daemon config: ${where} must be a non-negative number of milliseconds`)
+  return value
+}
+
+function asNonEmptyStringArray(value: unknown, where: string): string[] {
+  if (!Array.isArray(value) || value.length === 0 || value.some(item => typeof item !== 'string' || item.trim().length === 0))
+    throw new Error(`daemon config: ${where} must be a non-empty array of non-empty strings`)
+  return [...value]
+}
+
+function resolveDaemonOnDemandConfig(input: unknown): DaemonOnDemandConfig {
+  if (!isPlainObject(input))
+    throw new Error('daemon config: onDemand must be an object')
+
+  onlyKeys(input, ['roots', 'tlds', 'idleTimeoutMs'], 'onDemand')
+  const roots = asNonEmptyStringArray(input.roots, 'onDemand.roots')
+  const tlds = input.tlds === undefined
+    ? [...DEFAULT_DISCOVERY_TLDS]
+    : asNonEmptyStringArray(input.tlds, 'onDemand.tlds')
+  if (tlds.some(tld => !DEV_TLD_PATTERN.test(tld)))
+    throw new Error('daemon config: onDemand.tlds must contain lower-case single-label TLDs')
+
+  return {
+    roots,
+    tlds,
+    idleTimeoutMs: input.idleTimeoutMs === undefined
+      ? DEFAULT_DISCOVERY_IDLE_TIMEOUT_MS
+      : asNonNegativeDurationMs(input.idleTimeoutMs, 'onDemand.idleTimeoutMs'),
+  }
+}
+
 export function defaultDaemonMachineConfig(): DaemonMachineConfig {
   return {
     httpPort: 80,
     httpsPort: 443,
+    startupTimeoutMs: DEFAULT_DAEMON_STARTUP_TIMEOUT_MS,
     checkCwdOnIdle: false,
     reapIdleDefinitions: true,
     reapIdleDefinitionsAfterMs: DEFAULT_REAP_IDLE_DEFINITIONS_AFTER_MS,
@@ -121,11 +176,15 @@ export function resolveDaemonMachineConfig(input: unknown): DaemonMachineConfig 
   if (!isPlainObject(input))
     throw new Error('daemon config: daemon must be an object')
 
-  onlyKeys(input, ['httpPort', 'httpsPort', 'listenPortStart', 'checkCwdOnIdle', 'reapIdleDefinitions', 'reapIdleDefinitionsAfterMs'], 'daemon')
+  onlyKeys(input, ['httpPort', 'httpsPort', 'listenPortStart', 'startupTimeoutMs', 'onDemand', 'checkCwdOnIdle', 'reapIdleDefinitions', 'reapIdleDefinitionsAfterMs'], 'daemon')
   return {
     httpPort: input.httpPort === undefined ? defaults.httpPort : asSharedPort(input.httpPort, 'httpPort'),
     httpsPort: input.httpsPort === undefined ? defaults.httpsPort : asSharedPort(input.httpsPort, 'httpsPort'),
     ...(input.listenPortStart === undefined ? {} : { listenPortStart: asListenPortStart(input.listenPortStart) }),
+    startupTimeoutMs: input.startupTimeoutMs === undefined
+      ? defaults.startupTimeoutMs
+      : asPositiveDurationMs(input.startupTimeoutMs, 'startupTimeoutMs'),
+    ...(input.onDemand === undefined ? {} : { onDemand: resolveDaemonOnDemandConfig(input.onDemand) }),
     checkCwdOnIdle: input.checkCwdOnIdle === undefined ? defaults.checkCwdOnIdle : asBoolean(input.checkCwdOnIdle, 'checkCwdOnIdle'),
     reapIdleDefinitions: input.reapIdleDefinitions === undefined ? defaults.reapIdleDefinitions : asBoolean(input.reapIdleDefinitions, 'reapIdleDefinitions'),
     reapIdleDefinitionsAfterMs: input.reapIdleDefinitionsAfterMs === undefined

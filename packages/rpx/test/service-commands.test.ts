@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from 'bun:test'
 import * as fsp from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { executeConfigBatch, executeDefinitionCommand, type ServiceCommandDeps } from '../src/service-commands'
+import { commitManagedConfigBatch, executeConfigBatch, executeDefinitionCommand, type ServiceCommandDeps } from '../src/service-commands'
 import { createPersistentService, readAll, withRegistryTransaction } from '../src/registry'
 import { writeDaemonState, writeEphemeralClaims } from '../src/daemon-control'
 import type { PersistentServiceRecord } from '../src/service-identity'
@@ -38,6 +38,75 @@ beforeEach(async () => {
 })
 
 describe('service commands', () => {
+  it('atomically commits a new managed record and a forced replacement', async () => {
+    const existing = record()
+    await createPersistentService(existing, { dir: registryDir })
+    const createdUid = 'b'.repeat(32)
+    const created = { ...record({ uid: createdUid, id: 'api', to: 'api.localhost', cwd: '/work/api', listen: undefined, generation: 1 }), createdAt: '2026-09-18T00:00:00.000Z' }
+    const replacement = { ...record({ command: ['bun', 'run', 'dev'], generation: existing.generation + 1 }) }
+
+    const result = await commitManagedConfigBatch([
+      { record: created, operation: 'create' },
+      { record: replacement, operation: 'replace', expectedGeneration: existing.generation },
+    ], deps())
+
+    expect(result).toMatchObject([
+      { ok: true, uid: createdUid, action: 'created' },
+      { ok: true, uid, action: 'updated' },
+    ])
+    expect(controls).toEqual([])
+    expect(await readAll(registryDir)).toMatchObject(expect.arrayContaining([
+      expect.objectContaining({ uid: createdUid, id: 'api', generation: 1 }),
+      expect.objectContaining({ uid, command: ['bun', 'run', 'dev'], generation: 2, pendingReplacement: undefined }),
+    ]))
+  })
+
+  it('rolls back every managed config write when a later record conflicts', async () => {
+    const existing = record()
+    const blocking = record({ uid: 'c'.repeat(32), id: 'blocking', to: 'taken.localhost', cwd: '/work/blocking' })
+    await createPersistentService(existing, { dir: registryDir })
+    await createPersistentService(blocking, { dir: registryDir })
+    const created = record({ uid: 'b'.repeat(32), id: 'api', to: 'api.localhost', cwd: '/work/api' })
+    const replacement = record({ to: 'taken.localhost', command: ['bun', 'run', 'dev'], generation: 2 })
+
+    await expect(commitManagedConfigBatch([
+      { record: created, operation: 'create' },
+      { record: replacement, operation: 'replace', expectedGeneration: existing.generation },
+    ], deps())).rejects.toThrow(/claim/i)
+
+    expect(controls).toEqual([])
+    expect(await readAll(registryDir)).toEqual(expect.arrayContaining([
+      expect.objectContaining(existing),
+      expect.objectContaining(blocking),
+    ]))
+    expect((await readAll(registryDir)).find(item => item.uid === created.uid)).toBeUndefined()
+  })
+
+  it('keeps an identical forced managed config definition unchanged', async () => {
+    const existing = record()
+    await createPersistentService(existing, { dir: registryDir })
+
+    const result = await commitManagedConfigBatch([
+      { record: { ...existing, generation: existing.generation + 1 }, operation: 'replace', expectedGeneration: existing.generation },
+    ], deps())
+
+    expect(result).toEqual([{ ok: true, uid, action: 'unchanged' }])
+    expect((await readAll(registryDir)).find(item => item.uid === uid)).toMatchObject({ generation: existing.generation })
+  })
+
+  it('commits a skip-spawn config batch without writing a daemon status request', async () => {
+    const rpxDir = path.join(root, 'rpx')
+    await writeDaemonState({ rpxDir, instanceId: 'current', pid: process.pid, onDemand: true })
+    const created = record({ uid: 'b'.repeat(32), id: 'api', to: 'api.localhost', cwd: '/work/api', listen: undefined })
+
+    await expect(commitManagedConfigBatch([
+      { record: created, operation: 'create' },
+    ], deps({ rpxDir }), { offline: true })).resolves.toMatchObject([{ ok: true, action: 'created' }])
+
+    await expect(fsp.access(path.join(rpxDir, 'control.d'))).rejects.toThrow()
+    expect(controls).toEqual([])
+  })
+
   it('does not retarget force to a lower-priority hostname match', async () => {
     await createPersistentService(record(), { dir: registryDir })
 

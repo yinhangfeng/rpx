@@ -2,6 +2,9 @@ import { afterEach, describe, expect, it } from 'bun:test'
 import * as fsp from 'node:fs/promises'
 import { join } from 'node:path'
 import {
+  DEFAULT_DAEMON_STARTUP_TIMEOUT_MS,
+  DEFAULT_DISCOVERY_IDLE_TIMEOUT_MS,
+  DEFAULT_DISCOVERY_TLDS,
   DEFAULT_REAP_IDLE_DEFINITIONS_AFTER_MS,
   defaultDaemonMachineConfig,
   defaultMachineConfig,
@@ -26,6 +29,7 @@ afterEach(async () => {
 
 describe('daemon machine config', () => {
   const reapDefaults = {
+    startupTimeoutMs: DEFAULT_DAEMON_STARTUP_TIMEOUT_MS,
     checkCwdOnIdle: false,
     reapIdleDefinitions: true,
     reapIdleDefinitionsAfterMs: DEFAULT_REAP_IDLE_DEFINITIONS_AFTER_MS,
@@ -34,6 +38,21 @@ describe('daemon machine config', () => {
   it('exposes the classic shared gateway defaults', () => {
     expect(defaultDaemonMachineConfig()).toEqual({ httpPort: 80, httpsPort: 443, ...reapDefaults })
     expect(defaultMachineConfig()).toEqual({ dashboard: defaultDashboardOptions(), daemon: defaultDaemonMachineConfig() })
+  })
+
+  it('keeps convention discovery disabled by default', () => {
+    expect(defaultDaemonMachineConfig()).toMatchObject({
+      startupTimeoutMs: DEFAULT_DAEMON_STARTUP_TIMEOUT_MS,
+    })
+    expect(defaultDaemonMachineConfig().onDemand).toBeUndefined()
+  })
+
+  it('normalizes discovery roots and optional defaults', () => {
+    expect(resolveDaemonMachineConfig({ onDemand: { roots: ['~/work'] } }).onDemand).toEqual({
+      roots: ['~/work'],
+      tlds: DEFAULT_DISCOVERY_TLDS,
+      idleTimeoutMs: DEFAULT_DISCOVERY_IDLE_TIMEOUT_MS,
+    })
   })
 
   it('returns defaults when config.json is missing', async () => {
@@ -70,6 +89,23 @@ describe('daemon machine config', () => {
   it('rejects non-object daemon section', () => {
     expect(() => resolveDaemonMachineConfig(80)).toThrow(/must be an object/)
   })
+
+  it.each([
+    { onDemand: {} },
+    { onDemand: { roots: [] } },
+    { onDemand: { roots: [''] } },
+    { onDemand: { roots: [42] } },
+    { onDemand: { roots: ['~/work'], enabled: true } },
+    { onDemand: { roots: ['~/work'], sites: [] } },
+    { onDemand: { roots: ['~/work'], listenPortStart: 8200 } },
+    { onDemand: { roots: ['~/work'], startupTimeoutMs: 10 } },
+    { onDemand: { roots: ['~/work'], tlds: ['.localhost'] } },
+    { onDemand: { roots: ['~/work'], tlds: ['LOCALHOST'] } },
+    { onDemand: { roots: ['~/work'], idleTimeoutMs: -1 } },
+    { startupTimeoutMs: 0 },
+  ])('rejects invalid discovery config %#', value => {
+    expect(() => resolveDaemonMachineConfig(value)).toThrow(/daemon config/)
+  })
 })
 
 describe('loadMachineConfig file handling', () => {
@@ -81,13 +117,25 @@ describe('loadMachineConfig file handling', () => {
     const dir = await tempRpxDir()
     await writeConfig(dir, JSON.stringify({
       dashboard: { management: { port: 9000 } },
-      daemon: { httpPort: 0, httpsPort: 0, listenPortStart: 8200 },
+      daemon: {
+        httpPort: 0,
+        httpsPort: 0,
+        listenPortStart: 8200,
+        startupTimeoutMs: 45_000,
+        onDemand: { roots: ['/definitely/missing'] },
+      },
     }))
     const loaded = await loadMachineConfig(dir)
     expect(loaded.daemon).toEqual({
       httpPort: 0,
       httpsPort: 0,
       listenPortStart: 8200,
+      startupTimeoutMs: 45_000,
+      onDemand: {
+        roots: ['/definitely/missing'],
+        tlds: DEFAULT_DISCOVERY_TLDS,
+        idleTimeoutMs: DEFAULT_DISCOVERY_IDLE_TIMEOUT_MS,
+      },
       checkCwdOnIdle: false,
       reapIdleDefinitions: true,
       reapIdleDefinitionsAfterMs: DEFAULT_REAP_IDLE_DEFINITIONS_AFTER_MS,
