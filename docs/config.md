@@ -1,39 +1,57 @@
 # Configuration
 
-Library proxy options can be supplied in a `rpx.config.ts` _(or `rpx.config.js`)_ file and passed to `startProxy` or `startProxies`. Service CLI configuration is loaded only with explicit `--config`; it reads `onDemand.sites`, not the library `proxies` array.
+`rpx.config.ts` is an explicit project-service file for `rpx register --config` and `rpx start --config`. It accepts only a top-level `sites` array. Library proxy options are passed directly to `startProxy` or `startProxies`; daemon convention discovery is configured separately in `<rpx-dir>/config.json`.
 
 ## Service parameters
 
-`rpx register --config file` and `rpx start --config file` read managed service
-items from `onDemand.sites`. Each item is an equivalent parameter set for the
-same CLI command, not a special service kind, identity or owner. The file must
-be named explicitly; service commands do not search cwd or parent directories.
-The config path only provides the base for relative values such as `cwd`.
+`rpx register --config file` and `rpx start --config file` read the complete
+top-level `sites` batch. The file is an additive import, not a desired-state
+manifest: sites omitted from it are never stopped or removed. It must be named
+explicitly; service commands do not search cwd or parent directories. Its path
+provides the base for relative values such as `cwd`.
 
 ```ts
 export default {
-  onDemand: {
-    sites: [
-      { id: 'web', to: 'web.localhost', cwd: '.', command: ['pnpm', 'dev'] },
-      { cwd: './worker', cwdKey: 'worker', command: ['pnpm', 'dev'], listen: { port: 8443 } },
-      { cwd: './preview', command: ['pnpm', 'dev'] },
-    ],
-  },
+  sites: [
+    { ref: 'api', id: 'project-api', to: 'api.localhost', cwd: './apps/api', command: ['pnpm', 'dev'] },
+    {
+      ref: 'web', id: 'project-web', cwd: './apps/web',
+      dependsOn: ['ref:api', 'auth=id:shared-auth'],
+      env: { API_BASE: '${api.url}', AUTH_BASE: '${auth.url}' },
+      command: ['pnpm', 'dev'],
+    },
+    { cwd: './preview', command: ['pnpm', 'dev'] },
+  ],
 }
 ```
 
 ```bash
-rpx register --config ./rpx.config.ts --id web
-rpx start --force --config ./rpx.config.ts --id web
+rpx register --config ./rpx.config.ts
+rpx register --config ./rpx.config.ts --skip-spawn
+rpx start --force --config ./rpx.config.ts
 ```
 
-The first command persists `web` as `sleeping`; the second ensures the same uid
-is running. `--id` with config filters explicitly named items, not a definition
-override. Missing ids fail. Apart from `--force` and that filter, definition
-overrides and command argv cannot be combined with `--config`.
+Every invocation processes every item. Config imports reject `--id`, positional
+selectors, command argv, and all definition overrides. `--force` is the only
+definition modifier; it replaces the existing highest-priority locator match
+while retaining its uid. Without `--force`, an existing identity rejects the
+entire batch. `register --config --skip-spawn` commits sleeping definitions
+without contacting the daemon; `start --config --skip-spawn` is rejected.
+
+`ref` is optional, must be unique inside this one config file, and is never
+persisted as a service field. `ref:api` targets this file's `ref: 'api'`
+entry and automatically supplies dependency alias `api`, so `${api.url}`
+is available to the dependent command. It cannot be written as `api=ref:api`.
+Other dependency strings retain normal `alias=selector` syntax, such as
+`auth=id:shared-auth`, `host:cache.localhost`, `cwd:../worker#worker`,
+or a uid selector. They resolve against the final virtual registry, so ordinary
+selectors can also point to an item in the same batch. All aliases for one site
+share a namespace; duplicates fail preflight.
 
 | Config field | Equivalent service parameter |
 | --- | --- |
+| `ref` | Config-local dependency label; use `ref:<value>` from another item |
+| `dependsOn: ['ref:api', 'auth=id:shared-auth']` | Ordered local/external dependency references |
 | `id` | Optional explicit `--id` alias |
 | `to` | `--to` normalized whole hostname |
 | `cwd` | `--cwd`, resolved relative to the config file (`dir` is a deprecated alias) |
@@ -48,57 +66,59 @@ overrides and command argv cannot be combined with `--config`.
 
 A string `command` runs through `sh -c`; use an array for the same literal argv
 as CLI `--`. Without `to`, the default dedicated listener is HTTPS on
-`127.0.0.1:auto`. Hostname and listener settings are mutually exclusive. `listenPortStart` applies only to `port: 'auto'`; a fixed listener port and start port cannot be combined.
-Process-only `listen: false` and `--no-listen` are not supported. This collection
-contains managed command items; static routes use `register --from ... --to ...`
-or the library proxy configuration, not `onDemand.sites`.
+`127.0.0.1:auto`. Hostname and listener settings are mutually exclusive.
+`listenPortStart` applies only to `port: 'auto'`; a fixed listener port and
+start port cannot be combined. Process-only `listen: false` and `--no-listen`
+are not supported. This collection contains managed command items; static routes
+use `register --from ... --to ...` or the library proxy configuration.
 
 An explicit id, hostname, fixed listener port or cwd key makes an item
-persistent. Plain cwd and an automatic listener do not. Thus the identity-free
-`preview` item is ephemeral under `start` and rejected under `register`.
-Identity-free ephemeral services may use `upstreamPort`, including through
-config, to avoid automatic upstream discovery. Without it, discovery depends on
-the process and host environment and does not guarantee readiness.
+persistent. Plain cwd and an automatic listener do not. A site that declares a
+dependency, is selected by a same-batch selector, or participates in `ref:`
+must be persistent. An independent identity-free `preview` item is ephemeral
+under `start` and rejected under `register`. It may use `upstreamPort` to avoid
+automatic upstream discovery.
 
-Items execute in declaration order, stopping at the first failure. Each reached
-item reports its result; earlier successes remain and the command exits non-zero
-on failure. A launch failure retains the failed persistent definition for retry.
-Resulting persistent services can be updated or unregistered through ordinary
-selectors, independently of the config file. Merely passing a file to
-`daemon:start --config file` does not register its service items;
-use `register --config` or `start --config`.
+Before any write, rpx normalizes the entire batch, validates refs, aliases,
+claims, selector resolution, and the complete dependency graph. A failed
+preflight produces no registry writes, daemon controls, or launches. On success
+the persistent definitions are committed in one registry transaction.
+`start --config` then starts dependencies before dependents; independent items
+preserve declaration order. A later launch error does not roll back the committed
+definitions or stop prerequisites already started, so ordinary `rpx start <selector>`
+can retry the failed service. `daemon:start` never reads project
+service files; use `register --config` or `start --config` to import them.
 
 Every service gets an immutable random uid; `id` is only an optional explicit
 alias. Alias, hostname, fixed/resolved socket and canonical cwd-key claims must
-be unique. Cwd is otherwise non-unique. A bare cwd key claims the directory;
-a marker claims that marker within the directory. Markers follow the id grammar
-(`a-z`, `A-Z`, digits, `.`, `_`, `-`, 1–128 characters).
+be unique. Cwd is otherwise non-unique. A bare cwd key claims the directory; a
+marker claims that marker within the directory. Markers follow the id grammar
+(`a-z`, `A-Z`, digits, `.`, `_`, `-`, 1-128 characters).
 
 Create-only is the default. Force uses the highest supplied locator only: uid,
 id, hostname/fixed listener, then cwd key. Lower fields describe the new
 definition, never fallback targets. `--force --id new --to existing.localhost`
 fails if another service owns the hostname rather than retargeting it. Renaming
-requires an explicit existing uid in an inline forced definition command; config
-`--id` filtering cannot rename. Force replaces the definition, not just supplied
-fields. A changed running managed service restarts; sleeping registration stays
-sleeping. See [selectors and lifecycle](/usage#uid-service-workflow).
+requires an explicit existing uid in an inline forced definition command. Force
+replaces the definition, not just supplied fields. A changed running managed
+service restarts; sleeping registration stays sleeping. See [selectors and
+lifecycle](/usage#uid-service-workflow).
 
-Persistent records use `registry.d/<uid>.json`; ephemeral services exist only in
-daemon memory, survive idle sleep, and disappear on explicit stop or daemon
+Persistent records use `registry.d/<uid>.json`; ephemeral services exist only
+in daemon memory, survive idle sleep, and disappear on explicit stop or daemon
 shutdown. Public states are `sleeping`, `starting`, `running`, `failed`, and
 static-route `active`. The removed `--replace`/`--unique-by` flags and `uniqueBy`
 config field have no compatibility aliases. Old `<id>.json` files are ignored
 with a warning, not migrated; no migration command exists.
 
-## Library Configuration
+## Library API
 
 ```ts
-// rpx.config.{ts,js}
-import type { ReverseProxyOptions } from '@vuact/rpx'
+import { startProxy, type ProxyOptions } from '@vuact/rpx'
 import os from 'node:os'
 import path from 'node:path'
 
-const config: ReverseProxyOptions = {
+const options: ProxyOptions = {
   /**
 
    _ The from URL to proxy from.
@@ -165,16 +185,7 @@ const config: ReverseProxyOptions = {
   changeOrigin: false,
 }
 
-export default config
-```
-
-Then run:
-
-```ts
-import { startProxy } from '@vuact/rpx'
-import config from './rpx.config'
-
-await startProxy(config)
+await startProxy(options)
 ```
 
 ### `changeOrigin`
@@ -545,7 +556,8 @@ Notes:
 
 ### `daemon`
 
-Controls the shared gateway ports and the default dedicated-listener range.
+Controls the shared gateway ports, default dedicated-listener range, service
+startup deadline, and optional convention discovery.
 Useful on a machine where `:80`/`:443` are already taken (e.g. by system
 nginx) and every service is reached through its own `https://<ip>:<port>`
 listener instead of a hostname.
@@ -556,6 +568,12 @@ listener instead of a hostname.
     "httpPort": 0,
     "httpsPort": 0,
     "listenPortStart": 8200,
+    "startupTimeoutMs": 120000,
+    "onDemand": {
+      "roots": ["~/work", "~/Code"],
+      "tlds": ["localhost", "test"],
+      "idleTimeoutMs": 1800000
+    },
     "checkCwdOnIdle": false,
     "reapIdleDefinitions": true,
     "reapIdleDefinitionsAfterMs": 864000000
@@ -568,6 +586,10 @@ listener instead of a hostname.
 | `httpPort` | `80` | Shared HTTP redirect/ACME port. `0` disables the listener. |
 | `httpsPort` | `443` | Shared hostname/SNI gateway port. `0` disables the listener. |
 | `listenPortStart` | — | First port for automatic dedicated listeners (1024–65535) |
+| `startupTimeoutMs` | `120000` | Positive milliseconds every daemon-managed service may take to become ready. |
+| `onDemand.roots` | — | Required non-empty ordered project-root list. The presence of `onDemand` enables convention discovery. |
+| `onDemand.tlds` | `["localhost", "test"]` | Optional lower-case development suffixes used to map `<name>.<tld>` to `<root>/<name>`. |
+| `onDemand.idleTimeoutMs` | `1800000` | Non-negative milliseconds before a convention-discovered project sleeps; `0` disables its idle sleep. |
 | `checkCwdOnIdle` | `false` | Machine default for deleting a registry service whose cwd disappears. A per-service `--check-cwd`/`--no-check-cwd` (or `checkCwdOnIdle` in the service config) overrides it. |
 | `reapIdleDefinitions` | `true` | Delete persistent registry definitions after their process has been sleeping for `reapIdleDefinitionsAfterMs`. Running services are never reaped. |
 | `reapIdleDefinitionsAfterMs` | `864000000` (10 days) | Sleeping duration after which an idle definition is deleted. Must be a positive number of milliseconds. |
@@ -578,6 +600,16 @@ Notes:
   warning and continues with dedicated listeners only.
 - With both ports set to `0` the daemon needs no root/sudo — every bound port
   is unprivileged.
+- `onDemand` is absent by default, so unknown hosts never scan the filesystem or
+  launch a project. When present, `roots` is required; a root that does not yet
+  exist is harmless and simply discovers nothing. `onDemand` accepts only
+  `roots`, `tlds`, and `idleTimeoutMs`; it never accepts `sites` or `enabled`.
+- Registered services take precedence over convention discovery. Project service
+  definitions remain an explicit `register/start --config` import concern.
+- The daemon has no CLI discovery-policy override. Edit this file and restart
+  the daemon to change its shared discovery policy.
+- `--no-on-demand` is a one-run override that disables service control and
+  convention discovery without changing this file.
 - `--to` hostname registrations require the shared HTTPS listener. When it is
   disabled or failed to bind, `register --to` is rejected; drop `--to` for
   IP:port access.

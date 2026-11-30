@@ -84,11 +84,11 @@ const config: ProxyOptions = {
 startProxy(config)
 ```
 
-In case you are trying to start multiple proxies, you may use this configuration:
+For multiple proxies, pass this object directly to `startProxies`:
 
 ```ts
-// rpx.config.{ts,js}
 import type { ProxyOptions } from '@vuact/rpx'
+import { startProxies } from '@vuact/rpx'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -126,7 +126,7 @@ const config: ProxyOptions = {
   verbose: true,
 }
 
-export default config
+await startProxies(config)
 ```
 
 ### CLI
@@ -140,48 +140,25 @@ rpx --version
 
 ## Configuration
 
-Library proxy options can be supplied in a `rpx.config.ts` _(or `rpx.config.js`)_ file and passed to `startProxy` or `startProxies`. Service CLI configuration is loaded only with explicit `--config`; it reads `onDemand.sites`, not the library `proxies` array.
+`rpx.config.ts` is an explicit project-service file used by `rpx register --config` and `rpx start --config`. It accepts only a top-level `sites` array; it is not a library proxy-options module.
 
 ```ts
-// rpx.config.{ts,js}
-import type { ProxyOptions } from '@vuact/rpx'
-import os from 'node:os'
-import path from 'node:path'
-
-const config: ProxyOptions = {
-  from: 'localhost:5173',
-  to: 'rpx.localhost',
-
-  https: {
-    domain: 'rpx.localhost',
-    hostCertCN: 'rpx.localhost',
-    caCertPath: path.join(os.homedir(), '.stacks', 'ssl', `rpx.localhost.ca.crt`),
-    certPath: path.join(os.homedir(), '.stacks', 'ssl', `rpx.localhost.crt`),
-    keyPath: path.join(os.homedir(), '.stacks', 'ssl', `rpx.localhost.crt.key`),
-    altNameIPs: ['127.0.0.1'],
-    altNameURIs: ['localhost'],
-    organizationName: 'stacksjs.org',
-    countryName: 'US',
-    stateName: 'California',
-    localityName: 'Playa Vista',
-    commonName: 'rpx.localhost',
-    validityDays: 180,
-    verbose: false,
-  },
-
-  verbose: false,
+export default {
+  sites: [
+    { id: 'web', to: 'web.localhost', cwd: '.', command: ['pnpm', 'dev'] },
+  ],
 }
-
-export default config
 ```
 
-### Usage
+Apply it with `rpx register --config ./rpx.config.ts` or `rpx start --config ./rpx.config.ts`.
+
+### Library API
 
 ```ts
-import { startProxy } from '@vuact/rpx'
-import config from './rpx.config'
+import { startProxy, type ProxyOptions } from '@vuact/rpx'
 
-await startProxy(config)
+const options: ProxyOptions = { from: 'localhost:5173', to: 'rpx.localhost' }
+await startProxy(options)
 ```
 
 ### Single-port mode
@@ -428,11 +405,9 @@ alone does not register them.
 ```ts
 // rpx.config.ts
 export default {
-  onDemand: {
-    sites: [
-      { id: 'api', to: 'api.localhost', cwd: './services/api', command: ['bun', 'run', 'start'], upstreamPort: 4000 },
-    ],
-  },
+  sites: [
+    { id: 'api', to: 'api.localhost', cwd: './services/api', command: ['bun', 'run', 'start'], upstreamPort: 4000 },
+  ],
 }
 ```
 
@@ -449,8 +424,9 @@ The daemon serves a built-in dashboard — no extra process:
 
 - **Per-site panel**: open `https://<any proxied host>/__rpx__/` to see that
   service's state, PID, upstream, command, working directory, environment,
-  active HTTP/WS connections, and a live log. Start/restart/stop buttons act
-  on managed services. Visiting the panel never wakes a sleeping site.
+  active HTTP/WS connections, current persistent registration JSON, and a live
+  log. Start/restart/stop buttons act on managed services. Visiting the panel
+  never wakes a sleeping site.
 - **Global console**: a separate HTTPS management listener, default
   `https://<this-machine>:7777`, shows every service, dedicated listener and
   shared port in a dense table, with the same per-site detail and actions.
@@ -828,11 +804,12 @@ uids. Offline listing warns that runtime is unavailable and omits ephemeral
 services. Failed managed definitions remain retryable with `start <selector>`.
 Static routes reject process actions and are removed with `unregister`.
 
-Config items are equivalent parameter sets, not a separate kind or owner:
-`start --config ./rpx.config.ts` and `register --config ./rpx.config.ts` read
-`onDemand.sites`, with optional `--id` filtering. Identity-free items are
-ephemeral under `start` and rejected under `register`. Configuration is explicit;
-there is no cwd/parent search. See [configuration](./docs/config.md#service-parameters).
+Config items are one explicit additive batch, not a separate kind or owner.
+`start --config ./rpx.config.ts` and `register --config ./rpx.config.ts` read every
+top-level `sites` item; `--id` filtering is not supported. The configuration is
+explicit, never searches cwd/parents, and uses `ref:` for config-local dependencies.
+It preflights the full dependency graph before one atomic definition commit; see
+[configuration](./docs/config.md#service-parameters).
 
 This breaks the old workflow: `--replace`, `--unique-by`, and implicit ids have
 been removed. Old `<id>.json` registry files are ignored with a warning and left

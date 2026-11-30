@@ -74,32 +74,19 @@ jobs:
 
         run: bun install
 
-      - name: Setup services
-
-        run: |
-# Start API server
-          PORT=3000 bun run dev:api &
-
-# Start frontend server
-          PORT=5173 bun run dev:frontend &
-
-# Wait for servers
-          sleep 10
-
       - name: Start rpx
 
         run: |
           cat > rpx.config.ts << 'EOF'
           export default {
-            proxies: [
-              { from: 'localhost:3000', to: 'api.localhost' },
-              { from: 'localhost:5173', to: 'app.localhost' },
+            sites: [
+              { id: 'api', to: 'api.localhost', cwd: '.', command: ['bun', 'run', 'dev:api'], upstreamPort: 3000 },
+              { id: 'app', to: 'app.localhost', cwd: '.', command: ['bun', 'run', 'dev:frontend'], upstreamPort: 5173 },
             ],
-            https: true,
           }
           EOF
 
-          bunx @vuact/rpx start &
+          bunx @vuact/rpx start --config ./rpx.config.ts &
           sleep 5
 
       - name: Run E2E tests
@@ -197,26 +184,20 @@ test:
 
     - bun install
 
-# Start servers
-
-    - bun run dev:api &
-    - bun run dev:frontend &
-    - sleep 10
-
 # Start rpx
 
     - |
 
       cat > rpx.config.ts << 'EOF'
       export default {
-        proxies: [
-          { from: 'localhost:3000', to: 'api.localhost' },
-          { from: 'localhost:5173', to: 'app.localhost' },
+        sites: [
+          { id: 'api', to: 'api.localhost', cwd: '.', command: ['bun', 'run', 'dev:api'], upstreamPort: 3000 },
+          { id: 'app', to: 'app.localhost', cwd: '.', command: ['bun', 'run', 'dev:frontend'], upstreamPort: 5173 },
         ],
       }
       EOF
 
-    - bunx @vuact/rpx start &
+    - bunx @vuact/rpx start --config ./rpx.config.ts &
     - sleep 5
 
 # Run tests
@@ -516,7 +497,7 @@ staging:
 
   run: |
     cp .ci/rpx.config.ts ./rpx.config.ts
-    bunx @vuact/rpx start &
+    bunx @vuact/rpx start --config ./rpx.config.ts &
 ```
 
 ### 2. Wait for Services

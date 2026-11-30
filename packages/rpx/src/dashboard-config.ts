@@ -1,7 +1,7 @@
 /**
  * Machine-level dashboard configuration.
  *
- * Unlike the project-level `rpx.config.ts` (proxy/site options), the dashboard
+ * Unlike the project-level `rpx.config.ts` (top-level `sites`), the dashboard
  * is a capability of the daemon running on this machine. It is therefore read
  * from a small strict JSON file under the rpx state dir:
  * `<rpxDir>/config.json` (default `~/.stacks/rpx/config.json`).

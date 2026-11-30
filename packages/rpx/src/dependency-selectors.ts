@@ -4,7 +4,11 @@ import { realpath as defaultRealpath } from 'node:fs/promises'
 import { isAbsolute, resolve } from 'node:path'
 import { isServiceUid, normalizeServiceHostname } from './service-identity'
 
-export type DependencySelectorKind = 'uid' | 'id' | 'port' | 'host' | 'cwd'
+export type DependencySelectorKind = 'uid' | 'id' | 'port' | 'host' | 'cwd' | 'ref'
+
+export interface ParseDependencySelectorOptions {
+  allowConfigRef?: boolean
+}
 
 export interface ParsedDependencySelector {
   kind: DependencySelectorKind
@@ -28,7 +32,10 @@ export function isValidDependencyAlias(alias: string | undefined): alias is stri
  * - `id:<name>`, `port:<n>`, `host:<host>`
  * - `cwd:[path][#<cwd-key>]`; `cwd:` alone is the current directory
  */
-export function parseDependencySelector(selector: string): ParsedDependencySelector {
+export function parseDependencySelector(
+  selector: string,
+  options: ParseDependencySelectorOptions = {},
+): ParsedDependencySelector {
   if (typeof selector !== 'string' || selector.length === 0)
     throw new Error(`invalid dependency selector: ${JSON.stringify(selector)}`)
   const colon = selector.indexOf(':')
@@ -68,6 +75,11 @@ export function parseDependencySelector(selector: string): ParsedDependencySelec
       throw new Error(`invalid dependency cwd-key in selector: ${JSON.stringify(selector)}`)
     return { kind: 'cwd', value: pathValue, cwdKey }
   }
+  if (scheme === 'ref' && options.allowConfigRef) {
+    if (!ALIAS_RE.test(rest))
+      throw new Error(`invalid dependency ref selector: ${JSON.stringify(selector)}`)
+    return { kind: 'ref', value: rest }
+  }
   throw new Error(`unknown dependency selector scheme: ${JSON.stringify(scheme)}`)
 }
 
@@ -79,7 +91,10 @@ export interface ParsedDependencyValue {
 }
 
 /** Parse `--depends-on` value: either a bare selector or `alias=selector`. */
-export function parseDependencyValue(value: string): ParsedDependencyValue {
+export function parseDependencyValue(
+  value: string,
+  options: ParseDependencySelectorOptions = {},
+): ParsedDependencyValue {
   if (typeof value !== 'string' || value.length === 0)
     throw new Error(`invalid dependency value: ${JSON.stringify(value)}`)
   const eq = value.indexOf('=')
@@ -97,7 +112,7 @@ export function parseDependencyValue(value: string): ParsedDependencyValue {
   else {
     selectorText = value
   }
-  return { alias, parsed: parseDependencySelector(selectorText), raw: selectorText }
+  return { alias, parsed: parseDependencySelector(selectorText, options), raw: selectorText }
 }
 
 /** Minimal record shape needed for selector matching; satisfied by PersistentServiceRecord. */
@@ -144,6 +159,8 @@ export function matchesSelector(record: DependencyRecordView, parsed: ParsedDepe
     if (record.cwd !== parsed.value)
       return false
     return parsed.cwdKey === undefined || record.cwdKey === parsed.cwdKey
+    case 'ref':
+    return false
     default:
     return false
   }
@@ -211,6 +228,8 @@ export async function canonicalizeCwdSelector(
 export function serializeSelector(parsed: ParsedDependencySelector): string {
   if (parsed.kind === 'cwd')
     return `cwd:${parsed.value}${parsed.cwdKey !== undefined ? `#${parsed.cwdKey}` : ''}`
+  if (parsed.kind === 'ref')
+    return `ref:${parsed.value}`
   return `${parsed.kind}:${parsed.value}`
 }
 

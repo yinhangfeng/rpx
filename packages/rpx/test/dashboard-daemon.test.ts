@@ -56,6 +56,52 @@ async function seedSleeping(): Promise<void> {
   }, registryDir)
 }
 
+async function seedRelationshipSites(): Promise<{ apiUid: string }> {
+  const registryDir = path.join(rpxDir, 'registry.d')
+  const now = new Date().toISOString()
+  const apiUid = 'b'.repeat(32)
+  await writeEntry({
+    uid: apiUid,
+    id: 'api',
+    kind: 'managed',
+    persistence: 'persistent',
+    to: 'api.localhost',
+    command: ['echo', 'api'],
+    cwd: rpxDir,
+    generation: 1,
+    createdAt: now,
+  }, registryDir)
+  const api = await readEntry('api', registryDir)
+  if (!api?.uid)
+    throw new Error('api fixture was not persisted')
+  await writeEntry({
+    uid: 'c'.repeat(32),
+    id: 'web',
+    kind: 'managed',
+    persistence: 'persistent',
+    to: 'web.localhost',
+    command: ['echo', 'web'],
+    cwd: rpxDir,
+    generation: 1,
+    createdAt: now,
+    dependsOn: [{ uid: api.uid, alias: 'api' }],
+    dependsOnSelector: [{ selector: 'host:cache.localhost', alias: 'cache' }],
+  }, registryDir)
+  await writeEntry({
+    uid: 'd'.repeat(32),
+    id: 'consumer',
+    kind: 'managed',
+    persistence: 'persistent',
+    to: 'consumer.localhost',
+    command: ['echo', 'consumer'],
+    cwd: rpxDir,
+    generation: 1,
+    createdAt: now,
+    dependsOnSelector: [{ selector: 'id:api', alias: 'backend' }],
+  }, registryDir)
+  return { apiUid: api.uid }
+}
+
 describe('daemon dashboard site prefix', () => {
   it('serves status.json for a sleeping service without waking it', async () => {
     await seedSleeping()
@@ -67,20 +113,71 @@ describe('daemon dashboard site prefix', () => {
       })
       expect(res.status).toBe(200)
       const dto = await res.json() as {
+        uid: string
         host: string
         state: string
         pid: number | null
         capabilities: { canStart: boolean }
         command: string[]
+        registration?: Record<string, unknown>
+        dashboardUrl?: string
       }
       expect(dto.host).toBe('dashdemo.localhost')
+      expect(dto.dashboardUrl).toBe('https://dashdemo.localhost/__rpx__/')
       expect(dto.state).toBe('sleeping')
       expect(dto.pid).toBeNull()
       expect(dto.capabilities.canStart).toBe(true)
       expect(dto.command).toEqual(['echo', 'hi'])
+      const registered = await readEntry(dto.uid, path.join(rpxDir, 'registry.d'))
+      const { source: _source, ...registration } = registered ?? {}
+      expect(dto.registration).toEqual(registration)
+      expect(dto.registration).not.toHaveProperty('source')
       // The registry record must still show no running pid (no boot happened).
       const record = await readEntry('a'.repeat(32), path.join(rpxDir, 'registry.d'))
       expect(record?.pid).toBeUndefined()
+    }
+    finally {
+      await daemon.stop()
+    }
+  })
+
+  it('projects direct and reverse relationships without waking services', async () => {
+    const { apiUid } = await seedRelationshipSites()
+    const daemon = await startPlainDaemon()
+    try {
+      const statusFor = (host: string) => fetch(`http://127.0.0.1:${daemon.httpPort}/__rpx__/status.json`, {
+        headers: { host },
+      }).then(response => response.json() as Promise<{
+        relationships?: {
+          dependencies: Array<{ uid: string, id?: string, host: string, state: string, alias?: string, siteUrl?: string, dashboardUrl?: string }>
+          usedBy: Array<{ id?: string, alias?: string }>
+          unresolvedDependencies: Array<{ selector: string, alias?: string, state: string }>
+        }
+      }>)
+
+      const web = await statusFor('web.localhost')
+      expect(web.relationships?.dependencies).toEqual([{
+        uid: apiUid,
+        id: 'api',
+        host: 'api.localhost',
+        state: 'sleeping',
+        siteUrl: 'https://api.localhost',
+        dashboardUrl: 'https://api.localhost/__rpx__/',
+        alias: 'api',
+      }])
+      expect(web.relationships?.usedBy).toEqual([])
+      expect(web.relationships?.unresolvedDependencies).toEqual([
+        { selector: 'host:cache.localhost', alias: 'cache', state: 'missing' },
+      ])
+
+      const api = await statusFor('api.localhost')
+      expect(api.relationships?.usedBy.map(item => [item.id, item.alias]).sort((left, right) => String(left[0]).localeCompare(String(right[0])))).toEqual([
+        ['consumer', 'backend'],
+        ['web', 'api'],
+      ])
+
+      const records = await Promise.all(['api', 'web', 'consumer'].map(id => readEntry(id, path.join(rpxDir, 'registry.d'))))
+      expect(records.every(record => record?.pid === undefined)).toBe(true)
     }
     finally {
       await daemon.stop()
@@ -215,6 +312,9 @@ describe('daemon dashboard site prefix', () => {
     const projectDir = path.join(projectRoot, 'booting')
     await fsp.mkdir(projectDir, { recursive: true })
     await fsp.writeFile(path.join(projectDir, 'package.json'), JSON.stringify({ scripts: { dev: 'serve' } }))
+    await fsp.writeFile(path.join(rpxDir, 'config.json'), JSON.stringify({
+      daemon: { onDemand: { roots: [projectRoot], tlds: ['localhost'] } },
+    }))
     // Bind the "dev server" to a fixed free port; the injected pickPort hands
     // that port to rpx, so once the gate opens traffic proxies to this server.
     const upstreamPort = await freePort()
@@ -224,7 +324,6 @@ describe('daemon dashboard site prefix', () => {
     const exited = new Promise<number>(resolve => { exit = resolve })
     const daemon = await startPlainDaemon({
       onDemand: true,
-      onDemandSites: { enabled: true, roots: [projectRoot], tlds: ['localhost'] },
       supervisorOptions: {
         launcher: () => ({ pid: process.pid, exited, stop: () => exit(0) }),
         pickPort: async () => upstreamPort,
@@ -342,5 +441,28 @@ describe('createWorkerDashboardGuard', () => {
     await fsp.writeFile(path.join(rpxDir, 'config.json'), JSON.stringify({ dashboard: false }))
     const guard = await createWorkerDashboardGuard(rpxDir)
     expect(await guard(new Request('https://x.localhost/__rpx__/'))).toBeNull()
+  })
+})
+
+describe('daemon Dashboard browser subresource guard', () => {
+  it('absorbs the browser favicon fallback after a sleeping site Dashboard without waking it', async () => {
+    await seedSleeping()
+    const daemon = await startPlainDaemon()
+    try {
+      const base = `http://127.0.0.1:${daemon.httpPort}`
+      const host = 'dashdemo.localhost'
+      const dashboard = await fetch(`${base}/__rpx__/`, { headers: { host, Accept: 'text/html' } })
+      expect(dashboard.status).toBe(200)
+
+      const favicon = await fetch(`${base}/favicon.ico`, {
+        headers: { host, referer: `http://${host}/__rpx__/`, 'sec-fetch-dest': 'image' },
+      })
+      expect(favicon.status).toBe(204)
+      const record = await readEntry('a'.repeat(32), path.join(rpxDir, 'registry.d'))
+      expect(record?.pid).toBeUndefined()
+    }
+    finally {
+      await daemon.stop()
+    }
   })
 })

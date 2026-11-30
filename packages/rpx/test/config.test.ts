@@ -1,10 +1,10 @@
-import type { SiteConfig } from '../src/types'
 import { afterEach, describe, expect, it } from 'bun:test'
 import * as fsp from 'node:fs/promises'
 import { homedir } from 'node:os'
 import * as os from 'node:os'
 import { join } from 'node:path'
 import { config, defaultConfig, loadConfigFile } from '../src/config'
+import { loadConfigManagedSites } from '../src/managed-site'
 
 let tempDirs: string[] = []
 
@@ -51,31 +51,17 @@ describe('config', () => {
     const root = await fsp.mkdtemp(join(os.tmpdir(), 'rpx-config-test-'))
     tempDirs.push(root)
 
-    await fsp.mkdir(join(root, 'nested'), { recursive: true })
     await fsp.writeFile(join(root, 'rpx.config.ts'), `
       export default {
-        onDemand: {
-          enabled: true,
-          sites: [
-            { id: 'root-site', dir: './root-app', command: 'pnpm dev' },
-          ],
-        },
-      }
-    `, 'utf8')
-    await fsp.writeFile(join(root, 'nested', 'rpx.config.ts'), `
-      export default {
-        onDemand: {
-          enabled: true,
-          sites: [
-            { id: 'nested-site', dir: './nested-app', command: 'pnpm dev' },
-          ],
-        },
+        sites: [
+          { id: 'root-site', dir: './root-app', command: 'pnpm dev' },
+        ],
       }
     `, 'utf8')
 
     const loaded = await loadConfigFile(join(root, 'rpx.config.ts'))
 
-    expect((loaded.onDemand?.sites as SiteConfig[])[0]).toMatchObject({
+    expect(loaded.sites?.[0]).toMatchObject({
       id: 'root-site',
       cwd: join(root, 'root-app'),
       command: ['sh', '-c', 'pnpm dev'],
@@ -90,17 +76,14 @@ describe('config', () => {
     await fsp.mkdir(join(root, 'configs'), { recursive: true })
     await fsp.writeFile(configFile, `
       export default {
-        onDemand: {
-          enabled: true,
-          sites: [
-            { id: 'config-site', dir: '../apps/demo', command: 'pnpm dev' },
-          ],
-        },
+        sites: [
+          { id: 'config-site', dir: '../apps/demo', command: 'pnpm dev' },
+        ],
       }
     `, 'utf8')
 
     const loaded = await loadConfigFile(configFile)
-    const sites = loaded.onDemand?.sites as SiteConfig[]
+    const sites = loaded.sites!
 
     expect(sites[0]).toMatchObject({
       id: 'config-site',
@@ -109,51 +92,67 @@ describe('config', () => {
     })
   })
 
-  it('fails closed when a selected site import is invalid instead of partially applying', async () => {
+  it('loads config-managed sites with refs, raw dependency strings, and config-relative cwd', async () => {
     const root = await fsp.mkdtemp(join(os.tmpdir(), 'rpx-config-test-'))
     tempDirs.push(root)
 
     const configFile = join(root, 'rpx.config.ts')
     await fsp.writeFile(configFile, `
       export default {
-        onDemand: {
-          enabled: true,
-          sites: [
-            { id: 'alpha', dir: './alpha', command: 'pnpm dev' },
-            { id: 'alpha', dir: './beta', command: 'pnpm dev' },
-          ],
-        },
+        sites: [
+          { ref: 'api', dir: './apps/api', command: 'pnpm dev --filter api' },
+          {
+            ref: 'web',
+            dir: './apps/web',
+            command: 'pnpm dev --filter web',
+            dependsOn: ['ref:api', 'auth=id:shared-auth'],
+          },
+        ],
       }
     `, 'utf8')
 
-    await expect(loadConfigFile(configFile, { selectSiteId: undefined })).rejects.toThrow(/duplicate/i)
+    const loaded = await loadConfigManagedSites(configFile)
+
+    expect(loaded).toHaveLength(2)
+    expect(loaded[0]).toMatchObject({
+      index: 0,
+      ref: 'api',
+      dependsOn: [],
+      input: {
+        cwd: join(root, 'apps', 'api'),
+        command: ['sh', '-c', 'pnpm dev --filter api'],
+      },
+    })
+    expect(loaded[1]).toMatchObject({
+      index: 1,
+      ref: 'web',
+      dependsOn: ['ref:api', 'auth=id:shared-auth'],
+      input: {
+        cwd: join(root, 'apps', 'web'),
+        command: ['sh', '-c', 'pnpm dev --filter web'],
+      },
+    })
   })
 
-  it('allows single-site import even when an unselected sibling is invalid', async () => {
+  it('rejects config-managed sites that declare dependsOnSelector', async () => {
     const root = await fsp.mkdtemp(join(os.tmpdir(), 'rpx-config-test-'))
     tempDirs.push(root)
 
     const configFile = join(root, 'rpx.config.ts')
     await fsp.writeFile(configFile, `
       export default {
-        onDemand: {
-          enabled: true,
-          sites: [
-            { id: 'alpha', dir: './alpha', command: 'pnpm dev' },
-            { id: 'broken', to: 'broken.localhost', dir: './broken', command: 'pnpm dev', listen: { protocol: 'https', address: 'auto', port: 8443 } },
-          ],
-        },
+        sites: [
+          {
+            ref: 'web',
+            dir: './web',
+            command: 'pnpm dev',
+            dependsOnSelector: [{ selector: 'id:shared-auth' }],
+          },
+        ],
       }
     `, 'utf8')
 
-    const loaded = await loadConfigFile(configFile, { selectSiteId: 'alpha' })
-    const sites = loaded.onDemand?.sites as SiteConfig[]
-
-    expect(sites).toHaveLength(1)
-    expect(sites[0]).toMatchObject({
-      id: 'alpha',
-      cwd: join(root, 'alpha'),
-    })
+    await expect(loadConfigManagedSites(configFile)).rejects.toThrow('config managed site does not accept dependsOnSelector')
   })
 
   it('keeps an identity-free config item identity-free after loading', async () => {
@@ -163,17 +162,14 @@ describe('config', () => {
     const configFile = join(root, 'rpx.config.ts')
     await fsp.writeFile(configFile, `
       export default {
-        onDemand: {
-          enabled: true,
-          sites: [
-            { dir: './ephemeral', command: 'pnpm dev' },
-          ],
-        },
+        sites: [
+          { dir: './ephemeral', command: 'pnpm dev' },
+        ],
       }
     `, 'utf8')
 
     const loaded = await loadConfigFile(configFile)
-    const sites = loaded.onDemand?.sites as SiteConfig[]
+    const sites = loaded.sites!
 
     expect(sites[0]).toMatchObject({
       id: undefined,
@@ -185,7 +181,28 @@ describe('config', () => {
     })
   })
 
-  it('selects only explicit ids and does not treat hostnames as selection aliases', async () => {
+  it('rejects config-managed sites whose dependsOn entries are not strings', async () => {
+    const root = await fsp.mkdtemp(join(os.tmpdir(), 'rpx-config-test-'))
+    tempDirs.push(root)
+
+    const configFile = join(root, 'rpx.config.ts')
+    await fsp.writeFile(configFile, `
+      export default {
+        sites: [
+          {
+            ref: 'web',
+            dir: './web',
+            command: 'pnpm dev',
+            dependsOn: ['ref:api', 42],
+          },
+        ],
+      }
+    `, 'utf8')
+
+    await expect(loadConfigManagedSites(configFile)).rejects.toThrow('config managed site dependsOn must be an array of dependency strings')
+  })
+
+  it('rejects legacy onDemand config before normalizing sites', async () => {
     const root = await fsp.mkdtemp(join(os.tmpdir(), 'rpx-config-test-'))
     tempDirs.push(root)
 
@@ -193,42 +210,35 @@ describe('config', () => {
     await fsp.writeFile(configFile, `
       export default {
         onDemand: {
-          enabled: true,
-          sites: [
-            { id: 'alpha', dir: './alpha', command: 'pnpm dev' },
-            { to: 'beta.localhost', dir: './beta', command: 'pnpm dev' },
-          ],
+          sites: [{ id: 'web', dir: '.', command: 'bun dev' }],
         },
       }
     `, 'utf8')
 
-    await expect(loadConfigFile(configFile, { selectSiteId: 'beta.localhost' })).rejects.toThrow(/missing managed site id/i)
+    await expect(loadConfigManagedSites(configFile)).rejects.toThrow(
+      'rpx project config uses removed onDemand; move onDemand.sites to top-level sites',
+    )
   })
 
-  it('deep merges explicit config files with nested defaults', async () => {
+  it('rejects unsupported top-level keys', async () => {
     const root = await fsp.mkdtemp(join(os.tmpdir(), 'rpx-config-test-'))
     tempDirs.push(root)
 
     const configFile = join(root, 'rpx.config.ts')
-    await fsp.writeFile(configFile, `
-      export default {
-        https: {
-          certPath: '/custom/cert.pem',
-        },
-        cleanup: {
-          hosts: true,
-        },
-      }
-    `, 'utf8')
+    await fsp.writeFile(configFile, 'export default { sites: [], proxies: [] }', 'utf8')
 
-    const loaded = await loadConfigFile(configFile)
-    const https = loaded.https as Record<string, unknown>
-    const cleanup = loaded.cleanup as Record<string, unknown>
+    await expect(loadConfigManagedSites(configFile)).rejects.toThrow(
+      'rpx project config only supports top-level sites; unsupported key: proxies',
+    )
+  })
 
-    expect(https.certPath).toBe('/custom/cert.pem')
-    expect(https.caCertPath).toBe((defaultConfig.https as Record<string, unknown>).caCertPath)
-    expect(https.keyPath).toBe((defaultConfig.https as Record<string, unknown>).keyPath)
-    expect(cleanup.hosts).toBe(true)
-    expect(cleanup.certs).toBe(false)
+  it('rejects non-array top-level sites', async () => {
+    const root = await fsp.mkdtemp(join(os.tmpdir(), 'rpx-config-test-'))
+    tempDirs.push(root)
+
+    const configFile = join(root, 'rpx.config.ts')
+    await fsp.writeFile(configFile, 'export default { sites: {} }', 'utf8')
+
+    await expect(loadConfigManagedSites(configFile)).rejects.toThrow('rpx project config sites must be an array')
   })
 })

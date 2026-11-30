@@ -46,6 +46,19 @@ export interface ConfigBatchResult {
   failedIndex?: number
 }
 
+export interface ManagedBatchCommitItem {
+  record: PersistentServiceRecord
+  operation: 'create' | 'replace'
+  expectedGeneration?: number
+}
+
+export interface ManagedBatchCommitOptions {
+  /** Do not contact a daemon while registering a sleeping config batch. */
+  offline?: boolean
+  /** Validate planner assumptions against the final in-transaction registry view. */
+  verifyPlan?: (records: readonly PersistentServiceRecord[]) => void
+}
+
 export interface ServiceCommandSnapshot {
   services: Array<Pick<PersistentServiceRecord, 'uid' | 'generation'> & { state?: string }>
   externalClaims: ServiceClaim[]
@@ -95,6 +108,16 @@ function locatorMatches(record: PersistentServiceRecord, locator: DefinitionLoca
   return record.cwd === locator.cwd && normalizeCwdKey(record.cwd ?? '', record.cwdKey) === normalizeCwdKey(locator.cwd, locator.marker)
 }
 
+/** Locate a definition using the same highest-priority identity rules as force. */
+export function findDefinitionRecord(
+  records: readonly PersistentServiceRecord[],
+  input: Pick<NormalizedManagedServiceInput, 'id' | 'to' | 'cwd' | 'cwdKey' | 'listen'>,
+  uid?: ServiceUid,
+): PersistentServiceRecord | undefined {
+  const locator = definitionLocator({ ...input, uid })
+  return locator ? records.find(record => locatorMatches(record, locator)) : undefined
+}
+
 function managedRecord(uid: ServiceUid, input: NormalizedManagedServiceInput, createdAt: string): PersistentServiceRecord {
   return { ...input, uid, kind: 'managed', persistence: 'persistent', generation: 1, createdAt }
 }
@@ -123,6 +146,65 @@ function comparableFieldValue(field: typeof CHANGED_FIELDS[number], value: Persi
 
 function changedFields(current: PersistentServiceRecord, requested: PersistentServiceRecord): string[] {
   return CHANGED_FIELDS.filter(field => !equal(comparableFieldValue(field, current), comparableFieldValue(field, requested)))
+}
+
+/** Persist an approved config plan without lifecycle control requests. */
+export async function commitManagedConfigBatch(
+  items: readonly ManagedBatchCommitItem[],
+  deps: ServiceCommandDeps,
+  options: ManagedBatchCommitOptions = {},
+): Promise<DefinitionCommandResult[]> {
+  let snapshot: ServiceCommandSnapshot
+  try {
+    snapshot = options.offline
+      ? { services: [], externalClaims: [] }
+      : await (deps.snapshot ?? (() => defaultSnapshot(deps)))()
+  }
+  catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    throw new Error(`dependency_failed: service command dependency failed: ${message}`)
+  }
+  const requiresListenerClaims = items.some(item => !!item.record.listen && typeof (item.record.listen.resolvedPort ?? item.record.listen.port) === 'number')
+  const previous = new Map(items
+    .filter(item => item.operation === 'replace')
+    .map(item => [item.record.uid, undefined as PersistentServiceRecord | undefined]))
+  try {
+    const committed = await withRegistryTransaction({
+      dir: deps.registryDir,
+      externalClaims: options.offline
+        ? snapshot.externalClaims
+        : () => currentExternalClaims(deps, snapshot, requiresListenerClaims),
+    }, async (transaction) => {
+      for (const item of items) {
+        if (item.operation === 'replace')
+          previous.set(item.record.uid, transaction.records.find(record => record.uid === item.record.uid))
+      }
+      const mutations = items.filter(item => {
+        if (item.operation === 'create')
+          return true
+        const current = previous.get(item.record.uid)
+        return !current || changedFields(current, item.record).length > 0
+      })
+      if (mutations.length === 0)
+        options.verifyPlan?.(transaction.records)
+      const written = mutations.length ? await transaction.applyManagedBatch(mutations, options.verifyPlan) : []
+      const byUid = new Map(written.map(record => [record.uid, record]))
+      return items.map(item => byUid.get(item.record.uid) ?? previous.get(item.record.uid)!)
+    })
+    return committed.map(record => {
+      const before = previous.get(record.uid)
+      if (!before)
+        return { ok: true, uid: record.uid, action: 'created' as const }
+      const changed = changedFields(before, record)
+      return { ok: true, uid: record.uid, action: changed.length ? 'updated' as const : 'unchanged' as const, ...(changed.length ? { changedFields: changed } : {}) }
+    })
+  }
+  catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    if (/claim conflict|conflict/.test(message))
+      throw new Error(`claim_conflict: ${message}`)
+    throw new Error(`mutation_failed: ${message}`)
+  }
 }
 
 async function daemonStateIsAbsent(rpxDir: string): Promise<boolean> {

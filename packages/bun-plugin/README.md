@@ -76,11 +76,11 @@ const config: ProxyOptions = {
 startProxy(config)
 ```
 
-In case you are trying to start multiple proxies, you may use this configuration:
+For multiple proxies, pass this object directly to `startProxies`:
 
 ```ts
-// rpx.config.{ts,js}
 import type { ProxyOptions } from '@vuact/rpx'
+import { startProxies } from '@vuact/rpx'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -118,7 +118,7 @@ const config: ProxyOptions = {
   verbose: true,
 }
 
-export default config
+await startProxies(config)
 ```
 
 ### CLI
@@ -130,50 +130,25 @@ rpx --help
 rpx --version
 ```
 
-## Configuration
+## Project Service Configuration
 
-The Reverse Proxy can be configured using a `rpx.config.ts` _(or `rpx.config.js`)_ file and it will be automatically loaded when running the `reverse-proxy` command.
+Use a top-level `sites` array with the rpx CLI; it is imported only through an
+explicit command path:
 
 ```ts
-// rpx.config.{ts,js}
-import type { ProxyOptions } from '@vuact/rpx'
-import os from 'node:os'
-import path from 'node:path'
-
-const config: ProxyOptions = {
-  from: 'localhost:5173',
-  to: 'stacks.localhost',
-
-  https: {
-    domain: 'stacks.localhost',
-    hostCertCN: 'stacks.localhost',
-    caCertPath: path.join(os.homedir(), '.stacks', 'ssl', `stacks.localhost.ca.crt`),
-    certPath: path.join(os.homedir(), '.stacks', 'ssl', `stacks.localhost.crt`),
-    keyPath: path.join(os.homedir(), '.stacks', 'ssl', `stacks.localhost.crt.key`),
-    altNameIPs: ['127.0.0.1'],
-    altNameURIs: ['localhost'],
-    organizationName: 'stacksjs.org',
-    countryName: 'US',
-    stateName: 'California',
-    localityName: 'Playa Vista',
-    commonName: 'stacks.localhost',
-    validityDays: 180,
-    verbose: false,
-  },
-
-  verbose: false,
+export default {
+  sites: [
+    { id: 'web', to: 'web.localhost', cwd: '.', command: ['bun', 'run', 'dev'] },
+  ],
 }
-
-export default config
 ```
-
-Then run:
 
 ```bash
-./rpx start
+rpx start --config ./rpx.config.ts
 ```
 
-To learn more, head over to the [documentation](https://reverse-proxy.sh/).
+For proxy library options, use `startProxy` or `startProxies` directly as in the
+library examples above. To learn more, head over to the [documentation](https://reverse-proxy.sh/).
 
 ## Testing
 

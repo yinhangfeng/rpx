@@ -37,6 +37,7 @@ describe('buildSiteStatus', () => {
       activity: { lastAccess: 1700000000000, activeHttp: 2, activeWebSockets: 1 },
       capabilities: caps,
       publicUrl: 'https://demo.localhost',
+      dashboardUrl: 'https://demo.localhost/__rpx__/',
     })
     expect(dto.state).toBe('running')
     expect(dto.pid).toBe(4242)
@@ -47,6 +48,60 @@ describe('buildSiteStatus', () => {
     expect(dto.activity).toEqual({ activeHttp: 2, activeWebSockets: 1, lastAccess: 1700000000000 })
     expect(dto.capabilities).toEqual({ canStart: true, canRestart: true, canStop: true, canTailLogs: true })
     expect(dto.publicUrl).toBe('https://demo.localhost')
+    expect(dto.dashboardUrl).toBe('https://demo.localhost/__rpx__/')
+    expect(isSiteStatusDto(dto)).toBe(true)
+  })
+
+  it('projects the exact persistent registration JSON without the compatibility source field', () => {
+    const persistent = entry({
+      source: 'registry',
+      pid: 4242,
+      sleepingSinceAt: '2026-09-20T00:00:00.000Z',
+    })
+    const { source: _source, ...registration } = persistent
+
+    const dto = buildSiteStatus({ entry: persistent, capabilities: caps })
+
+    expect(dto.registration).toEqual(registration)
+    expect(dto.registration).not.toHaveProperty('source')
+    expect(isSiteStatusDto(dto)).toBe(true)
+  })
+
+  it('omits registration JSON for an ephemeral service', () => {
+    const dto = buildSiteStatus({ entry: entry({ persistence: 'ephemeral' }), capabilities: caps })
+
+    expect(dto.registration).toBeUndefined()
+    expect(isSiteStatusDto(dto)).toBe(true)
+  })
+
+  it('rejects a registration payload with the non-persisted source field', () => {
+    const dto = buildSiteStatus({ entry: entry({ source: 'registry' }), capabilities: caps })
+
+    expect(isSiteStatusDto({
+      ...dto,
+      registration: { ...dto.registration, source: 'registry' },
+    })).toBe(false)
+  })
+
+  it('carries direct and unresolved relationship summaries through the stable DTO', () => {
+    const relationships = {
+      dependencies: [{
+        uid: 'b'.repeat(32),
+        id: 'api',
+        host: 'api.localhost',
+        state: 'running' as const,
+        siteUrl: 'https://api.localhost',
+        dashboardUrl: 'https://api.localhost/__rpx__/',
+        alias: 'api',
+      }],
+      usedBy: [{ uid: 'c'.repeat(32), host: 'web.localhost', state: 'sleeping' as const }],
+      unresolvedDependencies: [
+        { selector: 'host:cache.localhost', alias: 'cache', state: 'missing' as const },
+        { selector: 'id:api', state: 'ambiguous' as const },
+      ],
+    }
+    const dto = buildSiteStatus({ entry: entry(), capabilities: caps, relationships })
+    expect(dto.relationships).toEqual(relationships)
     expect(isSiteStatusDto(dto)).toBe(true)
   })
 
@@ -159,6 +214,39 @@ describe('buildGlobalStatus', () => {
     expect(dto.daemon.instanceId).toBe('inst-1')
     expect(dto.dashboard.management!.urls).toEqual(['https://192.168.1.20:7777'])
     expect(isGlobalStatusDto(dto)).toBe(true)
+  })
+
+  it('rejects malformed nested relationship values', () => {
+    const valid = buildSiteStatus({
+      entry: entry(),
+      capabilities: caps,
+      relationships: {
+        dependencies: [{ uid: 'b'.repeat(32), host: 'api.localhost', state: 'running' }],
+        usedBy: [],
+        unresolvedDependencies: [],
+      },
+    })
+    expect(isSiteStatusDto({
+      ...valid,
+      relationships: {
+        ...valid.relationships,
+        dependencies: [{ ...valid.relationships!.dependencies[0], extra: true }],
+      },
+    })).toBe(false)
+    expect(isSiteStatusDto({
+      ...valid,
+      relationships: {
+        ...valid.relationships,
+        dependencies: [{ ...valid.relationships!.dependencies[0], state: 'unknown' }],
+      },
+    })).toBe(false)
+    expect(isSiteStatusDto({
+      ...valid,
+      relationships: {
+        ...valid.relationships,
+        unresolvedDependencies: [{ selector: 'id:api', state: 'unknown' }],
+      },
+    })).toBe(false)
   })
 
   it('rejects malformed DTOs via validators', () => {

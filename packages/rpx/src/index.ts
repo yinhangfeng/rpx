@@ -18,12 +18,15 @@ export type { DashboardConfig, DashboardOptions, ManagementConfig } from './dash
 export {
   DAEMON_HTTP_PORT_DISABLED,
   DAEMON_HTTPS_PORT_DISABLED,
+  DEFAULT_DAEMON_STARTUP_TIMEOUT_MS,
+  DEFAULT_DISCOVERY_IDLE_TIMEOUT_MS,
+  DEFAULT_DISCOVERY_TLDS,
   defaultDaemonMachineConfig,
   defaultMachineConfig,
   loadMachineConfig,
   resolveDaemonMachineConfig,
 } from './machine-config'
-export type { DaemonMachineConfig, MachineConfig } from './machine-config'
+export type { DaemonMachineConfig, DaemonOnDemandConfig, MachineConfig } from './machine-config'
 
 export { buildGlobalStatus, buildSiteStatus, isGlobalStatusDto, isSiteStatusDto } from './dashboard-status'
 export type {
@@ -325,15 +328,25 @@ export type { ControlRequestExecution, DaemonControlRequest, DaemonControlReques
 
 export {
   expandConfigServiceInputs,
+  loadConfigManagedSites,
   materializeManagedSiteConfigs,
   normalizeManagedServiceInput,
   validateManagedSiteConflicts,
   validateAgainstRegistry,
 } from './managed-site'
-export type { ExpandConfigServiceInputsDeps, ManagedServiceInput, ManagedServiceInputDeps, NormalizedManagedServiceInput } from './managed-site'
+export type {
+  ExpandConfigServiceInputsDeps,
+  ManagedServiceInput,
+  ManagedServiceInputDeps,
+  NormalizedConfigManagedSite,
+  NormalizedManagedServiceInput,
+} from './managed-site'
 
-export { executeConfigBatch, executeDefinitionCommand } from './service-commands'
-export type { ConfigBatchResult, DefinitionCommand, DefinitionCommandResult, NormalizedStaticServiceInput, ServiceCommandDeps, ServiceCommandSnapshot } from './service-commands'
+export { commitManagedConfigBatch, executeConfigBatch, executeDefinitionCommand } from './service-commands'
+export type { ConfigBatchResult, DefinitionCommand, DefinitionCommandResult, ManagedBatchCommitItem, ManagedBatchCommitOptions, NormalizedStaticServiceInput, ServiceCommandDeps, ServiceCommandSnapshot } from './service-commands'
+
+export { planConfigBatch, validateConfigBatchSelectorAssumptions } from './config-batch'
+export type { ConfigBatchPlan, ConfigBatchPlanItem, ConfigBatchSelectorAssumption, PlanConfigBatchOptions } from './config-batch'
 
 export { cleanup } from './start'
 

@@ -13,6 +13,36 @@ const siteBootstrap = {
     command: ['pnpm', 'dev'],
     cwd: '/home/dev/demo',
     env: { NODE_ENV: 'development' },
+    registration: {
+      uid: 'a'.repeat(32),
+      kind: 'managed',
+      persistence: 'persistent',
+      createdAt: '2026-09-20T00:00:00.000Z',
+      command: ['pnpm', 'dev'],
+      cwd: '/home/dev/demo',
+      idleTimeoutMs: 1800000,
+      generation: 1,
+    },
+    relationships: {
+      dependencies: [{
+        uid: 'b'.repeat(32),
+        id: 'api',
+        host: 'api.localhost',
+        state: 'running',
+        siteUrl: 'https://api.localhost',
+        dashboardUrl: 'https://api.localhost/__rpx__/',
+        alias: 'api',
+      }],
+      usedBy: [{
+        uid: 'c'.repeat(32),
+        id: 'web',
+        host: 'web.localhost',
+        state: 'sleeping',
+        siteUrl: 'https://web.localhost',
+        dashboardUrl: 'https://web.localhost/__rpx__/',
+      }],
+      unresolvedDependencies: [{ selector: 'host:cache.localhost', alias: 'cache', state: 'missing' }],
+    },
     activity: { activeHttp: 0, activeWebSockets: 0, lastAccess: 0 },
     capabilities: { canStart: false, canRestart: true, canStop: true, canTailLogs: true },
   },
@@ -50,6 +80,70 @@ describe('renderDashboardHtml', () => {
     expect(sitePage).toContain('id="detail-container"')
   })
 
+  it('renders a same-tab target Dashboard link for every linkable global row', async () => {
+    const row = {
+      ...siteBootstrap.status,
+      dashboardUrl: 'https://demo.localhost/__rpx__/',
+    }
+    const html = await htmlOf(renderDashboardHtml({
+      scope: 'global',
+      bootstrap: { scope: 'global', status: { services: [row] } },
+      sitePath: '/__rpx__',
+    }))
+    expect(html).toContain('\"dashboardUrl\":\"https://demo.localhost/__rpx__/\"')
+    expect(html).toContain('class="service-row-link"')
+    expect(html).not.toContain('fetch(statusUrl(_expandedUid))')
+    expect(html).not.toContain('id="detail-container"')
+  })
+
+  it('leaves a global row without a target Dashboard URL unlinked', async () => {
+    const html = await htmlOf(renderDashboardHtml({
+      scope: 'global',
+      bootstrap: { scope: 'global', status: { services: [{ ...siteBootstrap.status, dashboardUrl: undefined }] } },
+      sitePath: '/__rpx__',
+    }))
+    expect(html).toContain('s.dashboardUrl ?')
+  })
+
+  it('includes relationship detail sections with two safe target links', async () => {
+    const html = await htmlOf(renderDashboardHtml({ scope: 'site', bootstrap: siteBootstrap, sitePath: '/__rpx__' }))
+    for (const expected of [
+      'Dependencies', 'Used by', 'Unresolved dependencies', 'Open site', 'Open dashboard',
+      'target="_blank"', 'rel="noopener noreferrer"',
+      'https://api.localhost', 'https://api.localhost/__rpx__/',
+    ])
+      expect(html).toContain(expected)
+  })
+
+  it('does not put relationships into a status bootstrap when they are absent', async () => {
+    const html = await htmlOf(renderDashboardHtml({
+      scope: 'site',
+      bootstrap: { scope: 'site', status: { ...siteBootstrap.status, relationships: undefined } },
+      sitePath: '/__rpx__',
+    }))
+    expect(html).not.toContain('\"relationships\":')
+  })
+
+  it('renders a Registration region from escaped formatted registration JSON', async () => {
+    const html = await htmlOf(renderDashboardHtml({ scope: 'site', bootstrap: siteBootstrap, sitePath: '/__rpx__' }))
+
+    expect(html).toContain('Registration')
+    expect(html).toContain('data-region="registration"')
+    expect(html).toContain('esc(JSON.stringify(registration, null, 2))')
+    expect(html).toContain('\"registration\":{')
+    expect(html).toContain('\"idleTimeoutMs\":1800000')
+  })
+
+  it('uses a shared idle label that reports active connections instead of elapsed idle time', async () => {
+    const html = await htmlOf(renderDashboardHtml({ scope: 'site', bootstrap: siteBootstrap, sitePath: '/__rpx__' }))
+
+    expect(html).toContain('function idleLabel(s)')
+    expect(html).toContain("return active ? 'active' : fmtMs(s.idleMs)")
+    expect(html).toContain('globalCell(s, idleLabel(s))')
+    expect(html).toContain('setText(cells[7], idleLabel(s))')
+    expect(html).toContain("fmtMs(s.uptimeMs) + ' / ' + idleLabel(s)")
+  })
+
   it('cannot be broken out of the bootstrap script tag', async () => {
     const evil = '</script><img src=x onerror=alert(1)>'
     const html = await htmlOf(renderDashboardHtml({
@@ -62,14 +156,15 @@ describe('renderDashboardHtml', () => {
     expect(html).toContain('\\u003c/script\\u003e')
   })
 
-  it('includes the back link and open-service link in the page script', async () => {
+  it('keeps the site open-service link but removes in-page global detail navigation', async () => {
     const html = await htmlOf(renderDashboardHtml({
       scope: 'global',
       bootstrap: { scope: 'global', status: { services: [] } },
       sitePath: '/__rpx__',
     }))
-    expect(html).toContain('data-action="back"')
     expect(html).toContain('data-field="open-link"')
+    expect(html).not.toContain('data-action="back"')
+    expect(html).not.toContain('fetch(statusUrl(_expandedUid))')
   })
 
   it('injects the configured site path for status endpoint marker', async () => {

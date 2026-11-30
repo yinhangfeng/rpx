@@ -143,7 +143,7 @@ myproject/
   │   ├── server.crt
   │   └── server.key
   ├── src/
-  ├── rpx.config.ts
+  ├── proxy-options.ts
   └── ...
 ```
 
@@ -151,8 +151,9 @@ Then reference them in your configuration:
 
 ```ts
 import path from 'node:path'
+import { startProxy } from '@vuact/rpx'
 
-export default {
+await startProxy({
   from: 'localhost:3000',
   to: 'myapp.test',
   https: {
@@ -160,5 +161,5 @@ export default {
     keyPath: path.join(__dirname, 'certs', 'server.key'),
     caCertPath: path.join(__dirname, 'certs', 'ca.crt'),
   }
-}
+})
 ```

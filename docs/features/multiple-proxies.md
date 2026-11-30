@@ -11,11 +11,11 @@ rpx supports running multiple proxies simultaneously, allowing you to work with 
 
 ## Configuration
 
-You can set up multiple proxies in your configuration file:
+Pass a proxy-options object directly to `startProxies`:
 
 ```ts
-// rpx.config.ts
 import type { ReverseProxyOptions } from '@vuact/rpx'
+import { startProxies } from '@vuact/rpx'
 
 const config: ReverseProxyOptions = {
   // Shared HTTPS settings for all proxies
@@ -47,12 +47,12 @@ const config: ReverseProxyOptions = {
   verbose: false,
 }
 
-export default config
+await startProxies(config)
 ```
 
 ## Launching Multiple Proxies
 
-When you run rpx with a configuration that includes multiple proxies, it will:
+When you start rpx with a configuration that includes multiple proxies, it will:
 
 1. Start all proxies defined in the configuration
 2. Configure hosts file entries for each domain
@@ -62,14 +62,9 @@ When you run rpx with a configuration that includes multiple proxies, it will:
 To start multiple proxies:
 
 ```bash
-# Using the CLI with config file
-rpx start
-
-# Or programmatically
 import { startProxies } from '@vuact/rpx'
-import config from './rpx.config'
 
-startProxies(config)
+await startProxies(config)
 ```
 
 ## Single-Port Mode

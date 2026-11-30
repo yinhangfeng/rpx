@@ -24,6 +24,30 @@ export interface SiteCapabilities {
   canTailLogs: boolean
 }
 
+/** A directly related service, projected for Dashboard navigation and status. */
+export interface DashboardRelationshipTarget {
+  uid: string
+  id?: string
+  host: string
+  state: DashboardServiceState
+  siteUrl?: string
+  dashboardUrl?: string
+  alias?: string
+}
+
+/** A dependency selector that does not currently identify one service. */
+export interface DashboardUnresolvedDependency {
+  selector: string
+  alias?: string
+  state: 'missing' | 'ambiguous'
+}
+
+export interface DashboardRelationshipsDto {
+  dependencies: DashboardRelationshipTarget[]
+  usedBy: DashboardRelationshipTarget[]
+  unresolvedDependencies: DashboardUnresolvedDependency[]
+}
+
 export interface SiteStatusDto {
   uid: string
   id?: string
@@ -46,7 +70,12 @@ export interface SiteStatusDto {
   createdAt?: string
   generation?: number
   listener?: Exclude<RegistryEntry['listen'], false | undefined>
+  /** Current persistent registry record, matching the on-disk registration JSON. */
+  registration?: Omit<RegistryEntry, 'source'>
   publicUrl?: string
+  /** Target-specific reserved-prefix Dashboard URL, when the service is publicly reachable. */
+  dashboardUrl?: string
+  relationships?: DashboardRelationshipsDto
   activity: SiteActivityDto
   capabilities: SiteCapabilities
 }
@@ -91,6 +120,18 @@ export interface BuildSiteStatusInput {
     logs: boolean
   }
   publicUrl?: string
+  dashboardUrl?: string
+  relationships?: DashboardRelationshipsDto
+}
+
+function registrationFor(entry: RegistryEntry): Omit<RegistryEntry, 'source'> | undefined {
+  if (entry.persistence !== 'persistent')
+    return undefined
+  const { source: _source, ...registration } = entry
+  // Registry records are persisted as JSON. Re-serializing this in-memory
+  // compatibility view drops undefined fields, yielding the exact on-disk
+  // object shape rather than a DTO object with undefined-only keys.
+  return JSON.parse(JSON.stringify(registration)) as Omit<RegistryEntry, 'source'>
 }
 
 /**
@@ -159,6 +200,13 @@ export function buildSiteStatus(input: BuildSiteStatusInput): SiteStatusDto {
     dto.id = entry.id
   if (input.publicUrl)
     dto.publicUrl = input.publicUrl
+  if (input.dashboardUrl)
+    dto.dashboardUrl = input.dashboardUrl
+  if (input.relationships)
+    dto.relationships = input.relationships
+  const registration = registrationFor(entry)
+  if (registration)
+    dto.registration = registration
   if (site?.uptimeMs !== undefined)
     dto.uptimeMs = site.uptimeMs
   if (site?.idleMs !== undefined)
@@ -253,20 +301,75 @@ function hasOnlyKeys(value: Record<string, unknown>, keys: readonly string[]): b
 const SITE_KEYS = [
   'uid', 'id', 'host', 'kind', 'persistence', 'state', 'pid', 'uptimeMs', 'idleMs',
   'idleTimeoutMs', 'error', 'upstream', 'upstreamPort', 'ports', 'pathRewrites',
-  'command', 'cwd', 'env', 'createdAt', 'generation', 'listener', 'publicUrl',
+  'command', 'cwd', 'env', 'createdAt', 'generation', 'listener', 'registration', 'publicUrl', 'dashboardUrl', 'relationships',
   'activity', 'capabilities',
 ]
+
+const DASHBOARD_STATES: readonly DashboardServiceState[] = ['sleeping', 'starting', 'running', 'failed', 'active']
+const RELATIONSHIP_TARGET_KEYS = ['uid', 'id', 'host', 'state', 'siteUrl', 'dashboardUrl', 'alias']
+const UNRESOLVED_DEPENDENCY_KEYS = ['selector', 'alias', 'state']
+const RELATIONSHIPS_KEYS = ['dependencies', 'usedBy', 'unresolvedDependencies']
+
+function isOptionalString(value: unknown): boolean {
+  return value === undefined || typeof value === 'string'
+}
+
+function isJsonValue(value: unknown): boolean {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean')
+    return true
+  if (typeof value === 'number')
+    return Number.isFinite(value)
+  if (Array.isArray(value))
+    return value.every(isJsonValue)
+  if (!isPlainObject(value))
+    return false
+  return Object.values(value).every(isJsonValue)
+}
+
+function isRegistration(value: unknown): boolean {
+  return isPlainObject(value) && !('source' in value) && isJsonValue(value)
+}
+
+function isRelationshipTarget(value: unknown): value is DashboardRelationshipTarget {
+  return isPlainObject(value)
+    && hasOnlyKeys(value, RELATIONSHIP_TARGET_KEYS)
+    && typeof value.uid === 'string' && value.uid.length > 0
+    && typeof value.host === 'string' && value.host.length > 0
+    && typeof value.state === 'string' && DASHBOARD_STATES.includes(value.state as DashboardServiceState)
+    && isOptionalString(value.id)
+    && isOptionalString(value.siteUrl)
+    && isOptionalString(value.dashboardUrl)
+    && isOptionalString(value.alias)
+}
+
+function isUnresolvedDependency(value: unknown): value is DashboardUnresolvedDependency {
+  return isPlainObject(value)
+    && hasOnlyKeys(value, UNRESOLVED_DEPENDENCY_KEYS)
+    && typeof value.selector === 'string' && value.selector.length > 0
+    && isOptionalString(value.alias)
+    && (value.state === 'missing' || value.state === 'ambiguous')
+}
+
+function isRelationshipsDto(value: unknown): value is DashboardRelationshipsDto {
+  return isPlainObject(value)
+    && hasOnlyKeys(value, RELATIONSHIPS_KEYS)
+    && Array.isArray(value.dependencies) && value.dependencies.every(isRelationshipTarget)
+    && Array.isArray(value.usedBy) && value.usedBy.every(isRelationshipTarget)
+    && Array.isArray(value.unresolvedDependencies) && value.unresolvedDependencies.every(isUnresolvedDependency)
+}
 
 export function isSiteStatusDto(value: unknown): value is SiteStatusDto {
   if (!isPlainObject(value) || !hasOnlyKeys(value, SITE_KEYS))
     return false
-  const states: string[] = ['sleeping', 'starting', 'running', 'failed', 'active']
   return typeof value.uid === 'string' && value.uid.length > 0
     && typeof value.host === 'string'
     && (value.kind === 'managed' || value.kind === 'static')
     && (value.persistence === 'persistent' || value.persistence === 'ephemeral')
-    && typeof value.state === 'string' && states.includes(value.state)
+    && typeof value.state === 'string' && DASHBOARD_STATES.includes(value.state as DashboardServiceState)
     && (value.pid === null || typeof value.pid === 'number')
+    && (value.registration === undefined || isRegistration(value.registration))
+    && isOptionalString(value.dashboardUrl)
+    && (value.relationships === undefined || isRelationshipsDto(value.relationships))
     && isPlainObject(value.activity)
     && isPlainObject(value.capabilities)
 }

@@ -1,5 +1,5 @@
 import type { ListenerTarget } from './registry'
-import type { ProxyConfig, SiteConfig, SiteRouteTemplate } from './types'
+import type { ConfigManagedSiteInput, ProjectSitesConfig, SiteConfig, SiteRouteTemplate } from './types'
 import { realpath as defaultRealpath } from 'node:fs/promises'
 import { dirname, isAbsolute, resolve } from 'node:path'
 import { tryLoadConfig as defaultTryLoadConfig } from 'bunfig'
@@ -52,8 +52,15 @@ export interface ManagedServiceInputDeps {
 }
 
 export interface ExpandConfigServiceInputsDeps extends ManagedServiceInputDeps {
-  config?: Pick<ProxyConfig, 'onDemand'>
-  tryLoadConfig?: (path: string, defaults: ProxyConfig) => Promise<Pick<ProxyConfig, 'onDemand'> | null | undefined>
+  config?: ProjectSitesConfig
+  tryLoadConfig?: (path: string, defaults: ProjectSitesConfig) => Promise<ProjectSitesConfig | null | undefined>
+}
+
+export interface NormalizedConfigManagedSite {
+  index: number
+  ref?: string
+  dependsOn: string[]
+  input: NormalizedManagedServiceInput
 }
 
 function isValidId(value: string): boolean {
@@ -98,7 +105,7 @@ function normalizeManagedListener(
   return normalized
 }
 
-function managedSiteToInput(site: SiteConfig, cwdBase?: string): ManagedServiceInput {
+function managedSiteToInput(site: ConfigManagedSiteInput | SiteConfig, cwdBase?: string): ManagedServiceInput {
   const cwd = site.cwd ?? site.dir
   if (!cwd)
     throw new Error('managed config item requires cwd')
@@ -117,8 +124,6 @@ function managedSiteToInput(site: SiteConfig, cwdBase?: string): ManagedServiceI
     selfRegisters: site.selfRegisters,
     listen: site.listen,
     listenPortStart: site.listenPortStart,
-    dependsOn: site.dependsOn,
-    dependsOnSelector: site.dependsOnSelector,
   }
 }
 
@@ -236,30 +241,48 @@ export async function normalizeManagedServiceInput(
 
 export async function expandConfigServiceInputs(
   path: string,
-  selectedId?: string,
   deps: ExpandConfigServiceInputsDeps = {},
 ): Promise<NormalizedManagedServiceInput[]> {
-  const loaded: Pick<ProxyConfig, 'onDemand'> = deps.config
-  ?? await (deps.tryLoadConfig ?? defaultTryLoadConfig)(path, {} as ProxyConfig)
-  ?? {}
-  const sites = loaded.onDemand?.sites ?? []
-
-  const selectedSites = selectedId
-    ? sites.filter(site => site.id === selectedId)
-    : sites
-
-  if (selectedId && selectedSites.length === 0)
-    throw new Error(`missing managed site id: ${selectedId}`)
-
-  const normalized = await Promise.all(
-    selectedSites.map(site => normalizeManagedServiceInput(
-      managedSiteToInput(site, dirname(path)),
-      deps,
-    )),
-  )
-
+  const normalized = (await loadConfigManagedSites(path, deps)).map(site => site.input)
   validateManagedSiteConflicts(normalized)
   return normalized
+}
+
+export async function loadConfigManagedSites(
+  path: string,
+  deps: ExpandConfigServiceInputsDeps = {},
+): Promise<NormalizedConfigManagedSite[]> {
+  const loaded: ProjectSitesConfig = deps.config
+  ?? await (deps.tryLoadConfig ?? defaultTryLoadConfig)(path, {} as ProjectSitesConfig)
+  ?? {}
+  assertProjectSitesConfig(loaded)
+  const sites = loaded.sites ?? []
+
+  return Promise.all(sites.map(async (site, index) => {
+    if ('dependsOnSelector' in site && site.dependsOnSelector !== undefined)
+      throw new Error('config managed site does not accept dependsOnSelector')
+    if (site.dependsOn && (!Array.isArray(site.dependsOn) || site.dependsOn.some(dep => typeof dep !== 'string')))
+      throw new Error('config managed site dependsOn must be an array of dependency strings')
+
+    return {
+      index,
+      ref: site.ref,
+      dependsOn: site.dependsOn ?? [],
+      input: await normalizeManagedServiceInput(managedSiteToInput(site, dirname(path)), deps),
+    }
+  }))
+}
+
+function assertProjectSitesConfig(value: ProjectSitesConfig): void {
+  if ('onDemand' in value)
+    throw new Error('rpx project config uses removed onDemand; move onDemand.sites to top-level sites')
+
+  const unsupported = Object.keys(value).find(key => key !== 'sites')
+  if (unsupported)
+    throw new Error(`rpx project config only supports top-level sites; unsupported key: ${unsupported}`)
+
+  if (value.sites !== undefined && !Array.isArray(value.sites))
+    throw new Error('rpx project config sites must be an array')
 }
 
 export function validateManagedSiteConflicts(sites: NormalizedManagedServiceInput[]): void {

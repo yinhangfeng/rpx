@@ -1,8 +1,8 @@
-import type { ProxyConfig } from './types'
+import type { ProjectSitesConfig, ProxyConfig } from './types'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { loadConfig, tryLoadConfig } from 'bunfig'
-import { expandConfigServiceInputs, materializeManagedSiteConfigs } from './managed-site'
+import { loadConfig } from 'bunfig'
+import { loadConfigManagedSites, materializeManagedSiteConfigs } from './managed-site'
 
 export const defaultConfig: ProxyConfig = {
   from: 'localhost:5173',
@@ -42,24 +42,9 @@ export async function getConfig(): Promise<ProxyConfig> {
   return _config
 }
 
-export interface LoadConfigFileOptions {
-  selectSiteId?: string
-}
-
-export async function loadConfigFile(path: string, options: LoadConfigFileOptions = {}): Promise<ProxyConfig> {
-  const loaded = (await tryLoadConfig(path, defaultConfig)) ?? defaultConfig
-
-  if (loaded.onDemand?.sites) {
-    const selected = await expandConfigServiceInputs(path, options.selectSiteId, {
-      config: loaded,
-    })
-    loaded.onDemand = {
-      ...loaded.onDemand,
-      sites: materializeManagedSiteConfigs(selected),
-    }
-  }
-
-  return loaded
+export async function loadConfigFile(path: string): Promise<ProjectSitesConfig> {
+  const sites = (await loadConfigManagedSites(path)).map(site => site.input)
+  return { sites: materializeManagedSiteConfigs(sites) as ProjectSitesConfig['sites'] }
 }
 
 // For backwards compatibility - synchronous access with default fallback

@@ -151,6 +151,22 @@ export function createDashboardSiteMiddleware(deps: DashboardSiteDeps): (req: Re
       return null
     }
     const pathname = url.pathname
+
+    // Dashboard HTML is self-contained, but browsers may still request the
+    // origin's conventional favicon after rendering it. That request is not
+    // under the reserved prefix, so without this guard it would fall through
+    // to the on-demand proxy path and boot a sleeping site. Only absorb the
+    // browser image fallback when its same-page referrer is this Dashboard.
+    if (pathname === '/favicon.ico' && req.method === 'GET' && req.headers.get('sec-fetch-dest') === 'image') {
+      try {
+        const refererPath = new URL(req.headers.get('referer') ?? '').pathname
+        if (refererPath === prefix || refererPath.startsWith(`${prefix}/`))
+          return new Response(null, { status: 204, headers: { 'cache-control': 'no-store' } })
+      }
+      catch {
+        // A missing or malformed Referer is not a Dashboard subresource.
+      }
+    }
     if (pathname !== prefix && !pathname.startsWith(`${prefix}/`))
       return null
 

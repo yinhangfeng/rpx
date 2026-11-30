@@ -1,4 +1,4 @@
-import type { BaseProxyConfig, OnDemandSitesConfig } from '../src/types'
+import skillMarkdown from '../../../skills/rpx/SKILL.md' with { type: 'text' }
 import { readFile, realpath } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import * as process from 'node:process'
@@ -10,21 +10,19 @@ const packageDirectory = resolveCliPackageDirectory(import.meta.url)
 if (packageDirectory)
   process.chdir(packageDirectory)
 import { CLI } from '@stacksjs/clapp'
-import { tryLoadConfig } from 'bunfig'
-import { config, defaultConfig, loadConfigFile } from '../src/config'
 import type { ManagedServiceInput } from '../src/managed-site'
-import { normalizeManagedServiceInput } from '../src/managed-site'
+import { loadConfigManagedSites, normalizeManagedServiceInput } from '../src/managed-site'
+import { planConfigBatch, validateConfigBatchSelectorAssumptions } from '../src/config-batch'
 import type { DaemonControlResult, DaemonRuntimeStatus, DaemonState, WriteControlRequestOptions } from '../src/daemon-control'
 import { readDaemonState, removeControlRequest, waitForControlResult, writeControlRequest } from '../src/daemon-control'
 import {
   defaultDaemonSpawnCommand, defaultOnDemandDaemonSpawnCommand, ensureDaemonRunning, getDaemonPidPath, getDaemonRpxDir,
   isDaemonRunning, readDaemonPid, reconcileDevelopmentDnsOnIdle, runDaemon, stopDaemon,
 } from '../src/daemon'
-import { processManager } from '../src/process-manager'
 import { getRegistryDir, readAll, removePersistentService } from '../src/registry'
 import type { ListenerTarget } from '../src/registry'
 import type { DefinitionCommand, DefinitionCommandResult, ServiceCommandDeps } from '../src/service-commands'
-import { executeConfigBatch, executeDefinitionCommand } from '../src/service-commands'
+import { commitManagedConfigBatch, executeDefinitionCommand } from '../src/service-commands'
 import type { PersistentServiceRecord } from '../src/service-identity'
 import { createLogTail } from '../src/log-tail'
 import { renderQrTerminal } from '../src/qrcode'
@@ -89,6 +87,7 @@ interface ServiceOptions {
   follow?: boolean
   f?: boolean
   dependsOn?: string[]
+  json?: boolean
 }
 
 function rawValues(name: string, optional = false): Array<string | null> {
@@ -294,6 +293,26 @@ function publicUrl(service: ServiceView): string | undefined {
   return `${target.protocol ?? 'https'}://${address}:${target.resolvedPort}`
 }
 
+interface CommandJson {
+  ok: boolean
+  verb: 'start' | 'register' | 'stop' | 'restart' | 'unregister'
+  action?: string
+  uid?: string | null
+  id?: string | null
+  url?: string | null
+  state?: string | null
+  pid?: number | null
+  skipSpawn?: boolean
+  restarted?: boolean
+  changedFields?: string[] | null
+  code?: string | null
+  message?: string
+}
+
+function emitJson(value: unknown): void {
+  console.log(JSON.stringify(value, null, 2))
+}
+
 function positiveInteger(value: string | number | undefined, name: string): number | undefined {
   if (value === undefined) return undefined
   const n = Number(value)
@@ -361,6 +380,16 @@ async function manage(verb: 'start' | 'stop' | 'restart' | 'logs' | 'unregister'
     // raced between the scan and the remove.
     await removePersistentService(service.uid, service.generation, { dir: registryDir })
   }
+  if (opts.json) {
+    emitJson({
+      ok: true,
+      verb,
+      action: { start: 'started', stop: 'stopped', restart: 'restarted', unregister: 'unregistered' }[verb],
+      uid: service.uid, id: service.id ?? null,
+      url: publicUrl(service) ?? null, state: service.state ?? null, pid: service.pid ?? null,
+    } satisfies CommandJson)
+    return
+  }
   console.log(`${{ start: 'started', stop: 'stopped', restart: 'restarted', unregister: 'unregistered' }[verb]} ${label}`)
 }
 
@@ -389,17 +418,19 @@ async function define(verb: 'start' | 'register', token: string | undefined, opt
   if (!opts.from && (opts.cleanUrls || opts.changeOrigin)) throw new Error('--clean-urls and --change-origin require static --from registration')
   if (opts.from && (rawValues('env').length || opts.idleTimeout !== undefined || opts.upstreamPort !== undefined || checkCwdChoice() !== undefined)) throw new Error('managed process options are not valid for static registration')
   if (opts.config && separator >= 0) throw new Error('--config and a command after -- are mutually exclusive')
-  if (opts.config && (token || opts.uid || opts.to || opts.cwd || cwdKey() !== undefined || opts.from || rawValues('env').length || rawValues('depends-on').length || opts.listenPort !== undefined || opts.listenPortStart !== undefined || opts.listenProtocol !== undefined || opts.listenAddress !== undefined || opts.listen === false || opts.idleTimeout !== undefined || opts.upstreamPort !== undefined || checkCwdChoice() !== undefined)) throw new Error('--config accepts only --id filtering and --force, not definition overrides')
+  if (opts.config && (token || opts.uid || opts.id || opts.to || opts.cwd || cwdKey() !== undefined || opts.from || rawValues('env').length || rawValues('depends-on').length || opts.listenPort !== undefined || opts.listenPortStart !== undefined || opts.listenProtocol !== undefined || opts.listenAddress !== undefined || opts.listen === false || opts.idleTimeout !== undefined || opts.upstreamPort !== undefined || checkCwdChoice() !== undefined)) throw new Error('--config accepts only --force; register may additionally use --skip-spawn')
+  if (verb === 'start' && opts.config && opts.skipSpawn) throw new Error('start --config does not accept --skip-spawn')
   if (verb === 'start' && !opts.config && separator < 0 && !opts.from) return manage('start', token, opts)
   if (opts.from && (verb !== 'register' || separator >= 0 || !opts.to)) throw new Error('static registration requires --from and --to without command argv')
   if (!opts.from && !opts.config && commandArgv.length === 0) throw new Error('register requires a command after -- or --config')
   const uid = await definitionUid(token, opts)
   const { rpxDir, registryDir } = paths(opts)
-  const deps: ServiceCommandDeps = { rpxDir, registryDir, beforeRestart: ({ changedFields }) => { console.log(`changed fields: ${changedFields.join(', ')}`) } }
+  const deps: ServiceCommandDeps = { rpxDir, registryDir, beforeRestart: ({ changedFields }) => { if (!opts.json) console.log(`changed fields: ${changedFields.join(', ')}`) } }
   let lastService: ServiceView | undefined
+  const batchRows: CommandJson[] = []
   deps.control = async (request) => {
     const state = await ensureServiceDaemon(opts)
-    if (request.action === 'restart') console.log(`restarting ${request.uid!.slice(0, 8)} (definition changed)`)
+    if (request.action === 'restart' && !opts.json) console.log(`restarting ${request.uid!.slice(0, 8)} (definition changed)`)
     const base = { controlDir: join(rpxDir, 'control.d'), daemonInstanceId: state.instanceId }
     const result = await controlResult(request.action === 'create-ephemeral'
       ? { ...base, action: request.action, definition: request.definition! }
@@ -407,9 +438,28 @@ async function define(verb: 'start' | 'register', token: string | undefined, opt
     lastService = result.service
     return result.outcome === 'applied' ? { ok: true } : { ok: false, code: result.error?.code, message: result.error?.message }
   }
+  const buildRow = (result: DefinitionCommandResult, id?: string, url?: string): CommandJson => ({
+    ok: result.ok,
+    verb,
+    action: verb === 'start' ? result.action === 'unchanged' ? 'already running' : result.ok ? 'started' : undefined : result.ok ? 'registered' : undefined,
+    uid: (result.uid ?? lastService?.uid) ?? null, id: id ?? lastService?.id ?? null,
+    url: url ?? null, state: lastService?.state ?? null, pid: lastService?.pid ?? null,
+    skipSpawn: opts.skipSpawn || undefined,
+    restarted: result.restarted || undefined, changedFields: result.changedFields ?? null,
+    code: result.code ?? null, message: result.message,
+  })
   const render = async (result: DefinitionCommandResult, id?: string) => {
     const resultUid = result.uid ?? lastService?.uid
-    if (!result.ok) throw new Error(`${result.code}: ${result.message}${resultUid ? `; uid=${resultUid}; logs: ${join(rpxDir, 'sites', `${resultUid}.log`)}` : ''}`)
+    if (!result.ok) {
+      if (opts.json) {
+        const row = buildRow(result, id)
+        if (!row.message) row.message = `${result.code}: ${result.message}${resultUid ? `; uid=${resultUid}; logs: ${join(rpxDir, 'sites', `${resultUid}.log`)}` : ''}`
+        if (opts.config) { batchRows.push(row); emitJson(batchRows); process.exit(1) }
+        emitJson(row)
+        process.exit(1)
+      }
+      throw new Error(`${result.code}: ${result.message}${resultUid ? `; uid=${resultUid}; logs: ${join(rpxDir, 'sites', `${resultUid}.log`)}` : ''}`)
+    }
     if (verb === 'register' && !opts.skipSpawn) {
       const state = await ensureServiceDaemon(opts)
       const deadline = Date.now() + 5000
@@ -428,6 +478,13 @@ async function define(verb: 'start' | 'register', token: string | undefined, opt
       const entry = current.find(record => record.uid === resultUid)
       if (entry) url = publicUrl(entry)
     }
+    if (opts.json) {
+      const row = buildRow(result, id, url)
+      if (opts.config) { batchRows.push(row); lastService = undefined; return }
+      emitJson(row)
+      lastService = undefined
+      return
+    }
     if (result.changedFields?.length && !result.restarted) console.log(`changed fields: ${result.changedFields.join(', ')}`)
     const action = verb === 'start' ? result.action === 'unchanged' ? 'already running' : 'started' : 'registered'
     console.log(`${action} ${resultUid?.slice(0, 8) ?? '-'}${id ? ` (${id})` : ''}${url ? ` ${url}` : ''}${opts.skipSpawn ? ' (daemon spawn skipped)' : ''}`)
@@ -435,15 +492,57 @@ async function define(verb: 'start' | 'register', token: string | undefined, opt
   }
   if (opts.config) {
     const configPath = resolve(originalCwd, opts.config)
-    const loaded = await tryLoadConfig(configPath, defaultConfig)
-    const all = loaded?.onDemand?.sites ?? []
-    const selected = opts.id === undefined ? all : all.filter(site => site.id === opts.id)
-    if (!selected.length) throw new Error(opts.id === undefined ? 'config contains no service items' : `missing config item id: ${opts.id}`)
-    for (const site of selected) {
-      const input = await normalizeInput({ ...site, cwd: site.cwd ?? site.dir!, cwdBase: dirname(configPath) })
-      const batch = await executeConfigBatch([{ verb, force: opts.force === true, input }], deps)
-      await render(batch.results[0]!, site.id)
+    const sites = await loadConfigManagedSites(configPath)
+    const plan = await planConfigBatch(sites, await registryRecords(registryDir), {
+      verb,
+      force: opts.force === true,
+      configDir: dirname(configPath),
+    })
+    const committed = await commitManagedConfigBatch(plan.commitItems, deps, {
+      offline: opts.skipSpawn,
+      verifyPlan: records => validateConfigBatchSelectorAssumptions(records, plan.selectorAssumptions),
+    })
+    const batchUids = new Map(plan.items.filter(item => item.uid).map(item => [item.uid!, item.index]))
+    const dependencyIndexes = new Set<number>()
+    for (const item of plan.items) {
+      for (const dependency of item.input.dependsOn ?? []) {
+        const index = batchUids.get(dependency.uid)
+        if (index !== undefined)
+          dependencyIndexes.add(index)
+      }
     }
+    const labels = new Map(plan.items.map(item => [
+      item.index,
+      (item.ref ?? item.input.id ?? item.input.to ?? item.uid?.slice(0, 8) ?? 'ephemeral')
+        + (dependencyIndexes.has(item.index) ? ' [dependency]' : ''),
+    ]))
+    if (verb === 'register') {
+      for (const [index, item] of plan.items.entries()) {
+        if (!item.persistent)
+          continue
+        await render(committed.filter(result => result.uid === item.uid)[0]!, labels.get(index))
+      }
+      if (opts.json) emitJson(batchRows)
+      return
+    }
+
+    const state = await ensureServiceDaemon(opts)
+    const current = await registryRecords(registryDir)
+    for (const index of plan.startOrder) {
+      const item = plan.items.find(candidate => candidate.index === index)!
+      const label = labels.get(index)
+      const result = item.persistent
+        ? await controlResult({ controlDir: join(rpxDir, 'control.d'), daemonInstanceId: state.instanceId, action: 'start', uid: item.uid!, generation: current.find(record => record.uid === item.uid)!.generation })
+        : await controlResult({ controlDir: join(rpxDir, 'control.d'), daemonInstanceId: state.instanceId, action: 'create-ephemeral', definition: item.input })
+      lastService = result.service
+      if (result.outcome !== 'applied') {
+        await render({ ok: false, uid: item.uid, code: result.error?.code, message: result.error?.message }, label)
+        if (opts.json) return
+        return
+      }
+      await render({ ok: true, uid: item.uid, action: 'started' }, label)
+    }
+    if (opts.json) emitJson(batchRows)
     return
   }
   let definition: DefinitionCommand
@@ -489,7 +588,7 @@ function selectorOptions(command: ReturnType<CLI['command']>) {
 for (const verb of ['start', 'register'] as const) {
   selectorOptions(cli.command(`${verb} [selector]`, verb === 'start' ? 'Create and start a service, or start an existing selector' : 'Register a persistent service definition'))
     .option('--force', 'Create or update using the highest-priority identity')
-    .option('--config <path>', 'Read service parameters from a config; --id filters items')
+    .option('--config <path>', 'Read all managed service parameters from a config batch')
     .option('--from <upstream>', 'Static route upstream (register only)')
     .option('--listen-protocol <protocol>', 'Dedicated listener protocol: http or https')
     .option('--listen-address <address>', 'Dedicated listener address')
@@ -502,6 +601,7 @@ for (const verb of ['start', 'register'] as const) {
     .option('--clean-urls', 'Static route clean URLs')
     .option('--change-origin', 'Static route Origin rewriting')
     .option('--skip-spawn', 'Do not spawn the daemon for registration')
+    .option('--json', 'Emit machine-readable JSON instead of a human summary')
     .action((token: string | undefined, opts: ServiceOptions) => define(verb, token, opts))
 }
 for (const verb of ['stop', 'restart', 'logs', 'unregister'] as const) {
@@ -593,50 +693,6 @@ selectorOptions(cli.command('sites [selector]', 'List services, or show one sele
     for (const row of rows) printServiceRow(row, view, opts.long)
   })
 
-cli.command('watch:start <proxy>', 'Start the dev server for a specific proxy')
-  .option('--verbose', 'Enable verbose logging')
-  .action(async (proxyId: string, options: { verbose?: boolean }) => {
-    const proxyConfig = isMultiProxyConfig(config)
-      ? config.proxies.find((p: BaseProxyConfig) => p.to === proxyId || `${p.from}-${p.to}` === proxyId)
-      : config.to === proxyId ? config : null
-    if (!proxyConfig?.start) {
-      console.error('No watch configuration found for proxy: ' + proxyId)
-      process.exit(1)
-    }
-    try {
-      await processManager.startProcess(proxyId, proxyConfig.start, options.verbose)
-      console.log('Started dev server for ' + proxyId)
-    }
-    catch (error) {
-      console.error('Failed to start dev server for ' + proxyId + ':', error)
-      process.exit(1)
-    }
-  })
-cli.command('watch:stop <proxy>', 'Stop the dev server for a specific proxy')
-  .option('--verbose', 'Enable verbose logging')
-  .action(async (proxyId: string, options: { verbose?: boolean }) => {
-    try {
-      await processManager.stopProcess(proxyId, options.verbose)
-      console.log('Stopped dev server for ' + proxyId)
-    }
-    catch (error) {
-      console.error('Failed to stop dev server for ' + proxyId + ':', error)
-      process.exit(1)
-    }
-  })
-cli.command('watch:stopall', 'Stop all running dev servers')
-  .option('--verbose', 'Enable verbose logging')
-  .action(async (options: { verbose?: boolean }) => {
-    try {
-      await processManager.stopAll(options.verbose)
-      console.log('Stopped all dev servers')
-    }
-    catch (error) {
-      console.error('Failed to stop all dev servers:', error)
-      process.exit(1)
-    }
-  })
-
 interface GatewayCliOptions {
   sitesDir?: string
   certsDir?: string
@@ -699,16 +755,6 @@ cli.command('gateway', 'Serve every app fragment under a sites.d directory on :8
     }
   })
 
-async function resolveOnDemandSitesConfig(rootsCsv?: string, configFile?: string): Promise<OnDemandSitesConfig> {
-  const loaded = configFile ? await loadConfigFile(configFile).catch(() => null) : null
-  const base: OnDemandSitesConfig = { ...(loaded?.onDemand ?? {}), enabled: true }
-  if (!configFile && !rootsCsv) base.roots = []
-  if (rootsCsv) {
-    const roots = parseList(rootsCsv)
-    if (roots.length) base.roots = roots
-  }
-  return base
-}
 interface DaemonStartOptions extends ServiceOptions {
   httpsPort?: number | string
   httpPort?: number | string
@@ -716,8 +762,6 @@ interface DaemonStartOptions extends ServiceOptions {
   certsDir?: string
   onDemand?: boolean
   foreground?: boolean
-  roots?: string
-  config?: string
   workers?: number | string
   verbose?: boolean
 }
@@ -732,11 +776,8 @@ cli.command('daemon:start', 'Start the rpx daemon as a background process (binds
   .option('--workers <n>', 'Run as a multi-core cluster of N worker processes (requires --no-on-demand)')
   .option('--foreground', 'Run attached to this terminal instead of spawning the background daemon (logs stay on stdout/stderr)')
   .option('--no-on-demand', 'Legacy plain-proxy mode: no service control channel, no site supervision (on-demand is the default)')
-  .option('--config <path>', 'Explicit on-demand config')
-  .option('--roots <dirs>', 'Comma-separated discovery roots')
   .option('--verbose', 'Enable verbose logging')
   .example('rpx daemon:start')
-  .example('rpx daemon:start --roots ~/Code,~/work')
   .example('rpx daemon:start --foreground')
   .action(async (opts: DaemonStartOptions) => {
     try {
@@ -748,8 +789,6 @@ cli.command('daemon:start', 'Start the rpx daemon as a background process (binds
       const listenStart = listenPortStart(opts.listenPortStart)
       if ((workers ?? 1) > 1 && onDemand)
         throw new Error('on-demand service control requires a single worker; pass --no-on-demand for cluster mode')
-      if (!onDemand && (opts.roots || opts.config))
-        throw new Error('--roots / --config require on-demand mode (drop --no-on-demand)')
 
       const { rpxDir, registryDir } = paths(opts)
 
@@ -766,10 +805,7 @@ cli.command('daemon:start', 'Start the rpx daemon as a background process (binds
         // process must have exactly one signal owner: runDaemon below.
         process.removeAllListeners('SIGINT')
         process.removeAllListeners('SIGTERM')
-        const onDemandSites = onDemand
-          ? await resolveOnDemandSitesConfig(opts.roots, opts.config ? resolve(originalCwd, opts.config) : undefined)
-          : undefined
-        const handle = await runDaemon({ rpxDir, registryDir, httpsPort, httpPort, hostname: opts.hostname, productionCerts: opts.certsDir ? { certsDir: opts.certsDir } : undefined, workers, listenPortStart: listenStart, onDemandSites, onDemand, verbose: opts.verbose ?? true })
+        const handle = await runDaemon({ rpxDir, registryDir, httpsPort, httpPort, hostname: opts.hostname, productionCerts: opts.certsDir ? { certsDir: opts.certsDir } : undefined, workers, listenPortStart: listenStart, onDemand, verbose: opts.verbose ?? true })
         await handle.done
         process.exit(0)
       }
@@ -788,8 +824,6 @@ cli.command('daemon:start', 'Start the rpx daemon as a background process (binds
       if (listenStart !== undefined) spawnCommand.push('--listen-port-start', String(listenStart))
       if (opts.certsDir) spawnCommand.push('--certs-dir', opts.certsDir)
       if (workers !== undefined) spawnCommand.push('--workers', String(workers))
-      if (opts.roots) spawnCommand.push('--roots', opts.roots)
-      if (opts.config) spawnCommand.push('--config', resolve(originalCwd, opts.config))
       if (opts.verbose !== false) spawnCommand.push('--verbose')
 
       const ensured = await ensureDaemonRunning({
@@ -916,10 +950,21 @@ cli.command('dashboard', 'Print dashboard console URLs and a QR code')
     if (opts.open)
       openInBrowser(urls[0]!)
   })
+cli.command('skill', 'Print instructions for AI coding agents to use rpx')
+  .action(() => {
+    if (cli.args.length) throw new Error('skill does not accept arguments')
+    process.stdout.write(skillMarkdown)
+  })
 cli.command('version', 'Show the CLI version').action(() => { console.log(version) })
 cli.version(version)
 cli.help()
 cli.run().catch((error: unknown) => {
-  console.error(error instanceof Error ? error.message : String(error))
+  const message = error instanceof Error ? error.message : String(error)
+  if (rawArgs.includes('--json')) {
+    const verb = ['start', 'register', 'stop', 'restart', 'unregister'].includes(rawArgs[0] ?? '') ? rawArgs[0] as CommandJson['verb'] : undefined
+    console.log(JSON.stringify({ ok: false, ...(verb ? { verb } : {}), code: (error as { code?: string })?.code ?? null, message }, null, 2))
+    process.exit(1)
+  }
+  console.error(message)
   process.exit(1)
 })

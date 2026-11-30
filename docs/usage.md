@@ -35,11 +35,11 @@ const config: ReverseProxyOptions = {
 startProxy(config)
 ```
 
-In case you are trying to start multiple proxies, you may use this configuration:
+For multiple proxies, pass this object directly to `startProxies` from application code:
 
 ```ts
-// rpx.config.{ts,js}
 import type { ReverseProxyOptions } from '@vuact/rpx'
+import { startProxies } from '@vuact/rpx'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -70,7 +70,7 @@ const config: ReverseProxyOptions = {
   verbose: true,
 }
 
-export default config
+await startProxies(config)
 ```
 
 ## CLI

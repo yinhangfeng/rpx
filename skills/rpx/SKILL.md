@@ -58,16 +58,30 @@ daemon 默认以后台进程运行（detach；绑定 :443 + :80），开机或 d
 
 ```bash
 rpx daemon:start
-rpx daemon:start --roots ~/Code,~/work
 ```
 
 - 默认就是 **on-demand 受管服务控制**模式；重复执行幂等（daemon 存活时只报 already running，不会重复拉起）。
 - `--foreground` 以前台方式运行（日志留在终端），用于调试或 systemd/pm2/k8s 等**进程管理器**——管理器场景必须显式带 `--foreground`，否则它会认为进程立即退出。
-- `--no-on-demand` 选择遗留纯代理模式（无控制通道、无站点监管）；`--workers <n>` 多核集群（n>1）必须与 `--no-on-demand` 组合。
+- `--no-on-demand` 选择遗留纯代理模式（无控制通道、无站点监管），并对本次启动禁用目录自动发现；它不修改机器配置。`--workers <n>` 多核集群（n>1）必须与 `--no-on-demand` 组合。
 - rpx 没有 `daemon:install`/`daemon:uninstall`，也不会安装 systemd/launchd 单元；只有用户明确要求开机/登录自启时，才使用外部服务管理器（ExecStart 用 `rpx daemon:start --foreground`）。
 - 服务命令会在需要时自动拉起 daemon；如果已有 daemon 是遗留模式（不支持服务控制），用 `rpx daemon:stop && rpx daemon:start` 重启。
 
-`daemon:start` 的其他常用选项：`--roots <dirs>`（逗号分隔的发现根目录）、`--config <path>`（显式 on-demand 配置）、`--listen-port-start <port>`（自动专用监听器的默认起始端口）、`--https-port`/`--http-port`/`--hostname`（网关绑定，`--http-port 0` 关闭 HTTP 重定向，两个共享端口都传 0 则只跑专用监听器，适合非 root 调试）、`--certs-dir <path>`（按域名 SNI 的真实 PEM 证书目录）。
+目录自动发现是共享的机器级策略，配置在 `<rpx-dir>/config.json`（默认 `~/.stacks/rpx/config.json`）的 `daemon.onDemand`：对象存在即开启，`roots` 必填，缺省时不扫描未知主机。示例：
+
+```json
+{
+  "daemon": {
+    "startupTimeoutMs": 120000,
+    "onDemand": {
+      "roots": ["~/work", "~/Code"],
+      "tlds": ["localhost", "test"],
+      "idleTimeoutMs": 1800000
+    }
+  }
+}
+```
+
+root 目录暂不存在不是错误，只是不发现项目；修改该文件后需重启 daemon。已 `register` 的服务优先于自动发现。`daemon:start` 的其他常用选项：`--listen-port-start <port>`（自动专用监听器的默认起始端口）、`--https-port`/`--http-port`/`--hostname`（网关绑定，`--http-port 0` 关闭 HTTP 重定向，两个共享端口都传 0 则只跑专用监听器，适合非 root 调试）、`--certs-dir <path>`（按域名 SNI 的真实 PEM 证书目录）。
 
 ```bash
 rpx daemon:status          # pid、pid 文件、daemon.log 路径、已注册主机
@@ -180,29 +194,44 @@ rpx register --id demo \
 
 ## 导入显式配置
 
-只通过显式路径加载配置；不会搜索 cwd/父目录。
+只通过显式路径加载配置；不会搜索 cwd/父目录。每次都处理整个
+顶层 `sites` 批次，而不是按 `id` 筛选。该文件只是增量导入，未出现的
+本机服务不会被停止或删除。
 
 ```bash
-rpx daemon:start --config ./rpx.config.ts
-rpx register --config ./rpx.config.ts            # 持久化全部 item
-rpx register --config ./rpx.config.ts --id demo  # 按 id 过滤
+rpx register --config ./rpx.config.ts
+rpx register --config ./rpx.config.ts --skip-spawn
 rpx start --config ./rpx.config.ts
-rpx start --force --config ./rpx.config.ts --id demo
+rpx start --force --config ./rpx.config.ts
 ```
 
-`--config` 和 `--` 之后的 argv 命令互斥；除 `--force` 和 `--id` 过滤外，任何定义覆盖项都不能与 `--config` 组合。相对值（如 `cwd`）从配置文件所在目录解析。配置 item 只是等价的参数集，不是单独的服务种类：身份自由的 item 在 `start` 下是 ephemeral，在 `register` 下被拒绝。
+`--config` 不能与 `--id`、位置 selector、`--` 后命令或其他定义覆盖项组合；
+只有 `--force` 可更新已有定义。`start --config --skip-spawn` 被拒绝，
+`register --config --skip-spawn` 只提交 sleeping 定义。
 
 ```ts
 export default {
-  onDemand: {
-    sites: [
-      { id: 'web', to: 'web.localhost', cwd: './apps/web', command: ['pnpm', 'dev'], idleTimeoutMs: 30 * 60 * 1000 },
-      { cwd: './worker', cwdKey: 'worker', command: ['pnpm', 'dev'], listen: { port: 8443 } },
-      { cwd: './preview', command: ['pnpm', 'dev'] }, // 身份自由 → ephemeral
-    ],
-  },
+  sites: [
+    { ref: 'api', id: 'project-api', to: 'api.localhost', cwd: './apps/api', command: ['pnpm', 'dev'] },
+    {
+      ref: 'web', id: 'project-web', cwd: './apps/web',
+      dependsOn: ['ref:api', 'auth=id:shared-auth'],
+      env: { API_BASE: '${api.url}', AUTH_BASE: '${auth.url}' },
+      command: ['pnpm', 'dev'],
+    },
+  ],
 }
 ```
+
+`ref` 是当前配置文件内唯一的临时标签，不写入注册表。`ref:api` 只指向同文件
+的 `ref: 'api'`，并自动使用 `api` 作为依赖 alias，因此 `${api.url}` 可用于
+环境变量。普通 `id:`、`host:`、`cwd:`、uid/port selector 仍按现有语义工作，且
+可以命中同批 site；它们与 `ref:` 共用 alias 命名空间。
+
+rpx 在写入前会验证整个批次的 ref、claims、selector、依赖环，失败时没有任何
+定义写入、daemon control 或进程启动。成功后持久化定义在一个事务内提交；
+`start` 按依赖拓扑顺序启动，独立项保留声明顺序。启动阶段失败不会回滚已提交
+定义或停止已启动前置依赖，可用普通 selector 命令重试。
 
 完整字段表见 [configuration](../../docs/config.md#service-parameters)。
 
@@ -297,7 +326,7 @@ rpx dashboard --json     # 机器可读输出
 --from <upstream>               静态路由上游（仅 register；配合 --to）
 --clean-urls                    仅静态路由
 --change-origin                 仅静态路由
---config <path>                 从 onDemand.sites 读取参数
+--config <path>                 读取完整顶层 sites 配置批次
 --skip-spawn                    注册但不拉起 daemon
 ```
 
@@ -308,7 +337,6 @@ rpx dashboard --json     # 机器可读输出
 这些命令不属于按需服务生命周期，按需使用：
 
 - `rpx gateway` — 生产网关：把某个 `sites.d` 目录下每个 `<slug>.json` 应用片段合并，统一在 :80/:443 上提供服务。关键选项：`--sites-dir`、`--certs-dir`、`--https-port`/`--http-port`、`--no-https`（仅 HTTP）、LAN 生产模式的 `--local-ca-dir`/`--local-ca-hosts`/`--local-ca-ips`/`--install-trust`、`--max-tls-contexts`。这与按需 daemon 是不同入口，面向多应用生产部署。
-- `rpx watch:start <proxy>` / `rpx watch:stop <proxy>` / `rpx watch:stopall` — 针对**库配置(`rpx.config.ts` 的 `proxies`/`start`)**里定义的某个 proxy 启停其 dev server。`<proxy>` 用 `to`（或 `<from>-<to>`）匹配。这套 `watch:*` 面向库形态的 proxy 配置，与 uid/selector 受管服务模型是两条线，不要与 `start`/`stop <selector>` 混用。
 - `rpx dns:reconcile` — 清理 macOS 上遗留的 DNS override（域名作用域解析器留下的陈旧条目）。
 
 ## 生命周期规则

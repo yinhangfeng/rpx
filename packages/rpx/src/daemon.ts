@@ -16,7 +16,7 @@
  * paths are reachable without touching `~/.stacks/rpx` or :443.
  */
 /* eslint-disable no-console */
-import type { LocalCaConfig, OnDemandSitesConfig, OnDemandTlsConfig, PathRewrite, ProductionTlsConfig, ProxyOptions, SSLConfig, TlsOption } from './types'
+import type { LocalCaConfig, OnDemandTlsConfig, PathRewrite, ProductionTlsConfig, ProxyOptions, SSLConfig, TlsOption } from './types'
 import type { DefaultTlsContext } from './sni'
 import type { OnNoRoute, ProxyRoute, ProxyServer as ProxyServerLike } from './proxy-handler'
 import { spawn as nodeSpawn } from 'node:child_process'
@@ -34,7 +34,7 @@ import { createDashboardSiteMiddleware, startManagementListener } from './dashbo
 import type { ActionResult, ActionVerb, ManagementListenerHandle } from './dashboard-server'
 import { renderDashboardHtml } from './dashboard-page'
 import { buildGlobalStatus, buildSiteStatus, publicUrlForEntry } from './dashboard-status'
-import type { GlobalStatusDto, SiteStatusDto } from './dashboard-status'
+import type { DashboardRelationshipTarget, DashboardRelationshipsDto, DashboardUnresolvedDependency, GlobalStatusDto, SiteStatusDto } from './dashboard-status'
 import { version } from './version'
 import { log } from './logger'
 import {
@@ -84,6 +84,7 @@ import { debugLog, execSudoSync, shouldReusePort } from './utils'
 import { applyControlRequest, claimControlRequestExecution, completeControlRequestExecution, listControlRequests, readDaemonState, removeControlRequest, recoverControlRequestsForOtherDaemonInstances, removeDaemonState, writeDaemonState } from './daemon-control'
 import { DedicatedListenerRegistry } from './dedicated-listeners'
 import { promoteDependencySelectors } from './dependencies'
+import { effectiveDependencyUids, parseDependencySelector, resolveRawSelector, resolveSelector } from './dependency-selectors'
 import type { DedicatedListenerHandle, ListenerTargetDeps } from './dedicated-listeners'
 import type { ProxyFetchHandler } from './proxy-handler'
 import { removeEphemeralClaims, writeEphemeralClaims } from './daemon-control'
@@ -139,12 +140,6 @@ export interface DaemonOptions {
   localCa?: LocalCaConfig
   /** Memory guard on the live SNI set; see `SharedProxyConfig.maxTlsContexts`. */
   maxTlsContexts?: number
-  /**
-   * On-demand sites: lazily boot a project's dev server the first time its host
-   * is visited and proxy to it (Valet/puma-dev style). Opt-in via `enabled`.
-   * Only honored by the single-process daemon (ignored when `workers > 1`).
-   */
-  onDemandSites?: OnDemandSitesConfig
   /** Enable persistent registry-owned process management. */
   onDemand?: boolean
   /**
@@ -611,9 +606,13 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   // daemon mirrors every line to the terminal; a detached child's terminal is
   // /dev/null and the line lands in the file only.
   const daemonLogger = installDaemonFileLogger(rpxDir)
-  // Machine-level config (<rpxDir>/config.json): shared ports + dashboard.
+  // Machine-level config (<rpxDir>/config.json): shared ports, dashboard, and
+  // optional convention discovery. Read it once; CLI flags/tests may still
+  // override explicitly transient daemon properties.
   // Read once; explicit opts override the file (CLI flags/tests/embedders).
   const machineConfig = await loadMachineConfig(rpxDir)
+  const discoveryConfig = opts.onDemand === false ? undefined : machineConfig.daemon.onDemand
+  const onDemandEnabled = opts.onDemand === true || discoveryConfig !== undefined
   const httpsPort = opts.httpsPort ?? machineConfig.daemon.httpsPort
   const httpPort = opts.httpPort ?? machineConfig.daemon.httpPort
   // `https: false`: plain HTTP on `httpPort`, nothing on `httpsPort`.
@@ -676,7 +675,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   if (workers > 1) {
     if (plainHttp)
       throw new Error('rpx daemon: https: false is not supported with workers > 1 (the cluster shares the HTTPS port only); run a single process')
-    if (opts.onDemand || opts.onDemandSites?.enabled)
+    if (onDemandEnabled)
       throw new Error('rpx daemon: on-demand process management requires workers=1')
     return runDaemonCoordinator(opts, { rpxDir, registryDir, httpsPort, httpPort, hostname, verbose, gcIntervalMs, workers })
   }
@@ -741,7 +740,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     debugLog('daemon', `stale hosts GC on start failed: ${err}`, verbose)
   })
   let initialEntries = await readAll(registryDir, verbose)
-  if (opts.onDemand || opts.onDemandSites?.enabled) {
+  if (onDemandEnabled) {
     const startedAt = new Date().toISOString()
     for (const entry of initialEntries) {
       if (isManagedEntry(entry) && (entry.from !== undefined || entry.pid !== undefined))
@@ -790,8 +789,8 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   const onDemandCertHosts = new Set<string>()
   const managedResolver = createManagedSiteResolver(initialEntries)
   for (const entry of initialEntries) live.set(entry.uid!, entry)
-  const discoveryResolver = opts.onDemandSites?.enabled
-    ? createSiteResolver({ ...opts.onDemandSites, sites: [] })
+  const discoveryResolver = discoveryConfig
+    ? createSiteResolver(discoveryConfig)
     : null
   const resolver = {
     resolve: (host: string) => managedResolver.resolve(host) ?? discoveryResolver?.resolve(host) ?? null,
@@ -799,8 +798,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     list: () => [...managedResolver.list!(), ...(discoveryResolver?.list?.() ?? [])],
   }
   let onNoRoute: OnNoRoute | undefined
-  if (opts.onDemand || opts.onDemandSites?.enabled) {
-    const startupTimeoutMs = opts.onDemandSites?.startupTimeoutMs
+  if (onDemandEnabled) {
     supervisor = new SiteSupervisor({
       ...opts.supervisorOptions,
       checkCwdOnIdleDefault: opts.supervisorOptions?.checkCwdOnIdleDefault ?? machineConfig.daemon.checkCwdOnIdle,
@@ -813,7 +811,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       registryDir,
       rpxDir,
       verbose,
-      startupTimeoutMs,
+      startupTimeoutMs: machineConfig.daemon.startupTimeoutMs,
       // The routing table is rebuilt in place on every registry change; the
       // closure reads the current value so "is this host live yet?" stays fresh.
       isHostRoutable: host => matchHostList(routingTable, host) !== undefined,
@@ -881,7 +879,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   const fetchHandler = createProxyFetchHandler(getRoute, verbose, onNoRoute)
   const wsHandler = createProxyWebSocketHandler(verbose)
   const dedicatedListeners = new DedicatedListenerRegistry()
-  const daemonListenPortStart = opts.listenPortStart ?? opts.onDemandSites?.listenPortStart ?? machineConfig.daemon.listenPortStart
+  const daemonListenPortStart = opts.listenPortStart ?? machineConfig.daemon.listenPortStart
   const dedicatedRoutes = new Map<string, ProxyRoute>()
   const dedicatedTls = new Map<string, { cert: string, key: string }>()
   const dedicatedTlsIps = new Set<string>()
@@ -903,20 +901,22 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     return live.get(uid) ?? ephemeral.get(uid)
   }
 
-  function siteDtoForEntry(entry: RegistryEntry): SiteStatusDto {
+  function siteDtoBaseForEntry(entry: RegistryEntry): SiteStatusDto {
     const sites = supervisor?.list() ?? []
     const site = sites.find(item => item.uid === entry.uid)
     const activity = supervisor?.activitySnapshotFor(entry.uid!)
     const managed = entry.kind !== 'static'
     const state = site?.state ?? (managed ? 'sleeping' : 'active')
     const running = state === 'running' || state === 'starting'
+    const publicUrl = publicUrlForEntry(entry)
     return buildSiteStatus({
       entry,
       site: site
         ? { state: site.status, pid: site.pid, uptimeMs: site.uptimeMs, idleMs: site.idleMs, ports: site.ports, error: site.error }
         : undefined,
       activity,
-      publicUrl: publicUrlForEntry(entry),
+      publicUrl,
+      ...(publicUrl ? { dashboardUrl: dashboardUrlForSite(publicUrl) } : {}),
       capabilities: {
         start: managed && !running,
         restart: managed && running,
@@ -924,6 +924,90 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
         logs: managed,
       },
     })
+  }
+
+  function dashboardUrlForSite(siteUrl: string): string | undefined {
+    if (!dashOpts)
+      return undefined
+    try {
+      const url = new URL(siteUrl)
+      url.pathname = `${dashOpts.sitePath}/`
+      url.search = ''
+      url.hash = ''
+      return url.toString()
+    }
+    catch {
+      return undefined
+    }
+  }
+
+  function relationshipTarget(entry: RegistryEntry, alias?: string): DashboardRelationshipTarget {
+    const status = siteDtoBaseForEntry(entry)
+    const dashboardUrl = status.publicUrl ? dashboardUrlForSite(status.publicUrl) : undefined
+    const target: DashboardRelationshipTarget = {
+      uid: status.uid,
+      ...(status.id ? { id: status.id } : {}),
+      host: status.host,
+      state: status.state,
+      ...(status.publicUrl ? { siteUrl: status.publicUrl } : {}),
+      ...(dashboardUrl ? { dashboardUrl } : {}),
+      ...(alias ? { alias } : {}),
+    }
+    return target
+  }
+
+  function dependencyAlias(owner: RegistryEntry, targetUid: ServiceUid, entries: readonly RegistryEntry[]): string | undefined {
+    const direct = owner.dependsOn?.find(edge => edge.uid === targetUid)
+    if (direct?.alias)
+      return direct.alias
+    return owner.dependsOnSelector?.find(edge => edge.alias && resolveRawSelector(entries, edge.selector) === targetUid)?.alias
+  }
+
+  function unresolvedDependencies(owner: RegistryEntry, entries: readonly RegistryEntry[]): DashboardUnresolvedDependency[] {
+    const unresolved: DashboardUnresolvedDependency[] = []
+    for (const edge of owner.dependsOnSelector ?? []) {
+      try {
+        const resolution = resolveSelector(entries, parseDependencySelector(edge.selector))
+        if (resolution.kind !== 'match') {
+          unresolved.push({
+            selector: edge.selector,
+            ...(edge.alias ? { alias: edge.alias } : {}),
+            state: resolution.kind === 'ambiguous' ? 'ambiguous' : 'missing',
+          })
+        }
+      }
+      catch {
+        unresolved.push({
+          selector: edge.selector,
+          ...(edge.alias ? { alias: edge.alias } : {}),
+          state: 'missing',
+        })
+      }
+    }
+    return unresolved
+  }
+
+  function relationshipsForEntry(owner: RegistryEntry, entries: readonly RegistryEntry[]): DashboardRelationshipsDto | undefined {
+    const byUid = new Map(entries.filter((entry): entry is RegistryEntry & { uid: ServiceUid } => !!entry.uid).map(entry => [entry.uid, entry]))
+    const dependencies = effectiveDependencyUids(owner, entries)
+      .map(uid => byUid.get(uid))
+      .filter((entry): entry is RegistryEntry & { uid: ServiceUid } => !!entry)
+      .map(entry => relationshipTarget(entry, dependencyAlias(owner, entry.uid, entries)))
+    const usedBy = entries
+      .filter(entry => entry.uid && entry.uid !== owner.uid && effectiveDependencyUids(entry, entries).includes(owner.uid!))
+      .map(entry => relationshipTarget(entry, dependencyAlias(entry, owner.uid!, entries)))
+    const unresolved = unresolvedDependencies(owner, entries)
+    return dependencies.length || usedBy.length || unresolved.length
+      ? { dependencies, usedBy, unresolvedDependencies: unresolved }
+      : undefined
+  }
+
+  function siteDtoForEntry(entry: RegistryEntry, entries = entriesForStatus()): SiteStatusDto {
+    const dto = siteDtoBaseForEntry(entry)
+    const relationships = relationshipsForEntry(entry, entries)
+    if (relationships)
+      dto.relationships = relationships
+    return dto
   }
 
   /**
@@ -1349,7 +1433,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     refreshRoutes()
   }
 
-  if (opts.onDemand || opts.onDemandSites?.enabled) {
+  if (onDemandEnabled) {
     try {
       await reconcileDedicatedListeners(initialEntries)
     }
@@ -1593,7 +1677,8 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   }
 
   function globalStatus(): GlobalStatusDto {
-    const services = entriesForStatus().map(siteDtoForEntry)
+    const entries = entriesForStatus()
+    const services = entries.map(entry => siteDtoForEntry(entry, entries))
     const sharedPorts = [httpsServer?.port, httpServer?.port].filter((port): port is number => typeof port === 'number')
     return buildGlobalStatus({
       services,
@@ -1727,12 +1812,12 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   )
 
   const controlDir = path.join(rpxDir, 'control.d')
-  if (opts.onDemand) {
+  if (onDemandEnabled) {
     const gatewayServer = plainHttp ? httpServer : httpsServer
     await recoverControlRequestsForOtherDaemonInstances(controlDir, daemonInstanceId)
     await withRegistryTransaction({ dir: registryDir }, async () => {
       await snapshotClaims()
-      await writeDaemonState({ rpxDir, instanceId: daemonInstanceId, pid: process.pid, onDemand: true, sharedPorts: [httpsServer?.port, httpServer?.port].filter((port): port is number => typeof port === 'number'), sharedGatewayPort: gatewayServer && typeof gatewayServer.port === 'number' ? gatewayServer.port : null, startupTimeoutMs: opts.onDemandSites?.startupTimeoutMs ?? 120_000, listenPortStart: daemonListenPortStart })
+      await writeDaemonState({ rpxDir, instanceId: daemonInstanceId, pid: process.pid, onDemand: true, sharedPorts: [httpsServer?.port, httpServer?.port].filter((port): port is number => typeof port === 'number'), sharedGatewayPort: gatewayServer && typeof gatewayServer.port === 'number' ? gatewayServer.port : null, startupTimeoutMs: machineConfig.daemon.startupTimeoutMs, listenPortStart: daemonListenPortStart })
     })
   }
 
@@ -1744,7 +1829,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   }).catch(err => debugLog('daemon', `cannot write control rejection: ${err}`, verbose))
 }
 let controlBusy = false
-const controlInterval = opts.onDemand ? setInterval(() => {
+const controlInterval = onDemandEnabled ? setInterval(() => {
   if (controlBusy || !supervisor)
     return
   controlBusy = true
