@@ -614,11 +614,13 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
   return async (req: Request, server?: ProxyServer): Promise<Response | undefined> => {
     const websocket = req.headers.get('upgrade')?.toLowerCase() === 'websocket'
     let activity: RouteActivity | undefined
+    let abortSignal: AbortSignal | undefined
     let opened = false
     let closed = false
     const closeActivity = () => {
       if (!opened || closed) return
       closed = true
+      abortSignal?.removeEventListener('abort', closeActivity)
       activity?.httpClose()
     }
     try {
@@ -627,6 +629,11 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
           activity = route.activity
           activity.httpOpen()
           opened = true
+          abortSignal = req.signal
+          if (abortSignal.aborted)
+            closeActivity()
+          else
+            abortSignal.addEventListener('abort', closeActivity, { once: true })
         }
       })
       const output = response ? compressResponseForClient(req, response) : response

@@ -52,6 +52,20 @@ describe('buildSiteStatus', () => {
     expect(isSiteStatusDto(dto)).toBe(true)
   })
 
+  it('carries the auto-start gate reason for a sleeping service', () => {
+    const dto = buildSiteStatus({
+      entry: entry(),
+      site: { state: 'sleeping' },
+      capabilities: caps,
+      wakeBlocked: { reason: 'auto-start-limit', limit: 6, running: 6 },
+    })
+    expect(dto.state).toBe('sleeping')
+    expect(dto.wakeBlocked).toEqual({ reason: 'auto-start-limit', limit: 6, running: 6 })
+    expect(isSiteStatusDto(dto)).toBe(true)
+    // Malformed gate payloads are rejected by the DTO validator.
+    expect(isSiteStatusDto({ ...dto, wakeBlocked: { reason: 'auto-start-limit', limit: '6', running: 6 } })).toBe(false)
+  })
+
   it('projects the exact persistent registration JSON without the compatibility source field', () => {
     const persistent = entry({
       source: 'registry',

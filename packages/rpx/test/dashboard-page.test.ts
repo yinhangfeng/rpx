@@ -10,6 +10,7 @@ const siteBootstrap = {
     persistence: 'persistent',
     state: 'running',
     pid: 123,
+    createdAt: '2026-09-20T00:00:00.000Z',
     command: ['pnpm', 'dev'],
     cwd: '/home/dev/demo',
     env: { NODE_ENV: 'development' },
@@ -200,11 +201,81 @@ describe('renderDashboardHtml', () => {
     expect(html).toContain('target="_blank" rel="noopener noreferrer"')
     expect(html).toContain('function safePublicUrl(value)')
     expect(html).toContain("url.protocol !== 'http:' && url.protocol !== 'https:'")
-    expect(html).toContain('patchOpenServiceCell(cells[11], safeUrl)')
+    expect(html).toContain('renderRowActions(cells[12], s)')
     expect(html).toContain('patchDashboardCell(cells[index], dashboardUrl)')
     expect(html).not.toContain('row.replaceWith(next)')
     expect(html).toContain('"publicUrl":"https://192.0.2.10:8215"')
     expect(html).toContain(`"cwd":"${cwd}"`)
+  })
+
+  it('renders lifecycle buttons on every global row that reports a capability', async () => {
+    const running = { ...siteBootstrap.status, capabilities: { canStart: false, canRestart: true, canStop: true, canTailLogs: true } }
+    const sleeping = { ...siteBootstrap.status, uid: 'd'.repeat(32), state: 'sleeping', pid: null, capabilities: { canStart: true, canRestart: false, canStop: false, canTailLogs: true } }
+    const staticRow = { ...siteBootstrap.status, uid: 'e'.repeat(32), kind: 'static', state: 'active', capabilities: { canStart: false, canRestart: false, canStop: false, canTailLogs: false } }
+    const html = await htmlOf(renderDashboardHtml({
+      scope: 'global',
+      bootstrap: { scope: 'global', status: { services: [running, sleeping, staticRow] } },
+      sitePath: '/__rpx__',
+    }))
+
+    // Buttons carry the verb the action endpoint expects and are real buttons.
+    expect(html).toContain('function rowActionsHtml(s)')
+    expect(html).toContain('<button type="button" class="row-action" data-action="start">Start</button>')
+    expect(html).toContain('<button type="button" class="row-action" data-action="restart">Restart</button>')
+    expect(html).toContain('<button type="button" class="row-action" data-action="stop">Stop</button>')
+    // A row with no capability and no public URL falls back to a placeholder.
+    expect(html).toContain("if (!buttons && !open) return '—'")
+    // Clicking is delegated once, because rows are reconciled in place.
+    expect(html).toContain("actionsBody.addEventListener('click', onRowActionClick)")
+    expect(html).toContain("button.closest('td.actions-cell')")
+    // Row actions post the same guarded request as the detail panel.
+    expect(html).toContain("fetch(actionUrl(s.uid, verb), { method: 'POST', headers: { 'X-RPX-Action': '1' } })")
+  })
+
+  it('keeps the global table from reflowing when timer text changes', async () => {
+    const html = await htmlOf(renderDashboardHtml({
+      scope: 'global',
+      bootstrap: { scope: 'global', status: { services: [siteBootstrap.status] } },
+      sitePath: '/__rpx__',
+    }))
+
+    // Fixed layout + explicit column widths: a duration that gains a digit can
+    // no longer widen its column and shift everything to its right.
+    expect(html).toContain('#services-table { table-layout: fixed }')
+    expect(html).toContain('<colgroup>')
+    expect(html).toContain('<col style="width: 7.5rem">')
+    expect(html).toContain('#services-table th, #services-table td { overflow: hidden; text-overflow: ellipsis }')
+    // Timer cells use tabular numerals so digits do not change width.
+    expect(html).toContain('.num { font-variant-numeric: tabular-nums }')
+    expect(html).toContain('<td class="num">')
+    // Feedback is a fixed overlay, never inserted into the table flow.
+    expect(html).toContain('.toast {')
+    expect(html).toContain('position: fixed')
+    expect(html).toContain('<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>')
+    expect(html).toContain('function showToast(message, isError)')
+  })
+
+  it('formats registration time in global rows and site details with a stable fallback', async () => {
+    const globalHtml = await htmlOf(renderDashboardHtml({
+      scope: 'global',
+      bootstrap: { scope: 'global', status: { services: [siteBootstrap.status] } },
+      sitePath: '/__rpx__',
+    }))
+    const siteHtml = await htmlOf(renderDashboardHtml({
+      scope: 'site',
+      bootstrap: siteBootstrap,
+      sitePath: '/__rpx__',
+    }))
+
+    expect(globalHtml).toContain('<th>Registered</th>')
+    expect(globalHtml).toContain('function fmtRegistrationTime(value)')
+    expect(globalHtml).toContain('globalCell(s, fmtRegistrationTime(s.createdAt))')
+    expect(globalHtml).toContain('setText(globalCellNode(cells[11]), fmtRegistrationTime(s.createdAt))')
+    expect(globalHtml).toContain('renderRowActions(cells[12], s)')
+    expect(siteHtml).toContain('<dt data-boot-hide>Registered</dt><dd data-field="registered" data-boot-hide>')
+    expect(siteHtml).toContain('fmtRegistrationTime(s.createdAt)')
+    expect(siteHtml).toContain("setText(field(detail, 'registered'), fmtRegistrationTime(s.createdAt))")
+    expect(siteHtml).toContain("return '—'")
   })
 
   it('leaves a global row without a target Dashboard URL unlinked', async () => {

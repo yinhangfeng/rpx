@@ -1,6 +1,6 @@
 ---
 name: rpx
-description: 在配置、运行、检查或排查 rpx 反向代理与持久化按需开发服务时使用本 skill。覆盖 daemon 生命周期、uid/selector 服务身份、域名与专用监听器、同号端口、持久化与临时(ephemeral)服务、显式配置导入、实时状态与单服务查看、日志，以及安全删除。
+description: 在配置、运行、检查或排查 rpx 反向代理与持久化按需开发服务时使用本 skill。覆盖 daemon 生命周期与重启、uid/selector 服务身份、web/api 启动响应、域名与专用监听器、同号端口、持久化与临时(ephemeral)服务、显式配置导入、实时状态、dashboard、日志，以及安全删除。
 ---
 
 # rpx
@@ -70,7 +70,8 @@ systemctl --user disable --now rpx-daemon.service
 rm ~/.config/systemd/user/rpx-daemon.service
 systemctl --user daemon-reload
 ```
-- 服务命令会在需要时自动拉起 daemon；如果已有 daemon 是遗留模式（不支持服务控制），用 `rpx daemon:stop && rpx daemon:start` 重启。
+
+- Linux user unit 会保存创建/更新它时调用方的 `PATH`，供 daemon 查找受管服务命令；命令不存在时对应服务进入 `failed`，daemon 本身继续运行。
 
 目录自动发现是共享的机器级策略，配置在 `<rpx-dir>/config.json`（默认 `~/.stacks/rpx/config.json`）的 `daemon.onDemand`：对象存在即开启，`roots` 必填，缺省时不扫描未知主机。示例：
 
@@ -90,8 +91,9 @@ systemctl --user daemon-reload
 root 目录暂不存在不是错误，只是不发现项目；修改该文件后需重启 daemon。已 `register` 的服务优先于自动发现。`daemon:start` 的其他常用选项：`--listen-port-start <port>`（自动专用监听器的默认起始端口）、`--https-port`/`--http-port`/`--hostname`（网关绑定，`--http-port 0` 关闭 HTTP 重定向，两个共享端口都传 0 则只跑专用监听器，适合非 root 调试）、`--certs-dir <path>`（按域名 SNI 的真实 PEM 证书目录）。
 
 ```bash
-rpx daemon:status          # pid、pid 文件、daemon.log 路径、已注册主机
+rpx daemon:status          # pid、pid 文件、daemon.log、Linux user service 状态、已注册主机
 rpx daemon:status --json
+rpx daemon:restart         # 严格先停后启；兼容 systemd 与 direct/detach
 rpx daemon:stop            # Linux user service 时由 systemd 停止；direct/detach 时 SIGTERM，超时升级 SIGKILL
 ```
 
@@ -149,6 +151,19 @@ rpx unregister demo  # 停止、清除待处理控制请求、删除定义 + 监
 ```
 
 `stop` 会保留持久化定义（服务转为 `sleeping`，保留其监听器）。`unregister` 会删除它。临时(ephemeral)服务（身份自由的 `start`）没有可 unregister 的定义——用 `stop`，它会使该 uid 失效。
+
+### Web 与 API 启动响应
+
+受管服务默认是 `web`。对于 API 服务，显式声明 `--service-type api`：
+
+```bash
+rpx register --id api --to api.localhost --service-type api -- pnpm dev
+```
+
+- `web` 服务启动或失败期间可向普通浏览器导航返回 rpx dashboard 启动页。
+- `api` 服务的普通 HTTP 请求在启动期间保持 pending，服务 ready 并发布路由后原请求只代理一次，不返回 dashboard HTML；WebSocket 不走这条 pending 路径。
+- `serviceType` 只影响 daemon 生成的启动/失败响应；ready 后的代理行为不变。省略时按 `web` 处理。
+- 该字段只适用于受管服务；静态 `--from` 注册不接受它。修改已有定义时仍需 `--force`，并遵循正常的 definition replacement/restart 语义。
 
 ## 选择接入模式
 
@@ -223,6 +238,7 @@ export default {
       id: 'project-api',
       to: 'api.localhost',
       cwd: './apps/api',
+      serviceType: 'api',
       command: ['pnpm', 'dev'],
     },
     {
@@ -237,8 +253,7 @@ export default {
 }
 ```
 
-配置输入只写 `dependsOn: string[]`；`dependsOnSelector` 是 rpx 的内部持久化字段，
-不要写入配置。依赖项支持以下形式：
+配置中的 `serviceType: 'web' | 'api'` 等价于 CLI 的 `--service-type`，省略时默认 `web`。配置输入只写 `dependsOn: string[]`；`dependsOnSelector` 是 rpx 的内部持久化字段，不要写入配置。依赖项支持以下形式：
 
 - `ref:api` — 指向同文件唯一的 `ref: 'api'`。`ref` 不写入注册表，自动以 `api`
   作为 alias；不要写成 `api=ref:api`。
@@ -342,7 +357,7 @@ rpx dashboard --json     # 机器可读输出
 ```
 
 - 每站点面板：`https://<host>/**rpx**/`（前缀可配），展示状态/PID/上游/命令/cwd/env/活跃连接和实时日志，managed 服务可启动/重启/停止；打开面板**不会**唤醒 sleeping 服务。
-- 全局控制台：独立 HTTPS 管理监听器，默认 `0.0.0.0:7777`（端口占用自动顺延），高密度服务表格 + 行展开同一详情视图，另提供 `/ca.crt` 和 `/trust` 证书信任指引。
+- 全局控制台：独立 HTTPS 管理监听器，默认 `0.0.0.0:7777`（端口占用自动顺延）。服务表格直接展示 Public URL、压缩后的 CWD 和安全的 `Open` 操作，行展开可查看完整详情；页面顶部的“证书安装说明”指向 `/trust`，并提供 `/ca.crt` 下载。
 - 机器级配置在 `<rpx-dir>/config.json`（默认 `~/.stacks/rpx/config.json`）的 `dashboard` 段：`sitePath`、`management.{enabled,host,port}`、`tailLines`；`"dashboard": false` 全关，未知键直接报错。daemon 实际绑定的 URL 发布在 `<rpx-dir>/dashboard.json`。
 - 单代理/库模式（`startProxy`）只有只读站点面板；gateway 模式对该前缀一律 404。
 - 安全：面板无鉴权，env 与完整 argv 明文展示，仅应在可信网络开启；动作请求带自定义头 `X-RPX-Action` 防止跨站表单。
@@ -352,6 +367,7 @@ rpx dashboard --json     # 机器可读输出
 ```text
 --force                         从只创建改为更新（优先级最高的 locator 胜出）
 --idle-timeout 30s|10m|2h|0     0 表示禁用 idle 休眠
+--service-type web|api          启动响应类型；默认 web，仅受管服务
 --upstream-port <port>          固定上游端口（也用于身份自由的 ephemeral 启动）
 --listen-protocol http|https
 --listen-address <address>|auto
@@ -408,8 +424,7 @@ rpx sites <selector> --json
 说明当前 daemon 是遗留纯代理模式（`--no-on-demand` 启动）或 daemon 已离线。用默认的 on-demand 模式重启：
 
 ```bash
-rpx daemon:stop
-rpx daemon:start
+rpx daemon:restart
 ```
 
 ### daemon 启动失败 / 疑似崩溃
@@ -419,7 +434,7 @@ rpx daemon:start
 ```bash
 rpx daemon:status          # 确认 pid 是否存活、日志文件路径
 tail -n 100 ~/.stacks/rpx/daemon.log
-rpx daemon:stop && rpx daemon:start
+rpx daemon:restart
 ```
 
 常见原因：共享 80/443 被其他进程占用（hostname 路由不可用，专用监听器仍工作，日志里有 warning）、非 root 绑定特权端口、`--listen-port-start` 非法。非 root 环境调试可用 `--https-port 0 --http-port 0` 只跑专用监听器。

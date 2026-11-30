@@ -42,6 +42,11 @@ const MAX_PORT = 65535
 const DEV_TLD_PATTERN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/
 /** Default long-idle threshold for deleting sleeping registry definitions: 10 days. */
 export const DEFAULT_REAP_IDLE_DEFINITIONS_AFTER_MS: number = 10 * 24 * 60 * 60_000
+/**
+ * Default cap on simultaneously running services for *implicit* starts (opening
+ * a service URL and letting on-demand boot it): 6. Explicit starts always bypass it.
+ */
+export const DEFAULT_MAX_AUTO_START_SERVICES: number = 6
 
 /** Machine-wide convention-discovery policy. Its presence enables discovery. */
 export interface DaemonOnDemandConfig {
@@ -78,6 +83,15 @@ export interface DaemonMachineConfig {
   reapIdleDefinitions: boolean
   /** Sleeping duration (ms) before an idle definition is reaped. Default 10 days. */
   reapIdleDefinitionsAfterMs: number
+  /**
+   * Maximum number of managed services that may be running at once for
+   * *implicit* starts — opening a service URL and letting on-demand boot it.
+   * Once this many services are running or still booting, further implicit
+   * starts are refused: the dashboard shows the service with a manual Start
+   * button instead of booting it. Explicit `rpx start` / dashboard Start always
+   * bypasses the cap. `0` disables the cap. Default 6.
+   */
+  maxAutoStartServices: number
 }
 
 export interface MachineConfig {
@@ -127,6 +141,12 @@ function asNonNegativeDurationMs(value: unknown, where: string): number {
   return value
 }
 
+function asNonNegativeInteger(value: unknown, where: string): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0)
+    throw new Error(`daemon config: ${where} must be a non-negative integer`)
+  return value
+}
+
 function asNonEmptyStringArray(value: unknown, where: string): string[] {
   if (!Array.isArray(value) || value.length === 0 || value.some(item => typeof item !== 'string' || item.trim().length === 0))
     throw new Error(`daemon config: ${where} must be a non-empty array of non-empty strings`)
@@ -166,6 +186,7 @@ export function defaultDaemonMachineConfig(): DaemonMachineConfig {
     checkCwdOnIdle: false,
     reapIdleDefinitions: true,
     reapIdleDefinitionsAfterMs: DEFAULT_REAP_IDLE_DEFINITIONS_AFTER_MS,
+    maxAutoStartServices: DEFAULT_MAX_AUTO_START_SERVICES,
   }
 }
 
@@ -181,7 +202,7 @@ export function resolveDaemonMachineConfig(input: unknown): DaemonMachineConfig 
   if (!isPlainObject(input))
     throw new Error('daemon config: daemon must be an object')
 
-  onlyKeys(input, ['httpPort', 'httpsPort', 'listenPortStart', 'startupTimeoutMs', 'onDemand', 'checkCwdOnIdle', 'reapIdleDefinitions', 'reapIdleDefinitionsAfterMs'], 'daemon')
+  onlyKeys(input, ['httpPort', 'httpsPort', 'listenPortStart', 'startupTimeoutMs', 'onDemand', 'checkCwdOnIdle', 'reapIdleDefinitions', 'reapIdleDefinitionsAfterMs', 'maxAutoStartServices'], 'daemon')
   return {
     httpPort: input.httpPort === undefined ? defaults.httpPort : asSharedPort(input.httpPort, 'httpPort'),
     httpsPort: input.httpsPort === undefined ? defaults.httpsPort : asSharedPort(input.httpsPort, 'httpsPort'),
@@ -195,6 +216,9 @@ export function resolveDaemonMachineConfig(input: unknown): DaemonMachineConfig 
     reapIdleDefinitionsAfterMs: input.reapIdleDefinitionsAfterMs === undefined
       ? defaults.reapIdleDefinitionsAfterMs
       : asPositiveDurationMs(input.reapIdleDefinitionsAfterMs, 'reapIdleDefinitionsAfterMs'),
+    maxAutoStartServices: input.maxAutoStartServices === undefined
+      ? defaults.maxAutoStartServices
+      : asNonNegativeInteger(input.maxAutoStartServices, 'maxAutoStartServices'),
   }
 }
 

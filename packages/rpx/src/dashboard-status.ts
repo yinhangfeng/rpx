@@ -8,6 +8,7 @@
 import type { DedicatedListenerSnapshot } from './dedicated-listeners'
 import type { RegistryEntry } from './registry'
 import type { SiteActivitySnapshot } from './site-activity'
+import type { AutoStartGate } from './site-supervisor'
 
 export type DashboardServiceState = 'sleeping' | 'starting' | 'running' | 'failed' | 'active'
 
@@ -76,6 +77,12 @@ export interface SiteStatusDto {
   /** Target-specific reserved-prefix Dashboard URL, when the service is publicly reachable. */
   dashboardUrl?: string
   relationships?: DashboardRelationshipsDto
+  /**
+   * Set on a sleeping service when an implicit (page-open) start was refused
+   * because the machine already runs the configured maximum of services. The
+   * dashboard uses it to explain why a manual Start is required.
+   */
+  wakeBlocked?: AutoStartGate
   activity: SiteActivityDto
   capabilities: SiteCapabilities
 }
@@ -122,6 +129,8 @@ export interface BuildSiteStatusInput {
   publicUrl?: string
   dashboardUrl?: string
   relationships?: DashboardRelationshipsDto
+  /** Present when an implicit start was refused by the auto-start cap. */
+  wakeBlocked?: AutoStartGate
 }
 
 function registrationFor(entry: RegistryEntry): Omit<RegistryEntry, 'source'> | undefined {
@@ -204,6 +213,8 @@ export function buildSiteStatus(input: BuildSiteStatusInput): SiteStatusDto {
     dto.dashboardUrl = input.dashboardUrl
   if (input.relationships)
     dto.relationships = input.relationships
+  if (input.wakeBlocked)
+    dto.wakeBlocked = input.wakeBlocked
   const registration = registrationFor(entry)
   if (registration)
     dto.registration = registration
@@ -302,7 +313,7 @@ const SITE_KEYS = [
   'uid', 'id', 'host', 'kind', 'persistence', 'state', 'pid', 'uptimeMs', 'idleMs',
   'idleTimeoutMs', 'error', 'upstream', 'upstreamPort', 'ports', 'pathRewrites',
   'command', 'cwd', 'env', 'createdAt', 'generation', 'listener', 'registration', 'publicUrl', 'dashboardUrl', 'relationships',
-  'activity', 'capabilities',
+  'wakeBlocked', 'activity', 'capabilities',
 ]
 
 const DASHBOARD_STATES: readonly DashboardServiceState[] = ['sleeping', 'starting', 'running', 'failed', 'active']
@@ -342,6 +353,14 @@ function isRelationshipTarget(value: unknown): value is DashboardRelationshipTar
     && isOptionalString(value.alias)
 }
 
+function isAutoStartGate(value: unknown): value is AutoStartGate {
+  return isPlainObject(value)
+    && hasOnlyKeys(value, ['reason', 'limit', 'running'])
+    && value.reason === 'auto-start-limit'
+    && typeof value.limit === 'number' && Number.isInteger(value.limit) && value.limit > 0
+    && typeof value.running === 'number' && Number.isInteger(value.running) && value.running >= 0
+}
+
 function isUnresolvedDependency(value: unknown): value is DashboardUnresolvedDependency {
   return isPlainObject(value)
     && hasOnlyKeys(value, UNRESOLVED_DEPENDENCY_KEYS)
@@ -370,6 +389,7 @@ export function isSiteStatusDto(value: unknown): value is SiteStatusDto {
     && (value.registration === undefined || isRegistration(value.registration))
     && isOptionalString(value.dashboardUrl)
     && (value.relationships === undefined || isRelationshipsDto(value.relationships))
+    && (value.wakeBlocked === undefined || isAutoStartGate(value.wakeBlocked))
     && isPlainObject(value.activity)
     && isPlainObject(value.capabilities)
 }

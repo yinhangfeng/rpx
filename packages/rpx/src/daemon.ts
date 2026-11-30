@@ -67,7 +67,7 @@ import { createProxyFetchHandler, createProxyWebSocketHandler } from './proxy-ha
 import { gcStaleEntries, isManagedEntry, isPidAlive, isRoutableEntry, readAll, readEntry, updatePersistentRuntime, watchRegistry, withRegistryTransaction } from './registry'
 import { generateServiceUid } from './service-identity'
 import { createManagedSiteResolver, createSiteResolver } from './site-resolver'
-import { renderFailedPage, renderStartingPage } from './site-splash'
+import { renderAutoStartPausedPage, renderFailedPage, renderStartingPage } from './site-splash'
 import { SiteSupervisor } from './site-supervisor'
 import { buildListenerTls, buildSniTlsConfig, capTlsContexts, withLowMemoryTls } from './sni'
 import { resolveStaticRoute } from './static-files'
@@ -88,7 +88,7 @@ export interface DaemonOptions {
   isRoot?: () => boolean
   /** Default first port for automatic dedicated listeners. */
   listenPortStart?: number
-  supervisorOptions?: Pick<SiteSupervisorOptions, 'launcher' | 'probePort' | 'pickPort' | 'discoverPorts' | 'reapIntervalMs' | 'pollIntervalMs' | 'restartDelayMs' | 'killGraceMs' | 'now' | 'checkCwdOnIdleDefault' | 'reapIdleDefinitions' | 'reapIdleDefinitionsAfterMs' | 'markSleepingSince'>
+  supervisorOptions?: Pick<SiteSupervisorOptions, 'launcher' | 'probePort' | 'pickPort' | 'discoverPorts' | 'reapIntervalMs' | 'pollIntervalMs' | 'restartDelayMs' | 'killGraceMs' | 'now' | 'checkCwdOnIdleDefault' | 'reapIdleDefinitions' | 'reapIdleDefinitionsAfterMs' | 'maxAutoStartServices' | 'markSleepingSince'>
   /** Inject process resource sampling and time for deterministic tests. */
   processResourceOptions?: ProcessResourceCoordinatorOptions
   /** Override `~/.stacks/rpx`. Used by tests to avoid touching the real dir. */
@@ -821,6 +821,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       checkCwdOnIdleDefault: opts.supervisorOptions?.checkCwdOnIdleDefault ?? machineConfig.daemon.checkCwdOnIdle,
       reapIdleDefinitions: opts.supervisorOptions?.reapIdleDefinitions ?? machineConfig.daemon.reapIdleDefinitions,
       reapIdleDefinitionsAfterMs: opts.supervisorOptions?.reapIdleDefinitionsAfterMs ?? machineConfig.daemon.reapIdleDefinitionsAfterMs,
+      maxAutoStartServices: opts.supervisorOptions?.maxAutoStartServices ?? machineConfig.daemon.maxAutoStartServices,
       publishRuntime,
       clearRuntimeAndRoutes,
       closeListener: deleteEphemeral,
@@ -874,6 +875,14 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
           : renderStartingPage({ host, sinceMs: 0, logTail: '' })
       }
       const status = await serialize(() => supervisor!.onRequest(host))
+      // Auto-start paused: the machine already runs the configured maximum of
+      // services. Serve the panel (with its Start button) instead of booting.
+      if (status.kind === 'sleeping') {
+        const paused = () => renderAutoStartPausedPage({ host, limit: status.gate.limit, running: status.gate.running })
+        if (site?.serviceType === 'api' && req.headers.get('upgrade')?.toLowerCase() !== 'websocket')
+          return apiStartupFailure(req, `auto-start paused: ${status.gate.running}/${status.gate.limit} services are already running — start ${host} manually`)
+        return canRenderBootPanel(req, site?.serviceType) ? bootPanel(req, host, paused) : paused()
+      }
       if (site?.serviceType === 'api' && req.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
         try {
           await supervisor!.waitForHostReady(host, req.signal)
@@ -975,6 +984,9 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     const state = site?.state ?? (managed ? 'sleeping' : 'active')
     const running = state === 'running' || state === 'starting'
     const publicUrl = publicUrlForEntry(entry)
+    // A sleeping service under the auto-start cap: surface why the page did not
+    // boot it, so the panel can ask for a manual Start instead.
+    const wakeBlocked = state === 'sleeping' ? supervisor?.autoStartGate() : undefined
     return buildSiteStatus({
       entry,
       site: site
@@ -983,6 +995,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       activity,
       publicUrl,
       ...(publicUrl ? { dashboardUrl: dashboardUrlForSite(publicUrl) } : {}),
+      ...(wakeBlocked ? { wakeBlocked } : {}),
       capabilities: {
         start: managed && !running,
         restart: managed && running,
@@ -1093,6 +1106,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       createdAt: '',
     }
     const running = snap.state === 'running' || snap.state === 'starting'
+    const wakeBlocked = snap.state === 'sleeping' ? supervisor?.autoStartGate() : undefined
     const dto = buildSiteStatus({
       entry,
       site: {
@@ -1105,6 +1119,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       },
       activity: supervisor?.activitySnapshotFor(snap.uid),
       publicUrl: `https://${snap.host}`,
+      ...(wakeBlocked ? { wakeBlocked } : {}),
       capabilities: {
         start: !running,
         restart: running,
@@ -1331,10 +1346,36 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   async function bindDedicated(uid: ServiceUid, target: ListenerTarget): Promise<DedicatedListenerHandle> {
     const localFetch = createProxyFetchHandler(() => dedicatedRoutes.get(uid), verbose, async (_host, _pathname, req) => {
       if (stopped || blocked.has(uid) || detached.has(uid)) return undefined
-      const status = await serialize(() => supervisor!.startByUid(uid))
-      if (status.state === 'running') return { retry: true }
       const acceptsHtml = (req.headers.get('accept') ?? '').split(',').map(part => part.trim().split(';')[0]).includes('text/html')
       const isApiService = entryForUid(uid)?.serviceType === 'api'
+      // Implicit wake: honor the machine's auto-start cap. Past it the site
+      // stays asleep and the panel asks for a manual Start instead.
+      const wake = await serialize(() => supervisor!.startByUidIfAllowed(uid))
+      if ('gate' in wake) {
+        const { limit, running } = wake.gate
+        if (isApiService && req.headers.get('upgrade')?.toLowerCase() !== 'websocket')
+          return apiStartupFailure(req, `auto-start paused: ${running}/${limit} services are already running — start ${uid} manually`)
+        if (acceptsHtml && dashOpts) {
+          const dto = siteDtoForUid(uid)
+          if (dto) {
+            let returnTo = '/'
+            try {
+              const u = new URL(req.url)
+              returnTo = `${u.pathname}${u.search}` || '/'
+            }
+            catch { /* default */ }
+            return renderDashboardHtml({
+              scope: 'site',
+              bootstrap: { status: dto, returnTo, daemonVersion: version },
+              sitePath: dashOpts.sitePath,
+              boot: true,
+            })
+          }
+        }
+        return renderAutoStartPausedPage({ host: uid, limit, running })
+      }
+      const status = wake.snapshot
+      if (status.state === 'running') return { retry: true }
       if (isApiService && req.headers.get('upgrade')?.toLowerCase() !== 'websocket') {
         try {
           await supervisor!.waitForUidReady(uid, req.signal)
@@ -1468,7 +1509,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       })
     }
     else commit()
-    if (restartRunning && changed && wasRunning && entry.kind === 'managed') await supervisor?.startByUid(uid)
+    if (restartRunning && !entry.pendingReplacement && changed && wasRunning && entry.kind === 'managed') await supervisor?.startByUid(uid)
   }
 
   async function promoteDanglingSelectors(entries: RegistryEntry[]): Promise<void> {

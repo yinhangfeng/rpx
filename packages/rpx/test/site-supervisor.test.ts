@@ -225,6 +225,95 @@ describe('SiteSupervisor', () => {
     void portReady
   })
 
+  describe('auto-start cap', () => {
+    const siteA = stacksSite({ uid: PERSISTENT_UID, id: 'a.localhost', host: 'a.localhost' })
+    const siteB = stacksSite({ uid: EPHEMERAL_UID, id: 'b.localhost', host: 'b.localhost' })
+    const twoSites: SiteResolver = {
+      resolve: host => [siteA, siteB].find(site => site.host === host) ?? null,
+      resolveId: id => [siteA, siteB].find(site => site.id === id) ?? null,
+      list: () => [siteA, siteB],
+    }
+
+    it('refuses implicit starts at the cap and lifts the gate when a service sleeps', async () => {
+      await mkdir()
+      const launched: string[] = []
+      let pid = 5000
+      const sup = new SiteSupervisor({
+        resolver: twoSites,
+        rpxDir,
+        registryDir: rpxDir,
+        launcher: () => {
+          launched.push('boot')
+          return fakeProc(pid++).handle
+        },
+        pickPort: async preferred => preferred,
+        // Never ready: the booting site keeps counting toward the cap.
+        probePort: async () => false,
+        maxAutoStartServices: 1,
+        pollIntervalMs: 5,
+      })
+      supervisors.push(sup)
+
+      expect((await sup.onRequest('a.localhost')).kind).toBe('starting')
+      expect(sup.autoStartGate()).toEqual({ reason: 'auto-start-limit', limit: 1, running: 1 })
+
+      const blocked = await sup.onRequest('b.localhost')
+      expect(blocked.kind).toBe('sleeping')
+      if (blocked.kind === 'sleeping')
+        expect(blocked.gate).toEqual({ reason: 'auto-start-limit', limit: 1, running: 1 })
+      expect(launched).toHaveLength(1)
+
+      await sup.stopByUid(PERSISTENT_UID, { explicit: true })
+      expect(sup.autoStartGate()).toBeUndefined()
+      expect((await sup.onRequest('b.localhost')).kind).toBe('starting')
+      expect(launched).toHaveLength(2)
+    })
+
+    it('lets explicit starts bypass the cap', async () => {
+      await mkdir()
+      const launched: string[] = []
+      let pid = 6000
+      const sup = new SiteSupervisor({
+        resolver: twoSites,
+        rpxDir,
+        registryDir: rpxDir,
+        launcher: () => {
+          launched.push('boot')
+          return fakeProc(pid++).handle
+        },
+        pickPort: async preferred => preferred,
+        probePort: async () => false,
+        maxAutoStartServices: 1,
+        pollIntervalMs: 5,
+      })
+      supervisors.push(sup)
+
+      await sup.startByUid(PERSISTENT_UID)
+      // The cap is reached, yet an explicit start still boots the service.
+      expect(sup.autoStartGate()).toEqual({ reason: 'auto-start-limit', limit: 1, running: 1 })
+      await sup.startByUid(EPHEMERAL_UID)
+      expect(launched).toHaveLength(2)
+    })
+
+    it('disables the cap when the limit is 0', async () => {
+      await mkdir()
+      const sup = new SiteSupervisor({
+        resolver: twoSites,
+        rpxDir,
+        registryDir: rpxDir,
+        launcher: () => fakeProc(7000).handle,
+        pickPort: async preferred => preferred,
+        probePort: async () => false,
+        maxAutoStartServices: 0,
+        pollIntervalMs: 5,
+      })
+      supervisors.push(sup)
+      await sup.onRequest('a.localhost')
+      expect(sup.autoStartGate()).toBeUndefined()
+      expect((await sup.onRequest('b.localhost')).kind).toBe('starting')
+    })
+  })
+
   it('injects the chosen ports into the launch env', async () => {
     await mkdir()
     let captured: Record<string, string> = {}

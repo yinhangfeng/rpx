@@ -103,3 +103,26 @@ export function renderFailedPage(opts: { host: string, error: string, logTail: s
     },
   })
 }
+
+/**
+ * The "auto-start paused" page (HTTP 503, no auto-refresh). Shown instead of
+ * booting a sleeping site once the machine already runs the configured maximum
+ * number of services: the site stays asleep until someone starts it explicitly
+ * (`rpx start` or the dashboard's Start button).
+ */
+export function renderAutoStartPausedPage(opts: { host: string, limit: number, running: number }): Response {
+  const body = `
+    <div class="row"><div class="dot"></div><h1>${escapeHtml(opts.host)} is not running</h1></div>
+    <p>rpx did not boot this site automatically: ${opts.running} of ${opts.limit} allowed
+    services are already running on this machine.</p>
+    <p>Start it manually with <code>rpx start ${escapeHtml(opts.host)}</code>, or open the
+    dashboard and press <strong>Start</strong>. Raise the limit with
+    <code>daemon.maxAutoStartServices</code> in <code>~/.stacks/rpx/config.json</code>.</p>`
+  return new Response(page(`${opts.host} is not running`, body, 0), {
+    status: 503,
+    headers: {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store',
+    },
+  })
+}

@@ -1216,9 +1216,10 @@ describe('uid daemon composition', () => {
       })
       await acquired
       const pending = h.send({ action: 'stop', uid, generation: 1 } as WriteControlRequestOptions)
-      await new Promise(resolve => setTimeout(resolve, 100))
-      const response = await dedicated(new Request('http://127.0.0.1:24001/'))
-      expect(await response!.text()).not.toBe('barrier-upstream')
+      await eventually(async () => {
+        const response = await dedicated(new Request('http://127.0.0.1:24001/'))
+        return await response!.text() !== 'barrier-upstream'
+      })
       order.push(`route-removed:${uid}`)
       expect(JSON.parse(readFileSync(path.join(dir, `${uid}.json`), 'utf8')).from).toBeDefined()
       release()
@@ -1408,12 +1409,41 @@ describe('uid daemon composition', () => {
       finally { await h.daemon.stop() }
     })
   }
+
+  it('defers a pending listener replacement to its lifecycle control request', async () => {
+    const dir = path.join(rpxDir, 'registry.d')
+    await createPersistentService(record({ listen: { protocol: 'http', address: '127.0.0.1', port: 24443 } }), { dir })
+    const h = await harness()
+    try {
+      expect((await h.send({ action: 'start', uid, generation: 1 } as WriteControlRequestOptions)).outcome).toBe('applied')
+      await eventually(() => h.daemon.listSites()[0]?.state === 'running')
+      const launchesBeforeReplacement = h.launches()
+      const replacement = { cwd: rpxDir, cwdKey: null, command: ['replacement'], idleTimeoutMs: 0, checkCwdOnIdle: false, upstreamPort: 19001, listen: { protocol: 'https' as const, address: '127.0.0.1', port: 24444 } }
+
+      const result = await executeDefinitionCommand({ verb: 'start', uid, force: true, input: replacement }, {
+        registryDir: dir,
+        rpxDir,
+        control: async request => {
+          await new Promise(resolve => setTimeout(resolve, 250))
+          expect(h.launches()).toBe(launchesBeforeReplacement)
+          const response = await h.send({ action: request.action, uid: request.uid!, generation: request.generation! } as WriteControlRequestOptions)
+          return response.outcome === 'applied'
+            ? { ok: true }
+            : { ok: false, code: response.error?.code, message: response.error?.message }
+        },
+      })
+
+      expect(result).toMatchObject({ ok: true, restarted: true })
+      expect(h.launches()).toBe(launchesBeforeReplacement + 1)
+    }
+    finally { await h.daemon.stop() }
+  })
 })
 
-async function eventually(check: () => boolean): Promise<void> {
+async function eventually(check: () => boolean | Promise<boolean>): Promise<void> {
   const deadline = Date.now() + 2000
-  while (!check() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5))
-  expect(check()).toBe(true)
+  while (!(await check()) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5))
+  expect(await check()).toBe(true)
 }
 
 async function fetchUntil(url: string, expected: string, timeoutMs = 5000, tls?: { rejectUnauthorized: boolean }): Promise<string> {
