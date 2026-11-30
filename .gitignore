@@ -1,3 +1,4 @@
+.bun-cache
 .cache
 .DS_Store
 .idea
@@ -10,6 +11,7 @@ dist
 packages/rpx/bin/rpx*
 lib-cov
 logs
+/artifacts/
 node_modules
 temp
 docs/.vitepress/cache

@@ -272,6 +272,8 @@ describe('startManagementListener', () => {
     })
     expect(handle.actualPort).toBeGreaterThanOrEqual(blockedPort + 1)
     const base = `https://127.0.0.1:${handle.actualPort}`
+    // Loopback-only listeners must not advertise unreachable LAN addresses.
+    expect(handle.urls).toEqual([base])
     // NODE_TLS_REJECT_UNAUTHORIZED is disabled for this file above.
     const tls: RequestInit = {}
 

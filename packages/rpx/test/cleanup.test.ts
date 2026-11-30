@@ -19,11 +19,26 @@ let mockCleanupCertificates: any
 // `process.cwd`, … (e.g. the daemon worker's SIGHUP cleanup) hits `undefined`.
 // Delegate to the real process via a Proxy so only `exit`/`env`/`on`/`once` are
 // overridden and every other member stays real.
+//
+// `env` must be a live view, never a snapshot: from Bun 1.4 this mock also
+// applies to `import * as process from 'node:process'`, so a copied env hides
+// every variable set after this file was imported — that silently dropped
+// RPX_WORKER_BIN for the daemon and left the cluster workers unable to start.
+const envMock = new Proxy(realProcess.env, {
+  get(target, prop) {
+    if (prop === 'NODE_ENV')
+      return 'test'
+    return Reflect.get(target, prop)
+  },
+  set(target, prop, value) {
+    return Reflect.set(target, prop, value)
+  },
+})
 const processOverrides: Record<string | symbol, unknown> = {
   exit: mockProcessExit,
   on: () => {},
   once: () => {},
-  env: { ...realProcess.env, NODE_ENV: 'test' },
+  env: envMock,
 }
 const processMock = new Proxy(realProcess, {
   get(target, prop) {

@@ -63,6 +63,8 @@ import { loadMachineConfig } from './machine-config'
 import { OnDemandCertManager, resolveCertificateReloadStrategy } from './on-demand'
 import { findAvailablePort } from './port-manager'
 import { createProcessResourceCoordinator, ProcessResourceError } from './process-resources'
+import { createProjectExecutor } from './project-view-exec'
+import { createProjectViewHandler, PROJECT_VIEW_PATH } from './project-view-server'
 import { createProxyFetchHandler, createProxyWebSocketHandler } from './proxy-handler'
 import { gcStaleEntries, isManagedEntry, isPidAlive, isRoutableEntry, readAll, readEntry, updatePersistentRuntime, watchRegistry, withRegistryTransaction } from './registry'
 import { generateServiceUid } from './service-identity'
@@ -95,6 +97,8 @@ export interface DaemonOptions {
   rpxDir?: string
   /** Override the registry directory. Defaults to `<rpxDir>/registry.d`. */
   registryDir?: string
+  /** 项目配置只能交给此 CLI 子进程执行；库消费者须显式提供，不能猜应用入口。 */
+  projectViewCommand?: readonly string[]
   /** HTTPS listen port. Defaults to 443. */
   httpsPort?: number
   /** HTTP redirect port. Defaults to 80. Pass 0 to skip the redirect server. */
@@ -814,6 +818,12 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     resolveId: (id: string) => managedResolver.resolveId?.(id) ?? discoveryResolver?.resolveId?.(id) ?? null,
     list: () => [...managedResolver.list!(), ...(discoveryResolver?.list?.() ?? [])],
   }
+  // Declared before the supervisor is wired: its `onSiteActivating` hook reads
+  // both, and a site can begin starting while this function is still awaiting
+  // the TLS bootstrap far below. Reading a `let` declared after that await
+  // throws a TDZ ReferenceError instead of skipping the pre-warm.
+  let devSslConfig: SSLConfig | null = null
+  let onDemand: OnDemandCertManager | null = null
   let onNoRoute: OnNoRoute | undefined
   if (onDemandEnabled) {
     supervisor = new SiteSupervisor({
@@ -1575,7 +1585,6 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   // SNI listener with on-demand can still answer hosts that aren't covered yet.
   // Skipped in plain-HTTP mode and when the shared HTTPS listener is disabled —
   // dedicated listeners mint their own certs on demand.
-  let devSslConfig: SSLConfig | null = null
   if (!plainHttp && sharedGatewayAvailable && sniTls.length === 0)
     devSslConfig = await bootstrapTls(opts, registryDir, rpxDir)
 
@@ -1583,7 +1592,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   // certs for approved unknown hosts via ACME http-01 served from our :80
   // listener (Bun can't issue at handshake time — see on-demand.ts header).
   const onDemandCfg = opts.onDemandTls
-  const onDemand: OnDemandCertManager | null = onDemandCfg?.enabled && !plainHttp && sharedGatewayAvailable
+  onDemand = onDemandCfg?.enabled && !plainHttp && sharedGatewayAvailable
     ? new OnDemandCertManager({
     config: onDemandCfg,
     certsDir: onDemandCfg.certsDir ?? opts.productionCerts?.certsDir ?? path.join(rpxDir, 'on-demand-certs'),
@@ -1844,7 +1853,22 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       { dir: path.join(rpxDir, 'dashboard-ca'), rootCaDir, hosts: ['localhost', 'rpx-dashboard.localhost'], ips: [...ips] },
       { verbose },
     )
+    const projectPath = PROJECT_VIEW_PATH
+    const executor = opts.projectViewCommand?.length && onDemandEnabled
+      ? createProjectExecutor({ command: opts.projectViewCommand, rpxDir, registryDir })
+      : undefined
+    const projectView = executor ? createProjectViewHandler({
+      rpxDir,
+      path: projectPath,
+      modelDeps: {
+        loadConfig: executor.loadConfig,
+        run: executor.run,
+        live: async () => globalStatus(),
+        canonicalDirectory: directory => fsp.realpath(directory),
+      },
+    }) : undefined
     managementListener = await startManagementListener({
+      ...(projectView ? { projectView } : {}),
       config: dashOpts,
       tls: { cert: local.cert, key: local.key },
       globalStatus: async () => globalStatus(),
@@ -1860,6 +1884,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       updatedAt: new Date().toISOString(),
       daemonInstanceId,
       sitePath: dashOpts.sitePath,
+      ...(projectView ? { projectViews: { schemaVersion: 2, path: projectPath } } : {}),
       management: {
         protocol: 'https',
         host: dashOpts.management.host,

@@ -62,7 +62,7 @@ printf 'Building dist...\n'
 bun build.ts
 
 printf 'Compiling standalone binary (%s)...\n' "$target"
-bun build --production ./bin/cli.ts --compile --target="$target" --outfile "bin/$executable"
+bun build --production ./bin/cli.ts --compile --bytecode --format=esm --target="$target" --outfile "bin/$executable"
 chmod +x "bin/$executable"
 
 # Resolve the tarball filename exactly like npm does:

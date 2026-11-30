@@ -209,7 +209,11 @@ persistent and ephemeral starts acknowledge success only once running, and launc
 or readiness failure exits non-zero with a retryable failed definition. Identity-free
 ephemeral starts may use `--upstream-port` to bypass discovery.
 
-Replace `a3f0b2c1` with a unique uid prefix from `sites --json`. Reading logs does
+Replace `a3f0b2c1` with a unique uid prefix from `sites --json`. For external
+tools that poll live state, use `rpx inspect [selector] --json`: it is strictly
+read-only (it never upgrades, restarts, or spawns the daemon) and always emits
+the same `{schemaVersion, daemon, services, unavailable?}` envelope, with
+`services` holding exactly one entry when a selector is given. Reading logs does
 not change state. Stopping a persistent service leaves its definition and
 listener in `sleeping`; stopping an ephemeral one removes both and invalidates
 its uid. Idle sleep retains either for wake-up. Ephemeral services live only in
@@ -251,10 +255,29 @@ listing warns, marks runtime unavailable, and omits ephemeral services.
 
 Config items are one explicit additive batch, not a service kind or owner.
 `start --config file` and `register --config file` read every top-level `sites` item;
-`--id` filtering is unsupported. The batch preflights refs, selectors, and the full
+`--id` filtering is unsupported. `--ref <ref>` (repeatable) narrows the batch to the
+named items plus the `ref:` dependencies they name, so one service can be started
+without importing its siblings. The batch preflights refs, selectors, and the full
 dependency graph before atomically writing definitions. Identity-free items are
-ephemeral only under `start`; config files must be explicitly named. Use `cwd` for
-the working directory (`dir` remains a deprecated alias); see [service parameters](../../docs/config.md#service-parameters).
+ephemeral only under `start`; config files must be explicitly named.
+
+`rpx config:resolve [file]` reads a config file with the same loader and
+normalization as `start --config` and prints what each site resolves to: its
+normalized `cwd`, `cwdKey`, persistence, and the registry uid it matches, or
+`registered: false`. It never writes definitions and never talks to the daemon,
+so a tool can show a config file's services without importing them.
+
+Open `/config?path=<encoded absolute config path>` on the running
+management listener directly; add `embed=1` for an editor iframe. No CLI preparation,
+registration, ticket or expiring URL is needed. `rpx dashboard --config ... --json`
+is an optional URL helper. rpx owns configuration, identity, live state, scoped
+controls, relative paths and preview URLs. This endpoint shares the console's
+network trust scope and executes the selected local TS config; see
+[project dashboard](../../docs/features/project-dashboard.md). A daemon with the
+new route is required; opening the page does not start or upgrade it.
+
+Use `cwd` for the working directory (`dir` remains a deprecated alias); see
+[service parameters](../../docs/config.md#service-parameters).
 
 Breaking changes remove `--replace`, `--unique-by`, and implicit ids. Old
 `<id>.json` registry files are ignored with a warning and left untouched. There

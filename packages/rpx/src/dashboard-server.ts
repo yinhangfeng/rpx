@@ -285,6 +285,8 @@ export interface ManagementListenerDeps {
   logPathFor: (uid: ServiceUid) => string | undefined
   action: (uid: ServiceUid, verb: ActionVerb) => Promise<ActionResult>
   caCertPem: string
+  /** 可选的受限项目视图，只在独立管理监听器下提供，不进入代理唤醒路径。 */
+  projectView?: (request: Request) => Promise<Response | null>
   /** Bind attempts starting at the configured port. */
   maxPortAttempts?: number
 }
@@ -332,6 +334,8 @@ export async function startManagementListener(deps: ManagementListenerDeps): Pro
       return new Response('Bad Request', { status: 400 })
     }
     const { pathname } = url
+    const project = await deps.projectView?.(req)
+    if (project) return project
 
     if (pathname === '/' && req.method === 'GET') {
       const status = await deps.globalStatus()
@@ -429,7 +433,9 @@ export async function startManagementListener(deps: ManagementListenerDeps): Pro
       return {
         server,
         actualPort,
-        urls: lanUrls(actualPort),
+        urls: management.host === '0.0.0.0' || management.host === '::'
+          ? lanUrls(actualPort)
+          : [`https://${management.host.includes(':') ? `[${management.host}]` : management.host}:${actualPort}`],
         stop: () => server.stop(false),
       }
     }

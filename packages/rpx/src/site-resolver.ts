@@ -28,7 +28,7 @@ import { matchHost } from './host-match'
 
 const DEFAULT_ROOTS = ['~/Code']
 const DEFAULT_TLDS = ['localhost', 'test']
-const DEFAULT_IDLE_TIMEOUT_MS = 30 * 60_000
+const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60_000
 
 /** A fully-resolved site, ready for the supervisor to boot and route. */
 export interface ResolvedSite {

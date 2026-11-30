@@ -48,6 +48,11 @@ for (const target of targets) {
     'build',
     'packages/rpx/bin/cli.ts',
     '--compile',
+    // Precompiled bytecode removes the per-start parse/compile pass; --format=esm
+    // is required because --bytecode otherwise defaults to cjs, which cannot hold
+    // the top-level await in the dependency tree.
+    '--bytecode',
+    '--format=esm',
     '--minify',
     `--target=${target.bun}`,
     '--outfile',

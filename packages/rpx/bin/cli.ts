@@ -13,6 +13,10 @@ import { CLI } from '@stacksjs/clapp'
 import type { ManagedServiceInput } from '../src/managed-site'
 import { loadConfigManagedSites, normalizeManagedServiceInput } from '../src/managed-site'
 import { planConfigBatch, validateConfigBatchSelectorAssumptions } from '../src/config-batch'
+import { buildConfigResolveReport } from '../src/config-resolve'
+import { selectConfigSites } from '../src/config-select'
+import { assertProjectCwd, assertScopedDefinitions, assertScopedPlan, canonicalProjectRoot } from '../src/project-view-scope'
+import { prepareProjectDashboard } from '../src/project-view-launch'
 import type { DaemonControlResult, DaemonRuntimeStatus, DaemonState, WriteControlRequestOptions } from '../src/daemon-control'
 import { readDaemonState, removeControlRequest, waitForControlResult, writeControlRequest } from '../src/daemon-control'
 import {
@@ -70,6 +74,7 @@ import { mergeServiceViews, resolveServiceSelector } from '../src/service-select
 import { DEFAULT_GATEWAY_CERTS_DIR, DEFAULT_GATEWAY_SITES_DIR, startGateway } from '../src/gateway'
 import { isMultiProxyConfig } from '../src/utils'
 import { localBuildId, version } from '../src/version'
+import { collectInspectReport } from '../src/inspect'
 
 const cli = new CLI('rpx')
 const rawArgs = process.argv.slice(2)
@@ -101,6 +106,8 @@ interface ServiceOptions {
   skipSpawn?: boolean
   rpxDir?: string
   registryDir?: string
+  /** 项目页面的命令级范围保护，不替代配置/身份校验。 */
+  scopeRoot?: string
   verbose?: boolean
   lines?: string | number
   follow?: boolean
@@ -121,6 +128,14 @@ function rawValues(name: string, optional = false): Array<string | null> {
     }
   }
   return values
+}
+
+/** 重复的 --ref：只接受非空值，空值视为用法错误。 */
+function refValues(): string[] {
+  return rawValues('ref').map(value => {
+    if (typeof value !== 'string' || value === '') throw new Error('--ref requires a non-empty ref')
+    return value
+  })
 }
 
 function cwdKey(): string | null | undefined {
@@ -492,6 +507,13 @@ function followLog(logPath: string, startLines: number): void {
   void tail.start()
 }
 
+/** 项目页面动作只复用现有 daemon，不借动作入口升级/启动整个 daemon。 */
+async function scopedServiceDaemon(opts: ServiceOptions): Promise<DaemonState> {
+  const state = await readDaemonState(paths(opts).rpxDir)
+  if (!state?.onDemand || !isPidAlive(state.pid)) throw new Error('daemon_unavailable')
+  return state
+}
+
 async function manage(verb: 'start' | 'stop' | 'restart' | 'logs' | 'unregister', token: string | undefined, opts: ServiceOptions): Promise<void> {
   if (cli.args.length > 1) throw new Error('only one selector is allowed')
   if (separator >= 0) throw new Error(`${verb} does not accept command argv`)
@@ -500,8 +522,12 @@ async function manage(verb: 'start' | 'stop' | 'restart' | 'logs' | 'unregister'
     if (definitionOnly.some(name => optionArgs.some(arg => arg === `--${name}` || arg.startsWith(`--${name}=`)))) throw new Error('definition options require a command after --')
   }
   const { rpxDir, registryDir } = paths(opts)
-  const view = await snapshot(opts, verb !== 'logs')
+  const view = await snapshot(opts, opts.scopeRoot === undefined && verb !== 'logs')
   const service = await managementSelector(token, opts, view)
+  if (opts.scopeRoot) {
+    const root = await canonicalProjectRoot(opts.scopeRoot)
+    await assertProjectCwd(root, service.cwd)
+  }
   const label = `${shortUid(service.uid, view.services)}${service.id ? ` (${service.id})` : ''}`
   if (verb === 'logs') {
     const n = positiveInteger(opts.lines, '--lines')
@@ -572,6 +598,7 @@ async function define(verb: 'start' | 'register', token: string | undefined, opt
   if (!opts.from && (opts.cleanUrls || opts.changeOrigin)) throw new Error('--clean-urls and --change-origin require static --from registration')
   if (opts.from && (rawValues('env').length || opts.idleTimeout !== undefined || opts.upstreamPort !== undefined || opts.serviceType !== undefined || checkCwdChoice() !== undefined)) throw new Error('managed process options are not valid for static registration')
   if (opts.config && separator >= 0) throw new Error('--config and a command after -- are mutually exclusive')
+  if (rawValues('ref').length > 0 && !opts.config) throw new Error('--ref requires --config')
   if (opts.config && (token || opts.uid || opts.id || opts.to || opts.cwd || cwdKey() !== undefined || opts.from || rawValues('env').length || rawValues('depends-on').length || opts.listenPort !== undefined || opts.listenPortStart !== undefined || opts.listenProtocol !== undefined || opts.listenAddress !== undefined || opts.listen === false || opts.idleTimeout !== undefined || opts.upstreamPort !== undefined || opts.serviceType !== undefined || checkCwdChoice() !== undefined)) throw new Error('--config accepts only --force; register may additionally use --skip-spawn')
   if (verb === 'start' && opts.config && opts.skipSpawn) throw new Error('start --config does not accept --skip-spawn')
   if (verb === 'start' && !opts.config && separator < 0 && !opts.from) return manage('start', token, opts)
@@ -579,12 +606,14 @@ async function define(verb: 'start' | 'register', token: string | undefined, opt
   if (!opts.from && !opts.config && commandArgv.length === 0) throw new Error('register requires a command after -- or --config')
   const uid = await definitionUid(token, opts)
   const { rpxDir, registryDir } = paths(opts)
-  if (!opts.skipSpawn) await ensureServiceDaemon(opts)
+  if (opts.scopeRoot && !opts.config) throw new Error('--scope-root definitions require --config')
+  const obtainDaemon = () => opts.scopeRoot ? scopedServiceDaemon(opts) : ensureServiceDaemon(opts)
+  if (!opts.skipSpawn && !opts.scopeRoot) await obtainDaemon()
   const deps: ServiceCommandDeps = { rpxDir, registryDir, beforeRestart: ({ changedFields }) => { if (!opts.json) console.log(`changed fields: ${changedFields.join(', ')}`) } }
   let lastService: ServiceView | undefined
   const batchRows: CommandJson[] = []
   deps.control = async (request) => {
-    const state = await ensureServiceDaemon(opts)
+    const state = await obtainDaemon()
     if (request.action === 'restart' && !opts.json) console.log(`restarting ${request.uid!.slice(0, 8)} (definition changed)`)
     const base = { controlDir: join(rpxDir, 'control.d'), daemonInstanceId: state.instanceId }
     const result = await controlResult(request.action === 'create-ephemeral'
@@ -616,7 +645,7 @@ async function define(verb: 'start' | 'register', token: string | undefined, opt
       throw new Error(`${result.code}: ${result.message}${resultUid ? `; uid=${resultUid}; logs: ${join(rpxDir, 'sites', `${resultUid}.log`)}` : ''}`)
     }
     if (verb === 'register' && !opts.skipSpawn) {
-      const state = await ensureServiceDaemon(opts)
+      const state = await obtainDaemon()
       const deadline = Date.now() + 5000
       do {
         const status = await controlResult({ controlDir: join(rpxDir, 'control.d'), daemonInstanceId: state.instanceId, action: 'status' })
@@ -647,15 +676,29 @@ async function define(verb: 'start' | 'register', token: string | undefined, opt
   }
   if (opts.config) {
     const configPath = resolve(originalCwd, opts.config)
-    const sites = await loadConfigManagedSites(configPath)
-    const plan = await planConfigBatch(sites, await registryRecords(registryDir), {
+    const sites = selectConfigSites(await loadConfigManagedSites(configPath), refValues())
+    const records = await registryRecords(registryDir)
+    const scope = opts.scopeRoot ? await canonicalProjectRoot(opts.scopeRoot) : undefined
+    if (scope) await assertScopedDefinitions(scope, sites.map(site => site.input), records)
+    const plan = await planConfigBatch(sites, records, {
       verb,
       force: opts.force === true,
       configDir: dirname(configPath),
     })
+    if (scope) {
+      assertScopedPlan(scope, plan, records)
+      const byUid = new Map(plan.persistentRecords.map(record => [record.uid, record]))
+      for (const item of plan.items) {
+        for (const dependency of item.input.dependsOn ?? []) await assertProjectCwd(scope, byUid.get(dependency.uid)?.cwd)
+      }
+      if (!opts.skipSpawn) await obtainDaemon()
+    }
     const committed = await commitManagedConfigBatch(plan.commitItems, deps, {
       offline: opts.skipSpawn,
-      verifyPlan: records => validateConfigBatchSelectorAssumptions(records, plan.selectorAssumptions),
+      verifyPlan: current => {
+        validateConfigBatchSelectorAssumptions(current, plan.selectorAssumptions)
+        if (scope) assertScopedPlan(scope, plan, current)
+      },
     })
     const batchUids = new Map(plan.items.filter(item => item.uid).map(item => [item.uid!, item.index]))
     const dependencyIndexes = new Set<number>()
@@ -744,6 +787,8 @@ for (const verb of ['start', 'register'] as const) {
   selectorOptions(cli.command(`${verb} [selector]`, verb === 'start' ? 'Create and start a service, or start an existing selector' : 'Register a persistent service definition'))
     .option('--force', 'Create or update using the highest-priority identity')
     .option('--config <path>', 'Read all managed service parameters from a config batch')
+    .option('--ref <ref>', 'Limit --config to the named site refs (repeatable, dependencies included)')
+    .option('--scope-root <path>', 'Require definitions and dependencies to remain inside this canonical project root')
     .option('--from <upstream>', 'Static route upstream (register only)')
     .option('--service-type <type>', 'Managed service type: web or api')
     .option('--listen-protocol <protocol>', 'Dedicated listener protocol: http or https')
@@ -751,7 +796,7 @@ for (const verb of ['start', 'register'] as const) {
     .option('--listen-port-start <port>', 'Start automatic listener allocation at this port')
     .option('--env <KEY=VALUE>', 'Process environment (repeatable)')
     .option('--depends-on <selector>', 'Dependency selector, optionally alias=selector (repeatable)')
-    .option('--idle-timeout <duration>', 'Idle timeout: ms, s, m, h; 0 disables')
+    .option('--idle-timeout <duration>', 'Idle timeout: ms, s, m, h; default 15m; 0 disables')
     .option('--upstream-port <port>', 'Fixed upstream port')
     .option('--check-cwd', 'Remove the registration when its cwd disappears (off by default)')
     .option('--clean-urls', 'Static route clean URLs')
@@ -762,6 +807,7 @@ for (const verb of ['start', 'register'] as const) {
 }
 for (const verb of ['stop', 'restart', 'logs', 'unregister'] as const) {
   const command = selectorOptions(cli.command(`${verb} [selector]`, `${verb} a service selected by uid, id, hostname, port or cwd`))
+  if (verb === 'stop' || verb === 'restart') command.option('--scope-root <path>', 'Require the service to remain inside this canonical project root')
   if (verb === 'logs') {
     command.option('-f, --follow', 'Follow log output after the last 15 lines')
     command.option('--lines <n>', 'Show the last N log lines')
@@ -818,10 +864,10 @@ function printServiceRow(row: ServiceRow, view: Snapshot, long?: boolean) {
 
 // Build a selector only from explicit signals so a bare `sites` still lists all
 // services instead of implicitly narrowing to the current working directory.
-async function optionalSelector(token: string | undefined, opts: ServiceOptions): Promise<ServiceSelector | undefined> {
+async function optionalSelector(token: string | undefined, opts: ServiceOptions, verb = 'sites'): Promise<ServiceSelector | undefined> {
   const marker = cwdKey()
   const port = opts.listenPort === undefined ? undefined : listenerPort(opts.listenPort)
-  if (port !== undefined && typeof port !== 'number') throw new Error('sites --listen-port requires a numeric port')
+  if (port !== undefined && typeof port !== 'number') throw new Error(`${verb} --listen-port requires a numeric port`)
   const hasSelector = token !== undefined || opts.uid !== undefined || opts.id !== undefined
     || opts.to !== undefined || port !== undefined || opts.cwd !== undefined || marker !== undefined
   if (!hasSelector) return undefined
@@ -881,6 +927,62 @@ selectorOptions(cli.command('sites [selector]', 'List services, or show one sele
     if (opts.json) { console.log(JSON.stringify(rows, null, 2)); return }
     if (!rows.length) { console.log('no services'); return }
     for (const row of rows) printServiceRow(row, view, opts.long)
+  })
+
+// Strictly read-only status reader for external tools. It never upgrades,
+// restarts, or spawns the daemon, so it is safe to poll: the snapshot is always
+// requested with autoUpgrade disabled and daemon liveness comes from the pid file.
+selectorOptions(cli.command('inspect [selector]', 'Read live daemon and service state as JSON; never upgrades or starts the daemon'))
+  .option('--json', 'Emit the stable inspect JSON envelope (schemaVersion 1)')
+  .action(async (token: string | undefined, opts: ServiceOptions & { json?: boolean }) => {
+    if (cli.args.length > 1) throw new Error('only one selector is allowed')
+    const { rpxDir } = paths(opts)
+    const selector = await optionalSelector(token, opts, 'inspect')
+    const result = await collectInspectReport(selector, {
+      snapshot: autoUpgrade => snapshot(opts, autoUpgrade),
+      rows: view => serviceRows(view),
+      resolve: (services, item) => select(services, item),
+      daemon: async () => {
+        const pid = await readDaemonPid(rpxDir)
+        const running = pid !== null && isPidAlive(pid)
+        return { running, pid: running ? pid : null }
+      },
+    })
+    if (opts.json) {
+      console.log(JSON.stringify(result.report, null, 2))
+      return
+    }
+    console.log(result.report.daemon.running ? `rpx daemon: running (pid=${result.report.daemon.pid})` : 'rpx daemon: not running')
+    if (!result.rows.length) {
+      console.log('no services')
+      return
+    }
+    for (const row of result.rows) printServiceRow(row, result.view)
+  })
+
+cli.command('config:resolve [path]', 'Resolve rpx.config.ts sites to service identities without changing the registry')
+  .option('--ref <ref>', 'Resolve only the named site refs (repeatable, dependencies included)')
+  .option('--rpx-dir <path>', 'Override the rpx state dir')
+  .option('--registry-dir <path>', 'Override the registry dir')
+  .option('--json', 'Emit the stable resolve JSON envelope (schemaVersion 1)')
+  .action(async (target: string | undefined, opts: ServiceOptions & { json?: boolean }) => {
+    if (cli.args.length > 1) throw new Error('only one config path is allowed')
+    const configPath = resolve(originalCwd, target ?? 'rpx.config.ts')
+    const sites = selectConfigSites(await loadConfigManagedSites(configPath), refValues())
+    const report = buildConfigResolveReport(configPath, sites, await registryRecords(paths(opts).registryDir))
+    if (opts.json) {
+      console.log(JSON.stringify(report, null, 2))
+      return
+    }
+    if (report.sites.length === 0) {
+      console.log('config defines no services')
+      return
+    }
+    for (const site of report.sites) {
+      const label = site.ref ?? site.id ?? site.cwd
+      const identity = site.registered ? `registered ${site.uid!.slice(0, 8)}` : 'not registered'
+      console.log(`${label}  ${site.cwd}  ${site.persistence}  ${identity}`)
+    }
   })
 
 selectorOptions(cli.command('ps [selector]', 'Show process-tree CPU and memory for the daemon or one service'))
@@ -1017,7 +1119,7 @@ cli.command('daemon:start', 'Start the rpx daemon as a background process (share
         // process must have exactly one signal owner: runDaemon below.
         process.removeAllListeners('SIGINT')
         process.removeAllListeners('SIGTERM')
-        const handle = await runDaemon({ rpxDir, registryDir, httpsPort, httpPort, hostname: opts.hostname, productionCerts: opts.certsDir ? { certsDir: opts.certsDir } : undefined, workers, listenPortStart: listenStart, onDemand, verbose: opts.verbose ?? true })
+        const handle = await runDaemon({ rpxDir, registryDir, projectViewCommand: defaultDaemonSpawnCommand().slice(0, -1), httpsPort, httpPort, hostname: opts.hostname, productionCerts: opts.certsDir ? { certsDir: opts.certsDir } : undefined, workers, listenPortStart: listenStart, onDemand, verbose: opts.verbose ?? true })
         await handle.done
         process.exit(0)
       }
@@ -1202,9 +1304,25 @@ cli.command('dashboard', 'Print dashboard console URLs and a QR code')
   .option('--rpx-dir <path>', 'Override the rpx state dir (default ~/.stacks/rpx)')
   .option('--registry-dir <path>', 'Override the registry dir (default <rpx-dir>/registry.d)')
   .option('--open', 'Open the management console in the default browser')
+  .option('--config <path>', 'Print the /config page URL with this file as its path query parameter')
+  .option('--project-root <path>', 'Explicit checkout root for project scope and relative paths')
+  .option('--embed', 'Return the compact project page without global navigation')
   .option('--json', 'Emit machine-readable JSON instead of a QR code')
-  .action(async (opts: ServiceOptions & { open?: boolean, json?: boolean }) => {
+  .action(async (opts: ServiceOptions & { open?: boolean, json?: boolean, projectRoot?: string, embed?: boolean }) => {
     const { rpxDir } = paths(opts)
+    if (opts.config) {
+      const prepared = await prepareProjectDashboard({
+        rpxDir,
+        configPath: resolve(originalCwd, opts.config),
+        ...(opts.projectRoot ? { root: resolve(originalCwd, opts.projectRoot) } : {}),
+        embed: opts.embed,
+      })
+      if (opts.json) console.log(JSON.stringify(prepared, null, 2))
+      else console.log(`rpx project dashboard:\n  ${prepared.project.url}`)
+      if (opts.open) openInBrowser(prepared.project.url)
+      return
+    }
+    if (opts.projectRoot || opts.embed) throw new Error('project dashboard options require --config')
     const publicationFile = join(rpxDir, 'dashboard.json')
     const publication = await readFile(publicationFile, 'utf8').then(JSON.parse).catch(() => null) as null | {
       sitePath?: string

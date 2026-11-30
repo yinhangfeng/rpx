@@ -37,7 +37,7 @@ Enable convention discovery in `~/.stacks/rpx/config.json` first (or the
     "onDemand": {
       "roots": ["~/Code", "~/work"],
       "tlds": ["localhost", "test"],
-      "idleTimeoutMs": 1800000
+      "idleTimeoutMs": 900000
     }
   }
 }
@@ -117,7 +117,7 @@ rpx injects a free port per `portEnv`, runs `command`, and routes each `path` to
 Convention discovery is machine-level daemon state, not a project
 `rpx.config.ts` setting. `daemon.onDemand` is the opt-in switch: its `roots`
 field is required, `tlds` defaults to `localhost` and `test`, and
-`idleTimeoutMs` defaults to 30 minutes. The daemon reads its config once at
+`idleTimeoutMs` defaults to 15 minutes. The daemon reads its config once at
 startup; edit `config.json` and restart it to apply a change. A missing root is
 valid and simply yields no discoverable projects.
 
@@ -131,8 +131,16 @@ rpx start --config ./rpx.config.ts
 
 Those commands read the full top-level `sites` batch from the named file and
 persist service definitions in the daemon registry. Config `--id` filtering
-is not supported; use `ref:` for config-local dependencies. They do not alter
-`daemon.onDemand`.
+is not supported; use `ref:` for config-local dependencies. `--ref <ref>`
+(repeatable) limits the batch to those items plus the `ref:` dependencies they
+name, so one service can be started from a multi-service file:
+
+```sh
+rpx start --config ./rpx.config.ts --ref otn
+rpx config:resolve ./rpx.config.ts --json   # identities only, no registry writes
+```
+
+They do not alter `daemon.onDemand`.
 
 ### Per-project backends (`routes`)
 
@@ -255,3 +263,20 @@ promotion). Multiple matches always fail rather than silently picking one.
 `rpx sites` shows resolved dependencies (`depends=`) and unresolved selectors
 (`pending=`) per service; both fields are present in `sites --json` as
 `dependsOn` and `dependsOnSelector`.
+
+### Polling live state from other tools
+
+`rpx inspect [selector] --json` is the read-only counterpart of `sites` for
+external tools (DevKit) that poll state. It never upgrades, restarts, or spawns
+the daemon — the snapshot is read with auto-upgrade disabled and daemon liveness
+comes from the pid file — so it is safe to call in a tight loop. It always emits
+the same envelope:
+
+```json
+{"schemaVersion":1,"daemon":{"running":true,"pid":4242},"services":[{"uid":"…","id":"web","cwd":"/repo/apps/web","cwdKey":null,"kind":"managed","persistence":"persistent","state":"running","to":"web.localhost","publicUrl":"https://web.localhost","pid":5150,"idleTimeoutMs":900000,"activeConnections":0}]}
+```
+
+`state` uses the `sites --json` semantics (`ready` normalizes to `running`; no
+live projection means `null`), and `services` stays an array with exactly one
+entry when a selector is given. When the daemon cannot be queried the command
+still exits 0 and adds `unavailable` with the snapshot's own reason.

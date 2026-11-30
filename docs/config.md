@@ -58,7 +58,7 @@ share a namespace; duplicates fail preflight.
 | `cwdKey: null` / `cwdKey: 'worker'` | Bare `--cwd-key` / `--cwd-key worker` |
 | `command: ['pnpm', 'dev']` | Command argv after `--` |
 | `env` | Repeated `--env KEY=VALUE` |
-| `idleTimeoutMs` | `--idle-timeout`, expressed in milliseconds; default 1800000 |
+| `idleTimeoutMs` | `--idle-timeout`, expressed in milliseconds; default 900000 (15 minutes) |
 | `checkCwdOnIdle: true` | `--check-cwd` (opt-in; off by default) |
 | `upstreamPort` | `--upstream-port`, including identity-free ephemeral starts |
 | `listen: { protocol, address, port }` | Dedicated `--listen-protocol`, `--listen-address`, `--listen-port` |
@@ -572,7 +572,7 @@ listener instead of a hostname.
     "onDemand": {
       "roots": ["~/work", "~/Code"],
       "tlds": ["localhost", "test"],
-      "idleTimeoutMs": 1800000
+      "idleTimeoutMs": 900000
     },
     "checkCwdOnIdle": false,
     "reapIdleDefinitions": true,
@@ -589,7 +589,7 @@ listener instead of a hostname.
 | `startupTimeoutMs` | `120000` | Positive milliseconds every daemon-managed service may take to become ready. |
 | `onDemand.roots` | — | Required non-empty ordered project-root list. The presence of `onDemand` enables convention discovery. |
 | `onDemand.tlds` | `["localhost", "test"]` | Optional lower-case development suffixes used to map `<name>.<tld>` to `<root>/<name>`. |
-| `onDemand.idleTimeoutMs` | `1800000` | Non-negative milliseconds before a convention-discovered project sleeps; `0` disables its idle sleep. |
+| `onDemand.idleTimeoutMs` | `900000` (15 minutes) | Non-negative milliseconds before a convention-discovered project sleeps; `0` disables its idle sleep. |
 | `checkCwdOnIdle` | `false` | Machine default for deleting a registry service whose cwd disappears. A per-service `--check-cwd`/`--no-check-cwd` (or `checkCwdOnIdle` in the service config) overrides it. |
 | `reapIdleDefinitions` | `true` | Delete persistent registry definitions after their process has been sleeping for `reapIdleDefinitionsAfterMs`. Running services are never reaped. |
 | `reapIdleDefinitionsAfterMs` | `864000000` (10 days) | Sleeping duration after which an idle definition is deleted. Must be a positive number of milliseconds. |

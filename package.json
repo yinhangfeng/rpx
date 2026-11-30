@@ -49,36 +49,42 @@
     "lint:fix": "bunx --bun pickier . --fix",
     "format": "bunx --bun pickier . --format",
     "format:fix": "bunx --bun pickier . --format --write",
-    "changelog": "bunx --bun logsmith --verbose",
-    "changelog:generate": "bunx --bun logsmith --output CHANGELOG.md",
-    "release": "bunx --bun bumpx prompt --recursive",
-    "release:patch": "bunx --bun bumpx patch --recursive --yes",
-    "release:minor": "bunx --bun bumpx minor --recursive --yes",
-    "release:major": "bunx --bun bumpx major --recursive --yes",
+    "changelog": "bunx --bun @stacksjs/logsmith --verbose",
+    "changelog:generate": "bunx --bun @stacksjs/logsmith --output CHANGELOG.md",
+    "release": "bunx --bun @stacksjs/bumpx prompt --recursive",
+    "release:patch": "bunx --bun @stacksjs/bumpx patch --recursive --yes",
+    "release:minor": "bunx --bun @stacksjs/bumpx minor --recursive --yes",
+    "release:major": "bunx --bun @stacksjs/bumpx major --recursive --yes",
     "release:vuact": "bunx --bun @stacksjs/bumpx prerelease --preid vuact --recursive --yes",
-    "postinstall": "bunx git-hooks",
+    "postinstall": "bunx bun-git-hooks",
     "typecheck": "bunx tsc --noEmit",
     "build": "for dir in packages/*; do if [ -f \"$dir/package.json\" ]; then echo \"Building $dir\" && bun run --cwd $dir build; fi; done",
-    "dev:docs": "bun --bun vitepress dev docs",
-    "build:docs": "bun --bun vitepress build docs",
-    "preview:docs": "bun --bun vitepress preview docs",
+    "dev:docs": "bunx --bun bunpress dev --dir docs",
+    "build:docs": "bunx --bun bunpress build --dir docs",
+    "preview:docs": "bunx --bun bunpress preview",
     "fix-certs": "bun scripts/fix-certs.js",
     "build:binaries": "bun scripts/compile-binaries.ts",
     "install:local": "bash scripts/install-local.sh",
     "verify:release-tag": "bun scripts/verify-release-tag.ts"
   },
   "devDependencies": {
-    "@stacksjs/bumpx": "^0.2.17",
+    "@cwcss/crosswind": "^0.2.19",
+    "@stacksjs/bumpx": "^0.2.35",
     "@stacksjs/tlsx": "^0.13.19",
-    "better-dx": "^0.2.15",
+    "better-dx": "^0.2.40",
+    "bun-plugin-dtsx": "^0.11.38",
     "typescript": "^7.0.2",
-    "vite": "^8.0.1"
+    "vite": "^8.3.8"
+  },
+  "engines": {
+    "bun": ">=1.3.14",
+    "node": ">=22"
   },
   "workspaces": [
     "packages/*"
   ],
   "git-hooks": {
-    "commit-msg": "bunx gitlint --edit .git/COMMIT_EDITMSG"
+    "commit-msg": "bunx gitlint --edit \"$1\""
   },
   "overrides": {
     "typescript": "^7.0.2"
