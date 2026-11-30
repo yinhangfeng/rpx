@@ -424,20 +424,32 @@ The daemon serves a built-in dashboard — no extra process:
 
 - **Per-site panel**: open `https://<any proxied host>/__rpx__/` to see that
   service's state, PID, upstream, command, working directory, environment,
-  active HTTP/WS connections, current persistent registration JSON, and a live
-  log. Start/restart/stop buttons act on managed services. Visiting the panel
-  never wakes a sleeping site.
+  active HTTP/WS connections, current persistent registration JSON, aggregated
+  process-tree CPU/RSS, and a live log. Start/restart/stop buttons act on managed
+  services. Visiting the panel never wakes a sleeping site.
 - **Global console**: a separate HTTPS management listener, default
   `https://<this-machine>:7777`, shows every service, dedicated listener and
-  shared port in a dense table, with the same per-site detail and actions.
-  It also serves `/ca.crt` and `/trust` for trusting rpx's local CA on a phone
-  or another laptop.
+  shared port in a dense table. Its resource summary samples the daemon and all
+  descendants directly rather than summing per-service values. It also serves
+  `/ca.crt` and `/trust` for trusting rpx's local CA on a phone or another laptop.
+
+Linux resource metrics are collected only while requested: visible Dashboard
+pages poll every three seconds, concurrent pages share a short-lived sample, and
+hidden pages stop polling. CPU may exceed 100% for multi-core workloads; RSS is
+the sum of resident memory across the readable process tree.
 
 ```sh
 rpx dashboard           # print console URL(s), per-site links, and a QR code
 rpx dashboard --open    # ...and open the console
 rpx dashboard --json    # machine-readable
+rpx ps                  # daemon and all descendants
+rpx ps web              # selected service and all descendants
+rpx ps web --json       # machine-readable resource snapshot
 ```
+
+`rpx ps` performs one on-demand sample and never scans every service
+independently. An uncached sample takes approximately 500 ms. Process-tree
+resource reporting is currently available on Linux only.
 
 The console binds `0.0.0.0:7777` (falls forward to the next free port) using
 a local CA whose leaf covers the machine's LAN IP; trust it via `/trust`.

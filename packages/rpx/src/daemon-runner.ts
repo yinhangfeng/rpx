@@ -3,6 +3,7 @@
  * Daemon-owned proxy definitions use fresh service uids; an optional `id` is
  * only an alias supplied by the caller and is never inferred from the target.
  */
+import type { ServiceUid } from './service-identity'
 import type { ImgxOptions, LoadBalancerConfig, PathRewrite, ProxyFrom, StaticRouteConfig } from './types'
 import * as process from 'node:process'
 import { ensureDaemonRunning } from './daemon'
@@ -10,7 +11,6 @@ import { log } from './logger'
 import { getRegistryDir, removePersistentService } from './registry'
 import { executeConfigBatch } from './service-commands'
 import { generateServiceUid } from './service-identity'
-import type { ServiceUid } from './service-identity'
 import { debugLog } from './utils'
 
 export interface DaemonRunnerProxy {

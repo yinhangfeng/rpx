@@ -1,10 +1,10 @@
 /* eslint-disable no-console */
 import type { Plugin, ViteDevServer } from 'vite'
 import type { VitePluginRpxOptions } from './types'
-import { exec, spawn } from 'node:child_process'
 import * as process from 'node:process'
+import { exec, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
-import { checkExistingCertificates, checkHosts, cleanup, colors, portManager, startProxies } from '@vuact/rpx'
+import { checkExistingCertificates, checkHosts, cleanup, colors, startProxies } from '@vuact/rpx'
 import { SimplifiedVitePlugin } from './simplified-plugin'
 import { buildConfig } from './utils'
 

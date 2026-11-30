@@ -6,13 +6,15 @@
  * Every daemon dependency is injected — this module owns no registry or
  * supervisor state and is directly unit-testable with synthetic requests.
  */
-import * as os from 'node:os'
 import type { DashboardOptions } from './dashboard-config'
 import type { GlobalStatusDto, SiteStatusDto } from './dashboard-status'
-import { isGlobalStatusDto, isSiteStatusDto } from './dashboard-status'
-import { renderDashboardHtml, renderTrustPage } from './dashboard-page'
-import { createLogTail } from './log-tail'
+import type { ProcessTreeResourceDto } from './process-resources'
 import type { ServiceUid } from './service-identity'
+import * as os from 'node:os'
+import { renderDashboardHtml, renderTrustPage } from './dashboard-page'
+import { isGlobalStatusDto, isSiteStatusDto } from './dashboard-status'
+import { createLogTail } from './log-tail'
+import { isProcessTreeResourceDto, ProcessResourceError } from './process-resources'
 
 export const ACTION_HEADER = 'x-rpx-action'
 export const ACTION_VERBS = ['start', 'restart', 'stop'] as const
@@ -28,6 +30,20 @@ function json(body: unknown, status = 200): Response {
 
 function notFound(message = 'not found'): Response {
   return json({ error: message }, 404)
+}
+
+function resourceResponse(resource: unknown): Response {
+  return isProcessTreeResourceDto(resource)
+    ? json(resource)
+    : json({ code: 'sample-failed', error: 'invalid process resource sample' }, 500)
+}
+
+function resourceError(error: unknown): Response {
+  if (error instanceof ProcessResourceError) {
+    const status = error.code === 'unsupported-platform' ? 501 : error.code === 'target-unavailable' ? 409 : 500
+    return json({ code: error.code, error: error.message }, status)
+  }
+  return json({ code: 'sample-failed', error: error instanceof Error ? error.message : String(error) }, 500)
 }
 
 function hostOf(req: Request): string {
@@ -128,6 +144,8 @@ export interface DashboardSiteDeps {
   mode: 'daemon' | 'single'
   /** Resolve the dashboard DTO for the host the request arrived on. */
   resolveSite: (host: string) => Promise<SiteStatusDto | null> | SiteStatusDto | null
+  /** Collect process-tree resources for a live managed service. */
+  resources?: (uid: ServiceUid) => Promise<ProcessTreeResourceDto>
   /** Absolute log path for a uid; return undefined when the site has none. */
   logPathFor?: (uid: ServiceUid) => string | undefined
   /** Run a mutating action (daemon mode only). */
@@ -189,6 +207,20 @@ export function createDashboardSiteMiddleware(deps: DashboardSiteDeps): (req: Re
       return json(status)
     }
 
+    if (rest === '/resources.json' && req.method === 'GET') {
+      if (deps.mode !== 'daemon' || !deps.resources)
+        return notFound('process resources unavailable in this mode')
+      const status = await deps.resolveSite(hostOf(req))
+      if (!status)
+        return notFound('no service for this host')
+      try {
+        return resourceResponse(await deps.resources(status.uid as ServiceUid))
+      }
+      catch (error) {
+        return resourceError(error)
+      }
+    }
+
     const logMatch = /^\/log$/.exec(rest)
     if (logMatch && req.method === 'GET') {
       if (deps.mode !== 'daemon' || !deps.logPathFor)
@@ -238,6 +270,8 @@ export interface ManagementListenerDeps {
   tls: { cert: string; key: string }
   globalStatus: () => Promise<GlobalStatusDto>
   siteStatus: (uid: ServiceUid) => Promise<SiteStatusDto | null>
+  globalResources: () => Promise<ProcessTreeResourceDto>
+  siteResources: (uid: ServiceUid) => Promise<ProcessTreeResourceDto>
   logPathFor: (uid: ServiceUid) => string | undefined
   action: (uid: ServiceUid, verb: ActionVerb) => Promise<ActionResult>
   caCertPem: string
@@ -297,11 +331,32 @@ export async function startManagementListener(deps: ManagementListenerDeps): Pro
       const status = await deps.globalStatus()
       return json(status)
     }
+    if (pathname === '/resources.json' && req.method === 'GET') {
+      try {
+        return resourceResponse(await deps.globalResources())
+      }
+      catch (error) {
+        return resourceError(error)
+      }
+    }
 
     const siteStatusMatch = /^\/api\/sites\/([^/]+)\/status\.json$/.exec(pathname)
     if (siteStatusMatch && req.method === 'GET') {
       const status = await deps.siteStatus(decodeURIComponent(siteStatusMatch[1]!) as ServiceUid)
       return status ? json(status) : notFound('unknown service')
+    }
+
+    const siteResourceMatch = /^\/api\/sites\/([^/]+)\/resources\.json$/.exec(pathname)
+    if (siteResourceMatch && req.method === 'GET') {
+      const uid = decodeURIComponent(siteResourceMatch[1]!) as ServiceUid
+      if (!await deps.siteStatus(uid))
+        return notFound('unknown service')
+      try {
+        return resourceResponse(await deps.siteResources(uid))
+      }
+      catch (error) {
+        return resourceError(error)
+      }
     }
 
     const siteLogMatch = /^\/api\/sites\/([^/]+)\/log$/.exec(pathname)

@@ -16,87 +16,81 @@
  * paths are reachable without touching `~/.stacks/rpx` or :443.
  */
 /* eslint-disable no-console */
+import type { DashboardConfig, DashboardOptions } from './dashboard-config'
+import type { ActionResult, ActionVerb, ManagementListenerHandle } from './dashboard-server'
+import type { DashboardRelationshipsDto, DashboardRelationshipTarget, DashboardUnresolvedDependency, GlobalStatusDto, SiteStatusDto } from './dashboard-status'
+import type { DedicatedListenerHandle, ListenerTargetDeps } from './dedicated-listeners'
+import type { HostRoutes } from './host-routes'
+import type { UpstreamPool } from './load-balancer'
+import type { ProcessResourceCoordinatorOptions, ProcessTreeResourceDto } from './process-resources'
+import type { OnNoRoute, ProxyFetchHandler, ProxyRoute, ProxyServer as ProxyServerLike } from './proxy-handler'
+import type { ListenerTarget, RegistryEntry } from './registry'
+import type { ServiceUid } from './service-identity'
+import type { ServiceView } from './service-selector'
+import type { ResolvedSite } from './site-resolver'
+import type { SiteSnapshot, SiteSupervisorOptions } from './site-supervisor'
+import type { DefaultTlsContext, SniTlsEntry } from './sni'
 import type { LocalCaConfig, OnDemandTlsConfig, PathRewrite, ProductionTlsConfig, ProxyOptions, SSLConfig, TlsOption } from './types'
-import type { DefaultTlsContext } from './sni'
-import type { OnNoRoute, ProxyRoute, ProxyServer as ProxyServerLike } from './proxy-handler'
-import { spawn as nodeSpawn } from 'node:child_process'
-import { AsyncResource } from 'node:async_hooks'
-import { randomUUID } from 'node:crypto'
 import * as fsp from 'node:fs/promises'
-import { isIP } from 'node:net'
-import { homedir, networkInterfaces } from 'node:os'
 import * as path from 'node:path'
 import * as process from 'node:process'
-import { loadDashboardConfig } from './dashboard-config'
-import type { DashboardConfig, DashboardOptions } from './dashboard-config'
-import { loadMachineConfig } from './machine-config'
-import { createDashboardSiteMiddleware, startManagementListener } from './dashboard-server'
-import type { ActionResult, ActionVerb, ManagementListenerHandle } from './dashboard-server'
-import { renderDashboardHtml } from './dashboard-page'
-import { buildGlobalStatus, buildSiteStatus, publicUrlForEntry } from './dashboard-status'
-import type { DashboardRelationshipTarget, DashboardRelationshipsDto, DashboardUnresolvedDependency, GlobalStatusDto, SiteStatusDto } from './dashboard-status'
-import { version } from './version'
-import { log } from './logger'
-import {
-  buildRegistryTlsProxyOptions,
-  certIncludesSanHostnames,
-  certIncludesSanIps,
-  checkExistingCertificates,
-  clearSslConfigCache,
-  devSslToSniEntries,
-  generateCertificate,
-  localMachineIps,
-  SHARED_DEV_HOST_CERT_PATH,
-} from './https'
-import { createUpstreamPool, primaryUpstreamUrl, resolveUpstreamUrls, startHealthChecks, stopHealthChecks } from './load-balancer'
-import type { UpstreamPool } from './load-balancer'
-import { createProxyFetchHandler, createProxyWebSocketHandler } from './proxy-handler'
-import { resolveImgx } from './imgx'
+import { AsyncResource } from 'node:async_hooks'
+import { spawn as nodeSpawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { isIP } from 'node:net'
+import { homedir, networkInterfaces } from 'node:os'
 import { readAcmeChallenge } from './acme-challenge'
-import { buildHostRoutes, matchHostList, matchHostRoute, normalizePathPrefix } from './host-routes'
-import type { HostRoutes } from './host-routes'
-import { buildListenerTls, buildSniTlsConfig, capTlsContexts, withLowMemoryTls } from './sni'
-import type { SniTlsEntry } from './sni'
-import { chownToInvokingUser } from './file-owner'
-import { ensureLocalCa, resolveLocalCaConfig } from './local-ca'
-import { OnDemandCertManager, resolveCertificateReloadStrategy } from './on-demand'
-import { createManagedSiteResolver, createSiteResolver } from './site-resolver'
-import type { ResolvedSite } from './site-resolver'
-import type { ServiceUid } from './service-identity'
-import { generateServiceUid } from './service-identity'
-import { findAvailablePort } from './port-manager'
-import type { ServiceView } from './service-selector'
-import type { SiteSupervisorOptions } from './site-supervisor'
-import { SiteSupervisor } from './site-supervisor'
-import type { SiteSnapshot } from './site-supervisor'
-import { renderFailedPage, renderStartingPage } from './site-splash'
-import { resolveStaticRoute } from './static-files'
 import { resolveAuth } from './auth'
-import { gcStaleEntries, getRegistryDir, isManagedEntry, isPidAlive, isRoutableEntry, readAll, readEntry, updatePersistentRuntime, withRegistryTransaction, watchRegistry } from './registry'
-import type { ListenerTarget, RegistryEntry } from './registry'
-import { removeStaleRpxHosts } from './hosts'
-import {
-  reconcileStaleDevelopmentDns,
-  syncDevelopmentDnsFromRegistry,
-  tearDownDevelopmentDns,
-} from './dns'
-import { debugLog, execSudoSync, shouldReusePort } from './utils'
-import { applyControlRequest, claimControlRequestExecution, completeControlRequestExecution, listControlRequests, readDaemonState, removeControlRequest, recoverControlRequestsForOtherDaemonInstances, removeDaemonState, writeDaemonState } from './daemon-control'
+import { applyControlRequest, claimControlRequestExecution, completeControlRequestExecution, listControlRequests, readDaemonState, recoverControlRequestsForOtherDaemonInstances, removeControlRequest, removeDaemonState, removeEphemeralClaims, writeDaemonState, writeEphemeralClaims } from './daemon-control'
+import { daemonLogPath, installDaemonFileLogger, readDaemonLogTail } from './daemon-log'
+import { loadDashboardConfig } from './dashboard-config'
+import { renderDashboardHtml } from './dashboard-page'
+import { createDashboardSiteMiddleware, startManagementListener } from './dashboard-server'
+import { buildGlobalStatus, buildSiteStatus, publicUrlForEntry } from './dashboard-status'
 import { DedicatedListenerRegistry } from './dedicated-listeners'
 import { promoteDependencySelectors } from './dependencies'
 import { effectiveDependencyUids, parseDependencySelector, resolveRawSelector, resolveSelector } from './dependency-selectors'
-import type { DedicatedListenerHandle, ListenerTargetDeps } from './dedicated-listeners'
-import type { ProxyFetchHandler } from './proxy-handler'
-import { removeEphemeralClaims, writeEphemeralClaims } from './daemon-control'
-import { daemonLogPath, installDaemonFileLogger, readDaemonLogTail } from './daemon-log'
+import { reconcileStaleDevelopmentDns, syncDevelopmentDnsFromRegistry, tearDownDevelopmentDns } from './dns'
+import { chownToInvokingUser } from './file-owner'
+import { buildHostRoutes, matchHostList, matchHostRoute, normalizePathPrefix } from './host-routes'
+import { removeStaleRpxHosts } from './hosts'
+import { buildRegistryTlsProxyOptions, certIncludesSanHostnames, certIncludesSanIps, checkExistingCertificates, clearSslConfigCache, devSslToSniEntries, generateCertificate, SHARED_DEV_HOST_CERT_PATH } from './https'
+import { resolveImgx } from './imgx'
+import { createUpstreamPool, primaryUpstreamUrl, resolveUpstreamUrls, startHealthChecks, stopHealthChecks } from './load-balancer'
+import { ensureLocalCa, resolveLocalCaConfig } from './local-ca'
+import { log } from './logger'
+import { loadMachineConfig } from './machine-config'
+import { OnDemandCertManager, resolveCertificateReloadStrategy } from './on-demand'
+import { findAvailablePort } from './port-manager'
+import { createProcessResourceCoordinator, ProcessResourceError } from './process-resources'
+import { createProxyFetchHandler, createProxyWebSocketHandler } from './proxy-handler'
+import { gcStaleEntries, isManagedEntry, isPidAlive, isRoutableEntry, readAll, readEntry, updatePersistentRuntime, watchRegistry, withRegistryTransaction } from './registry'
+import { generateServiceUid } from './service-identity'
+import { createManagedSiteResolver, createSiteResolver } from './site-resolver'
+import { renderFailedPage, renderStartingPage } from './site-splash'
+import { SiteSupervisor } from './site-supervisor'
+import { buildListenerTls, buildSniTlsConfig, capTlsContexts, withLowMemoryTls } from './sni'
+import { resolveStaticRoute } from './static-files'
+import { debugLog, execSudoSync, shouldReusePort } from './utils'
+import { version } from './version'
 
 export interface DaemonOptions {
   verbose?: boolean
   listenerFactory?: (uid: ServiceUid, target: ListenerTarget, fetch: ProxyFetchHandler) => Promise<DedicatedListenerHandle>
   listenerTargetDeps?: ListenerTargetDeps
+  /**
+   * Override the privileged-port elevation (re-exec via sudo). Injected by tests
+   * to exercise the best-effort degrade path without spawning real `sudo`.
+   * Defaults to {@link elevateDaemonToRoot}.
+   */
+  elevateToRoot?: (rpxDir: string, httpsPort: number, httpPort: number, verbose: boolean) => Promise<DaemonHandle>
+  /** Override the root check for deterministic privileged-port tests. */
+  isRoot?: () => boolean
   /** Default first port for automatic dedicated listeners. */
   listenPortStart?: number
   supervisorOptions?: Pick<SiteSupervisorOptions, 'launcher' | 'probePort' | 'pickPort' | 'discoverPorts' | 'reapIntervalMs' | 'pollIntervalMs' | 'restartDelayMs' | 'killGraceMs' | 'now' | 'checkCwdOnIdleDefault' | 'reapIdleDefinitions' | 'reapIdleDefinitionsAfterMs' | 'markSleepingSince'>
+  /** Inject process resource sampling and time for deterministic tests. */
+  processResourceOptions?: ProcessResourceCoordinatorOptions
   /** Override `~/.stacks/rpx`. Used by tests to avoid touching the real dir. */
   rpxDir?: string
   /** Override the registry directory. Defaults to `<rpxDir>/registry.d`. */
@@ -665,10 +659,23 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   // Privileged ports need root. If we were launched unprivileged (the usual
   // `./buddy dev` case), re-exec through sudo and hand off to the elevated
   // copy — it becomes the real daemon. Tests inject high ports and so skip this.
+  //
+  // Elevation is best-effort: a missing SUDO_PASSWORD / expired sudo cache must
+  // not abort startup. If it fails we keep running *this* unprivileged process
+  // as the daemon with the shared gateway disabled — dedicated IP:port
+  // listeners (the common dev flow) are unaffected.
   const needsPrivilegedPort = (!plainHttp && httpsPort > 0 && httpsPort < 1024) || (httpPort > 0 && httpPort < 1024)
-  const alreadyRoot = typeof process.getuid === 'function' && process.getuid() === 0
-  if (process.platform !== 'win32' && needsPrivilegedPort && !alreadyRoot)
-    return elevateDaemonToRoot(rpxDir, httpsPort, httpPort, verbose)
+  const alreadyRoot = opts.isRoot?.() ?? (typeof process.getuid === 'function' && process.getuid() === 0)
+  if (process.platform !== 'win32' && needsPrivilegedPort && !alreadyRoot) {
+    const elevate = opts.elevateToRoot ?? elevateDaemonToRoot
+    try {
+      return await elevate(rpxDir, httpsPort, httpPort, verbose)
+    }
+    catch (error) {
+      sharedGatewayAvailable = false
+      log.warn(`warning: could not elevate to bind privileged ports :${httpsPort}/:${httpPort} (${(error as Error).message}); shared gateway disabled, dedicated listeners are unaffected`)
+    }
+  }
 
   // Cluster coordinator: owns the singletons and spawns N workers that bind :443.
   const workers = Math.max(1, opts.workers ?? (Number.parseInt(process.env.RPX_WORKERS ?? '', 10) || 1))
@@ -824,7 +831,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     // mistake the interstitial for a successful app response. When the
     // dashboard is disabled (`dashboard: false`) everyone gets the splash.
     const isBrowserNavigation = (req: Request): boolean =>
-      dashOpts !== null
+    dashOpts !== null
       && (req.headers.get('accept') ?? '').split(',').map(part => part.trim().split(';')[0]).includes('text/html')
 
     /** The boot panel for the URL the visitor originally asked for. */
@@ -860,13 +867,13 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
         case 'ready':
         return { retry: true }
         case 'starting':
-          return isBrowserNavigation(req)
-            ? bootPanel(req, host, () => renderStartingPage({ host: status.host, sinceMs: status.sinceMs, logTail: status.logTail }))
-            : renderStartingPage({ host: status.host, sinceMs: status.sinceMs, logTail: status.logTail })
+        return isBrowserNavigation(req)
+          ? bootPanel(req, host, () => renderStartingPage({ host: status.host, sinceMs: status.sinceMs, logTail: status.logTail }))
+          : renderStartingPage({ host: status.host, sinceMs: status.sinceMs, logTail: status.logTail })
         case 'failed':
-          return isBrowserNavigation(req)
-            ? bootPanel(req, host, () => renderFailedPage({ host: status.host, error: status.error, logTail: status.logTail }))
-            : renderFailedPage({ host: status.host, error: status.error, logTail: status.logTail })
+        return isBrowserNavigation(req)
+          ? bootPanel(req, host, () => renderFailedPage({ host: status.host, error: status.error, logTail: status.logTail }))
+          : renderFailedPage({ host: status.host, error: status.error, logTail: status.logTail })
         case 'unknown':
         default:
         return undefined
@@ -886,7 +893,19 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
 
   // ── dashboard ──────────────────────────────────────────────────────────
   const dashOpts: DashboardOptions | null = dashboardConfig === false ? null : dashboardConfig
+  const processResources = createProcessResourceCoordinator(opts.processResourceOptions)
   let managementListener: ManagementListenerHandle | null = null
+
+  function daemonResources(): Promise<ProcessTreeResourceDto> {
+    return processResources.get(`daemon:${process.pid}`, process.pid)
+  }
+
+  function siteResources(uid: ServiceUid): Promise<ProcessTreeResourceDto> {
+    const site = supervisor?.list().find(candidate => candidate.uid === uid)
+    if (!site?.pid)
+      throw new ProcessResourceError('target-unavailable', 'service has no live process')
+    return processResources.get(`service:${uid}:${site.pid}`, site.pid)
+  }
 
   function entriesForStatus(): RegistryEntry[] {
     return [...live.values(), ...ephemeral.values()]
@@ -1109,12 +1128,13 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   // routes only); actions simply fail when no supervisor exists.
   const dashboardMiddleware = dashOpts
     ? createDashboardSiteMiddleware({
-        config: dashOpts,
-        mode: 'daemon',
-        resolveSite: (host) => siteDtoForHost(host),
-        logPathFor: siteLogPath,
-        action: runDashboardAction,
-      })
+    config: dashOpts,
+    mode: 'daemon',
+    resolveSite: (host) => siteDtoForHost(host),
+    resources: siteResources,
+    logPathFor: siteLogPath,
+    action: runDashboardAction,
+  })
     : null
 
   /** Wrap the proxy fetch with the reserved-prefix short-circuit. */
@@ -1290,12 +1310,12 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     // of the per-host dashboard), falling through to the proxy otherwise.
     const dedicatedDashboard = dashOpts
       ? createDashboardSiteMiddleware({
-        config: dashOpts,
-        mode: 'daemon',
-        resolveSite: () => siteDtoForUid(uid),
-        logPathFor: siteLogPath,
-        action: runDashboardAction,
-      })      : null
+      config: dashOpts,
+      mode: 'daemon',
+      resolveSite: () => siteDtoForUid(uid),
+      logPathFor: siteLogPath,
+      action: runDashboardAction,
+    })      : null
     const fetchHandler = async (req: Request, bunServer: unknown): Promise<Response | undefined> => {
       if (dedicatedDashboard) {
         try {
@@ -1722,6 +1742,8 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       tls: { cert: local.cert, key: local.key },
       globalStatus: async () => globalStatus(),
       siteStatus: async (uid) => siteDtoForUid(uid),
+      globalResources: daemonResources,
+      siteResources,
       logPathFor: siteLogPath,
       action: runDashboardAction,
       caCertPem: local.caCert,
@@ -1817,7 +1839,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     await recoverControlRequestsForOtherDaemonInstances(controlDir, daemonInstanceId)
     await withRegistryTransaction({ dir: registryDir }, async () => {
       await snapshotClaims()
-      await writeDaemonState({ rpxDir, instanceId: daemonInstanceId, pid: process.pid, onDemand: true, sharedPorts: [httpsServer?.port, httpServer?.port].filter((port): port is number => typeof port === 'number'), sharedGatewayPort: gatewayServer && typeof gatewayServer.port === 'number' ? gatewayServer.port : null, startupTimeoutMs: machineConfig.daemon.startupTimeoutMs, listenPortStart: daemonListenPortStart })
+      await writeDaemonState({ rpxDir, instanceId: daemonInstanceId, pid: process.pid, version, onDemand: true, sharedPorts: [httpsServer?.port, httpServer?.port].filter((port): port is number => typeof port === 'number'), sharedGatewayPort: gatewayServer && typeof gatewayServer.port === 'number' ? gatewayServer.port : null, startupTimeoutMs: machineConfig.daemon.startupTimeoutMs, listenPortStart: daemonListenPortStart })
     })
   }
 
@@ -1853,6 +1875,16 @@ const controlInterval = onDemandEnabled ? setInterval(() => {
         continue
       }
       try {
+        if (request.action === 'process-resources') {
+          const completion = (request.target.kind === 'daemon'
+            ? daemonResources()
+            : siteResources(request.target.uid))
+            .then(async (resource) => { await applyControlRequest({ controlDir, request, daemonInstanceId, resource }) })
+            .catch(error => rejectControl(request, error))
+            .finally(() => { pendingCompletions.delete(request.requestId) })
+          pendingCompletions.set(request.requestId, completion)
+          continue
+        }
         let acknowledgeReady: (() => Promise<void>) | undefined
         let startingUid: ServiceUid | undefined
         await serialize(async () => {

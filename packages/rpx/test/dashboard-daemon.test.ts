@@ -6,7 +6,8 @@ import * as process from 'node:process'
 import { createWorkerDashboardGuard, runDaemon } from '../src/daemon'
 import type { DaemonHandle } from '../src/daemon'
 import { defaultDashboardOptions } from '../src/dashboard-config'
-import { readEntry, writeEntry } from '../src/registry'
+import { readDaemonState, waitForControlResult, writeControlRequest } from '../src/daemon-control'
+import { createPersistentService, readEntry, writeEntry } from '../src/registry'
 
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0'
 
@@ -103,6 +104,54 @@ async function seedRelationshipSites(): Promise<{ apiUid: string }> {
 }
 
 describe('daemon dashboard site prefix', () => {
+  it('preserves persisted dedicated ports across a cold start', async () => {
+    const registryDir = path.join(rpxDir, 'registry.d')
+    const definitions = [
+      { uid: '1'.repeat(32), port: 8200 },
+      { uid: '2'.repeat(32), port: 8202 },
+      { uid: '3'.repeat(32), port: 8201 },
+    ]
+    for (const definition of definitions) {
+      await createPersistentService({
+        uid: definition.uid,
+        kind: 'managed',
+        persistence: 'persistent',
+        command: ['echo', definition.uid],
+        cwd: rpxDir,
+        listen: {
+          protocol: 'https', address: 'auto', port: 'auto',
+          resolvedAddress: '127.0.0.1', resolvedPort: definition.port,
+        },
+        listenPortStart: 8200,
+        generation: 1,
+        createdAt: new Date().toISOString(),
+      }, { dir: registryDir })
+    }
+
+    const bound = new Map<string, number>()
+    const claimed = new Set<number>()
+    const daemon = await startPlainDaemon({
+      dashboard: false,
+      onDemand: true,
+      listenerFactory: async (uid: string, target: { resolvedPort?: number }) => {
+        const port = target.resolvedPort!
+        if (claimed.has(port))
+          throw Object.assign(new Error(`duplicate socket ${port}`), { code: 'EADDRINUSE' })
+        claimed.add(port)
+        bound.set(uid, port)
+        return { target, close: () => { claimed.delete(port) } }
+      },
+    })
+    try {
+      expect(definitions.map(item => bound.get(item.uid))).toEqual(definitions.map(item => item.port))
+      for (const definition of definitions)
+        expect((await readEntry(definition.uid, registryDir))?.listen).toMatchObject({ resolvedPort: definition.port })
+    }
+    finally {
+      await daemon.stop()
+    }
+  })
+
   it('serves status.json for a sleeping service without waking it', async () => {
     await seedSleeping()
     const daemon = await startPlainDaemon()
@@ -135,6 +184,52 @@ describe('daemon dashboard site prefix', () => {
       // The registry record must still show no running pid (no boot happened).
       const record = await readEntry('a'.repeat(32), path.join(rpxDir, 'registry.d'))
       expect(record?.pid).toBeUndefined()
+    }
+    finally {
+      await daemon.stop()
+    }
+  })
+
+  it('reports sleeping service resources unavailable without sampling', async () => {
+    await seedSleeping()
+    let samples = 0
+    const daemon = await startPlainDaemon({
+      processResourceOptions: {
+        sample: async (rootPid: number) => {
+          samples++
+          return { rootPid, cpuPercent: 1, rssBytes: 1, processCount: 1, sampledAt: Date.now(), sampleWindowMs: 500 }
+        },
+      },
+    })
+    try {
+      const res = await fetch(`http://127.0.0.1:${daemon.httpPort}/__rpx__/resources.json`, {
+        headers: { host: 'dashdemo.localhost' },
+      })
+      expect(res.status).toBe(409)
+      expect(await res.json()).toMatchObject({ code: 'target-unavailable' })
+      expect(samples).toBe(0)
+    }
+    finally {
+      await daemon.stop()
+    }
+  })
+
+  it('does not block status control requests while sampling resources', async () => {
+    const deferred = Promise.withResolvers<{ rootPid: number, cpuPercent: number, rssBytes: number, processCount: number, sampledAt: number, sampleWindowMs: number }>()
+    const daemon = await startPlainDaemon({
+      onDemand: true,
+      processResourceOptions: { sample: async () => deferred.promise },
+    })
+    try {
+      const state = await readDaemonState(rpxDir)
+      if (!state) throw new Error('daemon state missing')
+      const controlDir = path.join(rpxDir, 'control.d')
+      const resources = await writeControlRequest({ controlDir, daemonInstanceId: state.instanceId, action: 'process-resources', target: { kind: 'daemon' } })
+      await Bun.sleep(75)
+      const status = await writeControlRequest({ controlDir, daemonInstanceId: state.instanceId, action: 'status' })
+      expect((await waitForControlResult(status, controlDir, { timeoutMs: 500 })).outcome).toBe('applied')
+      deferred.resolve({ rootPid: process.pid, cpuPercent: 0, rssBytes: 1, processCount: 1, sampledAt: Date.now(), sampleWindowMs: 500 })
+      expect((await waitForControlResult(resources, controlDir, { timeoutMs: 500 })).outcome).toBe('applied')
     }
     finally {
       await daemon.stop()

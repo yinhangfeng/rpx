@@ -24,14 +24,13 @@
  *    fragments that agree on both (a disagreeing tenant's hosts stay
  *    unguarded rather than rejecting all of its traffic).
  */
-import type { LocalCaConfig, OnDemandTlsConfig, ProductionTlsConfig, ProxyOptions, ResolvedProxyOptions } from './types'
 import type { OriginGuardOptions } from './origin-guard'
-import { readdir, readFile } from 'node:fs/promises'
+import type { LocalCaConfig, OnDemandTlsConfig, ProductionTlsConfig, ProxyOptions, ResolvedProxyOptions } from './types'
 import * as path from 'node:path'
 import * as process from 'node:process'
-import { normalizePathPrefix } from './host-routes'
-import { startProxies } from './start'
+import { readdir, readFile } from 'node:fs/promises'
 import { DEFAULT_DASHBOARD_SITE_PATH } from './dashboard-config'
+import { startProxies } from './start'
 import { debugLog } from './utils'
 
 /** Default directory on the box that holds real per-domain TLS certs. */
@@ -115,26 +114,23 @@ export async function readGatewayFragments(
   try {
     names = (await readdir(sitesDir)).filter(name => name.endsWith('.json')).sort()
   }
-  catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT')
-      return []
-    onFragmentError(sitesDir, err instanceof Error ? err : new Error(String(err)))
+  catch {
     return []
   }
 
-  const results = await Promise.all(names.map(async (file): Promise<GatewayFragmentFile | null> => {
+  const fragments: GatewayFragmentFile[] = []
+  for (const file of names) {
     try {
       const parsed: unknown = JSON.parse(await readFile(path.join(sitesDir, file), 'utf8'))
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
         throw new TypeError('fragment is not a JSON object')
-      return { file, fragment: parsed as GatewayFragment }
+      fragments.push({ file, fragment: parsed as GatewayFragment })
     }
     catch (err) {
       onFragmentError(file, err instanceof Error ? err : new Error(String(err)))
-      return null
     }
-  }))
-  return results.filter((item): item is GatewayFragmentFile => item !== null)
+  }
+  return fragments
 }
 
 export interface MergeGatewayOptions {
@@ -155,11 +151,10 @@ export function mergeGatewayFragments(
   const warn = options.onWarning ?? ((message: string) => console.warn(`[rpx gateway] ${message}`))
 
   const proxies: GatewayRoute[] = []
-  const seenIds = new Map<string, string>()
-  const seenTargets = new Map<string, string>()
+  const seen = new Set<string>()
+  const owners = new Map<string, string>()
   const suffixes = new Set<string>()
   const guardHosts = new Set<string>()
-  const mergedDomains: Record<string, { certPath: string, keyPath: string }> = Object.create(null)
   let email: string | undefined
   let certsDir = options.certsDir ?? DEFAULT_GATEWAY_CERTS_DIR
   let acmeChallengeWebroot: string | undefined
@@ -168,77 +163,30 @@ export function mergeGatewayFragments(
 
   for (const { file, fragment } of fragments) {
     for (const route of Array.isArray(fragment.proxies) ? fragment.proxies : []) {
-      if (!route || typeof route !== 'object' || Array.isArray(route)) {
-        warn(`invalid non-object route entry in ${file} ignored`)
+      const key = route.id || `${route.to}${route.path ?? ''}`
+      if (seen.has(key)) {
+        warn(`duplicate route ${key} in ${file} ignored; first declared by ${owners.get(key)}`)
         continue
       }
-      if (typeof route.to !== 'string' || !route.to.trim()) {
-        warn(`route entry in ${file} missing valid "to" hostname; ignored`)
-        continue
-      }
-      const normHost = route.to.trim().toLowerCase().replace(/\.$/, '')
-      const normPath = normalizePathPrefix(typeof route.path === 'string' ? route.path : undefined)
-      const targetKey = `${normHost}|${normPath}`
-      const idKey = typeof route.id === 'string' && route.id.trim() ? route.id.trim() : null
-
-      if (idKey && seenIds.has(idKey)) {
-        warn(`duplicate route ${idKey} in ${file} ignored; first declared by ${seenIds.get(idKey)}`)
-        continue
-      }
-      if (seenTargets.has(targetKey)) {
-        warn(`duplicate route ${normHost}${normPath === '/' ? '' : normPath} in ${file} ignored; first declared by ${seenTargets.get(targetKey)}`)
-        continue
-      }
-      if (idKey)
-        seenIds.set(idKey, file)
-      seenTargets.set(targetKey, file)
+      seen.add(key)
+      owners.set(key, file)
       proxies.push(route)
     }
-
-    const od = fragment.onDemandTls
-    if (od && typeof od === 'object' && od.enabled !== false) {
-      if (Array.isArray(od.allowedSuffixes)) {
-        for (const suffix of od.allowedSuffixes) {
-          if (typeof suffix === 'string' && suffix.trim())
-            suffixes.add(suffix.trim())
-        }
-      }
-      if (!email && typeof od.email === 'string' && od.email.trim())
-        email = od.email.trim()
-      // One gateway, one ACME directory: production wins any disagreement, and
-      // a fragment predating the flag counts as production.
-      if (od.staging !== true)
-        anyProduction = true
-    }
-
-    if (typeof fragment.productionCerts?.certsDir === 'string' && fragment.productionCerts.certsDir.trim())
-      certsDir = fragment.productionCerts.certsDir.trim()
-    if (fragment.productionCerts?.domains && typeof fragment.productionCerts.domains === 'object') {
-      for (const [domain, pair] of Object.entries(fragment.productionCerts.domains)) {
-        const key = domain.trim().toLowerCase()
-        if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype')
-          continue
-        if (!pair || typeof pair !== 'object' || typeof pair.certPath !== 'string' || typeof pair.keyPath !== 'string')
-          continue
-        if (Object.prototype.hasOwnProperty.call(mergedDomains, key)) {
-          warn(`duplicate domain cert for ${key} in ${file} ignored; keeping first declared cert`)
-          continue
-        }
-        mergedDomains[key] = pair
-      }
-    }
-    if (!acmeChallengeWebroot && typeof fragment.acmeChallengeWebroot === 'string' && fragment.acmeChallengeWebroot.trim())
-      acmeChallengeWebroot = fragment.acmeChallengeWebroot.trim()
-    const og = fragment.originGuard
-    if (og && typeof og === 'object' && typeof og.header === 'string' && og.header.trim() && typeof og.value === 'string' && og.value) {
-      guard ??= { header: og.header, value: og.value }
-      if (og.header.trim().toLowerCase() === guard.header.trim().toLowerCase() && og.value === guard.value) {
-        if (Array.isArray(og.hosts)) {
-          for (const host of og.hosts) {
-            if (typeof host === 'string' && host.trim())
-              guardHosts.add(host)
-          }
-        }
+    for (const suffix of fragment.onDemandTls?.allowedSuffixes ?? [])
+      suffixes.add(suffix)
+    email ??= fragment.onDemandTls?.email
+    // One gateway, one ACME directory: production wins any disagreement, and
+    // a fragment predating the flag counts as production.
+    if (fragment.onDemandTls && fragment.onDemandTls.staging !== true)
+      anyProduction = true
+    if (fragment.productionCerts?.certsDir)
+      certsDir = fragment.productionCerts.certsDir
+    acmeChallengeWebroot ??= fragment.acmeChallengeWebroot
+    if (fragment.originGuard && fragment.originGuard.header && fragment.originGuard.value) {
+      guard ??= { header: fragment.originGuard.header, value: fragment.originGuard.value }
+      if (fragment.originGuard.header === guard.header && fragment.originGuard.value === guard.value) {
+        for (const host of fragment.originGuard.hosts ?? [])
+          guardHosts.add(host)
       }
       else {
         warn(`origin-guard secret in ${file} differs from the one already in force; its hosts stay unguarded rather than rejecting all traffic`)
@@ -246,18 +194,14 @@ export function mergeGatewayFragments(
     }
   }
 
-  const productionCerts: ProductionTlsConfig = {
-    certsDir,
-    // A shared host's cert directory also holds mail and retired-site PEMs.
-    // Only routed hosts become live OpenSSL SNI contexts.
-    certsDirServerNames: [...new Set(proxies.map(route => typeof route.to === 'string' ? route.to.trim().toLowerCase() : '').filter(Boolean))],
-  }
-  if (Object.keys(mergedDomains).length > 0)
-    productionCerts.domains = mergedDomains
-
   const merged: ProxyOptions = {
     proxies: proxies as NonNullable<Extract<ProxyOptions, { proxies?: unknown }>['proxies']>,
-    productionCerts,
+    productionCerts: {
+      certsDir,
+      // A shared host's cert directory also holds mail and retired-site PEMs.
+      // Only routed hosts become live OpenSSL SNI contexts.
+      certsDirServerNames: [...new Set(proxies.map(route => route.to).filter(Boolean))],
+    },
     https: true,
     hostsManagement: false,
     cleanup: { hosts: false, certs: false },

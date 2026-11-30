@@ -28,12 +28,6 @@ export interface UpstreamState {
   consecutiveFailures: number
   /** Consecutive successful outcomes (resets on any failure). */
   consecutiveSuccesses: number
-  /** Smooth weighted-round-robin accumulator stored per upstream (survives pool membership shifts). */
-  currentWeight?: number
-  /** Epoch ms until which a passively-ejected upstream stays out of rotation before half-open retry. */
-  unhealthyUntil?: number
-  /** True while an active health-check probe is currently in flight for this upstream. */
-  probing?: boolean
 }
 
 const DEFAULT_HEALTHY_THRESHOLD = 2
@@ -41,8 +35,6 @@ const DEFAULT_UNHEALTHY_THRESHOLD = 3
 const DEFAULT_HEALTH_CHECK_PATH = '/'
 const DEFAULT_HEALTH_CHECK_INTERVAL_MS = 10_000
 const DEFAULT_HEALTH_CHECK_TIMEOUT_MS = 2_000
-/** Passive-only cooldown before an ejected upstream gets a half-open retry (like Nginx fail_timeout). */
-const DEFAULT_PASSIVE_COOLDOWN_MS = 15_000
 
 interface ResolvedHealthCheckConfig {
   enabled: boolean
@@ -54,27 +46,13 @@ interface ResolvedHealthCheckConfig {
 }
 
 function resolveHealthCheckConfig(config?: HealthCheckConfig): ResolvedHealthCheckConfig {
-  const rawPath = (config?.path ?? DEFAULT_HEALTH_CHECK_PATH).trim() || '/'
-  const path = rawPath.startsWith('/') ? rawPath : `/${rawPath}`
-  const interval = typeof config?.interval === 'number' && Number.isFinite(config.interval)
-    ? Math.max(100, Math.floor(config.interval))
-    : DEFAULT_HEALTH_CHECK_INTERVAL_MS
-  const timeout = typeof config?.timeout === 'number' && Number.isFinite(config.timeout)
-    ? Math.max(50, Math.floor(config.timeout))
-    : DEFAULT_HEALTH_CHECK_TIMEOUT_MS
-  const healthyThreshold = typeof config?.healthyThreshold === 'number' && Number.isFinite(config.healthyThreshold)
-    ? Math.max(1, Math.floor(config.healthyThreshold))
-    : DEFAULT_HEALTHY_THRESHOLD
-  const unhealthyThreshold = typeof config?.unhealthyThreshold === 'number' && Number.isFinite(config.unhealthyThreshold)
-    ? Math.max(1, Math.floor(config.unhealthyThreshold))
-    : DEFAULT_UNHEALTHY_THRESHOLD
   return {
     enabled: config?.enabled ?? false,
-    path,
-    interval,
-    timeout,
-    healthyThreshold,
-    unhealthyThreshold,
+    path: config?.path ?? DEFAULT_HEALTH_CHECK_PATH,
+    interval: config?.interval ?? DEFAULT_HEALTH_CHECK_INTERVAL_MS,
+    timeout: config?.timeout ?? DEFAULT_HEALTH_CHECK_TIMEOUT_MS,
+    healthyThreshold: config?.healthyThreshold ?? DEFAULT_HEALTHY_THRESHOLD,
+    unhealthyThreshold: config?.unhealthyThreshold ?? DEFAULT_UNHEALTHY_THRESHOLD,
   }
 }
 
@@ -97,7 +75,7 @@ function normalizeUpstreams(from: ProxyFrom): UpstreamState[] {
     const target: UpstreamTarget = typeof entry === 'string' ? { url: entry } : entry
     return {
       url: target.url,
-      weight: typeof target.weight === 'number' && Number.isFinite(target.weight) && target.weight > 0 ? target.weight : 1,
+      weight: target.weight && target.weight > 0 ? target.weight : 1,
       healthy: true,
       activeConnections: 0,
       consecutiveFailures: 0,
@@ -152,36 +130,16 @@ export function createUpstreamPool(from: ProxyFrom, lbConfig?: LoadBalancerConfi
   }
 }
 
-/** Upstreams currently eligible for traffic (zero-allocation fast path when all healthy). */
+/** Upstreams currently eligible for traffic. */
 function healthyUpstreams(pool: UpstreamPool): UpstreamState[] {
-  const upstreams = pool.upstreams
-  if (upstreams.length <= 1)
-    return upstreams
-
-  let allHealthy = true
-  for (let i = 0; i < upstreams.length; i++) {
-    if (!upstreams[i]!.healthy) {
-      allHealthy = false
-      break
-    }
-  }
-  if (allHealthy)
-    return upstreams
-
-  const now = !pool.healthCheck.enabled ? Date.now() : 0
-  const eligible: UpstreamState[] = []
-  for (let i = 0; i < upstreams.length; i++) {
-    const u = upstreams[i]!
-    if (u.healthy) {
-      eligible.push(u)
-    }
-    else if (!pool.healthCheck.enabled && u.unhealthyUntil !== undefined && now >= u.unhealthyUntil) {
-      // Passive cooldown expired: allow half-open retry so a recovered backend
-      // can receive traffic and transition back to healthy via markSuccess().
-      eligible.push(u)
-    }
-  }
-  return eligible
+  const healthy = pool.upstreams.filter(u => u.healthy)
+  // Degenerate single-upstream pool: never fail the request over health state
+  // alone — a lone upstream that's "unhealthy" still gets selected, matching
+  // rpx's historical behavior of always attempting the only configured
+  // upstream and letting the normal error path (502/504) surface failures.
+  if (healthy.length === 0 && pool.upstreams.length === 1)
+    return pool.upstreams
+  return healthy
 }
 
 function selectRoundRobin(pool: UpstreamPool, candidates: UpstreamState[]): UpstreamState {
@@ -191,161 +149,107 @@ function selectRoundRobin(pool: UpstreamPool, candidates: UpstreamState[]): Upst
 }
 
 /**
- * Smooth weighted round-robin (Nginx's algorithm): stores each upstream's
- * accumulator directly on `UpstreamState.currentWeight` so recovery/ejection
- * shifts never transfer stale weights between different upstreams.
+ * Smooth weighted round-robin (Nginx's algorithm): each upstream accumulates
+ * its weight every pick; the highest accumulator is chosen and then reduced by
+ * the total weight. Distributes picks proportionally to weight while avoiding
+ * bursts of the same heavy upstream in a row.
  */
-function selectWeightedRoundRobin(candidates: UpstreamState[]): UpstreamState {
-  let totalWeight = 0
-  let best = candidates[0]!
-  let bestWeight = Number.NEGATIVE_INFINITY
+function selectWeightedRoundRobin(pool: UpstreamPool, candidates: UpstreamState[]): UpstreamState {
+  if (pool.wrrCurrentWeights.length !== candidates.length)
+    pool.wrrCurrentWeights = candidates.map(() => 0)
+
+  const totalWeight = candidates.reduce((sum, u) => sum + u.weight, 0)
+  let bestIdx = 0
   for (let i = 0; i < candidates.length; i++) {
-    const u = candidates[i]!
-    totalWeight += u.weight
-    const next = (u.currentWeight ?? 0) + u.weight
-    u.currentWeight = next
-    if (next > bestWeight) {
-      bestWeight = next
-      best = u
-    }
+    pool.wrrCurrentWeights[i] += candidates[i].weight
+    if (pool.wrrCurrentWeights[i] > pool.wrrCurrentWeights[bestIdx])
+      bestIdx = i
   }
-  best.currentWeight = (best.currentWeight ?? 0) - totalWeight
+  pool.wrrCurrentWeights[bestIdx] -= totalWeight
+  return candidates[bestIdx]
+}
+
+function selectLeastConnections(candidates: UpstreamState[]): UpstreamState {
+  let best = candidates[0]
+  for (let i = 1; i < candidates.length; i++) {
+    if (candidates[i].activeConnections < best.activeConnections)
+      best = candidates[i]
+  }
   return best
 }
 
-function selectLeastConnections(pool: UpstreamPool, candidates: UpstreamState[]): UpstreamState {
-  // Start scanning from `pool.cursor` so ties distribute round-robin instead of
-  // starving every upstream after index 0 under low/fast traffic.
-  const start = pool.cursor % candidates.length
-  let best = candidates[start]!
-  let bestIdx = start
-  for (let offset = 1; offset < candidates.length; offset++) {
-    const idx = (start + offset) % candidates.length
-    const cand = candidates[idx]!
-    if (cand.activeConnections < best.activeConnections) {
-      best = cand
-      bestIdx = idx
-    }
-  }
-  pool.cursor = (bestIdx + 1) % candidates.length
-  return best
-}
-
-function claimHalfOpenIfNeeded(pool: UpstreamPool, chosen: UpstreamState): UpstreamState {
-  // Prevent a thundering herd when a passively ejected upstream's cooldown
-  // expires: bump its cooldown immediately so only this single probe request
-  // hits it while concurrent requests stay on healthy backends.
-  if (!chosen.healthy && !pool.healthCheck.enabled)
-    chosen.unhealthyUntil = Date.now() + DEFAULT_PASSIVE_COOLDOWN_MS
-  return chosen
-}
-
+/**
+ * Pick the next upstream per the pool's configured strategy, considering only
+ * currently-healthy upstreams (unless the pool is a degenerate single-upstream
+ * pool — see {@link healthyUpstreams}). Returns `undefined` when the pool has
+ * no upstreams at all, or every upstream (in an N>1 pool) is unhealthy — the
+ * caller should respond with a 502 in that case.
+ */
 export function selectUpstream(pool: UpstreamPool): UpstreamState | undefined {
   const candidates = healthyUpstreams(pool)
   if (candidates.length === 0)
     return undefined
   if (candidates.length === 1)
-    return claimHalfOpenIfNeeded(pool, candidates[0]!)
+    return candidates[0]
 
   switch (pool.strategy) {
     case 'weighted-round-robin':
-      return claimHalfOpenIfNeeded(pool, selectWeightedRoundRobin(candidates))
+    return selectWeightedRoundRobin(pool, candidates)
     case 'least-connections':
-      return claimHalfOpenIfNeeded(pool, selectLeastConnections(pool, candidates))
+    return selectLeastConnections(candidates)
     case 'round-robin':
     default:
-      return claimHalfOpenIfNeeded(pool, selectRoundRobin(pool, candidates))
+    return selectRoundRobin(pool, candidates)
   }
-}
-
-/**
- * Pick an alternate healthy upstream excluding `excludeUrl` for one-shot
- * failover of idempotent requests when the primary backend fails to connect.
- */
-export function selectAlternateUpstream(pool: UpstreamPool, excludeUrl: string): UpstreamState | undefined {
-  const candidates = healthyUpstreams(pool).filter(u => u.url !== excludeUrl)
-  if (candidates.length === 0)
-    return undefined
-  if (candidates.length === 1)
-    return claimHalfOpenIfNeeded(pool, candidates[0]!)
-  return claimHalfOpenIfNeeded(pool, selectRoundRobin(pool, candidates))
 }
 
 /** Record a successful outcome for `upstream` — passive health-check bookkeeping. */
 export function markSuccess(pool: UpstreamPool, upstream: UpstreamState): void {
   upstream.consecutiveFailures = 0
   upstream.consecutiveSuccesses += 1
-  if (!upstream.healthy && upstream.consecutiveSuccesses >= pool.healthCheck.healthyThreshold) {
+  if (!upstream.healthy && upstream.consecutiveSuccesses >= pool.healthCheck.healthyThreshold)
     upstream.healthy = true
-    upstream.unhealthyUntil = undefined
-  }
 }
 
 /** Record a failed outcome for `upstream` — passive health-check bookkeeping. */
 export function markFailure(pool: UpstreamPool, upstream: UpstreamState): void {
   upstream.consecutiveSuccesses = 0
   upstream.consecutiveFailures += 1
-  if (upstream.healthy && upstream.consecutiveFailures >= pool.healthCheck.unhealthyThreshold) {
+  if (upstream.healthy && upstream.consecutiveFailures >= pool.healthCheck.unhealthyThreshold)
     upstream.healthy = false
-    if (!pool.healthCheck.enabled)
-      upstream.unhealthyUntil = Date.now() + DEFAULT_PASSIVE_COOLDOWN_MS
-  }
-  else if (!upstream.healthy && !pool.healthCheck.enabled) {
-    // Half-open probe failed: extend cooldown before trying again.
-    upstream.unhealthyUntil = Date.now() + DEFAULT_PASSIVE_COOLDOWN_MS
-  }
 }
 
-/** Split `host:port` (including bracketed IPv6 `[::1]:8080`) into fetch-able parts. */
+/** Split `host:port` into fetch-able parts, defaulting to port 80. */
 function splitHostPort(hostPort: string): { hostname: string, port: number } {
-  if (hostPort.startsWith('[')) {
-    const end = hostPort.indexOf(']')
-    if (end !== -1) {
-      const hostname = hostPort.slice(0, end + 1)
-      const rest = hostPort.slice(end + 1)
-      const port = rest.startsWith(':') ? Number(rest.slice(1)) : 80
-      return { hostname, port: Number.isFinite(port) ? port : 80 }
-    }
-  }
   const idx = hostPort.lastIndexOf(':')
-  const firstColon = hostPort.indexOf(':')
-  if (idx === -1 || idx !== firstColon) {
-    const hostname = idx !== -1 ? `[${hostPort}]` : hostPort
-    return { hostname, port: 80 }
-  }
+  if (idx === -1)
+    return { hostname: hostPort, port: 80 }
   const port = Number(hostPort.slice(idx + 1))
   return { hostname: hostPort.slice(0, idx), port: Number.isFinite(port) ? port : 80 }
 }
 
 /** Probe a single upstream once via HTTP GET and report the outcome to the pool. */
 async function probeUpstream(pool: UpstreamPool, upstream: UpstreamState): Promise<void> {
-  if (upstream.probing)
-    return
-  upstream.probing = true
   const { hostname, port } = splitHostPort(upstream.url)
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), pool.healthCheck.timeout)
-  timer.unref?.()
   try {
     const res = await fetch(`http://${hostname}:${port}${pool.healthCheck.path}`, {
       signal: controller.signal,
       redirect: 'manual',
     })
+    // Any response at all (even an error status) means the upstream is up and
+    // talking HTTP — that's enough to count as a successful liveness probe.
+    // Only a network-level failure (connection refused, timeout) should count
+    // against it.
     void res.body?.cancel().catch(() => {})
-    if (pool.healthCheckTimer !== null) {
-      if (res.status >= 200 && res.status < 400)
-        markSuccess(pool, upstream)
-      else
-        markFailure(pool, upstream)
-    }
+    markSuccess(pool, upstream)
   }
   catch {
-    if (pool.healthCheckTimer !== null)
-      markFailure(pool, upstream)
+    markFailure(pool, upstream)
   }
   finally {
     clearTimeout(timer)
-    upstream.probing = false
   }
 }
 

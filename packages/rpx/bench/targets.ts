@@ -14,8 +14,8 @@
  *   - `nginx`   → `nginx proxy_pass` with upstream keepalive (skipped if absent).
  */
 import type { Subprocess } from 'bun'
-import type { Origin } from './origin'
 import type { BenchTarget } from './lib'
+import type { Origin } from './origin'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'

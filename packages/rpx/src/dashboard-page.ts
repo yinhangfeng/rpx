@@ -4,8 +4,8 @@
  * JSON bootstrap (`window.__RPX__`); afterwards the page only uses fetch/SSE
  * and keeps working across daemon restarts.
  */
-import { escapeHtml } from './site-splash'
 import type { GlobalStatusDto, SiteStatusDto } from './dashboard-status'
+import { escapeHtml } from './site-splash'
 
 export type DashboardScope = 'site' | 'global'
 
@@ -79,8 +79,8 @@ const STYLE = `
   .relationship-unavailable { color: #6b7280; cursor: not-allowed }
   .hidden { display: none }
   /* Boot (interstitial) mode: the dashboard stands in for the app while it
-     starts. A banner carries the boot state; incidental detail rows are hidden
-     via [data-boot-hide], leaving state, actions and the live log. */
+    starts. A banner carries the boot state; incidental detail rows are hidden
+    via [data-boot-hide], leaving state, actions and the live log. */
   .boot-banner {
     display: flex; align-items: center; gap: .75rem; max-width: 980px;
     margin: 0 0 1rem; padding: .9rem 1rem;
@@ -121,8 +121,13 @@ const APP_SCRIPT = `
   var bootReturnTo = boot.returnTo || '/'
   var bootRedirected = false
   var POLL_MS = bootMode ? 1500 : 2500
+  var RESOURCE_POLL_MS = 3000
   var MAX_LOG_LINES = 5000
   var pollTimer = null
+  var resourceTimer = null
+  var resourcePending = false
+  var latestResource = null
+  var resourceStale = false
   var logSource = null
 
   function el(id) { return document.getElementById(id) }
@@ -147,6 +152,21 @@ const APP_SCRIPT = `
   function statusUrl(uid) {
     if (scope === 'global') return uid ? '/api/sites/' + encodeURIComponent(uid) + '/status.json' : '/status.json'
     return sitePath + '/status.json'
+  }
+  function resourceUrl() {
+    if (scope === 'global') return '/resources.json'
+    return sitePath + '/resources.json'
+  }
+  function fmtBytes(bytes) {
+    if (bytes == null) return '-'
+    if (bytes >= 1024 * 1024 * 1024) return (bytes / (1024 * 1024 * 1024)).toFixed(2) + ' GiB'
+    if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + ' MiB'
+    if (bytes >= 1024) return (bytes / 1024).toFixed(1) + ' KiB'
+    return bytes + ' B'
+  }
+  function resourceLabel(value) {
+    if (!value) return '-'
+    return 'CPU ' + value.cpuPercent.toFixed(1) + '% · RSS ' + fmtBytes(value.rssBytes) + ' · ' + value.processCount + ' processes'
   }
   function actionUrl(uid, verb) {
     return scope === 'global'
@@ -254,8 +274,16 @@ const APP_SCRIPT = `
     })
   }
   function patchGlobalMeta(status) {
-    setText(el('global-meta'), (status.services || []).length + ' services · '
+    setText(el('global-status-meta'), (status.services || []).length + ' services · '
       + (status.sharedPorts || []).join(', '))
+  }
+  function patchResource() {
+    var label = resourceLabel(latestResource) + (latestResource && resourceStale ? ' · stale' : '')
+    if (scope === 'global') setText(el('global-resources'), ' · ' + label)
+    else {
+      var detail = el('site-detail')
+      setText(detail && field(detail, 'resources'), label)
+    }
   }
 
   // --- site detail: structure is built once, polls patch fields in place ---
@@ -337,6 +365,7 @@ const APP_SCRIPT = `
       +   '<span data-field="state-error">' + (s.error ? esc(' — ' + s.error) : '') + '</span></dd>'
       + '<dt data-boot-hide>PID</dt><dd data-field="pid" data-boot-hide>' + esc(s.pid == null ? '-' : s.pid) + '</dd>'
       + '<dt data-boot-hide>Uptime / idle</dt><dd data-field="uptime" data-boot-hide>' + fmtMs(s.uptimeMs) + ' / ' + idleLabel(s) + '</dd>'
+      + '<dt data-boot-hide>Resources</dt><dd data-field="resources" data-boot-hide>-</dd>'
       + '<dt data-boot-hide>Upstream</dt><dd data-field="upstream" data-boot-hide>' + esc(s.upstream || s.upstreamPort || '-') + '</dd>'
       + '<dt>Command</dt><dd><code data-field="command">' + esc((s.command || []).join(' ')) + '</code></dd>'
       + '<dt>CWD</dt><dd><code data-field="cwd">' + esc(s.cwd || '-') + '</code></dd>'
@@ -409,11 +438,11 @@ const APP_SCRIPT = `
         fetch(actionUrl(s.uid, button.dataset.action), { method: 'POST', headers: { 'X-RPX-Action': '1' } })
           .then(async function (res) {
             var body = await res.text()
-            if (!res.ok) { result.className = 'result error'; result.textContent = body; return }
+            if (!res.ok) { result.className = 'error result'; result.textContent = body; return }
             result.className = 'result'; result.textContent = 'ok'
             refresh()
           })
-          .catch(function (err) { result.className = 'result error'; result.textContent = String(err) })
+          .catch(function (err) { result.className = 'error result'; result.textContent = String(err) })
       })
     })
   }
@@ -459,6 +488,7 @@ const APP_SCRIPT = `
     if (!container) return
     container.innerHTML = detailHtml(s)
     patchOpenLink(container, s)
+    patchResource()
     bindActions(container.querySelector('[data-region="actions"]'), s)
     if (s.capabilities && s.capabilities.canTailLogs) tailLogs(s)
     if (bootMode) patchBootBanner(s)
@@ -549,6 +579,34 @@ const APP_SCRIPT = `
     }, POLL_MS)
   }
 
+  function refreshResources() {
+    if (resourcePending) return
+    resourcePending = true
+    fetch(resourceUrl(), { headers: { 'Accept': 'application/json' } })
+      .then(function (res) {
+        if (!res.ok) throw new Error('resource sample unavailable')
+        return res.json()
+      })
+      .then(function (resource) {
+        latestResource = resource
+        resourceStale = false
+        patchResource()
+      })
+      .catch(function () {
+        resourceStale = !!latestResource
+        patchResource()
+      })
+      .finally(function () { resourcePending = false })
+  }
+
+  function scheduleResourcePoll() {
+    if (resourceTimer) clearInterval(resourceTimer)
+    resourceTimer = null
+    if (document.hidden) return
+    refreshResources()
+    resourceTimer = setInterval(refreshResources, RESOURCE_POLL_MS)
+  }
+
   // First paint from the bootstrap, then polls patch in place.
   if (scope === 'global') {
     el('services-body').innerHTML = (boot.status.services || []).map(serviceRowHtml).join('')
@@ -557,6 +615,8 @@ const APP_SCRIPT = `
     mountSite(boot.status)
   }
   schedulePoll()
+  scheduleResourcePoll()
+  document.addEventListener('visibilitychange', scheduleResourcePoll)
 })()
 `
 
@@ -570,9 +630,9 @@ export function renderDashboardHtml(options: RenderDashboardOptions): Response {
     ? `<div id="boot-banner" class="boot-banner starting"><span class="spinner" data-field="boot-icon"></span><p><strong data-field="boot-title">Starting…</strong><br><span id="boot-banner-sub" data-field="boot-sub"></span></p></div>`
     : ''
   const globalSection = scope === 'global'
-    ? `
+  ? `
     <h1>rpx dashboard</h1>
-    <p class="meta" id="global-meta"></p>
+    <p class="meta" id="global-meta"><span id="global-status-meta"></span><span id="global-resources"> · -</span></p>
     <h2>Services</h2>
     <div class="table-wrap">
       <table id="services-table">

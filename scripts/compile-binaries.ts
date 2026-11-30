@@ -15,9 +15,9 @@
  * of `linux-x64`, `linux-arm64`, `windows-x64`, `darwin-x64`, `darwin-arm64`.
  * With no arguments every target is built.
  */
-import { mkdirSync, rmSync } from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
+import { mkdirSync, rmSync } from 'node:fs'
 
 const TARGETS = [
   { id: 'linux-x64', bun: 'bun-linux-x64', name: 'rpx-linux-x64' },

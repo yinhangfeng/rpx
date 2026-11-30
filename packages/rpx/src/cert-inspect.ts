@@ -1,5 +1,5 @@
-import { getCertCommonName, getCertificateFromCertPemOrPath, getCertSha256Fingerprint, isCertValidForDomain, verifyServerChain } from '@stacksjs/tlsx'
 import { isIP } from 'node:net'
+import { getCertCommonName, getCertificateFromCertPemOrPath, getCertSha256Fingerprint, isCertValidForDomain, verifyServerChain } from '@stacksjs/tlsx'
 
 // Cert inspection lives in tlsx (Node's crypto.X509Certificate under the hood) —
 // rpx just adapts the results to its null-on-failure contract. Never openssl.

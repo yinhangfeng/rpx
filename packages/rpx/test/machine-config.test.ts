@@ -35,8 +35,8 @@ describe('daemon machine config', () => {
     reapIdleDefinitionsAfterMs: DEFAULT_REAP_IDLE_DEFINITIONS_AFTER_MS,
   }
 
-  it('exposes the classic shared gateway defaults', () => {
-    expect(defaultDaemonMachineConfig()).toEqual({ httpPort: 80, httpsPort: 443, ...reapDefaults })
+  it('disables the shared :80/:443 gateway by default', () => {
+    expect(defaultDaemonMachineConfig()).toEqual({ httpPort: 0, httpsPort: 0, ...reapDefaults })
     expect(defaultMachineConfig()).toEqual({ dashboard: defaultDashboardOptions(), daemon: defaultDaemonMachineConfig() })
   })
 

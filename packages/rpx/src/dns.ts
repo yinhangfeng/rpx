@@ -4,22 +4,14 @@
  * Uses domain-scoped `/etc/resolver/<base-domain>` files (never whole-TLD hijacks like
  * `/etc/resolver/com`) so real sites keep working when the rpx DNS server is down.
  */
+import type { DnsState } from './dns-state'
+import type { RegistryEntry } from './registry'
 import dgram from 'node:dgram'
 import * as fsp from 'node:fs/promises'
 import * as path from 'node:path'
 import * as process from 'node:process'
-import type { RegistryEntry } from './registry'
 import { getDaemonRpxDir } from './daemon'
-import {
-  type DnsState,
-  DNS_STATE_VERSION,
-  devDomainsFromHosts,
-  LEGACY_TLD_RESOLVER_LABELS,
-  loadDnsState,
-  resolverBasenamesForDomains,
-  saveDnsState,
-  clearDnsState,
-} from './dns-state'
+import { clearDnsState, devDomainsFromHosts, DNS_STATE_VERSION, LEGACY_TLD_RESOLVER_LABELS, loadDnsState, resolverBasenamesForDomains, saveDnsState } from './dns-state'
 import { isPidAlive } from './registry'
 import { debugLog } from './utils'
 

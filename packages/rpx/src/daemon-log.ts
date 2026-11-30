@@ -17,11 +17,10 @@
  * terminal. Detached children are spawned with `stdio: 'ignore'`, so they
  * write to the file only and never duplicate lines.
  */
-import { closeSync, fstatSync, openSync, renameSync, writeSync } from 'node:fs'
-import { mkdirSync } from 'node:fs'
 import * as fsp from 'node:fs/promises'
-import { format } from 'node:util'
+import { closeSync, fstatSync, mkdirSync, openSync, renameSync, writeSync } from 'node:fs'
 import { join } from 'node:path'
+import { format } from 'node:util'
 import { chownToInvokingUser } from './file-owner'
 
 /** 5 MiB per generation. */
@@ -129,8 +128,8 @@ export function installDaemonFileLogger(
   }
 
   const maxBytes = options.maxBytes
-    ?? envNumber('RPX_DAEMON_LOG_MAX_BYTES')
-    ?? DEFAULT_DAEMON_LOG_MAX_BYTES
+  ?? envNumber('RPX_DAEMON_LOG_MAX_BYTES')
+  ?? DEFAULT_DAEMON_LOG_MAX_BYTES
   const keep = Math.max(
     1,
     Math.floor(options.keep ?? envNumber('RPX_DAEMON_LOG_KEEP') ?? DEFAULT_DAEMON_LOG_KEEP),

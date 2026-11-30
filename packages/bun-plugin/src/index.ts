@@ -2,12 +2,7 @@ import type { BunPlugin } from 'bun'
 import type { PluginBuilder, RpxPluginOptions } from './types'
 import path from 'node:path'
 import * as process from 'node:process'
-import {
-  cleanup,
-  colors,
-  httpsConfig,
-  startProxies,
-} from '@vuact/rpx'
+import { cleanup, colors, httpsConfig, startProxies } from '@vuact/rpx'
 import { execAsync, needsSudoAccess } from './utils'
 
 /**

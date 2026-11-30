@@ -562,6 +562,17 @@ describe('unrelated daemon and gateway commands', () => {
   })
 })
 
+describe('rpx ps command', () => {
+  it('appears in help and reports an offline daemon', () => {
+    const help = runStandalone(['--help'])
+    expect(`${help.stdout}\n${help.stderr}`).toContain('ps [selector]')
+
+    const result = run(['ps'])
+    expect(result.exitCode).not.toBe(0)
+    expect(result.stderr).toContain('daemon is not running')
+  })
+})
+
 describe('rpx skill command', () => {
   it('prints the canonical skill exactly and appears in help', async () => {
     const expected = await fsp.readFile(SKILL, 'utf8')

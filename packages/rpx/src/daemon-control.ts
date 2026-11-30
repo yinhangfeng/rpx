@@ -1,5 +1,6 @@
 import type { DedicatedListenerSnapshot } from './dedicated-listeners'
 import type { NormalizedManagedServiceInput } from './managed-site'
+import type { ProcessTreeResourceDto } from './process-resources'
 import type { ServiceUid } from './service-identity'
 import type { ServiceView } from './service-selector'
 import type { SiteSnapshot } from './site-supervisor'
@@ -8,6 +9,7 @@ import { randomUUID } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { chownToInvokingUser } from './file-owner'
+import { isProcessTreeResourceDto } from './process-resources'
 
 export interface DaemonRuntimeStatus {
   sites: SiteSnapshot[]
@@ -18,8 +20,13 @@ export interface DaemonRuntimeStatus {
 
 type LifecycleAction = 'start' | 'stop' | 'restart' | 'detach' | 'reconcile'
 
+export type ProcessResourceTarget = 
+| { kind: 'daemon' }
+| { kind: 'service', uid: ServiceUid }
+
 export type DaemonControlRequestV2 = 
 | { version: 2, requestId: string, daemonInstanceId: string, action: 'status', createdAt: string }
+| { version: 2, requestId: string, daemonInstanceId: string, action: 'process-resources', target: ProcessResourceTarget, createdAt: string }
 | { version: 2, requestId: string, daemonInstanceId: string, action: LifecycleAction, uid: ServiceUid, generation: number, createdAt: string }
 | { version: 2, requestId: string, daemonInstanceId: string, action: 'create-ephemeral', definition: NormalizedManagedServiceInput, createdAt: string }
 
@@ -33,6 +40,7 @@ export interface DaemonControlResultV2 {
   createdAt: string
   service?: ServiceView
   status?: DaemonRuntimeStatus
+  resource?: ProcessTreeResourceDto
   error?: { code: string, message: string }
 }
 
@@ -54,6 +62,7 @@ export interface EphemeralClaimSnapshot {
 export interface DaemonState {
   instanceId: string
   pid: number
+  version?: string
   onDemand: boolean
   sharedPorts?: number[]
   /**
@@ -73,6 +82,7 @@ export type DaemonControlResult = DaemonControlResultV2
 
 export type WriteControlRequestOptions = 
 | { controlDir: string, daemonInstanceId: string, action: 'status', requestId?: () => string }
+| { controlDir: string, daemonInstanceId: string, action: 'process-resources', target: ProcessResourceTarget, requestId?: () => string }
 | { controlDir: string, daemonInstanceId: string, action: LifecycleAction, uid: ServiceUid, generation: number, requestId?: () => string }
 | { controlDir: string, daemonInstanceId: string, action: 'create-ephemeral', definition: NormalizedManagedServiceInput, requestId?: () => string }
 
@@ -82,6 +92,7 @@ export interface HandleControlRequestOptions {
   daemonInstanceId: string
   status?: DaemonRuntimeStatus
   service?: ServiceView
+  resource?: ProcessTreeResourceDto
   reject?: { code: string, message: string }
 }
 
@@ -187,6 +198,13 @@ function isUid(value: unknown): value is ServiceUid {
 
 function isLifecycleAction(value: unknown): value is LifecycleAction {
   return value === 'start' || value === 'stop' || value === 'restart' || value === 'detach' || value === 'reconcile'
+}
+
+function isProcessResourceTarget(value: unknown): value is ProcessResourceTarget {
+  return isPlainObject(value) && (
+    (hasOnlyKeys(value, ['kind']) && value.kind === 'daemon')
+      || (hasOnlyKeys(value, ['kind', 'uid']) && value.kind === 'service' && isUid(value.uid))
+  )
 }
 
 function isRecordOfStrings(value: unknown): value is Record<string, string> {
@@ -366,7 +384,10 @@ function isNormalizedDefinition(value: unknown): value is NormalizedManagedServi
 function isControlRequest(value: unknown): value is DaemonControlRequestV2 {
   if (!isPlainObject(value) || value.version !== 2 || typeof value.requestId !== 'string' || !/^[a-zA-Z0-9._-]+$/.test(value.requestId) || typeof value.daemonInstanceId !== 'string' || typeof value.createdAt !== 'string')
     return false
-  if (value.action === 'status') return true
+  if (value.action === 'status')
+    return hasOnlyKeys(value, ['version', 'requestId', 'daemonInstanceId', 'action', 'createdAt'])
+  if (value.action === 'process-resources')
+    return hasOnlyKeys(value, ['version', 'requestId', 'daemonInstanceId', 'action', 'target', 'createdAt']) && isProcessResourceTarget(value.target)
   // Client-side: only the strict identity-free IP:port definition is written.
   // A hostname (`to`) definition is allowed through writeControlRequest
   // separately and validated by the daemon via isControlRequestForDaemon.
@@ -379,7 +400,7 @@ function isControlResult(value: unknown): value is DaemonControlResultV2 {
     || value.version !== 2
     || typeof value.requestId !== 'string'
     || typeof value.daemonInstanceId !== 'string'
-    || (value.action !== 'status' && value.action !== 'start' && value.action !== 'stop' && value.action !== 'restart' && value.action !== 'detach' && value.action !== 'reconcile' && value.action !== 'create-ephemeral')
+    || (value.action !== 'status' && value.action !== 'process-resources' && value.action !== 'start' && value.action !== 'stop' && value.action !== 'restart' && value.action !== 'detach' && value.action !== 'reconcile' && value.action !== 'create-ephemeral')
     || typeof value.requestFingerprint !== 'string' || value.requestFingerprint.length === 0
     || (value.outcome !== 'applied' && value.outcome !== 'rejected')
     || typeof value.createdAt !== 'string') return false
@@ -398,6 +419,9 @@ function isControlResult(value: unknown): value is DaemonControlResultV2 {
   if (value.action === 'create-ephemeral')
     return hasOnlyKeys(value, ['version', 'requestId', 'daemonInstanceId', 'action', 'requestFingerprint', 'outcome', 'createdAt', 'service'])
     && isServiceView(value.service)
+  if (value.action === 'process-resources')
+    return hasOnlyKeys(value, ['version', 'requestId', 'daemonInstanceId', 'action', 'requestFingerprint', 'outcome', 'createdAt', 'resource'])
+    && isProcessTreeResourceDto(value.resource)
   return hasOnlyKeys(value, ['version', 'requestId', 'daemonInstanceId', 'action', 'requestFingerprint', 'outcome', 'createdAt'])
 }
 
@@ -452,7 +476,7 @@ async function isRegularControlFile(target: string): Promise<boolean> {
 export async function writeControlRequest(options: WriteControlRequestOptions): Promise<DaemonControlRequestV2> {
   const requestId = options.requestId?.() ?? `req-${randomUUID()}`
   const common = { version: 2 as const, requestId, daemonInstanceId: options.daemonInstanceId, createdAt: new Date().toISOString() }
-  if (options.action !== 'status' && options.action !== 'create-ephemeral'
+  if (options.action !== 'status' && options.action !== 'process-resources' && options.action !== 'create-ephemeral'
     && (!isUid((options as { uid?: unknown }).uid)
     || !Number.isInteger((options as { generation?: unknown }).generation)
     || (options as { generation: number }).generation <= 0)) {
@@ -460,6 +484,8 @@ export async function writeControlRequest(options: WriteControlRequestOptions): 
   }
   const request: DaemonControlRequestV2 = options.action === 'status'
     ? { ...common, action: 'status' }
+    : options.action === 'process-resources'
+    ? { ...common, action: 'process-resources', target: options.target }
     : options.action === 'create-ephemeral'
     ? { ...common, action: 'create-ephemeral', definition: options.definition }
     : { ...common, action: options.action, uid: options.uid, generation: options.generation }
@@ -502,7 +528,10 @@ export async function readControlRequest(requestId: string, controlDir: string):
 export function isControlRequestForDaemon(value: unknown): value is DaemonControlRequestV2 {
   if (!isPlainObject(value) || value.version !== 2 || typeof value.requestId !== 'string' || !/^[a-zA-Z0-9._-]+$/.test(value.requestId) || typeof value.daemonInstanceId !== 'string' || typeof value.createdAt !== 'string')
     return false
-  if (value.action === 'status') return true
+  if (value.action === 'status')
+    return hasOnlyKeys(value, ['version', 'requestId', 'daemonInstanceId', 'action', 'createdAt'])
+  if (value.action === 'process-resources')
+    return hasOnlyKeys(value, ['version', 'requestId', 'daemonInstanceId', 'action', 'target', 'createdAt']) && isProcessResourceTarget(value.target)
   // create-ephemeral accepts the strict identity-free IP:port shape (checked
   // client-side) or a hostname definition with `to` (gateway-checked by the
   // daemon, since only it knows whether the shared listener is bound).
@@ -656,6 +685,7 @@ export async function applyControlRequest(options: HandleControlRequestOptions):
     createdAt: new Date().toISOString(),
     ...(options.status ? { status: options.status } : {}),
     ...(options.service ? { service: options.service } : {}),
+    ...(options.resource ? { resource: options.resource } : {}),
     ...(rejection ? { error: rejection } : {}),
   }
   return completeControlRequestExecution({ ...options, result })
@@ -669,7 +699,7 @@ export async function completeControlRequestExecution(options: HandleControlRequ
       version: 2 as const, requestId: options.request.requestId, daemonInstanceId: options.request.daemonInstanceId,
       action: options.request.action, requestFingerprint: requestFingerprint(options.request),
       outcome: rejection ? 'rejected' as const : 'applied' as const, createdAt: new Date().toISOString(),
-      ...(options.status ? { status: options.status } : {}), ...(options.service ? { service: options.service } : {}), ...(rejection ? { error: rejection } : {}),
+      ...(options.status ? { status: options.status } : {}), ...(options.service ? { service: options.service } : {}), ...(options.resource ? { resource: options.resource } : {}), ...(rejection ? { error: rejection } : {}),
     }
   })()
   if (!isControlResult(result)) throw new Error('invalid daemon control result')
@@ -707,18 +737,20 @@ export async function waitForControlResult(
 export function daemonStatePath(rpxDir: string): string { return join(rpxDir, 'daemon.state.json') }
 
 export async function writeDaemonState(input: Omit<DaemonState, 'createdAt'> & { createdAt?: string, rpxDir: string }): Promise<DaemonState> {
-  const state: DaemonState = { instanceId: input.instanceId, pid: input.pid, onDemand: input.onDemand, sharedPorts: input.sharedPorts, ...(input.sharedGatewayPort !== undefined ? { sharedGatewayPort: input.sharedGatewayPort } : {}), startupTimeoutMs: input.startupTimeoutMs, listenPortStart: input.listenPortStart, createdAt: input.createdAt ?? new Date().toISOString() }
+  const state: DaemonState = { instanceId: input.instanceId, pid: input.pid, ...(input.version !== undefined ? { version: input.version } : {}), onDemand: input.onDemand, sharedPorts: input.sharedPorts, ...(input.sharedGatewayPort !== undefined ? { sharedGatewayPort: input.sharedGatewayPort } : {}), startupTimeoutMs: input.startupTimeoutMs, listenPortStart: input.listenPortStart, createdAt: input.createdAt ?? new Date().toISOString() }
   await writeJsonFile(daemonStatePath(input.rpxDir), state)
   return state
 }
 
 export async function readDaemonState(rpxDir: string): Promise<DaemonState | null> {
   const raw = await readJsonFile(daemonStatePath(rpxDir))
-  return isPlainObject(raw) && typeof raw.instanceId === 'string' && typeof raw.pid === 'number' && typeof raw.onDemand === 'boolean'
+  if (!(isPlainObject(raw) && typeof raw.instanceId === 'string' && typeof raw.pid === 'number' && typeof raw.onDemand === 'boolean'
     && (raw.sharedPorts === undefined || (Array.isArray(raw.sharedPorts) && raw.sharedPorts.every(isPort)))
     && (raw.sharedHttpsPort === undefined || raw.sharedHttpsPort === null || isPort(raw.sharedHttpsPort))
     && (raw.listenPortStart === undefined || (typeof raw.listenPortStart === 'number' && Number.isInteger(raw.listenPortStart) && raw.listenPortStart >= 1024 && raw.listenPortStart <= 65535))
-    && typeof raw.createdAt === 'string' ? raw as unknown as DaemonState : null
+    && typeof raw.createdAt === 'string')) return null
+  const { version, ...state } = raw
+  return { ...state, ...(typeof version === 'string' ? { version } : {}) } as unknown as DaemonState
 }
 
 export async function removeDaemonState(rpxDir: string): Promise<void> {

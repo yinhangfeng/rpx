@@ -42,11 +42,11 @@ export interface ServiceSelector {
   cwdKey?: string | null
 }
 
-export type SelectorResolution =
-  | { kind: 'match', service: ServiceView }
-  | { kind: 'not-found' }
-  | { kind: 'ambiguous', tier: string, services: ServiceView[] }
-  | { kind: 'conflict', matches: Array<{ selector: string, services: ServiceView[] }> }
+export type SelectorResolution = 
+| { kind: 'match', service: ServiceView }
+| { kind: 'not-found' }
+| { kind: 'ambiguous', tier: string, services: ServiceView[] }
+| { kind: 'conflict', matches: Array<{ selector: string, services: ServiceView[] }> }
 
 function byUid(left: ServiceView, right: ServiceView): number {
   return left.uid.localeCompare(right.uid)

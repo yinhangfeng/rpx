@@ -21,11 +21,14 @@ import {
 } from '../src/daemon'
 import { getRegistryDir, readAll, removePersistentService } from '../src/registry'
 import type { ListenerTarget } from '../src/registry'
+import { maybeUpgradeIdleDaemon, type DaemonUpgradeResult } from '../src/daemon-upgrade'
 import type { DefinitionCommand, DefinitionCommandResult, ServiceCommandDeps } from '../src/service-commands'
 import { commitManagedConfigBatch, executeDefinitionCommand } from '../src/service-commands'
 import type { PersistentServiceRecord } from '../src/service-identity'
 import { createLogTail } from '../src/log-tail'
 import { renderQrTerminal } from '../src/qrcode'
+import type { ProcessTreeResourceDto } from '../src/process-resources'
+import { isProcessTreeResourceDto } from '../src/process-resources'
 import { spawn } from 'node:child_process'
 
 /** Best-effort cross-platform browser launch; never throws. */
@@ -187,13 +190,11 @@ async function registryRecords(registryDir: string): Promise<PersistentServiceRe
   return (await readAll(registryDir)).map(({ source: _source, ...entry }) => entry as PersistentServiceRecord)
 }
 
-async function ensureServiceDaemon(opts: ServiceOptions): Promise<DaemonState> {
-  const { rpxDir, registryDir } = paths(opts)
-  const ensured = await ensureDaemonRunning({ rpxDir, spawnCommand: [...defaultOnDemandDaemonSpawnCommand(), '--rpx-dir', rpxDir, '--registry-dir', registryDir], spawnCwd: originalCwd, waitForState: true, startupTimeoutMs: 15_000, verbose: opts.verbose })
+async function waitForServiceDaemonState(rpxDir: string, pid: number): Promise<DaemonState> {
   const deadline = Date.now() + 5000
   do {
     const state = await readDaemonState(rpxDir)
-    if (state?.pid === ensured.pid) {
+    if (state?.pid === pid) {
       if (!state.onDemand) throw new Error('daemon does not support service control; restart it with `rpx daemon:stop && rpx daemon:start` (legacy --no-on-demand daemon is running)')
       return state
     }
@@ -202,11 +203,21 @@ async function ensureServiceDaemon(opts: ServiceOptions): Promise<DaemonState> {
   throw new Error('timed out waiting for service daemon state')
 }
 
+async function startOrReuseServiceDaemon(opts: ServiceOptions): Promise<DaemonState> {
+  const { rpxDir, registryDir } = paths(opts)
+  const ensured = await ensureDaemonRunning({ rpxDir, spawnCommand: [...defaultOnDemandDaemonSpawnCommand(), '--rpx-dir', rpxDir, '--registry-dir', registryDir], spawnCwd: originalCwd, waitForState: true, startupTimeoutMs: 15_000, verbose: opts.verbose })
+  return waitForServiceDaemonState(rpxDir, ensured.pid)
+}
+
 async function controlResult(request: WriteControlRequestOptions): Promise<DaemonControlResult> {
   const written = await writeControlRequest(request)
   const state = ['start', 'restart', 'create-ephemeral'].includes(request.action) ? await readDaemonState(dirname(request.controlDir)) : null
   const startupTimeout = state?.startupTimeoutMs
-  const timeoutMs = request.action === 'status' ? 1000 : typeof startupTimeout === 'number' && Number.isFinite(startupTimeout) && startupTimeout > 0 ? startupTimeout + 10_000 : 5000
+  const timeoutMs = request.action === 'status'
+    ? 1000
+    : request.action === 'process-resources'
+      ? 2000
+      : typeof startupTimeout === 'number' && Number.isFinite(startupTimeout) && startupTimeout > 0 ? startupTimeout + 10_000 : 5000
   return waitForControlResult(written, request.controlDir, { timeoutMs })
 }
 
@@ -214,26 +225,73 @@ function requireApplied(result: DaemonControlResult): void {
   if (result.outcome !== 'applied') throw new Error(`${result.error?.code ?? 'control_rejected'}: ${result.error?.message ?? 'daemon rejected operation'}`)
 }
 
-async function snapshot(opts: ServiceOptions) {
-  const { rpxDir, registryDir } = paths(opts)
-  const records = await registryRecords(registryDir)
+async function daemonRuntimeStatus(rpxDir: string, state: DaemonState): Promise<DaemonRuntimeStatus> {
+  const controlDir = join(rpxDir, 'control.d')
+  const request = await writeControlRequest({ controlDir, daemonInstanceId: state.instanceId, action: 'status' })
+  try {
+    const result = await waitForControlResult(request, controlDir, { timeoutMs: 1000 })
+    requireApplied(result)
+    if (!result.status) throw new Error('daemon status is missing')
+    return result.status
+  }
+  catch (error) {
+    await removeControlRequest(controlDir, request.requestId)
+    throw error
+  }
+}
+
+const daemonUpgradePreflights = new Map<string, Promise<DaemonUpgradeResult>>()
+
+async function preflightServiceDaemon(opts: ServiceOptions, state: DaemonState, start: () => Promise<DaemonState> = () => startOrReuseServiceDaemon(opts)): Promise<DaemonUpgradeResult> {
+  const { rpxDir } = paths(opts)
+  const key = `${rpxDir}\0${state.instanceId}`
+  const pending = daemonUpgradePreflights.get(key)
+  if (pending) return pending
+
+  const preflight = maybeUpgradeIdleDaemon(state, version, {
+    status: current => daemonRuntimeStatus(rpxDir, current),
+    stop: async () => { await stopDaemon({ rpxDir, verbose: opts.verbose }) },
+    start,
+    debug: opts.verbose ? message => console.error(message) : undefined,
+  })
+  daemonUpgradePreflights.set(key, preflight)
+  try {
+    return await preflight
+  }
+  catch (error) {
+    daemonUpgradePreflights.delete(key)
+    throw error
+  }
+}
+
+async function ensureServiceDaemon(opts: ServiceOptions): Promise<DaemonState> {
+  const state = await startOrReuseServiceDaemon(opts)
+  return (await preflightServiceDaemon(opts, state)).state
+}
+
+async function maybeUpgradeExistingServiceDaemon(opts: ServiceOptions): Promise<DaemonUpgradeResult | null> {
+  const { rpxDir } = paths(opts)
   const state = await readDaemonState(rpxDir)
-  let runtime: DaemonRuntimeStatus | undefined
+  if (!state?.onDemand || !await isDaemonRunning(rpxDir)) return null
+  return preflightServiceDaemon(opts, state)
+}
+
+async function snapshot(opts: ServiceOptions, autoUpgrade = true) {
+  const { rpxDir, registryDir } = paths(opts)
+  const preflight = autoUpgrade ? await maybeUpgradeExistingServiceDaemon(opts) : null
+  const records = await registryRecords(registryDir)
+  const state = preflight?.state ?? await readDaemonState(rpxDir)
+  let runtime: DaemonRuntimeStatus | undefined = preflight?.status
   let unavailable: string | undefined
-  if (state?.onDemand) {
-    const request = await writeControlRequest({ controlDir: join(rpxDir, 'control.d'), daemonInstanceId: state.instanceId, action: 'status' })
+  if (state?.onDemand && !runtime) {
     try {
-      const result = await waitForControlResult(request, join(rpxDir, 'control.d'), { timeoutMs: 1000 })
-      requireApplied(result)
-      if (!result.status) throw new Error('daemon status is missing')
-      runtime = result.status
+      runtime = await daemonRuntimeStatus(rpxDir, state)
     }
     catch (error) {
       unavailable = error instanceof Error ? error.message : String(error)
-      await removeControlRequest(join(rpxDir, 'control.d'), request.requestId)
     }
   }
-  else unavailable = 'daemon is offline or does not support service status'
+  else if (!state?.onDemand) unavailable = 'daemon is offline or does not support service status'
   if (!runtime) console.warn(`warning: runtime unavailable; ephemeral services omitted (${unavailable})`)
   const services = mergeServiceViews(records, runtime)
   for (const service of services) {
@@ -346,7 +404,7 @@ async function manage(verb: 'start' | 'stop' | 'restart' | 'logs' | 'unregister'
     if (definitionOnly.some(name => optionArgs.some(arg => arg === `--${name}` || arg.startsWith(`--${name}=`)))) throw new Error('definition options require a command after --')
   }
   const { rpxDir, registryDir } = paths(opts)
-  const view = await snapshot(opts)
+  const view = await snapshot(opts, verb !== 'logs')
   const service = await managementSelector(token, opts, view)
   const label = `${shortUid(service.uid, view.services)}${service.id ? ` (${service.id})` : ''}`
   if (verb === 'logs') {
@@ -425,6 +483,7 @@ async function define(verb: 'start' | 'register', token: string | undefined, opt
   if (!opts.from && !opts.config && commandArgv.length === 0) throw new Error('register requires a command after -- or --config')
   const uid = await definitionUid(token, opts)
   const { rpxDir, registryDir } = paths(opts)
+  if (!opts.skipSpawn) await ensureServiceDaemon(opts)
   const deps: ServiceCommandDeps = { rpxDir, registryDir, beforeRestart: ({ changedFields }) => { if (!opts.json) console.log(`changed fields: ${changedFields.join(', ')}`) } }
   let lastService: ServiceView | undefined
   const batchRows: CommandJson[] = []
@@ -670,6 +729,37 @@ async function optionalSelector(token: string | undefined, opts: ServiceOptions)
   return { token, uid: opts.uid, id: opts.id, to: opts.to, listenPort: port, cwd, cwdKey: marker }
 }
 
+function formatBytes(bytes: number): string {
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GiB`
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MiB`
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`
+  return `${bytes} B`
+}
+
+function printProcessResources(label: string, resource: ProcessTreeResourceDto): void {
+  console.log(`${label}  pid=${resource.rootPid}  children=${Math.max(0, resource.processCount - 1)}  cpu=${resource.cpuPercent.toFixed(1)}%  rss=${formatBytes(resource.rssBytes)}`)
+}
+
+async function requestProcessResources(opts: ServiceOptions, target: { kind: 'daemon' } | { kind: 'service', uid: string }): Promise<ProcessTreeResourceDto> {
+  const { rpxDir } = paths(opts)
+  const state = await readDaemonState(rpxDir)
+  if (!state || !state.onDemand || !await isDaemonRunning(rpxDir))
+    throw new Error('rpx daemon is not running or does not support process resources')
+  const controlDir = join(rpxDir, 'control.d')
+  const request = await writeControlRequest({ controlDir, daemonInstanceId: state.instanceId, action: 'process-resources', target })
+  try {
+    const result = await waitForControlResult(request, controlDir, { timeoutMs: 2000 })
+    requireApplied(result)
+    if (!isProcessTreeResourceDto(result.resource))
+      throw new Error('daemon process resource result is missing or invalid')
+    return result.resource
+  }
+  catch (error) {
+    await removeControlRequest(controlDir, request.requestId)
+    throw error
+  }
+}
+
 selectorOptions(cli.command('sites [selector]', 'List services, or show one selected by uid, id, hostname, port or cwd'))
   .option('--running', 'Show starting/running managed and active static services')
   .option('--long', 'Show full uids')
@@ -691,6 +781,28 @@ selectorOptions(cli.command('sites [selector]', 'List services, or show one sele
     if (opts.json) { console.log(JSON.stringify(rows, null, 2)); return }
     if (!rows.length) { console.log('no services'); return }
     for (const row of rows) printServiceRow(row, view, opts.long)
+  })
+
+selectorOptions(cli.command('ps [selector]', 'Show process-tree CPU and memory for the daemon or one service'))
+  .option('--json', 'Emit the process resource object as JSON')
+  .action(async (token: string | undefined, opts: ServiceOptions & { json?: boolean }) => {
+    if (cli.args.length > 1) throw new Error('only one selector is allowed')
+    const hasSelector = token !== undefined || opts.uid !== undefined || opts.id !== undefined
+      || opts.to !== undefined || opts.listenPort !== undefined || opts.cwd !== undefined
+      || rawValues('cwd-key', true).length > 0
+    let label = 'daemon'
+    let target: { kind: 'daemon' } | { kind: 'service', uid: string } = { kind: 'daemon' }
+    if (hasSelector) {
+      const view = await snapshot(opts)
+      const selector = await optionalSelector(token, opts)
+      if (!selector) throw new Error('service selector is required')
+      const service = select(view.services, selector)
+      target = { kind: 'service', uid: service.uid }
+      label = service.id ?? shortUid(service.uid, view.services)
+    }
+    const resource = await requestProcessResources(opts, target)
+    if (opts.json) console.log(JSON.stringify(resource, null, 2))
+    else printProcessResources(label, resource)
   })
 
 interface GatewayCliOptions {
@@ -765,11 +877,11 @@ interface DaemonStartOptions extends ServiceOptions {
   workers?: number | string
   verbose?: boolean
 }
-cli.command('daemon:start', 'Start the rpx daemon as a background process (binds :443 + :80, on-demand service control)')
+cli.command('daemon:start', 'Start the rpx daemon as a background process (shared :80/:443 gateway off by default, on-demand service control)')
   .option('--rpx-dir <path>', 'Override the rpx state dir (default ~/.stacks/rpx)')
   .option('--registry-dir <path>', 'Override the registry dir (default <rpx-dir>/registry.d)')
-  .option('--https-port <port>', 'HTTPS port (default: 443, or daemon.httpPort/httpsPort in <rpxDir>/config.json)')
-  .option('--http-port <port>', 'HTTP redirect port; 0 to disable (default: 80, or daemon.httpPort in <rpxDir>/config.json)')
+  .option('--https-port <port>', 'Shared HTTPS gateway port (default: off; set here or via daemon.httpsPort in <rpxDir>/config.json)')
+  .option('--http-port <port>', 'Shared HTTP redirect/ACME port; 0 to disable (default: off; set here or via daemon.httpPort in <rpxDir>/config.json)')
   .option('--hostname <host>', 'Bind address (default 0.0.0.0)', { default: '0.0.0.0' })
   .option('--listen-port-start <port>', 'Default starting port for automatic dedicated listeners (1024-65535; default from <rpxDir>/config.json)')
   .option('--certs-dir <path>', 'Directory of real PEM certs for per-domain SNI')
@@ -826,7 +938,7 @@ cli.command('daemon:start', 'Start the rpx daemon as a background process (binds
       if (workers !== undefined) spawnCommand.push('--workers', String(workers))
       if (opts.verbose !== false) spawnCommand.push('--verbose')
 
-      const ensured = await ensureDaemonRunning({
+      const ensureDetached = () => ensureDaemonRunning({
         rpxDir,
         spawnCommand,
         spawnCwd: originalCwd,
@@ -834,21 +946,26 @@ cli.command('daemon:start', 'Start the rpx daemon as a background process (binds
         startupTimeoutMs: 15_000,
         verbose: opts.verbose,
       })
+      const ensured = await ensureDetached()
+      let pid = ensured.pid
+      let started = ensured.spawned
 
-      // An already-running daemon may be a legacy instance without service
-      // control (no state file, or onDemand:false). The waitForState poll
-      // covers freshly spawned children; the early-return path for an
-      // existing pid does not wait, so check explicitly here.
-      if (onDemand && !ensured.spawned) {
-        const state = await readDaemonState(rpxDir).catch(() => null)
-        if (!state || state.pid !== ensured.pid || !state.onDemand)
-          throw new Error('the running daemon does not support service control; restart it with `rpx daemon:stop && rpx daemon:start`')
+      if (onDemand) {
+        const state = await waitForServiceDaemonState(rpxDir, ensured.pid)
+        if (!ensured.spawned) {
+          const checked = await preflightServiceDaemon(opts, state, async () => {
+            const replacement = await ensureDetached()
+            return waitForServiceDaemonState(rpxDir, replacement.pid)
+          })
+          pid = checked.state.pid
+          started = checked.upgraded
+        }
       }
 
-      if (ensured.spawned)
-        console.log(`rpx daemon started (pid=${ensured.pid}) — logs: ${join(rpxDir, 'daemon.log')}; stop with \`rpx daemon:stop\``)
+      if (started)
+        console.log(`rpx daemon started (pid=${pid}) — logs: ${join(rpxDir, 'daemon.log')}; stop with \`rpx daemon:stop\``)
       else
-        console.log(`rpx daemon already running (pid=${ensured.pid})`)
+        console.log(`rpx daemon already running (pid=${pid})`)
       process.exit(0)
     }
     catch (error) {
@@ -872,6 +989,7 @@ cli.command('daemon:status', 'Print daemon state and currently registered hosts'
   .option('--json', 'Emit machine-readable JSON instead of a human summary')
   .action(async (opts: ServiceOptions & { json?: boolean }) => {
     const { rpxDir, registryDir } = paths(opts)
+    await maybeUpgradeExistingServiceDaemon(opts)
     const pid = await readDaemonPid(rpxDir)
     const running = await isDaemonRunning(rpxDir)
     const entries = await registryRecords(registryDir)

@@ -6,8 +6,10 @@ import {
   applyControlRequest,
   claimControlRequestExecution,
   completeControlRequestExecution,
+  daemonStatePath,
   listControlRequests,
   readControlRequest,
+  readDaemonState,
   readControlResult,
   readEphemeralClaims,
   removeEphemeralClaims,
@@ -15,6 +17,7 @@ import {
   throwIfControlRequestRejected,
   waitForControlResult,
   writeControlRequest,
+  writeDaemonState,
   writeEphemeralClaims,
 } from '../src/daemon-control'
 import { normalizeManagedServiceInput, type NormalizedManagedServiceInput } from '../src/managed-site'
@@ -31,6 +34,41 @@ const ephemeralDefinition: NormalizedManagedServiceInput = {
 
 beforeEach(async () => {
   tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'rpx-control-test-'))
+})
+
+describe('daemon state', () => {
+  it('round-trips daemon version while accepting legacy state without it', async () => {
+    const current = await writeDaemonState({
+      rpxDir: tmpDir,
+      instanceId: 'current',
+      pid: process.pid,
+      onDemand: true,
+      version: '0.12.0-vuact.0',
+    })
+    expect(current.version).toBe('0.12.0-vuact.0')
+    expect((await readDaemonState(tmpDir))?.version).toBe('0.12.0-vuact.0')
+
+    await fsp.writeFile(daemonStatePath(tmpDir), JSON.stringify({
+      instanceId: 'legacy',
+      pid: process.pid,
+      onDemand: true,
+      createdAt: '2026-09-21T00:00:00.000Z',
+    }))
+    const legacy = await readDaemonState(tmpDir)
+    expect(legacy).toMatchObject({ instanceId: 'legacy' })
+    expect(legacy?.version).toBeUndefined()
+
+    await fsp.writeFile(daemonStatePath(tmpDir), JSON.stringify({
+      instanceId: 'invalid-version',
+      pid: process.pid,
+      version: 23,
+      onDemand: true,
+      createdAt: '2026-09-21T00:00:00.000Z',
+    }))
+    const invalidVersion = await readDaemonState(tmpDir)
+    expect(invalidVersion).toMatchObject({ instanceId: 'invalid-version' })
+    expect(invalidVersion?.version).toBeUndefined()
+  })
 })
 
 describe('versioned control requests', () => {
@@ -92,6 +130,64 @@ describe('versioned control requests', () => {
       controlDir: tmpDir, daemonInstanceId: 'daemon-1', action: 'create-ephemeral',
       definition: { ...ephemeralDefinition, upstreamPort } as never, requestId: () => 'req-invalid-upstream',
     })).rejects.toThrow(/create-ephemeral/i)
+  })
+
+  it('round-trips a strict process resource request and result', async () => {
+    const resource = { rootPid: 4321, cpuPercent: 38.4, rssBytes: 4096, processCount: 3, sampledAt: 1000, sampleWindowMs: 500 }
+    const request = await writeControlRequest({
+      controlDir: tmpDir,
+      daemonInstanceId: 'daemon-1',
+      action: 'process-resources',
+      target: { kind: 'service', uid: 'a'.repeat(32) },
+      requestId: () => 'req-resources',
+    })
+
+    expect(await readControlRequest(request.requestId, tmpDir)).toMatchObject({
+      action: 'process-resources', target: { kind: 'service', uid: 'a'.repeat(32) },
+    })
+    const result = await applyControlRequest({ controlDir: tmpDir, request, daemonInstanceId: 'daemon-1', resource })
+    expect(result.resource).toEqual(resource)
+  })
+
+  it('rejects missing and malformed process resource results', async () => {
+    const missing = await writeControlRequest({
+      controlDir: tmpDir, daemonInstanceId: 'daemon-1', action: 'process-resources', target: { kind: 'daemon' }, requestId: () => 'req-resources-missing',
+    })
+    await expect(applyControlRequest({ controlDir: tmpDir, request: missing, daemonInstanceId: 'daemon-1' })).rejects.toThrow('invalid daemon control result')
+
+    const malformed = await writeControlRequest({
+      controlDir: tmpDir, daemonInstanceId: 'daemon-1', action: 'process-resources', target: { kind: 'daemon' }, requestId: () => 'req-resources-malformed',
+    })
+    await expect(applyControlRequest({
+      controlDir: tmpDir,
+      request: malformed,
+      daemonInstanceId: 'daemon-1',
+      resource: { rootPid: 1, cpuPercent: -1, rssBytes: 0, processCount: 1, sampledAt: 1, sampleWindowMs: 500 },
+    })).rejects.toThrow('invalid daemon control result')
+  })
+
+  it('rejects extra top-level fields in process resource requests', async () => {
+    const createdAt = new Date().toISOString()
+    await fsp.writeFile(path.join(tmpDir, 'req-resources-extra.request.json'), JSON.stringify({
+      version: 2,
+      requestId: 'req-resources-extra',
+      daemonInstanceId: 'daemon-1',
+      action: 'process-resources',
+      target: { kind: 'daemon' },
+      pid: 42,
+      createdAt,
+    }))
+    expect(await readControlRequest('req-resources-extra', tmpDir)).toBeNull()
+  })
+
+  it('rejects arbitrary pids in process resource targets', async () => {
+    await expect(writeControlRequest({
+      controlDir: tmpDir,
+      daemonInstanceId: 'daemon-1',
+      action: 'process-resources',
+      target: { kind: 'daemon', pid: 42 },
+      requestId: () => 'req-resources-pid',
+    } as never)).rejects.toThrow(/invalid daemon control request/i)
   })
 
   it('requires uid and generation for lifecycle requests', async () => {

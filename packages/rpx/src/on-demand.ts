@@ -25,8 +25,8 @@
  * for a short window so we don't hammer Let's Encrypt (which is rate-limited).
  */
 import type { Http01Store, ObtainCertificateOptions, ObtainCertificateResult } from '@stacksjs/tlsx'
-import type { OnDemandTlsConfig } from './types'
 import type { SniTlsEntry } from './sni'
+import type { OnDemandTlsConfig } from './types'
 import * as fsp from 'node:fs/promises'
 import * as path from 'node:path'
 import { defaultHttp01Store, obtainCertificate } from '@stacksjs/tlsx'

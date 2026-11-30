@@ -1,5 +1,5 @@
-import packageJson from '../packages/rpx/package.json'
 import { execFileSync } from 'node:child_process'
+import packageJson from '../packages/rpx/package.json'
 
 const RELEASE_VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-vuact\.\d+)?$/
 

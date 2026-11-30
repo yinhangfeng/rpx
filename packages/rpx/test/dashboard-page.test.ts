@@ -144,6 +144,31 @@ describe('renderDashboardHtml', () => {
     expect(html).toContain("fmtMs(s.uptimeMs) + ' / ' + idleLabel(s)")
   })
 
+  it('polls process resources independently while the page is visible', async () => {
+    const siteHtml = await htmlOf(renderDashboardHtml({ scope: 'site', bootstrap: siteBootstrap, sitePath: '/__rpx__' }))
+    const globalHtml = await htmlOf(renderDashboardHtml({
+      scope: 'global',
+      bootstrap: { scope: 'global', status: { services: [], sharedPorts: [] } },
+      sitePath: '/__rpx__',
+    }))
+
+    expect(siteHtml).toContain('<dt data-boot-hide>Resources</dt>')
+    expect(siteHtml).toContain("return sitePath + '/resources.json'")
+    expect(globalHtml).toContain('id="global-resources"')
+    expect(globalHtml).toContain("return '/resources.json'")
+    expect(globalHtml).not.toContain('<th>CPU</th>')
+    for (const expected of [
+      'RESOURCE_POLL_MS = 3000',
+      'resourcePending',
+      "document.addEventListener('visibilitychange', scheduleResourcePoll)",
+      'value.cpuPercent.toFixed(1)',
+      "' GiB'",
+      "' MiB'",
+      "' · stale'",
+    ])
+      expect(siteHtml).toContain(expected)
+  })
+
   it('cannot be broken out of the bootstrap script tag', async () => {
     const evil = '</script><img src=x onerror=alert(1)>'
     const html = await htmlOf(renderDashboardHtml({

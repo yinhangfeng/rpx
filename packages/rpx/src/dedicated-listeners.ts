@@ -1,11 +1,13 @@
 import type { NetworkInterfaceInfo } from 'node:os'
 import type { ListenerTarget, RegistryEntry } from './registry'
-import { networkInterfaces } from 'node:os'
 import * as fsp from 'node:fs/promises'
+import { networkInterfaces } from 'node:os'
 import { findAvailablePort } from './port-manager'
 import { descendantPids } from './proc-tree'
 
-const VIRTUAL = /^(?:lo|docker|br-|veth|virbr|vmnet|utun|tailscale)/i
+// `feth` is macOS "fake ethernet" (virtualization/network-extension plumbing);
+// like the other entries it must never be picked as the auto LAN address.
+const VIRTUAL = /^(?:lo|docker|br-|veth|feth|virbr|vmnet|utun|tailscale)/i
 
 export function selectLanIPv4(interfaces: NodeJS.Dict<NetworkInterfaceInfo[]> = networkInterfaces()): string {
   const candidates: string[] = []
@@ -36,8 +38,8 @@ export async function normalizeListenerTarget(
   const resolvedPort = requested.resolvedPort ?? (typeof port === 'number'
     ? port
     : port === 'upstream'
-      ? entry.upstreamPort!
-      : await (deps.pickPort ?? findAvailablePort)(entry.listenPortStart ?? deps.listenPortStart ?? 8443, resolvedAddress))
+    ? entry.upstreamPort!
+    : await (deps.pickPort ?? findAvailablePort)(entry.listenPortStart ?? deps.listenPortStart ?? 8443, resolvedAddress))
   return { protocol, address, port, resolvedAddress, resolvedPort }
 }
 
@@ -61,6 +63,10 @@ export interface PreparedListener {
   target?: ListenerTarget
   commit: () => void
   rollback: () => Promise<void>
+}
+
+function isAddressInUse(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException)?.code === 'EADDRINUSE'
 }
 
 export function assertNoDedicatedListenerConflicts(entries: RegistryEntry[]): void {
@@ -130,12 +136,12 @@ export class DedicatedListenerRegistry {
     if (requested.listen) {
       const protocol = requested.listen.protocol ?? 'https'
       const address = requested.listen.address ?? (requested.listen.port === 'upstream' ? 'auto' : '127.0.0.1')
-      const resolvedAddress = address === 'auto' ? (deps.selectAddress ?? selectLanIPv4)() : address
+      const resolvedAddress = requested.listen.resolvedAddress ?? (address === 'auto' ? (deps.selectAddress ?? selectLanIPv4)() : address)
       const preserveAuto = old?.target.port === 'auto' && (requested.listen.port ?? 'auto') === 'auto'
         && old.target.protocol === protocol && old.target.resolvedAddress === resolvedAddress
       target = await normalizeListenerTarget({ ...requested, listen: {
         ...requested.listen, resolvedAddress,
-        resolvedPort: preserveAuto ? old.target.resolvedPort : undefined,
+        resolvedPort: preserveAuto ? old.target.resolvedPort : requested.listen.resolvedPort,
       } }, deps)
     }
     const unchanged = old && target && old.target.protocol === target.protocol
@@ -148,8 +154,23 @@ export class DedicatedListenerRegistry {
       if (target) candidate = await bind(target)
     }
     catch (error) {
-      if (sameSocket) this.listeners.set(uid, await bind(old.target))
-      throw error
+      const canReallocate = !old
+        && requested.listen && (requested.listen.port ?? 'auto') === 'auto'
+        && requested.listen.resolvedPort !== undefined
+        && isAddressInUse(error)
+      if (canReallocate) {
+        const fallback = await normalizeListenerTarget({ ...requested, listen: {
+          ...requested.listen,
+          resolvedAddress: target!.resolvedAddress,
+          resolvedPort: undefined,
+        } }, deps)
+        candidate = await bind(fallback)
+        target = fallback
+      }
+      else {
+        if (sameSocket) this.listeners.set(uid, await bind(old.target))
+        throw error
+      }
     }
     let finished = false
     return {
