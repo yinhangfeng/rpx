@@ -50,8 +50,11 @@ function isActionVerb(value: string): value is ActionVerb {
 const SSE_HEARTBEAT_MS = 15000
 
 /**
- * Stream one site's log as SSE: an initial `snapshot` event carrying the last
- * `tailLines` lines (best-effort delimited), then `data` events for appends.
+ * Stream one site's log as SSE: the initial tail carrying the last
+ * `tailLines` lines (best-effort delimited), then appends — all as default
+ * (`message`) events so the dashboard's `EventSource.onmessage` receives
+ * them. Named events (e.g. `event: data`) would only fire a matching
+ * `addEventListener('data', ...)` and are silently dropped by `onmessage`.
  * Heartbeat comments keep proxies from idling out. Request abort closes the
  * watcher and releases the fd.
  */
@@ -66,11 +69,11 @@ export function createLogStreamResponse(options: {
 
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
-      const send = (event: string, chunk: string): void => {
+      const send = (chunk: string): void => {
         try {
           const payload = chunk.replace(/\r/g, '')
           for (const line of payload.split('\n'))
-            controller.enqueue(encoder.encode(`event: ${event}\ndata: ${line}\n\n`))
+            controller.enqueue(encoder.encode(`data: ${line}\n\n`))
         }
         catch {
           // controller closed by cancel()
@@ -81,10 +84,10 @@ export function createLogStreamResponse(options: {
         tailLines: options.tailLines,
         pollIntervalMs: 250,
         unrefTimer: true,
-        onData: chunk => send('data', chunk),
+        onData: send,
       })
       // The tail core emits the initial tail and later appends uniformly as
-      // data; the first frame is enough for the browser to establish the view.
+      // default message events; the first frame establishes the view.
       controller.enqueue(encoder.encode(': connected\n\n'))
       heartbeat = setInterval(() => {
         try {

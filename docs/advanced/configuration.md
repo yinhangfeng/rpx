@@ -131,10 +131,13 @@ has a safe default.
 
 | Variable | Default | What it does |
 | --- | --- | --- |
-| `RPX_WORKERS` | `1` | `rpx daemon:start` cluster size. Above `1` a coordinator spawns that many worker processes that share the HTTPS port (Linux; see [performance](/advanced/performance)). |
+| `RPX_WORKERS` | `1` | `rpx daemon:start --foreground --no-on-demand` cluster size. Above `1` a coordinator spawns that many worker processes that share the HTTPS port (Linux; see [performance](/advanced/performance)). On-demand service control requires a single worker. |
 | `RPX_REUSE_PORT` | `0` | Set `1` to bind listeners with `SO_REUSEPORT` so several independent rpx instances can share one port behind your own supervisor. Off by default so a stray second instance fails loudly. |
 | `RPX_BIND_HOSTNAME` | dual-stack (`::`, or `0.0.0.0` without IPv6) | Force the listener bind address. |
 | `RPX_VERBOSE` | `true` for gateways | `RPX_VERBOSE=false` silences the gateway's TLS and routing diagnostics. |
+| `RPX_DAEMON_LOG` | on | Set `0` to disable `<rpxDir>/daemon.log` (foreground logs still reach the terminal). |
+| `RPX_DAEMON_LOG_MAX_BYTES` | `5242880` (5 MiB) | Size cap per daemon log generation; the daemon rotates right after crossing it. |
+| `RPX_DAEMON_LOG_KEEP` | `2` | Rotated generations kept (`daemon.log.1`, `daemon.log.2`); the oldest is overwritten. |
 | `RPX_UPSTREAM_TIMEOUT` | off | Seconds of upstream inactivity before a request answers `504`; resets on every byte. |
 | `RPX_MAX_UPSTREAM_CONNS` | `256` | Cap on pooled keep-alive connections per upstream host. |
 | `RPX_MAX_QUEUED` / `RPX_QUEUE_WAIT_MS` | pool defaults | Depth and wait bound of the per-upstream request queue. |

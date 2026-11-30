@@ -6,11 +6,18 @@ Visit `myapp.localhost` and rpx finds `~/Code/myapp`, runs its dev command (fron
 
 ## Quick start
 
-Start the daemon once in on-demand mode:
+Start the daemon once. `daemon:start` spawns a detached background daemon
+(on-demand service control is the default), waits until it is ready, and
+returns immediately:
 
 ```sh
-rpx daemon:start --on-demand
+rpx daemon:start
 ```
+
+Use `rpx daemon:start --foreground` to keep it attached to the current
+terminal (for example under a process supervisor); the daemon always appends
+to `~/.stacks/rpx/daemon.log`. `rpx daemon:stop` / `rpx daemon:status` manage
+the background process.
 
 Then just open a project's URL:
 
@@ -117,7 +124,7 @@ export default { onDemand }
 Override the scan roots from the CLI without a config file:
 
 ```sh
-rpx daemon:start --on-demand --roots ~/Code,~/work
+rpx daemon:start --roots ~/Code,~/work
 ```
 
 ### Per-site backends (`routes`)
@@ -166,3 +173,76 @@ A browser refresh is all it takes to retry a site that failed to start.
 - **Privilege drop.** When the daemon self-elevated to bind `:443`, dev servers are spawned as the invoking user (`SUDO_UID` / `SUDO_GID`) so their files aren't created root-owned.
 - **Single-process only.** On-demand sites are ignored in cluster mode (`--workers > 1`); it's a development feature.
 - **Opt-in for raw rpx.** Without `--on-demand` the standalone daemon behaves exactly as before (it's on by default only in Stacks projects).
+
+## Service dependencies and environment injection
+
+When a full-stack project runs its backend and frontend as two independent
+services, the frontend needs the backend's **public rpx address** (not its
+internal upstream port). Dependencies express this relationship; rpx spawns the
+dependency first and renders its public listener address into the dependent's
+environment.
+
+### Declaring a dependency
+
+`--depends-on` is repeatable and accepts either a bare selector or an
+`alias=selector` assignment:
+
+```sh
+# 1. Register the dependency target first (registration allocates a uid;
+#    the process need not be running yet).
+rpx register --id api --listen-port 8201 -- pnpm start
+
+# 2. Register the frontend, aliasing the dependency and injecting its URL.
+rpx register --id web --listen-port 8200 \
+  --depends-on 'api=<uid or unique hex prefix>' \
+  --env 'API_BASE=${api.url}' \
+  -- pnpm dev
+```
+
+Selectors:
+
+| Selector | Meaning | May reference an unregistered service |
+| --- | --- | --- |
+| `a3f0b2c1…` | uid or unique hex prefix | no — hard error |
+| `id:<name>` | explicit service id | yes |
+| `port:<number>` | public listener port | no — hard error |
+| `host:<host>` | public hostname | yes |
+| `cwd:` | current directory, no cwd key | yes |
+| `cwd:/<path>` | directory, no cwd key | yes |
+| `cwd:#<marker>` | current directory plus cwd key | yes |
+| `cwd:/<path>#<marker>` | directory plus cwd key | yes |
+
+Selectors are resolved to exactly one service at registration time; uid and
+port selectors must resolve immediately, while id/host/cwd selectors may dangle
+and are stored verbatim until a matching service is registered (automatic
+promotion). Multiple matches always fail rather than silently picking one.
+
+### Environment templates
+
+- `${api.url}`, `${api.host}`, `${api.port}` resolve to the dependency's
+  **public listener** (e.g. `http://localhost:8201`), so requests go through
+  rpx and share idle/self-healing behavior. The internal upstream port is never
+  exposed.
+- `${dep.url}` works when the service has exactly one dependency, with or
+  without an alias; using it with multiple dependencies is an error.
+- Dependencies can also be addressed by uid or a unique uid prefix.
+- Templates render per spawn against the current registry. A template
+  referencing a still-unresolved selector blocks the spawn (the address is
+  unknown); a dependency used only for ordering does not block.
+
+### Startup and lifecycle
+
+- On cold start, dependencies are spawned first in topological order. rpx does
+  not wait for a dependency to become ready, and a dependency failing to boot
+  does not block the dependent; the pre-allocated public address is already
+  valid and the dependency wakes or retries lazily.
+- Dependency graphs must be acyclic.
+- Adding, removing, or changing dependencies is a definition change: a running
+  service restarts, while a sleeping service keeps sleeping with the new
+  definition. Stopping or reaping a dependency never cascades to dependents.
+- `unregister` is refused while any other service references the target, either
+  directly by uid or through a currently resolvable selector.
+
+`rpx sites` shows resolved dependencies (`depends=`) and unresolved selectors
+(`pending=`) per service; both fields are present in `sites --json` as
+`dependsOn` and `dependsOnSelector`.

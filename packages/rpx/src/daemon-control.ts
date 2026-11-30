@@ -1,13 +1,13 @@
-import * as fsp from 'node:fs/promises'
-import { constants as fsConstants } from 'node:fs'
-import { randomUUID } from 'node:crypto'
-import { dirname, join } from 'node:path'
-import { chownToInvokingUser } from './file-owner'
+import type { DedicatedListenerSnapshot } from './dedicated-listeners'
 import type { NormalizedManagedServiceInput } from './managed-site'
 import type { ServiceUid } from './service-identity'
 import type { ServiceView } from './service-selector'
-import type { DedicatedListenerSnapshot } from './dedicated-listeners'
 import type { SiteSnapshot } from './site-supervisor'
+import * as fsp from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { constants as fsConstants } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { chownToInvokingUser } from './file-owner'
 
 export interface DaemonRuntimeStatus {
   sites: SiteSnapshot[]
@@ -18,10 +18,10 @@ export interface DaemonRuntimeStatus {
 
 type LifecycleAction = 'start' | 'stop' | 'restart' | 'detach' | 'reconcile'
 
-export type DaemonControlRequestV2 =
-  | { version: 2, requestId: string, daemonInstanceId: string, action: 'status', createdAt: string }
-  | { version: 2, requestId: string, daemonInstanceId: string, action: LifecycleAction, uid: ServiceUid, generation: number, createdAt: string }
-  | { version: 2, requestId: string, daemonInstanceId: string, action: 'create-ephemeral', definition: NormalizedManagedServiceInput, createdAt: string }
+export type DaemonControlRequestV2 = 
+| { version: 2, requestId: string, daemonInstanceId: string, action: 'status', createdAt: string }
+| { version: 2, requestId: string, daemonInstanceId: string, action: LifecycleAction, uid: ServiceUid, generation: number, createdAt: string }
+| { version: 2, requestId: string, daemonInstanceId: string, action: 'create-ephemeral', definition: NormalizedManagedServiceInput, createdAt: string }
 
 export interface DaemonControlResultV2 {
   version: 2
@@ -71,10 +71,10 @@ export interface DaemonState {
 export type DaemonControlRequest = DaemonControlRequestV2
 export type DaemonControlResult = DaemonControlResultV2
 
-export type WriteControlRequestOptions =
-  | { controlDir: string, daemonInstanceId: string, action: 'status', requestId?: () => string }
-  | { controlDir: string, daemonInstanceId: string, action: LifecycleAction, uid: ServiceUid, generation: number, requestId?: () => string }
-  | { controlDir: string, daemonInstanceId: string, action: 'create-ephemeral', definition: NormalizedManagedServiceInput, requestId?: () => string }
+export type WriteControlRequestOptions = 
+| { controlDir: string, daemonInstanceId: string, action: 'status', requestId?: () => string }
+| { controlDir: string, daemonInstanceId: string, action: LifecycleAction, uid: ServiceUid, generation: number, requestId?: () => string }
+| { controlDir: string, daemonInstanceId: string, action: 'create-ephemeral', definition: NormalizedManagedServiceInput, requestId?: () => string }
 
 export interface HandleControlRequestOptions {
   controlDir: string
@@ -241,7 +241,7 @@ function isDedicatedListenerSnapshot(value: unknown): boolean {
 function isProxyFrom(value: unknown): boolean {
   return typeof value === 'string' || (Array.isArray(value) && value.every(item => typeof item === 'string'
     || (isPlainObject(item) && hasOnlyKeys(item, ['url', 'weight']) && typeof item.url === 'string'
-      && (item.weight === undefined || (typeof item.weight === 'number' && Number.isFinite(item.weight))))))
+    && (item.weight === undefined || (typeof item.weight === 'number' && Number.isFinite(item.weight))))))
 }
 
 function isPathRewrite(value: unknown): boolean {
@@ -262,7 +262,7 @@ function isBasicAuth(value: unknown): boolean {
   return isPlainObject(value) && hasOnlyKeys(value, ['realm', 'username', 'password', 'users', 'htpasswdFile'])
     && ['realm', 'username', 'password', 'htpasswdFile'].every(key => value[key] === undefined || typeof value[key] === 'string')
     && (value.users === undefined || (Array.isArray(value.users) && value.users.every(user => isPlainObject(user)
-      && hasOnlyKeys(user, ['username', 'password']) && typeof user.username === 'string' && typeof user.password === 'string')))
+    && hasOnlyKeys(user, ['username', 'password']) && typeof user.username === 'string' && typeof user.password === 'string')))
 }
 
 function isImgxOptions(value: unknown): boolean {
@@ -287,7 +287,7 @@ function isLoadBalancer(value: unknown): boolean {
     && (value.healthCheck === undefined || isHealthCheck(value.healthCheck))
 }
 
-const SERVICE_VIEW_KEYS = ['uid', 'kind', 'persistence', 'id', 'to', 'cwd', 'cwdKey', 'from', 'path', 'pathRewrites', 'cleanUrls', 'changeOrigin', 'imgx', 'static', 'auth', 'loadBalancer', 'command', 'env', 'idleTimeoutMs', 'checkCwdOnIdle', 'upstreamPort', 'routes', 'selfRegisters', 'listen', 'listenPortStart', 'pid', 'generation', 'createdAt', 'state', 'publicUrl'] as const
+const SERVICE_VIEW_KEYS = ['uid', 'kind', 'persistence', 'id', 'to', 'cwd', 'cwdKey', 'from', 'path', 'pathRewrites', 'cleanUrls', 'changeOrigin', 'imgx', 'static', 'auth', 'loadBalancer', 'command', 'env', 'idleTimeoutMs', 'checkCwdOnIdle', 'upstreamPort', 'routes', 'selfRegisters', 'listen', 'listenPortStart', 'dependsOn', 'dependsOnSelector', 'pid', 'sleepingSinceAt', 'generation', 'createdAt', 'state', 'publicUrl'] as const
 
 function isServiceView(value: unknown): value is ServiceView {
   if (!isPlainObject(value) || !hasOnlyKeys(value, SERVICE_VIEW_KEYS))
@@ -313,8 +313,8 @@ function isServiceView(value: unknown): value is ServiceView {
     && (value.loadBalancer === undefined || isLoadBalancer(value.loadBalancer))
     && (value.routes === undefined || (Array.isArray(value.routes) && value.routes.every(isRouteTemplate)))
     && (value.command === undefined || (Array.isArray(value.command) && value.command.length > 0
-      && typeof value.command[0] === 'string' && value.command[0].length > 0
-      && value.command.every(item => typeof item === 'string')))
+    && typeof value.command[0] === 'string' && value.command[0].length > 0
+    && value.command.every(item => typeof item === 'string')))
     && (value.env === undefined || isRecordOfStrings(value.env))
     && (value.idleTimeoutMs === undefined || isNonNegativeFiniteNumber(value.idleTimeoutMs))
     && (value.checkCwdOnIdle === undefined || typeof value.checkCwdOnIdle === 'boolean')
@@ -350,10 +350,12 @@ function isNormalizedDefinition(value: unknown): value is NormalizedManagedServi
     return false
   if (value.id !== undefined || value.to !== undefined || value.cwdKey !== undefined || value.listen === false)
     return false
+  if (value.dependsOn !== undefined || value.dependsOnSelector !== undefined)
+    return false
   if (!isAutoDedicatedListener(value.listen))
     return false
   return typeof value.idleTimeoutMs === 'number' && Number.isFinite(value.idleTimeoutMs) && value.idleTimeoutMs >= 0
-    && typeof value.checkCwdOnIdle === 'boolean'
+    && (value.checkCwdOnIdle === undefined || typeof value.checkCwdOnIdle === 'boolean')
     && (value.upstreamPort === undefined || isPort(value.upstreamPort))
     && (value.listenPortStart === undefined || (typeof value.listenPortStart === 'number' && Number.isInteger(value.listenPortStart) && value.listenPortStart >= 1024 && value.listenPortStart <= 65535))
     && (value.env === undefined || isRecordOfStrings(value.env))
@@ -383,19 +385,19 @@ function isControlResult(value: unknown): value is DaemonControlResultV2 {
     || typeof value.createdAt !== 'string') return false
   if (value.outcome === 'rejected')
     return hasOnlyKeys(value, ['version', 'requestId', 'daemonInstanceId', 'action', 'requestFingerprint', 'outcome', 'createdAt', 'error'])
-      && isPlainObject(value.error) && hasOnlyKeys(value.error, ['code', 'message'])
-      && typeof value.error.code === 'string' && value.error.code.length > 0 && typeof value.error.message === 'string' && value.error.message.length > 0
+    && isPlainObject(value.error) && hasOnlyKeys(value.error, ['code', 'message'])
+    && typeof value.error.code === 'string' && value.error.code.length > 0 && typeof value.error.message === 'string' && value.error.message.length > 0
   if (value.error !== undefined) return false
   if (value.action === 'status')
     return hasOnlyKeys(value, ['version', 'requestId', 'daemonInstanceId', 'action', 'requestFingerprint', 'outcome', 'createdAt', 'status'])
-      && isPlainObject(value.status) && hasOnlyKeys(value.status, ['sites', 'listeners', 'services', 'sharedPorts'])
-      && Array.isArray(value.status.sites) && value.status.sites.every(isSiteSnapshot)
-      && Array.isArray(value.status.listeners) && value.status.listeners.every(isDedicatedListenerSnapshot)
-      && (value.status.services === undefined || (Array.isArray(value.status.services) && value.status.services.every(isServiceView)))
-      && (value.status.sharedPorts === undefined || (Array.isArray(value.status.sharedPorts) && value.status.sharedPorts.every(isPort)))
+    && isPlainObject(value.status) && hasOnlyKeys(value.status, ['sites', 'listeners', 'services', 'sharedPorts'])
+    && Array.isArray(value.status.sites) && value.status.sites.every(isSiteSnapshot)
+    && Array.isArray(value.status.listeners) && value.status.listeners.every(isDedicatedListenerSnapshot)
+    && (value.status.services === undefined || (Array.isArray(value.status.services) && value.status.services.every(isServiceView)))
+    && (value.status.sharedPorts === undefined || (Array.isArray(value.status.sharedPorts) && value.status.sharedPorts.every(isPort)))
   if (value.action === 'create-ephemeral')
     return hasOnlyKeys(value, ['version', 'requestId', 'daemonInstanceId', 'action', 'requestFingerprint', 'outcome', 'createdAt', 'service'])
-      && isServiceView(value.service)
+    && isServiceView(value.service)
   return hasOnlyKeys(value, ['version', 'requestId', 'daemonInstanceId', 'action', 'requestFingerprint', 'outcome', 'createdAt'])
 }
 
@@ -427,10 +429,10 @@ function isClaimSnapshot(value: unknown): value is EphemeralClaimSnapshot {
     && typeof value.updatedAt === 'string'
     && Array.isArray(value.claims)
     && value.claims.every(claim => isPlainObject(claim)
-      && isUid(claim.uid)
-      && (claim.protocol === 'http' || claim.protocol === 'https')
-      && typeof claim.address === 'string' && claim.address.length > 0
-      && typeof claim.port === 'number' && Number.isInteger(claim.port) && claim.port > 0 && claim.port <= 65535)
+    && isUid(claim.uid)
+    && (claim.protocol === 'http' || claim.protocol === 'https')
+    && typeof claim.address === 'string' && claim.address.length > 0
+    && typeof claim.port === 'number' && Number.isInteger(claim.port) && claim.port > 0 && claim.port <= 65535)
 }
 
 async function quarantineMalformedRequest(controlDir: string, name: string): Promise<void> {
@@ -452,15 +454,15 @@ export async function writeControlRequest(options: WriteControlRequestOptions): 
   const common = { version: 2 as const, requestId, daemonInstanceId: options.daemonInstanceId, createdAt: new Date().toISOString() }
   if (options.action !== 'status' && options.action !== 'create-ephemeral'
     && (!isUid((options as { uid?: unknown }).uid)
-      || !Number.isInteger((options as { generation?: unknown }).generation)
-      || (options as { generation: number }).generation <= 0)) {
+    || !Number.isInteger((options as { generation?: unknown }).generation)
+    || (options as { generation: number }).generation <= 0)) {
     throw new Error('lifecycle control requests require a uid and positive generation')
   }
   const request: DaemonControlRequestV2 = options.action === 'status'
     ? { ...common, action: 'status' }
     : options.action === 'create-ephemeral'
-      ? { ...common, action: 'create-ephemeral', definition: options.definition }
-      : { ...common, action: options.action, uid: options.uid, generation: options.generation }
+    ? { ...common, action: 'create-ephemeral', definition: options.definition }
+    : { ...common, action: options.action, uid: options.uid, generation: options.generation }
   // Client-side validation only applies to the strict identity-free shape of
   // an IP:port ephemeral service. A `to` hostname deliberately names an
   // identity and needs the daemon — only it knows whether the shared gateway
@@ -519,7 +521,7 @@ function isHostnameEphemeralDefinition(value: unknown): value is NormalizedManag
   return typeof value.cwd === 'string' && value.cwd.length > 0
     && Array.isArray(value.command) && value.command.length > 0 && typeof value.command[0] === 'string'
     && typeof value.idleTimeoutMs === 'number' && Number.isFinite(value.idleTimeoutMs) && value.idleTimeoutMs >= 0
-    && typeof value.checkCwdOnIdle === 'boolean'
+    && (value.checkCwdOnIdle === undefined || typeof value.checkCwdOnIdle === 'boolean')
     && (value.env === undefined || isRecordOfStrings(value.env))
 }
 

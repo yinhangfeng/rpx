@@ -24,6 +24,8 @@ export interface ManagedServiceInput {
   selfRegisters?: boolean
   listen?: ListenerTarget
   listenPortStart?: number
+  dependsOn?: import('./types').ResolvedDependency[]
+  dependsOnSelector?: import('./types').SelectorDependency[]
 }
 
 export interface NormalizedManagedServiceInput {
@@ -34,12 +36,15 @@ export interface NormalizedManagedServiceInput {
   command: string[]
   env?: Record<string, string>
   idleTimeoutMs: number
-  checkCwdOnIdle: boolean
+  /** `undefined` inherits the daemon machine default (`daemon.checkCwdOnIdle`). */
+  checkCwdOnIdle?: boolean
   upstreamPort?: number
   routes?: SiteRouteTemplate[]
   selfRegisters?: boolean
   listen?: ListenerTarget
   listenPortStart?: number
+  dependsOn?: import('./types').ResolvedDependency[]
+  dependsOnSelector?: import('./types').SelectorDependency[]
 }
 
 export interface ManagedServiceInputDeps {
@@ -112,6 +117,8 @@ function managedSiteToInput(site: SiteConfig, cwdBase?: string): ManagedServiceI
     selfRegisters: site.selfRegisters,
     listen: site.listen,
     listenPortStart: site.listenPortStart,
+    dependsOn: site.dependsOn,
+    dependsOnSelector: site.dependsOnSelector,
   }
 }
 
@@ -129,6 +136,8 @@ function normalizedInputToSiteConfig(input: NormalizedManagedServiceInput): Site
     routes: input.routes,
     selfRegisters: input.selfRegisters,
     listen: input.listen,
+    dependsOn: input.dependsOn,
+    dependsOnSelector: input.dependsOnSelector,
   }
 }
 
@@ -214,12 +223,14 @@ export async function normalizeManagedServiceInput(
     command: normalizeManagedCommand(input.command),
     env: input.env,
     idleTimeoutMs,
-    checkCwdOnIdle: input.checkCwdOnIdle ?? true,
+    checkCwdOnIdle: input.checkCwdOnIdle,
     upstreamPort: input.upstreamPort,
     routes: input.routes,
     selfRegisters: input.selfRegisters,
     listen,
     listenPortStart: input.listenPortStart,
+    ...(input.dependsOn ? { dependsOn: input.dependsOn } : {}),
+    ...(input.dependsOnSelector ? { dependsOnSelector: input.dependsOnSelector } : {}),
   }
 }
 
@@ -229,8 +240,8 @@ export async function expandConfigServiceInputs(
   deps: ExpandConfigServiceInputsDeps = {},
 ): Promise<NormalizedManagedServiceInput[]> {
   const loaded: Pick<ProxyConfig, 'onDemand'> = deps.config
-    ?? await (deps.tryLoadConfig ?? defaultTryLoadConfig)(path, {} as ProxyConfig)
-    ?? {}
+  ?? await (deps.tryLoadConfig ?? defaultTryLoadConfig)(path, {} as ProxyConfig)
+  ?? {}
   const sites = loaded.onDemand?.sites ?? []
 
   const selectedSites = selectedId

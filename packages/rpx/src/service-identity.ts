@@ -13,16 +13,16 @@ export interface ServiceIdentity {
   cwdKey?: string | null
 }
 
-export type DefinitionLocator =
-  | { kind: 'uid', value: string }
-  | { kind: 'id', value: string }
-  | { kind: 'hostname', value: string }
-  | { kind: 'listener', protocol: 'http' | 'https', address: string, port: number }
-  | { kind: 'cwd-key', cwd: string, marker: string | null }
+export type DefinitionLocator = 
+| { kind: 'uid', value: string }
+| { kind: 'id', value: string }
+| { kind: 'hostname', value: string }
+| { kind: 'listener', protocol: 'http' | 'https', address: string, port: number }
+| { kind: 'cwd-key', cwd: string, marker: string | null }
 
-export type ServiceClaim =
-  | { kind: 'id' | 'hostname' | 'cwd-key', value: string }
-  | { kind: 'listener', protocol: 'http' | 'https', address: string, port: number }
+export type ServiceClaim = 
+| { kind: 'id' | 'hostname' | 'cwd-key', value: string }
+| { kind: 'listener', protocol: 'http' | 'https', address: string, port: number }
 
 export interface ManagedServiceDefinition {
   uid: ServiceUid
@@ -35,11 +35,14 @@ export interface ManagedServiceDefinition {
   command: string[]
   env?: Record<string, string>
   idleTimeoutMs?: number
+  /** `undefined` inherits the daemon machine default (`daemon.checkCwdOnIdle`). */
   checkCwdOnIdle?: boolean
   upstreamPort?: number
   routes?: import('./types').SiteRouteTemplate[]
   selfRegisters?: boolean
   listen?: false | import('./registry').ListenerTarget
+  dependsOn?: import('./types').ResolvedDependency[]
+  dependsOnSelector?: import('./types').SelectorDependency[]
 }
 
 export interface StaticServiceDefinition {
@@ -81,6 +84,7 @@ export interface PersistentServiceRecord {
   command?: string[]
   env?: Record<string, string>
   idleTimeoutMs?: number
+  /** `undefined` inherits the daemon machine default (`daemon.checkCwdOnIdle`). */
   checkCwdOnIdle?: boolean
   upstreamPort?: number
   routes?: import('./types').SiteRouteTemplate[]
@@ -90,9 +94,13 @@ export interface PersistentServiceRecord {
   listenPortStart?: number
   /** Runtime projection retained with the persistent definition for PID-GC. */
   pid?: number
+  /** ISO timestamp recorded when the process becomes sleeping; cleared when it runs or the definition changes. */
+  sleepingSinceAt?: string
   generation: number
   createdAt: string
   pendingReplacement?: { previous: PersistentServiceRecord }
+  dependsOn?: import('./types').ResolvedDependency[]
+  dependsOnSelector?: import('./types').SelectorDependency[]
 }
 
 export function generateServiceUid(
@@ -137,15 +145,15 @@ interface ServiceForClaims {
   cwdKey?: string | null
   from?: unknown
   listen?:
-    | false
-    | {
-        protocol?: string
-        address?: string | 'auto'
-        port?: number | 'auto' | 'upstream'
-        resolvedAddress?: string
-        resolvedPort?: number
-      }
-    | undefined
+  | false
+  | {
+    protocol?: string
+    address?: string | 'auto'
+    port?: number | 'auto' | 'upstream'
+    resolvedAddress?: string
+    resolvedPort?: number
+  }
+  | undefined
 }
 
 export function claimsForService(service: ServiceForClaims): ServiceClaim[] {
@@ -161,8 +169,8 @@ export function claimsForService(service: ServiceForClaims): ServiceClaim[] {
   }
   if (
     service.listen
-    && service.listen.resolvedAddress
-    && service.listen.resolvedPort !== undefined
+      && service.listen.resolvedAddress
+      && service.listen.resolvedPort !== undefined
   ) {
     claims.push({
       kind: 'listener',
@@ -179,15 +187,15 @@ interface DefinitionLike {
   id?: string
   to?: string
   listen?:
-    | false
-    | {
-        protocol?: string
-        address?: string | 'auto'
-        port?: number | 'auto' | 'upstream'
-        resolvedAddress?: string
-        resolvedPort?: number
-      }
-    | undefined
+  | false
+  | {
+    protocol?: string
+    address?: string | 'auto'
+    port?: number | 'auto' | 'upstream'
+    resolvedAddress?: string
+    resolvedPort?: number
+  }
+  | undefined
   cwd?: string
   cwdKey?: string | null
 }
@@ -201,8 +209,8 @@ export function definitionLocator(input: DefinitionLike): DefinitionLocator | nu
     return { kind: 'hostname', value: normalizeServiceHostname(input.to) }
   if (
     input.listen
-    && input.listen.resolvedAddress
-    && input.listen.resolvedPort !== undefined
+      && input.listen.resolvedAddress
+      && input.listen.resolvedPort !== undefined
   ) {
     return {
       kind: 'listener',

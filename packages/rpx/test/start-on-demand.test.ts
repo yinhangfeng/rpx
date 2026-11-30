@@ -33,6 +33,10 @@ describe('startProxies on-demand TLS wiring', () => {
   let dir: string | undefined
 
   afterEach(async () => {
+    // startProxies starts a real shared listener; close it so a later test
+    // (in any file of the shared suite process) never races for the port and
+    // so the spy assertions below see a fresh startHttpRedirectServer call.
+    await Start.cleanup({ hosts: false, certs: false, verbose: false })
     if (dir)
       await fsp.rm(dir, { recursive: true, force: true }).catch(() => {})
     dir = undefined

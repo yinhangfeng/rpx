@@ -312,6 +312,18 @@ export interface SiteRouteTemplate {
   readyGate?: boolean
 }
 
+/** A dependency edge resolved to a service uid. Alias is local to the owning record. */
+export interface ResolvedDependency {
+  uid: string
+  alias?: string
+}
+
+/** A dependency stored as a raw selector because its target is allowed not to exist yet. */
+export interface SelectorDependency {
+  selector: string
+  alias?: string
+}
+
 /**
  * A lazily-booted project. The first request to {@link to} starts {@link command}
  * in {@link dir}; rpx holds the request behind a "starting…" splash until the
@@ -347,7 +359,7 @@ export interface SiteConfig {
   idleTimeoutMs?: number
   /** Fixed upstream port for managed CLI/config imports. */
   upstreamPort?: number
-  /** When true, reaping also checks whether the working directory still exists. */
+  /** Whether reaping removes the registration when the working directory no longer exists. Unset inherits the daemon machine default; `--check-cwd`/`--no-check-cwd` override per service. */
   checkCwdOnIdle?: boolean
   /** Optional dedicated listener instead of domain/Host routing. */
   listen?: {
@@ -361,6 +373,10 @@ export interface SiteConfig {
   listenPortStart?: number
   /** Explicit canonical-CWD identity marker. */
   cwdKey?: string | null
+  /** Resolved dependency edges keyed by service uid. */
+  dependsOn?: ResolvedDependency[]
+  /** Raw selectors for dependencies permitted not to exist yet. */
+  dependsOnSelector?: SelectorDependency[]
 }
 
 /**

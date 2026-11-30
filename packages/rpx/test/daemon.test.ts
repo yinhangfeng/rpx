@@ -377,8 +377,10 @@ describe('ensureDaemonRunning', () => {
     expect(stored).toBe(result.pid)
   })
 
-  it('throws when the spawned process exits without ever writing a pid file', async () => {
-    // `true` exits 0 immediately and never writes the pid file.
+  it('fails fast when the spawned process exits without ever writing a pid file', async () => {
+    // `true` exits 0 immediately and never writes the pid file. Early-exit
+    // detection reports the exit code immediately instead of burning the
+    // whole readiness timeout.
     await expect(
       ensureDaemonRunning({
         rpxDir,
@@ -386,7 +388,7 @@ describe('ensureDaemonRunning', () => {
         startupTimeoutMs: 250,
         pollIntervalMs: 25,
       }),
-    ).rejects.toThrow(/failed to start within/)
+    ).rejects.toThrow(/exited during startup/)
   })
 
   it('surfaces ENOENT from a missing spawn binary', async () => {

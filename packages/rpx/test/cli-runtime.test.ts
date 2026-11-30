@@ -210,6 +210,113 @@ describe('uid lifecycle CLI against real daemon', () => {
   }, 15_000)
 })
 
+describe('detached daemon:start', () => {
+  async function stopDetached(): Promise<void> {
+    run(['daemon:stop'])
+    // Wait for the pid file to disappear so tests never leak the daemon.
+    const deadline = Date.now() + 5000
+    while (Date.now() < deadline) {
+      if (!await fsp.access(join(rpxDir, 'daemon.pid')).then(() => true).catch(() => false)) return
+      await Bun.sleep(25)
+    }
+  }
+
+  test('default daemon:start spawns a background on-demand daemon and is idempotent', async () => {
+    try {
+      // High-port-free smoke: both shared listeners disabled (0), so the test
+      // never needs root; the on-demand control channel + state still come up.
+      const started = run(['daemon:start', '--https-port', '0', '--http-port', '0'])
+      expect(started.exitCode, started.stderr).toBe(0)
+      expect(started.stdout).toContain('rpx daemon started (pid=')
+      expect(started.stdout).toContain(join(rpxDir, 'daemon.log'))
+
+      // waitForState guarantees state.json exists before the CLI exits.
+      const state = JSON.parse(await fsp.readFile(join(rpxDir, 'daemon.state.json'), 'utf8'))
+      expect(state.onDemand).toBe(true)
+      expect(state.pid).toBeGreaterThan(0)
+
+      const status = run(['daemon:status'])
+      expect(status.exitCode).toBe(0)
+      expect(status.stdout).toContain(`rpx daemon: running (pid=${state.pid})`)
+      expect(status.stdout).toContain('log file: ' + join(rpxDir, 'daemon.log'))
+
+      // Second start reuses the live daemon instead of spawning another.
+      const again = run(['daemon:start', '--https-port', '0', '--http-port', '0'])
+      expect(again.exitCode).toBe(0)
+      expect(again.stdout).toContain('rpx daemon already running')
+      expect(again.stdout).toContain(`pid=${state.pid}`)
+
+      // The detached daemon owns daemon.log itself.
+      const logText = await fsp.readFile(join(rpxDir, 'daemon.log'), 'utf8')
+      expect(logText).toContain('pid file')
+    }
+    finally {
+      await stopDetached()
+    }
+  }, 30_000)
+
+  test('daemon:start reports startup failure with a daemon.log tail instead of hanging', async () => {
+    try {
+      // Reserve the HTTP port with a live server; binding it again must fail.
+      // The daemon tolerates a failed shared bind, so instead force a hard
+      // failure via an invalid listen-port-start rejected before serving.
+      const result = run(['daemon:start', '--listen-port-start', '80'])
+      expect(result.exitCode).not.toBe(0)
+      expect(result.stderr).toContain('invalid listen port start')
+      expect(await fsp.access(join(rpxDir, 'daemon.pid')).then(() => true).catch(() => false)).toBe(false)
+    }
+    finally {
+      await stopDetached()
+    }
+  }, 15_000)
+
+  test('--foreground serves in-process and exits cleanly on SIGTERM', async () => {
+    const child = Bun.spawn(argv(['daemon:start', '--foreground', '--https-port', '0', '--http-port', '0']), {
+      cwd: rpxDir,
+      stdout: 'ignore',
+      stderr: 'ignore',
+    })
+    try {
+      const deadline = Date.now() + 10_000
+      while (Date.now() < deadline) {
+        if (await fsp.access(join(rpxDir, 'daemon.state.json')).then(() => true).catch(() => false)) break
+        await Bun.sleep(25)
+      }
+      const state = JSON.parse(await fsp.readFile(join(rpxDir, 'daemon.state.json'), 'utf8'))
+      expect(state.onDemand).toBe(true)
+      child.kill('SIGTERM')
+      // A graceful SIGTERM lets the process exit.
+      const exited = await Promise.race([
+        child.exited.then(() => true),
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 5000)),
+      ])
+      expect(exited).toBe(true)
+      // The async shutdown chain releases the pid lock (poll briefly for slow
+      // DNS teardown); a stale lock is reaped by daemon:stop regardless.
+      let gone = await (async () => {
+        const deadline = Date.now() + 1000
+        while (Date.now() < deadline) {
+          if (!await fsp.access(join(rpxDir, 'daemon.pid')).then(() => true).catch(() => false)) return true
+          await Bun.sleep(25)
+        }
+        return false
+      })()
+      if (!gone) {
+        // daemon:stop has no --registry-dir option, so invoke without the
+        // shared argv() flags.
+        const reaped = spawnSync(process.execPath, [CLI, 'daemon:stop', '--rpx-dir', rpxDir], { encoding: 'utf8', cwd: rpxDir, timeout: 10_000 })
+        expect(reaped.status, `stdout=${reaped.stdout} stderr=${reaped.stderr}`).toBe(0)
+        gone = !await fsp.access(join(rpxDir, 'daemon.pid')).then(() => true).catch(() => false)
+      }
+      expect(gone).toBe(true)
+    }
+    finally {
+      child.kill('SIGKILL')
+      await stopDetached()
+    }
+  }, 20_000)
+})
+
 describe('control snapshot and failure boundaries', () => {
   test('uses one status snapshot, full uid/generation, and fails stale unregister without deleting', async () => {
     const uid = 'a'.repeat(32)

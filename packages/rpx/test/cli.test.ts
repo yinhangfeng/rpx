@@ -168,6 +168,34 @@ const command = ['--', 'bun', 'dev']
     expect(run(['register', '--force', '--to', 'legacy.localhost', '--skip-spawn', ...command]).exitCode).toBe(0)
     expect((await records())[0]).toMatchObject({ uid: entry!.uid, kind: 'managed', generation: 2 })
   })
+
+  it('declares dependencies resolved to uid edges and stores permitted dangling selectors', async () => {
+    const api = await seed('a'.repeat(32), { id: 'api', listen: { protocol: 'http', address: '127.0.0.1', port: 8201, resolvedAddress: '127.0.0.1', resolvedPort: 8201 } })
+
+    const result = run(['register', '--id', 'web', '--listen-port', '8200', '--skip-spawn',
+      '--depends-on', `apiName=${api.uid}`,
+      '--depends-on', 'future=id:future-service',
+      '--depends-on', 'h=host:future.localhost',
+      ...command])
+    expect(result.exitCode).toBe(0)
+
+    const [web] = (await records()).filter(entry => entry.id === 'web')
+    expect(web).toMatchObject({
+      dependsOn: [{ uid: api.uid, alias: 'apiName' }],
+      dependsOnSelector: [
+        { selector: 'id:future-service', alias: 'future' },
+        { selector: 'host:future.localhost', alias: 'h' },
+      ],
+    })
+  })
+
+  it('hard-fails unresolved uid and port dependency selectors before mutation', async () => {
+    expect(run(['register', '--id', 'web', '--listen-port', '8200', '--skip-spawn',
+      '--depends-on', 'f'.repeat(32), ...command]).exitCode).not.toBe(0)
+    expect(run(['register', '--id', 'web', '--listen-port', '8200', '--skip-spawn',
+      '--depends-on', 'p=port:9999', ...command]).exitCode).not.toBe(0)
+    expect(await records()).toEqual([])
+  })
 })
 
 describe('config parameter collection', () => {
@@ -298,7 +326,7 @@ describe('offline selectors and normalized output', () => {
     expect(JSON.parse(result.stdout)).toEqual([{
       uid: a, id: 'web', cwdKey: null, kind: 'managed', persistence: 'persistent', state: null,
       cwd: rpxDir, to: 'web.localhost', listen: null, upstream: null, publicUrl: null, pid: null,
-      idleTimeoutMs: null, activeConnections: null,
+      idleTimeoutMs: null, activeConnections: null, dependsOn: null, dependsOnSelector: null,
     }])
     expect(result.stdout).not.toContain('secret')
     expect(JSON.parse(run(['sites', '--running', '--json']).stdout)).toEqual([])

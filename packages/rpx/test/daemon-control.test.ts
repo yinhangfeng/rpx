@@ -26,7 +26,6 @@ const ephemeralDefinition: NormalizedManagedServiceInput = {
   cwd: '/work/preview',
   command: ['bun', 'dev'],
   idleTimeoutMs: 30_000,
-  checkCwdOnIdle: true,
   listen: { protocol: 'https', address: '127.0.0.1', port: 'auto' },
 }
 

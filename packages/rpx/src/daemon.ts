@@ -32,7 +32,8 @@ import type { DashboardConfig, DashboardOptions } from './dashboard-config'
 import { loadMachineConfig } from './machine-config'
 import { createDashboardSiteMiddleware, startManagementListener } from './dashboard-server'
 import type { ActionResult, ActionVerb, ManagementListenerHandle } from './dashboard-server'
-import { buildGlobalStatus, buildSiteStatus } from './dashboard-status'
+import { renderDashboardHtml } from './dashboard-page'
+import { buildGlobalStatus, buildSiteStatus, publicUrlForEntry } from './dashboard-status'
 import type { GlobalStatusDto, SiteStatusDto } from './dashboard-status'
 import { version } from './version'
 import { log } from './logger'
@@ -80,11 +81,13 @@ import {
   tearDownDevelopmentDns,
 } from './dns'
 import { debugLog, execSudoSync, shouldReusePort } from './utils'
-import { applyControlRequest, claimControlRequestExecution, completeControlRequestExecution, listControlRequests, removeControlRequest, recoverControlRequestsForOtherDaemonInstances, removeDaemonState, writeDaemonState } from './daemon-control'
+import { applyControlRequest, claimControlRequestExecution, completeControlRequestExecution, listControlRequests, readDaemonState, removeControlRequest, recoverControlRequestsForOtherDaemonInstances, removeDaemonState, writeDaemonState } from './daemon-control'
 import { DedicatedListenerRegistry } from './dedicated-listeners'
+import { promoteDependencySelectors } from './dependencies'
 import type { DedicatedListenerHandle, ListenerTargetDeps } from './dedicated-listeners'
 import type { ProxyFetchHandler } from './proxy-handler'
 import { removeEphemeralClaims, writeEphemeralClaims } from './daemon-control'
+import { daemonLogPath, installDaemonFileLogger, readDaemonLogTail } from './daemon-log'
 
 export interface DaemonOptions {
   verbose?: boolean
@@ -92,7 +95,7 @@ export interface DaemonOptions {
   listenerTargetDeps?: ListenerTargetDeps
   /** Default first port for automatic dedicated listeners. */
   listenPortStart?: number
-  supervisorOptions?: Pick<SiteSupervisorOptions, 'launcher' | 'probePort' | 'pickPort' | 'discoverPorts' | 'reapIntervalMs' | 'pollIntervalMs' | 'restartDelayMs' | 'killGraceMs' | 'now'>
+  supervisorOptions?: Pick<SiteSupervisorOptions, 'launcher' | 'probePort' | 'pickPort' | 'discoverPorts' | 'reapIntervalMs' | 'pollIntervalMs' | 'restartDelayMs' | 'killGraceMs' | 'now' | 'checkCwdOnIdleDefault' | 'reapIdleDefinitions' | 'reapIdleDefinitionsAfterMs' | 'markSleepingSince'>
   /** Override `~/.stacks/rpx`. Used by tests to avoid touching the real dir. */
   rpxDir?: string
   /** Override the registry directory. Defaults to `<rpxDir>/registry.d`. */
@@ -602,6 +605,12 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   const verbose = opts.verbose ?? false
   const rpxDir = opts.rpxDir ?? getDaemonRpxDir()
   const registryDir = opts.registryDir ?? path.join(rpxDir, 'registry.d')
+  // Every daemon process (solo, cluster coordinator — workers take the
+  // RPX_DAEMON_WORKER early return and install their own) appends to
+  // <rpxDir>/daemon.log. The tee keeps the original console, so a foreground
+  // daemon mirrors every line to the terminal; a detached child's terminal is
+  // /dev/null and the line lands in the file only.
+  const daemonLogger = installDaemonFileLogger(rpxDir)
   // Machine-level config (<rpxDir>/config.json): shared ports + dashboard.
   // Read once; explicit opts override the file (CLI flags/tests/embedders).
   const machineConfig = await loadMachineConfig(rpxDir)
@@ -619,7 +628,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   // `DaemonOptions.dashboard` overrides the file (tests/embedders); the
   // RPX_DISABLE_DASHBOARD=1 env is the operator/test kill switch.
   const dashboardConfig = opts.dashboard
-    ?? (process.env.RPX_DISABLE_DASHBOARD === '1' ? false : machineConfig.dashboard)
+  ?? (process.env.RPX_DISABLE_DASHBOARD === '1' ? false : machineConfig.dashboard)
   // Config validation before the lock, the ports, or any cert work.
   if (opts.localCa)
     resolveLocalCaConfig(opts.localCa, opts.onDemandTls)
@@ -696,7 +705,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     return next
   }
   const getRoute = (host: string, pathname: string): ProxyRoute | undefined =>
-    matchHostRoute(routingTable, host, pathname)
+  matchHostRoute(routingTable, host, pathname)
 
   function rebuild(entries: RegistryEntry[]): void {
     if (!sharedGatewayAvailable) {
@@ -711,8 +720,8 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     }
     routingTable = buildHostRoutes(
       entries
-        // When the shared gateway is down, never install half-reachable hostname
-        // routes: every request would 502/503 against an absent listener.
+      // When the shared gateway is down, never install half-reachable hostname
+      // routes: every request would 502/503 against an absent listener.
         .filter((e): e is RegistryEntry & { to: string } => sharedGatewayAvailable && isRoutableEntry(e) && typeof e.to === 'string' && e.to.length > 0)
         .map(e => ({ host: e.to, path: e.path, route: entryToRoute(e, supervisor?.activityFor(e.uid!)) })),
     )
@@ -733,9 +742,12 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   })
   let initialEntries = await readAll(registryDir, verbose)
   if (opts.onDemand || opts.onDemandSites?.enabled) {
+    const startedAt = new Date().toISOString()
     for (const entry of initialEntries) {
       if (isManagedEntry(entry) && (entry.from !== undefined || entry.pid !== undefined))
-        await updatePersistentRuntime(entry.uid!, entry.generation, {}, { dir: registryDir, verbose })
+        await updatePersistentRuntime(entry.uid!, entry.generation, { sleepingSinceAt: entry.sleepingSinceAt ?? startedAt }, { dir: registryDir, verbose })
+      else if (isManagedEntry(entry) && entry.sleepingSinceAt === undefined)
+        await updatePersistentRuntime(entry.uid!, entry.generation, { sleepingSinceAt: startedAt }, { dir: registryDir, verbose })
     }
     initialEntries = await readAll(registryDir, verbose)
   }
@@ -791,6 +803,9 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     const startupTimeoutMs = opts.onDemandSites?.startupTimeoutMs
     supervisor = new SiteSupervisor({
       ...opts.supervisorOptions,
+      checkCwdOnIdleDefault: opts.supervisorOptions?.checkCwdOnIdleDefault ?? machineConfig.daemon.checkCwdOnIdle,
+      reapIdleDefinitions: opts.supervisorOptions?.reapIdleDefinitions ?? machineConfig.daemon.reapIdleDefinitions,
+      reapIdleDefinitionsAfterMs: opts.supervisorOptions?.reapIdleDefinitionsAfterMs ?? machineConfig.daemon.reapIdleDefinitionsAfterMs,
       publishRuntime,
       clearRuntimeAndRoutes,
       closeListener: deleteEphemeral,
@@ -805,20 +820,58 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       // Cover a booting host in the dev cert before its route exists.
       onSiteActivating: host => { void ensureHostInDevCert(host) },
     })
-    onNoRoute = async (host) => {
+    // Browser top-level navigations get the dashboard panel in boot mode
+    // (live logs + auto-open when ready); non-HTML requests (fetch/XHR, the
+    // app's own API calls) keep the plain 503/502 splash so they never
+    // mistake the interstitial for a successful app response. When the
+    // dashboard is disabled (`dashboard: false`) everyone gets the splash.
+    const isBrowserNavigation = (req: Request): boolean =>
+      dashOpts !== null
+      && (req.headers.get('accept') ?? '').split(',').map(part => part.trim().split(';')[0]).includes('text/html')
+
+    /** The boot panel for the URL the visitor originally asked for. */
+    const bootPanel = (req: Request, host: string, splash: () => Response): Response => {
+      const status = siteDtoForHost(host)
+      // No registry entry and no supervised state — nothing to drive the panel
+      // (its bootstrap requires a DTO); fall back to the plain splash.
+      if (!status)
+        return splash()
+      let returnTo = '/'
+      try {
+        const u = new URL(req.url)
+        returnTo = `${u.pathname}${u.search}` || '/'
+      }
+      catch { /* default */ }
+      return renderDashboardHtml({
+        scope: 'site',
+        bootstrap: { status, returnTo },
+        sitePath: dashOpts?.sitePath ?? '/__rpx__',
+        boot: true,
+      })
+    }
+
+    onNoRoute = async (host, _pathname, req) => {
       const site = resolver.resolve(host)
-      if (site?.uid && blocked.has(site.uid)) return renderStartingPage({ host, sinceMs: 0, logTail: '' })
+      if (site?.uid && blocked.has(site.uid)) {
+        return isBrowserNavigation(req)
+          ? bootPanel(req, host, () => renderStartingPage({ host, sinceMs: 0, logTail: '' }))
+          : renderStartingPage({ host, sinceMs: 0, logTail: '' })
+      }
       const status = await serialize(() => supervisor!.onRequest(host))
       switch (status.kind) {
         case 'ready':
-          return { retry: true }
+        return { retry: true }
         case 'starting':
-          return renderStartingPage({ host: status.host, sinceMs: status.sinceMs, logTail: status.logTail })
+          return isBrowserNavigation(req)
+            ? bootPanel(req, host, () => renderStartingPage({ host: status.host, sinceMs: status.sinceMs, logTail: status.logTail }))
+            : renderStartingPage({ host: status.host, sinceMs: status.sinceMs, logTail: status.logTail })
         case 'failed':
-          return renderFailedPage({ host: status.host, error: status.error, logTail: status.logTail })
+          return isBrowserNavigation(req)
+            ? bootPanel(req, host, () => renderFailedPage({ host: status.host, error: status.error, logTail: status.logTail }))
+            : renderFailedPage({ host: status.host, error: status.error, logTail: status.logTail })
         case 'unknown':
         default:
-          return undefined
+        return undefined
       }
     }
     if (verbose)
@@ -863,6 +916,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
         ? { state: site.status, pid: site.pid, uptimeMs: site.uptimeMs, idleMs: site.idleMs, ports: site.ports, error: site.error }
         : undefined,
       activity,
+      publicUrl: publicUrlForEntry(entry),
       capabilities: {
         start: managed && !running,
         restart: managed && running,
@@ -872,14 +926,75 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     })
   }
 
-  async function runDashboardAction(uid: ServiceUid, verb: ActionVerb): Promise<ActionResult> {
+  /**
+   * A site the supervisor is booting but which has no registry entry yet
+   * (on-demand discovery sites only publish their entry once ready). Synthesize
+   * the dashboard DTO from the supervisor snapshot so `/__rpx__` and the boot
+   * panel — status.json, log SSE, actions — work during the boot itself.
+   */
+  function siteDtoForSnapshot(snap: SiteSnapshot): SiteStatusDto {
+    const entry: RegistryEntry = {
+      uid: snap.uid,
+      kind: 'managed',
+      persistence: snap.persistence,
+      ...(snap.id ? { id: snap.id } : {}),
+      to: snap.host,
+      ...(snap.dir ? { cwd: snap.dir } : {}),
+      createdAt: '',
+    }
+    const running = snap.state === 'running' || snap.state === 'starting'
+    const dto = buildSiteStatus({
+      entry,
+      site: {
+        state: snap.status,
+        pid: snap.pid,
+        uptimeMs: snap.uptimeMs,
+        idleMs: snap.idleMs,
+        ports: snap.ports,
+        error: snap.error,
+      },
+      activity: supervisor?.activitySnapshotFor(snap.uid),
+      publicUrl: `https://${snap.host}`,
+      capabilities: {
+        start: !running,
+        restart: running,
+        stop: running,
+        logs: true,
+      },
+    })
+    // The synthetic entry carries no creation timestamp; don't surface "".
+    delete dto.createdAt
+    return dto
+  }
+
+  function supervisedSnapshotForHost(host: string): SiteSnapshot | undefined {
+    const wanted = host.toLowerCase().replace(/\.$/, '')
+    return supervisor?.list().find(item => item.host.toLowerCase().replace(/\.$/, '') === wanted)
+  }
+
+  /** Resolve a host's dashboard DTO from the registry, falling back to a booting supervised site. */
+  function siteDtoForHost(host: string): SiteStatusDto | null {
+    const entry = entryForHost(host)
+    if (entry)
+      return siteDtoForEntry(entry)
+    const snap = supervisedSnapshotForHost(host)
+    return snap ? siteDtoForSnapshot(snap) : null
+  }
+
+  function siteDtoForUid(uid: ServiceUid): SiteStatusDto | null {
     const entry = entryForUid(uid)
-    if (!entry)
-      return { status: 404, error: 'unknown service' }
-    if (entry.kind !== 'managed')
-      return { status: 400, error: 'static service has no managed process' }
+    if (entry)
+      return siteDtoForEntry(entry)
+    const snap = supervisor?.list().find(item => item.uid === uid)
+    return snap ? siteDtoForSnapshot(snap) : null
+  }
+
+  async function runDashboardAction(uid: ServiceUid, verb: ActionVerb): Promise<ActionResult> {
     if (!supervisor)
       return { status: 503, error: 'daemon does not support service control; restart with --on-demand' }
+    const entry = entryForUid(uid)
+    if (entry && entry.kind !== 'managed')
+      return { status: 400, error: 'static service has no managed process' }
     if (startingServices.has(uid) && verb !== 'stop')
       return { status: 409, error: 'service operation in progress' }
     try {
@@ -897,7 +1012,13 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   }
 
   function siteLogPath(uid: ServiceUid): string | undefined {
-    return entryForUid(uid)?.kind === 'managed' ? path.join(rpxDir, 'sites', `${uid}.log`) : undefined
+    const entry = entryForUid(uid)
+    if (entry)
+      return entry.kind === 'managed' ? path.join(rpxDir, 'sites', `${uid}.log`) : undefined
+    // Booting on-demand discovery site (no entry yet): its log still exists.
+    return supervisor?.list().some(item => item.uid === uid)
+      ? path.join(rpxDir, 'sites', `${uid}.log`)
+      : undefined
   }
 
   // Read-only inspection works even on a daemon without `--on-demand` (static
@@ -906,10 +1027,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     ? createDashboardSiteMiddleware({
         config: dashOpts,
         mode: 'daemon',
-        resolveSite: (host) => {
-          const entry = entryForHost(host)
-          return entry ? siteDtoForEntry(entry) : null
-        },
+        resolveSite: (host) => siteDtoForHost(host),
         logPathFor: siteLogPath,
         action: runDashboardAction,
       })
@@ -929,7 +1047,6 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     return fetchHandler(req, server)
   }
   // ── dashboard end ──────────────────────────────────────────────────────
-
 
   async function tlsForDedicated(target: ListenerTarget): Promise<Bun.TLSOptions | Bun.TLSOptions[]> {
     const address = target.resolvedAddress!
@@ -1044,7 +1161,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     const port = defaultRoute && runtime.ports[defaultRoute.portEnv]
     const from = port ? `127.0.0.1:${port}` : undefined
     const persisted = site.persistence !== 'ephemeral'
-      ? await updatePersistentRuntime(uid, entry.generation!, { from, pid: runtime.pid, listen: entry.listen }, { dir: registryDir })
+      ? await updatePersistentRuntime(uid, entry.generation!, { from, pid: runtime.pid, listen: entry.listen, sleepingSinceAt: undefined }, { dir: registryDir })
       : undefined
     const pathRewrites = [...(persisted?.pathRewrites ?? [])]
     for (const route of site.routes) {
@@ -1059,10 +1176,28 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   }
 
   async function bindDedicated(uid: ServiceUid, target: ListenerTarget): Promise<DedicatedListenerHandle> {
-    const localFetch = createProxyFetchHandler(() => dedicatedRoutes.get(uid), verbose, async () => {
+    const localFetch = createProxyFetchHandler(() => dedicatedRoutes.get(uid), verbose, async (_host, _pathname, req) => {
       if (stopped || blocked.has(uid) || detached.has(uid)) return undefined
       const status = await serialize(() => supervisor!.startByUid(uid))
       if (status.state === 'running') return { retry: true }
+      const acceptsHtml = (req.headers.get('accept') ?? '').split(',').map(part => part.trim().split(';')[0]).includes('text/html')
+      if (acceptsHtml && dashOpts) {
+        const dto = siteDtoForUid(uid)
+        if (dto) {
+          let returnTo = '/'
+          try {
+            const u = new URL(req.url)
+            returnTo = `${u.pathname}${u.search}` || '/'
+          }
+          catch { /* default */ }
+          return renderDashboardHtml({
+            scope: 'site',
+            bootstrap: { status: dto, returnTo },
+            sitePath: dashOpts.sitePath,
+            boot: true,
+          })
+        }
+      }
       if (status.state === 'failed') return renderFailedPage({ host: uid, error: status.error ?? 'failed', logTail: '' })
       return renderStartingPage({ host: uid, sinceMs: 0, logTail: '' })
     })
@@ -1073,14 +1208,10 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       ? createDashboardSiteMiddleware({
         config: dashOpts,
         mode: 'daemon',
-        resolveSite: () => {
-          const entry = entryForUid(uid)
-          return entry ? siteDtoForEntry(entry) : null
-        },
+        resolveSite: () => siteDtoForUid(uid),
         logPathFor: siteLogPath,
         action: runDashboardAction,
-      })
-      : null
+      })      : null
     const fetchHandler = async (req: Request, bunServer: unknown): Promise<Response | undefined> => {
       if (dedicatedDashboard) {
         try {
@@ -1170,6 +1301,27 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     if (restartRunning && changed && wasRunning && entry.kind === 'managed') await supervisor?.startByUid(uid)
   }
 
+  async function promoteDanglingSelectors(entries: RegistryEntry[]): Promise<void> {
+    const promotions = promoteDependencySelectors(entries)
+    if (promotions.length === 0)
+      return
+    await withRegistryTransaction({ dir: registryDir, verbose }, async (transaction) => {
+      for (const promotion of promotions) {
+        const current = transaction.records.find(record => record.uid === promotion.uid)
+        if (!current)
+          continue
+        await transaction.promoteDependencies?.(promotion.uid, {
+          dependsOn: promotion.dependsOn,
+          ...(promotion.dependsOnSelector.length ? { dependsOnSelector: promotion.dependsOnSelector } : {}),
+        })
+        if (verbose)
+          debugLog('daemon', `promoted dependency selectors for ${promotion.uid.slice(0, 8)}`, verbose)
+      }
+    }).catch((error) => {
+      debugLog('daemon', `dependency promotion failed: ${(error as Error)?.message ?? error}`, verbose)
+    })
+  }
+
   async function reconcileDedicatedListeners(entries: RegistryEntry[]): Promise<void> {
     for (const entry of entries) {
       if (detached.get(entry.uid!) === entry.generation && !entry.pendingReplacement) continue
@@ -1222,22 +1374,22 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   const onDemandCfg = opts.onDemandTls
   const onDemand: OnDemandCertManager | null = onDemandCfg?.enabled && !plainHttp && sharedGatewayAvailable
     ? new OnDemandCertManager({
-        config: onDemandCfg,
-        certsDir: onDemandCfg.certsDir ?? opts.productionCerts?.certsDir ?? path.join(rpxDir, 'on-demand-certs'),
-        initial: sniTls,
-        verbose,
-        // A supervised production process restarts after the PEM is safely on
-        // disk. Local foreground use keeps the sub-second in-process rebind.
-        onCertAdded: (entries) => {
-          if (resolveCertificateReloadStrategy() === 'restart') {
-            debugLog('on-demand', 'certificate installed; restarting supervised gateway to reload TLS', verbose)
-            setTimeout(() => process.kill(process.pid, 'SIGTERM'), 10).unref()
-          }
-          else {
-            void rebuildTls(entries)
-          }
-        },
-      })
+    config: onDemandCfg,
+    certsDir: onDemandCfg.certsDir ?? opts.productionCerts?.certsDir ?? path.join(rpxDir, 'on-demand-certs'),
+    initial: sniTls,
+    verbose,
+    // A supervised production process restarts after the PEM is safely on
+    // disk. Local foreground use keeps the sub-second in-process rebind.
+    onCertAdded: (entries) => {
+      if (resolveCertificateReloadStrategy() === 'restart') {
+        debugLog('on-demand', 'certificate installed; restarting supervised gateway to reload TLS', verbose)
+        setTimeout(() => process.kill(process.pid, 'SIGTERM'), 10).unref()
+      }
+      else {
+        void rebuildTls(entries)
+      }
+    },
+  })
     : null
 
   /** Build the TLS option for Bun.serve from the current SNI set (or dev cert). */
@@ -1297,7 +1449,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   }
 
   const registryHostsForTls = (entries: RegistryEntry[]) =>
-    [...new Set(entries.map(e => e.to).filter((host): host is string => Boolean(host)))]
+  [...new Set(entries.map(e => e.to).filter((host): host is string => Boolean(host)))]
 
   const devTlsEntries = (entries: RegistryEntry[]) => {
     if (!devSslConfig)
@@ -1484,10 +1636,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       config: dashOpts,
       tls: { cert: local.cert, key: local.key },
       globalStatus: async () => globalStatus(),
-      siteStatus: async (uid) => {
-        const entry = entryForUid(uid)
-        return entry ? siteDtoForEntry(entry) : null
-      },
+      siteStatus: async (uid) => siteDtoForUid(uid),
       logPathFor: siteLogPath,
       action: runDashboardAction,
       caCertPem: local.caCert,
@@ -1565,6 +1714,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       await serialize(async () => {
         if (stopped) return
         const entries = await readAll(registryDir, verbose)
+        await promoteDanglingSelectors(entries)
         if (supervisor) await reconcileDedicatedListeners(entries)
         else rebuild(entries)
         void syncDevTlsWithRegistry(entries)
@@ -1590,238 +1740,237 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   const startingServices = new Set<ServiceUid>()
   const rejectControl = async (request: Parameters<typeof applyControlRequest>[0]['request'], error: unknown) => {
     await applyControlRequest({ controlDir, request, daemonInstanceId,
-      reject: { code: (error as { code?: string })?.code ?? 'service-operation-failed', message: error instanceof Error ? error.message : String(error) },
-    }).catch(err => debugLog('daemon', `cannot write control rejection: ${err}`, verbose))
-  }
-  let controlBusy = false
-  const controlInterval = opts.onDemand ? setInterval(() => {
-    if (controlBusy || !supervisor)
-      return
-    controlBusy = true
-    void (async () => {
-      for (const request of await listControlRequests(controlDir)) {
-        if (pendingCompletions.has(request.requestId)) continue
-        // Instance isolation is the protocol gate: never dispatch a stale request,
-        // including requests whose action is not implemented by this daemon.
-        if (request.daemonInstanceId !== daemonInstanceId) {
-          await applyControlRequest({ controlDir, request, daemonInstanceId })
-          continue
-        }
-        // A hostname request is rejected immediately when no shared gateway is
-        // bound; the rest of this action assumes an identity-free IP:port shape.
-        if (request.action === 'create-ephemeral' && request.definition.to && !sharedGatewayAvailable) {
-          try {
-            await applyControlRequest({ controlDir, request, daemonInstanceId,
-              reject: { code: 'shared-gateway-unavailable', message: 'shared HTTPS gateway is disabled or failed to bind; hostname (--to) routes are unavailable — omit "to" for IP:port access' } })
-          }
-          catch (error) { await rejectControl(request, error) }
-          continue
-        }
-        try {
-          let acknowledgeReady: (() => Promise<void>) | undefined
-          let startingUid: ServiceUid | undefined
-          await serialize(async () => {
-            if (stopped) throw new Error('daemon is shutting down')
-            if (request.action === 'status') {
-              const sites = supervisor!.list()
-              const services = [...live.values(), ...ephemeral.values()].map(entry => {
-                const { source: _source, pendingReplacement: _pending, ...record } = entry
-                return { ...record, state: sites.find(site => site.uid === entry.uid)?.state ?? (entry.kind === 'static' ? 'active' : 'sleeping') } as ServiceView
-              })
-              const sharedPorts = [httpsServer?.port, httpServer?.port].filter((port): port is number => typeof port === 'number')
-              await applyControlRequest({ controlDir, request, daemonInstanceId, status: { sites, listeners: dedicatedListeners.list(), services, sharedPorts } })
-              return
-            }
-            const execution = await claimControlRequestExecution(controlDir, request)
-            if (execution.kind === 'completed') {
-              await removeControlRequest(controlDir, request.requestId)
-              return
-            }
-            if (execution.kind === 'existing') {
-              await completeControlRequestExecution({ controlDir, request, daemonInstanceId,
-                reject: { code: 'control-request-recovery-required', message: 'claimed request cannot be safely replayed' },
-              })
-              return
-            }
-            if (request.action === 'create-ephemeral') {
-              const uid = generateServiceUid()
-              let entry = { ...request.definition, uid, kind: 'managed', persistence: 'ephemeral', generation: 1, createdAt: new Date().toISOString() } as RegistryEntry
-              await withRegistryTransaction({ dir: registryDir }, async transaction => {
-                const prepared = await dedicatedListeners.prepare(uid, entry, async target => {
-                  const claims = [...transaction.records.flatMap(record => record.pendingReplacement ? [record, record.pendingReplacement.previous] : [record]), ...ephemeral.values()]
-                  if (claims.some(record => record.listen && (record.listen.resolvedAddress ?? record.listen.address) === target.resolvedAddress
-                    && (record.listen.resolvedPort ?? record.listen.port) === target.resolvedPort)) throw new Error('listener claim conflict')
-                  return bindDedicated(uid, target)
-                }, {
-                  ...opts.listenerTargetDeps,
-                  listenPortStart: request.definition.listenPortStart ?? opts.listenerTargetDeps?.listenPortStart ?? daemonListenPortStart,
-                  pickPort: async (preferred, address) => {
-                    const claims = [...transaction.records.flatMap(record => record.pendingReplacement ? [record, record.pendingReplacement.previous] : [record]), ...ephemeral.values()]
-                    const pick = opts.listenerTargetDeps?.pickPort ?? findAvailablePort
-                    let port = await pick(preferred, address ?? '127.0.0.1')
-                    while (claims.some(record => record.listen && (record.listen.resolvedAddress ?? record.listen.address) === address
-                      && (record.listen.resolvedPort ?? record.listen.port) === port)) {
-                      if (port >= 65535) throw new Error('no unclaimed listener port available')
-                      port = await pick(port + 1, address ?? '127.0.0.1')
-                    }
-                    return port
-                  },
-                })
-                entry = { ...entry, listen: prepared.target }
-                ephemeral.set(uid, entry)
-                prepared.commit()
-                try { await snapshotClaims() }
-                catch (error) { ephemeral.delete(uid); dedicatedListeners.close(uid); throw error }
-                refreshRoutes()
-              })
-              await supervisor!.startByUid(uid)
-              startingUid = uid
-              startingServices.add(uid)
-              acknowledgeReady = async () => {
-                const site = await supervisor!.waitUntilRunning(uid)
-                const target = dedicatedListeners.get(uid)!.target
-                const address = target.resolvedAddress!.includes(':') ? `[${target.resolvedAddress}]` : target.resolvedAddress
-                const service = { ...entry, state: site.state, publicUrl: `${target.protocol}://${address}:${target.resolvedPort}` } as ServiceView
-                await applyControlRequest({ controlDir, request, daemonInstanceId, service })
-              }
-              return
-            }
-            const entry = ephemeral.get(request.uid) ?? await readEntry(request.uid, registryDir, verbose)
-            if (!entry || entry.generation !== request.generation) {
-              if (failedReplacements.get(request.uid) === request.generation && ['start', 'restart', 'reconcile'].includes(request.action))
-                throw Object.assign(new Error('listener replacement was rolled back'), { code: 'listener-preparation-failed' })
-              await applyControlRequest({ controlDir, request, daemonInstanceId,
-                reject: { code: 'stale-service-generation', message: 'control request does not match the persisted generation' },
-              })
-              return
-            }
-            if (startingServices.has(request.uid) && request.action !== 'stop' && request.action !== 'detach')
-              throw Object.assign(new Error('service startup is already in progress'), { code: 'service-operation-in-progress' })
-            if (request.action !== 'detach' && request.action !== 'reconcile' && entry.kind !== 'managed') throw new Error('static service has no managed process')
-            if (entry.persistence !== 'ephemeral' && (live.get(entry.uid!)?.generation !== entry.generation || detached.has(entry.uid!)))
-              await installDefinition(entry, false)
-            const uid = request.uid
-            if (request.action === 'reconcile') {
-              await applyControlRequest({ controlDir, request, daemonInstanceId })
-              return
-            }
-            if (request.action === 'detach') {
-              await supervisor!.detachByUid(uid, request.generation)
-              detached.set(uid, request.generation)
-              dedicatedListeners.close(uid)
-              refreshRoutes()
-            }
-            else if (request.action === 'stop') {
-              await supervisor!.stopByUid(uid, { explicit: true })
-              await deleteEphemeral(uid)
-            }
-            else {
-              const status = request.action === 'restart' ? await supervisor!.restartByUid(uid) : await supervisor!.startByUid(uid)
-              startingUid = uid
-              startingServices.add(uid)
-              acknowledgeReady = async () => {
-                await supervisor!.waitUntilRunning(status.uid)
-                await applyControlRequest({ controlDir, request, daemonInstanceId })
-              }
-              return
-            }
-            await applyControlRequest({ controlDir, request, daemonInstanceId })
-          })
-          if (acknowledgeReady) {
-            const completion = acknowledgeReady().catch(error => rejectControl(request, error)).finally(() => {
-              pendingCompletions.delete(request.requestId)
-              startingServices.delete(startingUid!)
-            })
-            pendingCompletions.set(request.requestId, completion)
-          }
-        }
-        catch (error) {
-          await rejectControl(request, error)
-        }
+    reject: { code: (error as { code?: string })?.code ?? 'service-operation-failed', message: error instanceof Error ? error.message : String(error) },
+  }).catch(err => debugLog('daemon', `cannot write control rejection: ${err}`, verbose))
+}
+let controlBusy = false
+const controlInterval = opts.onDemand ? setInterval(() => {
+  if (controlBusy || !supervisor)
+    return
+  controlBusy = true
+  void (async () => {
+    for (const request of await listControlRequests(controlDir)) {
+      if (pendingCompletions.has(request.requestId)) continue
+      // Instance isolation is the protocol gate: never dispatch a stale request,
+      // including requests whose action is not implemented by this daemon.
+      if (request.daemonInstanceId !== daemonInstanceId) {
+        await applyControlRequest({ controlDir, request, daemonInstanceId })
+        continue
       }
-    })().catch(err => debugLog('daemon', `control request failed: ${err}`, verbose)).finally(() => { controlBusy = false })
-  }, 50) : null
-  controlInterval?.unref?.()
-
-  const gcInterval = setInterval(() => {
-    gcStaleEntries(registryDir, verbose)
-      .then((removed) => {
-        if (removed > 0)
-          debugLog('daemon', `gc reaped ${removed} stale entries`, verbose)
-      })
-      .catch((err) => {
-        debugLog('daemon', `periodic gc failed: ${err}`, verbose)
-      })
-    removeStaleRpxHosts({ verbose })
-      .then((removed) => {
-        if (removed.length > 0)
-          debugLog('daemon', `gc reaped stale hosts entries: ${removed.join(', ')}`, verbose)
-      })
-      .catch((err) => {
-        debugLog('daemon', `periodic hosts gc failed: ${err}`, verbose)
-      })
-  }, gcIntervalMs)
-  // Don't keep the event loop alive just for GC.
-  if (typeof gcInterval.unref === 'function')
-    gcInterval.unref()
-
-  let resolveDone!: () => void
-  const done = new Promise<void>((r) => { resolveDone = r })
-
-  async function stop(): Promise<void> {
-    if (stopped)
-      return done
-    stopped = true
-    clearInterval(gcInterval)
-    if (controlInterval)
-      clearInterval(controlInterval)
-    watcher.close()
-    await operations
-    const failures: unknown[] = []
-    const cleanup = async (operation: () => unknown) => {
-      try { await operation() }
-      catch (error) { failures.push(error) }
-    }
-    await cleanup(() => managementListener?.stop())
-    await cleanup(() => fsp.rm(path.join(rpxDir, 'dashboard.json'), { force: true }))
-    await cleanup(() => supervisor?.stopAll())
-    await Promise.all(pendingCompletions.values())
-    for (const uid of dedicatedListeners.ids()) await cleanup(() => dedicatedListeners.close(uid))
-    await cleanup(() => httpsServer?.stop(false))
-    await cleanup(() => httpServer?.stop(false))
-    await tearDownDevelopmentDns({ rpxDir, verbose }).catch((err) => {
-      debugLog('daemon', `DNS teardown failed: ${err}`, verbose)
+      // A hostname request is rejected immediately when no shared gateway is
+      // bound; the rest of this action assumes an identity-free IP:port shape.
+      if (request.action === 'create-ephemeral' && request.definition.to && !sharedGatewayAvailable) {
+        try {
+          await applyControlRequest({ controlDir, request, daemonInstanceId,
+          reject: { code: 'shared-gateway-unavailable', message: 'shared HTTPS gateway is disabled or failed to bind; hostname (--to) routes are unavailable — omit "to" for IP:port access' } })
+        }
+        catch (error) { await rejectControl(request, error) }
+        continue
+      }
+      try {
+        let acknowledgeReady: (() => Promise<void>) | undefined
+        let startingUid: ServiceUid | undefined
+        await serialize(async () => {
+          if (stopped) throw new Error('daemon is shutting down')
+          if (request.action === 'status') {
+            const sites = supervisor!.list()
+            const services = [...live.values(), ...ephemeral.values()].map(entry => {
+              const { source: _source, pendingReplacement: _pending, ...record } = entry
+              return { ...record, state: sites.find(site => site.uid === entry.uid)?.state ?? (entry.kind === 'static' ? 'active' : 'sleeping') } as ServiceView
+            })
+            const sharedPorts = [httpsServer?.port, httpServer?.port].filter((port): port is number => typeof port === 'number')
+            await applyControlRequest({ controlDir, request, daemonInstanceId, status: { sites, listeners: dedicatedListeners.list(), services, sharedPorts } })
+            return
+          }
+          const execution = await claimControlRequestExecution(controlDir, request)
+          if (execution.kind === 'completed') {
+            await removeControlRequest(controlDir, request.requestId)
+            return
+          }
+          if (execution.kind === 'existing') {
+            await completeControlRequestExecution({ controlDir, request, daemonInstanceId,
+            reject: { code: 'control-request-recovery-required', message: 'claimed request cannot be safely replayed' },
+          })
+          return
+        }
+        if (request.action === 'create-ephemeral') {
+          const uid = generateServiceUid()
+          let entry = { ...request.definition, uid, kind: 'managed', persistence: 'ephemeral', generation: 1, createdAt: new Date().toISOString() } as RegistryEntry
+          await withRegistryTransaction({ dir: registryDir }, async transaction => {
+            const prepared = await dedicatedListeners.prepare(uid, entry, async target => {
+              const claims = [...transaction.records.flatMap(record => record.pendingReplacement ? [record, record.pendingReplacement.previous] : [record]), ...ephemeral.values()]
+              if (claims.some(record => record.listen && (record.listen.resolvedAddress ?? record.listen.address) === target.resolvedAddress
+                && (record.listen.resolvedPort ?? record.listen.port) === target.resolvedPort)) throw new Error('listener claim conflict')
+              return bindDedicated(uid, target)
+            }, {
+              ...opts.listenerTargetDeps,
+              listenPortStart: request.definition.listenPortStart ?? opts.listenerTargetDeps?.listenPortStart ?? daemonListenPortStart,
+              pickPort: async (preferred, address) => {
+                const claims = [...transaction.records.flatMap(record => record.pendingReplacement ? [record, record.pendingReplacement.previous] : [record]), ...ephemeral.values()]
+                const pick = opts.listenerTargetDeps?.pickPort ?? findAvailablePort
+                let port = await pick(preferred, address ?? '127.0.0.1')
+                while (claims.some(record => record.listen && (record.listen.resolvedAddress ?? record.listen.address) === address
+                  && (record.listen.resolvedPort ?? record.listen.port) === port)) {
+                  if (port >= 65535) throw new Error('no unclaimed listener port available')
+                  port = await pick(port + 1, address ?? '127.0.0.1')
+                }
+                return port
+              },
+            })
+            entry = { ...entry, listen: prepared.target }
+            ephemeral.set(uid, entry)
+            prepared.commit()
+            try { await snapshotClaims() }
+            catch (error) { ephemeral.delete(uid); dedicatedListeners.close(uid); throw error }
+            refreshRoutes()
+          })
+          await supervisor!.startByUid(uid)
+          startingUid = uid
+          startingServices.add(uid)
+          acknowledgeReady = async () => {
+            const site = await supervisor!.waitUntilRunning(uid)
+            const service = { ...entry, state: site.state, publicUrl: publicUrlForEntry(entry) } as ServiceView
+            await applyControlRequest({ controlDir, request, daemonInstanceId, service })
+          }
+          return
+        }
+        const entry = ephemeral.get(request.uid) ?? await readEntry(request.uid, registryDir, verbose)
+        if (!entry || entry.generation !== request.generation) {
+          if (failedReplacements.get(request.uid) === request.generation && ['start', 'restart', 'reconcile'].includes(request.action))
+            throw Object.assign(new Error('listener replacement was rolled back'), { code: 'listener-preparation-failed' })
+          await applyControlRequest({ controlDir, request, daemonInstanceId,
+          reject: { code: 'stale-service-generation', message: 'control request does not match the persisted generation' },
+        })
+        return
+      }
+      if (startingServices.has(request.uid) && request.action !== 'stop' && request.action !== 'detach')
+        throw Object.assign(new Error('service startup is already in progress'), { code: 'service-operation-in-progress' })
+      if (request.action !== 'detach' && request.action !== 'reconcile' && entry.kind !== 'managed') throw new Error('static service has no managed process')
+      if (entry.persistence !== 'ephemeral' && (live.get(entry.uid!)?.generation !== entry.generation || detached.has(entry.uid!)))
+        await installDefinition(entry, false)
+      const uid = request.uid
+      if (request.action === 'reconcile') {
+        await applyControlRequest({ controlDir, request, daemonInstanceId })
+        return
+      }
+      if (request.action === 'detach') {
+        await supervisor!.detachByUid(uid, request.generation)
+        detached.set(uid, request.generation)
+        dedicatedListeners.close(uid)
+        refreshRoutes()
+      }
+      else if (request.action === 'stop') {
+        await supervisor!.stopByUid(uid, { explicit: true })
+        await deleteEphemeral(uid)
+      }
+      else {
+        const status = request.action === 'restart' ? await supervisor!.restartByUid(uid) : await supervisor!.startByUid(uid)
+        startingUid = uid
+        startingServices.add(uid)
+        acknowledgeReady = async () => {
+          await supervisor!.waitUntilRunning(status.uid)
+          await applyControlRequest({ controlDir, request, daemonInstanceId })
+        }
+        return
+      }
+      await applyControlRequest({ controlDir, request, daemonInstanceId })
     })
-    pruneRegistryUpstreamPools(new Set())
-    await cleanup(() => removeEphemeralClaims(rpxDir, daemonInstanceId))
-    ephemeral.clear()
-    await cleanup(() => removeDaemonState(rpxDir))
-    await cleanup(() => releaseDaemonLock(rpxDir))
-    process.removeListener('SIGINT', onSignal)
-    process.removeListener('SIGTERM', onSignal)
-    if (verbose)
-      log.info('rpx daemon stopped')
-    resolveDone()
-    if (failures.length) throw new AggregateError(failures, `daemon shutdown failed: ${failures.map(String).join('; ')}`)
+    if (acknowledgeReady) {
+      const completion = acknowledgeReady().catch(error => rejectControl(request, error)).finally(() => {
+        pendingCompletions.delete(request.requestId)
+        startingServices.delete(startingUid!)
+      })
+      pendingCompletions.set(request.requestId, completion)
+    }
+  }
+  catch (error) {
+    await rejectControl(request, error)
+  }
+}
+})().catch(err => debugLog('daemon', `control request failed: ${err}`, verbose)).finally(() => { controlBusy = false })
+}, 50) : null
+controlInterval?.unref?.()
+
+const gcInterval = setInterval(() => {
+  gcStaleEntries(registryDir, verbose)
+    .then((removed) => {
+    if (removed > 0)
+      debugLog('daemon', `gc reaped ${removed} stale entries`, verbose)
+  })
+    .catch((err) => {
+    debugLog('daemon', `periodic gc failed: ${err}`, verbose)
+  })
+  removeStaleRpxHosts({ verbose })
+    .then((removed) => {
+    if (removed.length > 0)
+      debugLog('daemon', `gc reaped stale hosts entries: ${removed.join(', ')}`, verbose)
+  })
+    .catch((err) => {
+    debugLog('daemon', `periodic hosts gc failed: ${err}`, verbose)
+  })
+}, gcIntervalMs)
+// Don't keep the event loop alive just for GC.
+if (typeof gcInterval.unref === 'function')
+  gcInterval.unref()
+
+let resolveDone!: () => void
+const done = new Promise<void>((r) => { resolveDone = r })
+
+async function stop(): Promise<void> {
+  if (stopped)
     return done
+  stopped = true
+  clearInterval(gcInterval)
+  if (controlInterval)
+    clearInterval(controlInterval)
+  watcher.close()
+  await operations
+  const failures: unknown[] = []
+  const cleanup = async (operation: () => unknown) => {
+    try { await operation() }
+    catch (error) { failures.push(error) }
   }
+  await cleanup(() => managementListener?.stop())
+  await cleanup(() => fsp.rm(path.join(rpxDir, 'dashboard.json'), { force: true }))
+  await cleanup(() => supervisor?.stopAll())
+  await Promise.all(pendingCompletions.values())
+  for (const uid of dedicatedListeners.ids()) await cleanup(() => dedicatedListeners.close(uid))
+  await cleanup(() => httpsServer?.stop(false))
+  await cleanup(() => httpServer?.stop(false))
+  await tearDownDevelopmentDns({ rpxDir, verbose }).catch((err) => {
+    debugLog('daemon', `DNS teardown failed: ${err}`, verbose)
+  })
+  pruneRegistryUpstreamPools(new Set())
+  await cleanup(() => removeEphemeralClaims(rpxDir, daemonInstanceId))
+  ephemeral.clear()
+  await cleanup(() => removeDaemonState(rpxDir))
+  await cleanup(() => releaseDaemonLock(rpxDir))
+  process.removeListener('SIGINT', onSignal)
+  process.removeListener('SIGTERM', onSignal)
+  if (verbose)
+    log.info('rpx daemon stopped')
+  daemonLogger.stop()
+  resolveDone()
+  if (failures.length) throw new AggregateError(failures, `daemon shutdown failed: ${failures.map(String).join('; ')}`)
+  return done
+}
 
-  const onSignal = (sig: NodeJS.Signals) => {
-    debugLog('daemon', `received ${sig}, shutting down`, verbose)
-    stop().catch(() => {})
-  }
-  process.once('SIGINT', onSignal)
-  process.once('SIGTERM', onSignal)
+const onSignal = (sig: NodeJS.Signals) => {
+  debugLog('daemon', `received ${sig}, shutting down`, verbose)
+  stop().catch(() => {})
+}
+process.once('SIGINT', onSignal)
+process.once('SIGTERM', onSignal)
 
-  return {
-    stop,
-    done,
-    httpsPort: httpsServer && typeof httpsServer.port === 'number' ? httpsServer.port : (plainHttp ? 0 : httpsPort),
-    httpPort: httpServer && typeof httpServer.port === 'number' ? httpServer.port : httpPort,
-    pidPath,
-    ensureCert: (host: string) => (onDemand ? onDemand.ensureCert(host) : Promise.resolve(false)),
-    listSites: () => supervisor?.list() ?? [],
-  }
+return {
+  stop,
+  done,
+  httpsPort: httpsServer && typeof httpsServer.port === 'number' ? httpsServer.port : (plainHttp ? 0 : httpsPort),
+  httpPort: httpServer && typeof httpServer.port === 'number' ? httpServer.port : httpPort,
+  pidPath,
+  ensureCert: (host: string) => (onDemand ? onDemand.ensureCert(host) : Promise.resolve(false)),
+  listSites: () => supervisor?.list() ?? [],
+}
 }
 
 // ───────────────────────── cluster: coordinator + workers ─────────────────────
@@ -1888,13 +2037,15 @@ function clusterTlsFor(cfg: ClusterSni): Bun.TLSOptions | Bun.TLSOptions[] | und
 function workerSpawnCommand(): string[] {
   const exec = process.execPath
   const binOverride = process.env.RPX_WORKER_BIN
+  // Workers are spawned by the coordinator: they must serve in-process
+  // (RPX_DAEMON_WORKER=1 drives the worker early-return), never detach.
   if (binOverride)
-    return [exec, binOverride, 'daemon:start']
+    return [exec, binOverride, 'daemon:start', '--foreground']
   const interpName = path.basename(exec).toLowerCase()
   const isInterpreter = interpName === 'bun' || interpName === 'node' || interpName.startsWith('bun-')
   if (isInterpreter && process.argv[1])
-    return [exec, process.argv[1], 'daemon:start']
-  return [exec, 'daemon:start']
+    return [exec, process.argv[1], 'daemon:start', '--foreground']
+  return [exec, 'daemon:start', '--foreground']
 }
 
 /**
@@ -1945,10 +2096,14 @@ export async function createWorkerDashboardGuard(rpxDir: string): Promise<(req: 
 export async function runDaemonWorker(ctx: WorkerCtx): Promise<DaemonHandle> {
   installDaemonCrashGuards()
   const { rpxDir, registryDir, httpsPort, hostname, verbose } = ctx
+  // Workers are separate processes (RPX_DAEMON_WORKER=1); each appends to the
+  // shared daemon.log via O_APPEND. Lines never duplicate: worker stdout is
+  // inherited at the fd level, not re-logged by the coordinator.
+  installDaemonFileLogger(rpxDir)
 
   let routingTable: HostRoutes<ProxyRoute> = new Map()
   const getRoute = (host: string, pathname: string): ProxyRoute | undefined =>
-    matchHostRoute(routingTable, host, pathname)
+  matchHostRoute(routingTable, host, pathname)
   const rebuild = (entries: RegistryEntry[]): void => {
     routingTable = buildHostRoutes(
       entries
@@ -2110,20 +2265,20 @@ async function runDaemonCoordinator(opts: DaemonOptions, ctx: CoordinatorCtx): P
   const onDemandCfg = opts.onDemandTls
   const onDemand: OnDemandCertManager | null = onDemandCfg?.enabled
     ? new OnDemandCertManager({
-        config: onDemandCfg,
-        certsDir: onDemandCfg.certsDir ?? opts.productionCerts?.certsDir ?? path.join(rpxDir, 'on-demand-certs'),
-        initial: sniTls,
-        verbose,
-        onCertAdded: (entries) => {
-          if (resolveCertificateReloadStrategy() === 'restart') {
-            debugLog('on-demand', 'certificate installed; restarting supervised gateway to reload TLS', verbose)
-            setTimeout(() => process.kill(process.pid, 'SIGTERM'), 10).unref()
-          }
-          else {
-            void publishSni(entries)
-          }
-        },
-      })
+    config: onDemandCfg,
+    certsDir: onDemandCfg.certsDir ?? opts.productionCerts?.certsDir ?? path.join(rpxDir, 'on-demand-certs'),
+    initial: sniTls,
+    verbose,
+    onCertAdded: (entries) => {
+      if (resolveCertificateReloadStrategy() === 'restart') {
+        debugLog('on-demand', 'certificate installed; restarting supervised gateway to reload TLS', verbose)
+        setTimeout(() => process.kill(process.pid, 'SIGTERM'), 10).unref()
+      }
+      else {
+        void publishSni(entries)
+      }
+    },
+  })
     : null
 
   await writeClusterSni(rpxDir, capTlsContexts(onDemand ? onDemand.sniEntries() : sniTls, opts.maxTlsContexts, verbose), dev, defaultTls)
@@ -2289,6 +2444,12 @@ export interface EnsureDaemonOptions {
   startupTimeoutMs?: number
   /** Polling interval while waiting for the daemon to register. Default 50ms. */
   pollIntervalMs?: number
+  /**
+   * Wait until the daemon also publishes `daemon.state.json` (on-demand mode),
+   * not just its pid file. This catches daemons that register their pid and
+   * then crash while binding ports. Defaults to false (pid-file readiness).
+   */
+  waitForState?: boolean
   verbose?: boolean
 }
 
@@ -2306,16 +2467,24 @@ export interface EnsureDaemonResult {
  * Library consumers should not rely on this — pass `spawnCommand` explicitly.
  */
 export function defaultDaemonSpawnCommand(): string[] {
+  // Bun ships its real binary as `bun` plus a `bun.exe` compatibility shim;
+  // on Linux the npm install layout contains both names. process.execPath can
+  // resolve to that `bun.exe`, which is NOT a compiled rpx standalone: it
+  // treats `daemon:start` as a SCRIPT PATH and dies with
+  // `error: Script not found "daemon:start"`. Only the bun-compiled rpx
+  // binary (/$bunfs/...) self-invokes by command name.
   const exec = process.execPath
-  const interpName = path.basename(exec).toLowerCase()
-  const isInterpreter = interpName === 'bun' || interpName === 'node' || interpName.startsWith('bun-')
-  if (isInterpreter && process.argv[1])
+  if (process.argv[1] && !process.argv[1].startsWith('/$bunfs/'))
     return [exec, process.argv[1], 'daemon:start']
   return [exec, 'daemon:start']
 }
 
+/**
+ * Internal lazy-spawn argv: foreground in-process daemon with on-demand
+ * service control (the default daemon mode since the detach change).
+ */
 export function defaultOnDemandDaemonSpawnCommand(): string[] {
-  return [...defaultDaemonSpawnCommand(), '--on-demand']
+  return [...defaultDaemonSpawnCommand(), '--foreground', '--on-demand']
 }
 
 /**
@@ -2358,7 +2527,12 @@ export async function ensureDaemonRunning(opts: EnsureDaemonOptions = {}): Promi
     detached: true,
     stdio: 'ignore',
     cwd: opts.spawnCwd ?? process.cwd(),
-    env: opts.spawnEnv ? { ...process.env, ...opts.spawnEnv } : process.env,
+    // RPX_DAEMON_FOREGROUND tells the spawned copy ("you ARE the daemon
+    // process — serve in the foreground, do not detach again"). Without it,
+    // a detach-defaulting `daemon:start` would re-spawn itself forever. The
+    // sudo elevation path forwards all RPX_* env, so the elevated copy keeps
+    // the marker too.
+    env: { ...process.env, ...opts.spawnEnv, RPX_DAEMON_FOREGROUND: '1' },
   })
   child.unref()
 
@@ -2366,17 +2540,39 @@ export async function ensureDaemonRunning(opts: EnsureDaemonOptions = {}): Promi
   // caller doesn't have to wait the full timeout to see them.
   let spawnError: Error | null = null
   child.once('error', (err) => { spawnError = err })
+  // A child that exits before readiness has died at startup (port conflict,
+  // bad config, privilege failure) — stop waiting immediately and quote its
+  // daemon.log tail instead of burning the whole timeout.
+  let exitedCode: number | null = null
+  child.once('exit', (code) => { exitedCode = code })
 
   const timeoutMs = opts.startupTimeoutMs ?? 5000
   const pollMs = opts.pollIntervalMs ?? 50
   const deadline = Date.now() + timeoutMs
 
+  const ready = async (pid: number): Promise<boolean> => {
+    if (!opts.waitForState)
+      return true
+    // On-demand readiness requires the published state file naming this pid;
+    // a stale state from a previous instance must not satisfy the wait.
+    const state = await readDaemonState(rpxDir).catch(() => null)
+    return state?.pid === pid
+  }
+
+  const failWithLog = async (reason: string): Promise<never> => {
+    const tail = await readDaemonLogTail(daemonLogPath(rpxDir)).catch(() => '')
+    const quoted = tail.trim() ? `\n--- daemon.log ---\n${tail.trim()}\n------------------` : ''
+    throw new Error(`${reason} (rpxDir=${rpxDir})${quoted}`)
+  }
+
   while (Date.now() < deadline) {
     if (spawnError)
       throw spawnError
+    if (exitedCode !== null)
+      return failWithLog(`rpx daemon exited during startup (code ${exitedCode})`)
     const pid = await readDaemonPid(rpxDir)
-    if (pid !== null && isPidAlive(pid)) {
-      debugLog('daemon', `daemon registered with pid=${pid}`, verbose)
+    if (pid !== null && isPidAlive(pid) && await ready(pid)) {
+      debugLog('daemon', `daemon registered with pid=${pid}${opts.waitForState ? ' and state' : ''}`, verbose)
       return { pid, spawned: true }
     }
     await new Promise(resolve => setTimeout(resolve, pollMs))
@@ -2384,7 +2580,7 @@ export async function ensureDaemonRunning(opts: EnsureDaemonOptions = {}): Promi
 
   if (spawnError)
     throw spawnError
-  throw new Error(`rpx daemon failed to start within ${timeoutMs}ms (rpxDir=${rpxDir})`)
+  return failWithLog(`rpx daemon failed to start within ${timeoutMs}ms`)
 }
 
 export interface StopDaemonOptions {

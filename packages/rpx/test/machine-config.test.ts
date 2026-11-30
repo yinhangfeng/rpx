@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'bun:test'
 import * as fsp from 'node:fs/promises'
 import { join } from 'node:path'
 import {
+  DEFAULT_REAP_IDLE_DEFINITIONS_AFTER_MS,
   defaultDaemonMachineConfig,
   defaultMachineConfig,
   loadMachineConfig,
@@ -24,8 +25,14 @@ afterEach(async () => {
 })
 
 describe('daemon machine config', () => {
+  const reapDefaults = {
+    checkCwdOnIdle: false,
+    reapIdleDefinitions: true,
+    reapIdleDefinitionsAfterMs: DEFAULT_REAP_IDLE_DEFINITIONS_AFTER_MS,
+  }
+
   it('exposes the classic shared gateway defaults', () => {
-    expect(defaultDaemonMachineConfig()).toEqual({ httpPort: 80, httpsPort: 443 })
+    expect(defaultDaemonMachineConfig()).toEqual({ httpPort: 80, httpsPort: 443, ...reapDefaults })
     expect(defaultMachineConfig()).toEqual({ dashboard: defaultDashboardOptions(), daemon: defaultDaemonMachineConfig() })
   })
 
@@ -35,9 +42,17 @@ describe('daemon machine config', () => {
   })
 
   it('accepts 0 to disable each shared listener', () => {
-    expect(resolveDaemonMachineConfig({ httpPort: 0, httpsPort: 0 })).toEqual({ httpPort: 0, httpsPort: 0 })
-    expect(resolveDaemonMachineConfig({ httpPort: 0, httpsPort: 0, listenPortStart: 8200 })).toEqual({ httpPort: 0, httpsPort: 0, listenPortStart: 8200 })
-    expect(resolveDaemonMachineConfig({ httpPort: 8080, httpsPort: 8443 })).toEqual({ httpPort: 8080, httpsPort: 8443 })
+    expect(resolveDaemonMachineConfig({ httpPort: 0, httpsPort: 0 })).toEqual({ httpPort: 0, httpsPort: 0, ...reapDefaults })
+    expect(resolveDaemonMachineConfig({ httpPort: 0, httpsPort: 0, listenPortStart: 8200 })).toEqual({ httpPort: 0, httpsPort: 0, listenPortStart: 8200, ...reapDefaults })
+    expect(resolveDaemonMachineConfig({ httpPort: 8080, httpsPort: 8443 })).toEqual({ httpPort: 8080, httpsPort: 8443, ...reapDefaults })
+  })
+
+  it('accepts cwd/idle definition reaping policy overrides', () => {
+    expect(resolveDaemonMachineConfig({ checkCwdOnIdle: true })).toMatchObject({ checkCwdOnIdle: true })
+    expect(resolveDaemonMachineConfig({ reapIdleDefinitions: false })).toMatchObject({ reapIdleDefinitions: false })
+    expect(resolveDaemonMachineConfig({ reapIdleDefinitionsAfterMs: 60_000 })).toMatchObject({ reapIdleDefinitionsAfterMs: 60_000 })
+    expect(() => resolveDaemonMachineConfig({ checkCwdOnIdle: 'yes' })).toThrow(/checkCwdOnIdle/)
+    expect(() => resolveDaemonMachineConfig({ reapIdleDefinitionsAfterMs: 0 })).toThrow(/reapIdleDefinitionsAfterMs/)
   })
 
   it.each([
@@ -69,7 +84,14 @@ describe('loadMachineConfig file handling', () => {
       daemon: { httpPort: 0, httpsPort: 0, listenPortStart: 8200 },
     }))
     const loaded = await loadMachineConfig(dir)
-    expect(loaded.daemon).toEqual({ httpPort: 0, httpsPort: 0, listenPortStart: 8200 })
+    expect(loaded.daemon).toEqual({
+      httpPort: 0,
+      httpsPort: 0,
+      listenPortStart: 8200,
+      checkCwdOnIdle: false,
+      reapIdleDefinitions: true,
+      reapIdleDefinitionsAfterMs: DEFAULT_REAP_IDLE_DEFINITIONS_AFTER_MS,
+    })
     expect(loaded.dashboard === false ? false : loaded.dashboard.management).toMatchObject({ port: 9000 })
   })
 

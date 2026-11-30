@@ -6,6 +6,7 @@ import {
   buildSiteStatus,
   isGlobalStatusDto,
   isSiteStatusDto,
+  publicUrlForEntry,
 } from '../src/dashboard-status'
 
 function entry(overrides: Partial<RegistryEntry> = {}): RegistryEntry {
@@ -102,6 +103,30 @@ describe('buildSiteStatus', () => {
       capabilities: caps,
     })
     expect(dto.listener).toMatchObject({ resolvedPort: 8443 })
+  })
+
+  it('derives publicUrl for hostname-based and listener-only services', () => {
+    expect(publicUrlForEntry({ to: 'demo.localhost' })).toBe('https://demo.localhost')
+    expect(publicUrlForEntry({
+      to: undefined,
+      listen: { protocol: 'https', address: '127.0.0.1', port: 'auto', resolvedAddress: '127.0.0.1', resolvedPort: 8443 },
+    })).toBe('https://127.0.0.1:8443')
+    expect(publicUrlForEntry({
+      to: undefined,
+      listen: { protocol: 'http', address: '::1', port: 'auto', resolvedAddress: '::1', resolvedPort: 8444 },
+    })).toBe('http://[::1]:8444')
+    expect(publicUrlForEntry({ to: undefined, listen: undefined })).toBeUndefined()
+  })
+
+  it('defaults host to a real URL via publicUrl when entry.to is absent', () => {
+    const dto = buildSiteStatus({
+      entry: entry({ to: undefined, listen: { protocol: 'https', address: '127.0.0.1', port: 'auto', resolvedAddress: '127.0.0.1', resolvedPort: 8443 } }),
+      capabilities: caps,
+      publicUrl: 'https://127.0.0.1:8443',
+    })
+    expect(dto.host).toBe('127.0.0.1:8443')
+    expect(dto.publicUrl).toBe('https://127.0.0.1:8443')
+    expect(isSiteStatusDto(dto)).toBe(true)
   })
 })
 

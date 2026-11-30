@@ -14,12 +14,12 @@ let controls: Array<{ action: string, uid?: string }>
 const uid = 'a'.repeat(32)
 const input = (overrides: Record<string, unknown> = {}) => ({
   id: 'web', to: 'web.localhost', cwd: '/work/web', command: ['bun', 'dev'],
-  idleTimeoutMs: 30_000, checkCwdOnIdle: true,
+  idleTimeoutMs: 30_000, checkCwdOnIdle: false,
   ...overrides,
 })
 
 function record(overrides: Partial<PersistentServiceRecord> = {}): PersistentServiceRecord {
-  return { uid, kind: 'managed', persistence: 'persistent', id: 'web', to: 'web.localhost', cwd: '/work/web', command: ['bun', 'dev'], idleTimeoutMs: 30_000, checkCwdOnIdle: true, generation: 1, createdAt: '2026-09-13T00:00:00.000Z', ...overrides }
+  return { uid, kind: 'managed', persistence: 'persistent', id: 'web', to: 'web.localhost', cwd: '/work/web', command: ['bun', 'dev'], idleTimeoutMs: 30_000, checkCwdOnIdle: false, generation: 1, createdAt: '2026-09-13T00:00:00.000Z', ...overrides }
 }
 
 function deps(overrides: Partial<ServiceCommandDeps> = {}): ServiceCommandDeps {
