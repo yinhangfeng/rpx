@@ -70,6 +70,32 @@ https://127.0.0.1:7777/config?path=%2Fworkspace%2Fexample%2Frpx.config.ts&embed=
 浏览器仍可能限制 public 网站访问本地网络，自签证书也可能需要用户信任。
 此功能不绕过这些浏览器策略。
 
+## 固定跳转链接 `/open`
+
+端口会在 daemon 重启后变化，所以不要保存端口链接。`/open` 是一个只依赖配置路径和
+站点 `ref` 的固定入口：访问它就登记那个站点，然后 302 到该站点当前的公开地址。
+
+```text
+https://127.0.0.1:7777/open?path=%2Fworkspace%2Fexample%2Frpx.config.ts&ref=web
+https://127.0.0.1:7777/open?path=%2Fworkspace%2Fexample%2Frpx.config.ts&ref=web&target=%2Forders%3Fstatus%3Dopen
+```
+
+- `path`：服务所在机器上的绝对配置文件路径，编码规则与 `/config?path=` 相同。
+- `ref`：配置里的站点 `ref`，与 `rpx register --config --ref` 同一个选择器（依赖一起带上）。
+- `target`：可选，落地路径（含查询、`%23` 编码的 fragment）。必须以单个 `/` 开头，
+  其他形式（`//host`、绝对 URL）一律 400，避免这个入口变成开放重定向。
+
+它只做两件事：**写一条持久登记**、**发一个 302**。启动不在这里：
+
+- 已登记未运行：302 到公开地址后由既有隐式唤醒拉起，启动期间返回带日志的 boot 面板，
+  就绪后自动落到 `target`。
+- 首次访问：先 `register` 写入定义。有 `to` 的站点面板立即在 `https://<to>/` 可用；
+  没有 `to` 的站点在这一步拿到专用监听器端口（默认从 8443 起扫），地址随之确定。
+- 超过 `daemon.maxAutoStartServices` 时仍然是既有的 paused 页面，需要手动启动。
+
+配置页每一行都渲染这个链接，所以**未登记、未启动的服务也有链接**。链接以 `ref` 为键，
+所以改 `ref`、移动配置路径之后旧链接失效，需要重新从页面复制。
+
 ## 可选 CLI 便利入口
 
 CLI 不是打开项目页面的前置条件，只帮助读取实际管理地址并拼接同样的 URL：
@@ -91,7 +117,8 @@ rpx dashboard --config ./rpx.config.ts --embed --json
 
 配置解析放在独立 CLI 子进程中，有超时和输出预算，不在 daemon 主事件循环里 import。
 这不是文件或网络权限沙箱。sudo 提权的 daemon 会把子进程降回原调用者 uid/gid。
-rpx 的查看流程不主动登记或启停服务，但不能承诺任意用户配置代码没有自身副作用。
+`/config` 的查看流程不主动登记或启停服务；`/open` 会写一条持久登记（不启动进程），
+因此同样只能提供给可信访问者。两者都不能承诺任意用户配置代码没有自身副作用。
 页面不展示命令、环境值或每行重复的绝对 cwd；配置绝对路径本身已明确存在 URL 参数中。
 
 单项动作仍需 JSON POST、`x-rpx-action: 1` 与同源 Origin，检查白名单动词和目标。

@@ -81,6 +81,8 @@ export interface ProjectViewModel {
 
 export interface ProjectPageBootstrap {
   apiBase: string
+  /** 管理监听器上的跳转入口路径（同源），页面用它生成每个服务的固定链接。 */
+  openPath?: string
   managementUrl: string
   name: string
   branch: string | null

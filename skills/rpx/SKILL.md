@@ -368,8 +368,9 @@ rpx dashboard --json     # 机器可读输出
 - 每站点面板：`https://<host>/**rpx**/`（前缀可配），展示状态/PID/上游/命令/cwd/env/活跃连接和实时日志，managed 服务可启动/重启/停止；打开面板**不会**唤醒 sleeping 服务。
 - 全局控制台：独立 HTTPS 管理监听器，默认 `0.0.0.0:7777`（端口占用自动顺延）。服务表格直接展示 Public URL、压缩后的 CWD 和安全的 `Open` 操作，行展开可查看完整详情；页面顶部的“证书安装说明”指向 `/trust`，并提供 `/ca.crt` 下载。
 - 机器级配置在 `<rpx-dir>/config.json`（默认 `~/.stacks/rpx/config.json`）的 `dashboard` 段：`sitePath`、`management.{enabled,host,port}`、`tailLines`；`"dashboard": false` 全关，未知键直接报错。daemon 实际绑定的 URL 发布在 `<rpx-dir>/dashboard.json`。
+- 固定跳转链接：`<管理地址>/open?path=<绝对配置路径>&ref=<站点 ref>[&target=/path?query]`。它只做两件事：把该站点登记成持久定义（**不启动进程**），然后 302 到它的公开地址——有 `to` 用 `https://<to>/`，没有 `to` 用登记时分配的专用监听器（默认从 8443 起扫）。落地后由既有的隐式唤醒拉起，启动中返回 boot 面板，超过 `daemon.maxAutoStartServices` 仍是 paused 页。`target` 只接受站点相对路径，绝对 URL/`//host` 一律 400。链接以 `ref` 为键，改 `ref` 或移动配置后失效；入口路径发布在 `<rpx-dir>/dashboard.json` 的 `projectOpen`。`ref` 必须是配置里的稳定名，且站点要有 `to`、`id` 或 `cwdKey` 才能登记（否则是 ephemeral）。
 - 单代理/库模式（`startProxy`）只有只读站点面板；gateway 模式对该前缀一律 404。
-- 安全：面板无鉴权，env 与完整 argv 明文展示，仅应在可信网络开启；动作请求带自定义头 `X-RPX-Action` 防止跨站表单。
+- 安全：面板无鉴权，env 与完整 argv 明文展示，仅应在可信网络开启；动作请求带自定义头 `X-RPX-Action` 防止跨站表单。`/config` 与 `/open` 同样无鉴权：任何能访问管理端口的人都能指定本机配置路径，解析时会执行配置代码，`/open` 还会写入一条持久登记（不启动）。
 
 ## 注册选项
 

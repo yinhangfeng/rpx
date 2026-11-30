@@ -52,6 +52,7 @@ import { promoteDependencySelectors } from './dependencies'
 import { effectiveDependencyUids, parseDependencySelector, resolveRawSelector, resolveSelector } from './dependency-selectors'
 import { reconcileStaleDevelopmentDns, syncDevelopmentDnsFromRegistry, tearDownDevelopmentDns } from './dns'
 import { chownToInvokingUser } from './file-owner'
+import { matchesWildcard, reactiveIssuanceAllowed } from './host-match'
 import { buildHostRoutes, matchHostList, matchHostRoute, normalizePathPrefix } from './host-routes'
 import { removeStaleRpxHosts } from './hosts'
 import { buildRegistryTlsProxyOptions, canonicalRpxCaDir, certIncludesSanHostnames, certIncludesSanIps, checkExistingCertificates, clearSslConfigCache, devSslToSniEntries, generateCertificate, SHARED_DEV_HOST_CERT_PATH } from './https'
@@ -64,6 +65,7 @@ import { OnDemandCertManager, resolveCertificateReloadStrategy } from './on-dema
 import { findAvailablePort } from './port-manager'
 import { createProcessResourceCoordinator, ProcessResourceError } from './process-resources'
 import { createProjectExecutor } from './project-view-exec'
+import { createProjectOpenHandler, PROJECT_OPEN_PATH } from './project-open-server'
 import { createProjectViewHandler, PROJECT_VIEW_PATH } from './project-view-server'
 import { createProxyFetchHandler, createProxyWebSocketHandler } from './proxy-handler'
 import { gcStaleEntries, isManagedEntry, isPidAlive, isRoutableEntry, readAll, readEntry, updatePersistentRuntime, watchRegistry, withRegistryTransaction } from './registry'
@@ -71,9 +73,9 @@ import { generateServiceUid } from './service-identity'
 import { createManagedSiteResolver, createSiteResolver } from './site-resolver'
 import { renderAutoStartPausedPage, renderFailedPage, renderStartingPage } from './site-splash'
 import { SiteSupervisor } from './site-supervisor'
-import { buildListenerTls, buildSniTlsConfig, capTlsContexts, withLowMemoryTls } from './sni'
+import { buildListenerTls, buildSniTlsConfig, capTlsContexts, fallbackTlsContext, withLowMemoryTls } from './sni'
 import { resolveStaticRoute } from './static-files'
-import { debugLog, execSudoSync, shouldReusePort } from './utils'
+import { debugLog, execSudoSync, proxyIdleTimeout, proxyMaxRequestBodySize, shouldReusePort } from './utils'
 import { localBuildId, version } from './version'
 
 export interface DaemonOptions {
@@ -553,13 +555,38 @@ function installDaemonCrashGuards(): void {
 }
 
 /**
+ * The daemon's gate for reactive issuance from a plaintext hit: the same
+ * {@link reactiveIssuanceAllowed} the gateway (`startProxies`) applies, so a
+ * host covered by a loaded wildcard route certificate (deeper names included)
+ * never spends the domain's Let's Encrypt quota, and an unrouted host is not
+ * issued for. One difference: with on-demand sites an unrouted host may be a
+ * site about to boot, so it stays eligible unless a wildcard route covers it.
+ */
+export function daemonReactiveIssuanceAllowed(
+  hostname: string,
+  routeHosts: Set<string>,
+  hasServerName: (name: string) => boolean,
+  onDemandSites = false,
+): boolean {
+  if (reactiveIssuanceAllowed(hostname, routeHosts, hasServerName))
+    return true
+  return onDemandSites && ![...routeHosts].some(pattern => matchesWildcard(hostname, pattern))
+}
+
+/**
  * The shared `:80` handler: serve ACME http-01 challenges, kick off on-demand
  * issuance for an approved-but-uncovered host, then 301 to HTTPS. The request
  * target is parsed defensively — scanners constantly send malformed/relative
  * targets, and a thrown `new URL` would reject the fetch handler and make Bun
  * drop the connection with no response. A bad target becomes a 400 instead.
+ * `shouldEnsureCert` gates that issuance (see {@link daemonReactiveIssuanceAllowed}).
  */
-export function handleHttpRedirect(req: Request, onDemand: OnDemandCertManager | null, acmeChallengeWebroot?: string): Response {
+export function handleHttpRedirect(
+  req: Request,
+  onDemand: OnDemandCertManager | null,
+  acmeChallengeWebroot?: string,
+  shouldEnsureCert?: (host: string) => boolean,
+): Response {
   let u: URL
   try {
     u = new URL(req.url)
@@ -590,7 +617,7 @@ export function handleHttpRedirect(req: Request, onDemand: OnDemandCertManager |
 
   // First plaintext hit for an approved-but-uncovered host: kick off issuance so
   // the cert exists for the subsequent HTTPS request (don't block the redirect).
-  if (onDemand && !onDemand.hasCert(host))
+  if (onDemand && !onDemand.hasCert(host) && (!shouldEnsureCert || shouldEnsureCert(host)))
     onDemand.ensureCert(host).catch(() => {})
 
   return new Response(null, {
@@ -603,6 +630,7 @@ export function handleHttpRedirect(req: Request, onDemand: OnDemandCertManager |
 // the on-demand serve refactor (its --fix would wrongly rename to `_opts`).
 // eslint-disable-next-line pickier/no-unused-vars
 export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle> {
+  const maxRequestBodySize = proxyMaxRequestBodySize()
   installDaemonCrashGuards()
   const verbose = opts.verbose ?? false
   const rpxDir = opts.rpxDir ?? getDaemonRpxDir()
@@ -801,6 +829,10 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     if (verbose)
       log.info(`Local CA: ${local.leafMinted ? `minted leaf (${local.renewalReason})` : 'reusing leaf'} for ${[...localHosts].join(', ')}; valid until ${local.notAfter.toISOString()}`)
   }
+  // Real certs: a name none of them matches gets a neutral certificate, never
+  // whichever tenant's certificate Bun would otherwise default to.
+  if (!defaultTls && !plainHttp && (sniTls.length > 0 || opts.onDemandTls?.enabled))
+    defaultTls = await fallbackTlsContext(verbose)
 
   // On-demand sites (opt-in): when a request finds no live route, resolve the
   // host to a project, boot its dev server, and hold the request behind a
@@ -1451,6 +1483,8 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     const tls = target.protocol === 'https' ? await tlsForDedicated(target) : undefined
     const server = Bun.serve({
       hostname: target.resolvedAddress, port: target.resolvedPort!, tls,
+      maxRequestBodySize,
+      idleTimeout: proxyIdleTimeout(),
       fetch: (req: Request, bunServer: unknown) => fetchHandler(req, bunServer),
       websocket: createProxyWebSocketHandler(verbose),
     })
@@ -1651,11 +1685,13 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   /** (Re)create the :443 listener. Factored so on-demand can rebuild it. */
   function serveHttps(entries: Array<{ serverName: string, cert: string, key: string }>): ReturnType<typeof Bun.serve> {
     return serveDualStack({
+      maxRequestBodySize,
       port: httpsPort,
       hostname,
       // Opt-in (RPX_REUSE_PORT): multi-instance :443 sharing on Linux. Off by
       // default — see shouldReusePort(). rpx never spawns its own cluster.
       reusePort: shouldReusePort(),
+      idleTimeout: proxyIdleTimeout(),
       tls: tlsFor(entries),
       fetch(req: Request, server: unknown) {
         return dashboardOrProxy(req, server as ProxyServerLike)
@@ -1754,6 +1790,11 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     }
   }
 
+  const shouldEnsureCert = (host: string): boolean => {
+    const site = supervisor ? resolver.resolve(host) : null
+    const bootable = !!site && (!site.uid || (!blocked.has(site.uid) && !detached.has(site.uid)))
+    return daemonReactiveIssuanceAllowed(host, new Set(routingTable.keys()), name => !!onDemand?.hasServerName(name), bootable)
+  }
   let httpServer: ReturnType<typeof Bun.serve> | null = null
   if (plainHttp) {
     // Plain-HTTP gateway: the proxy handler itself answers on `httpPort` (0 =
@@ -1763,6 +1804,8 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
         port: httpPort,
         hostname,
         reusePort: shouldReusePort(),
+        maxRequestBodySize,
+        idleTimeout: proxyIdleTimeout(),
         fetch(req: Request, server: unknown) {
           return dashboardOrProxy(req, server as ProxyServerLike)
         },
@@ -1786,7 +1829,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
         port: httpPort,
         hostname,
         fetch(req: Request) {
-          return handleHttpRedirect(req, onDemand, opts.acmeChallengeWebroot)
+          return handleHttpRedirect(req, onDemand, opts.acmeChallengeWebroot, shouldEnsureCert)
         },
         error() {
           return new Response('Bad Request', { status: 400 })
@@ -1860,6 +1903,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     const projectView = executor ? createProjectViewHandler({
       rpxDir,
       path: projectPath,
+      openPath: PROJECT_OPEN_PATH,
       modelDeps: {
         loadConfig: executor.loadConfig,
         run: executor.run,
@@ -1867,8 +1911,13 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
         canonicalDirectory: directory => fsp.realpath(directory),
       },
     }) : undefined
+    // 跳转入口只登记、不启动；启动仍由服务地址上的隐式唤醒负责。
+    const projectOpen = executor
+      ? createProjectOpenHandler({ executor, registryDir, path: PROJECT_OPEN_PATH })
+      : undefined
     managementListener = await startManagementListener({
       ...(projectView ? { projectView } : {}),
+      ...(projectOpen ? { projectOpen } : {}),
       config: dashOpts,
       tls: { cert: local.cert, key: local.key },
       globalStatus: async () => globalStatus(),
@@ -1885,6 +1934,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       daemonInstanceId,
       sitePath: dashOpts.sitePath,
       ...(projectView ? { projectViews: { schemaVersion: 2, path: projectPath } } : {}),
+      ...(projectOpen ? { projectOpen: { schemaVersion: 1, path: PROJECT_OPEN_PATH } } : {}),
       management: {
         protocol: 'https',
         host: dashOpts.management.host,
@@ -2244,6 +2294,8 @@ interface ClusterSni {
   dev: { key: string, cert: string, ca?: string } | null
   /** Default (no-SNI) context, e.g. the local-CA leaf. Absent in older files. */
   defaultTls?: DefaultTlsContext | null
+  /** Named-context ceiling, including aliases added by workers. Absent in older files. */
+  maxTlsContexts?: number
 }
 
 /** Path of the file the coordinator publishes the live SNI set to for workers. */
@@ -2252,10 +2304,10 @@ function clusterSniPath(rpxDir: string): string {
 }
 
 /** Atomically publish the current cert material so a worker never reads a partial file. */
-async function writeClusterSni(rpxDir: string, sni: SniEntry[], dev: ClusterSni['dev'], defaultTls: DefaultTlsContext | null = null): Promise<void> {
+async function writeClusterSni(rpxDir: string, sni: SniEntry[], dev: ClusterSni['dev'], defaultTls: DefaultTlsContext | null = null, maxTlsContexts?: number): Promise<void> {
   const target = clusterSniPath(rpxDir)
   const tmp = `${target}.${process.pid}.tmp`
-  await fsp.writeFile(tmp, JSON.stringify({ sni, dev, defaultTls } satisfies ClusterSni), 'utf8')
+  await fsp.writeFile(tmp, JSON.stringify({ sni, dev, defaultTls, maxTlsContexts } satisfies ClusterSni), 'utf8')
   await fsp.rename(tmp, target)
 }
 
@@ -2270,9 +2322,10 @@ async function readClusterSni(rpxDir: string): Promise<ClusterSni> {
 
 /** Build the Bun.serve `tls` option from a published SNI set (or the dev fallback). */
 function clusterTlsFor(cfg: ClusterSni): Bun.TLSOptions | Bun.TLSOptions[] | undefined {
-  // The coordinator already applied `maxTlsContexts` before publishing.
+  // The coordinator caps real entries; workers must apply the same ceiling
+  // when appending aliases, including after a SIGHUP certificate reload.
   if (cfg.sni.length > 0)
-    return buildListenerTls({ sni: cfg.sni, defaultTls: cfg.defaultTls ?? null })
+    return buildListenerTls({ sni: cfg.sni, defaultTls: cfg.defaultTls ?? null, maxTlsContexts: cfg.maxTlsContexts })
   if (cfg.dev)
     return withLowMemoryTls({ key: cfg.dev.key, cert: cfg.dev.cert, ca: cfg.dev.ca, requestCert: false, rejectUnauthorized: false })
   return undefined // no certs published yet; handshakes fail until the first SIGHUP reload
@@ -2343,6 +2396,7 @@ export async function createWorkerDashboardGuard(rpxDir: string): Promise<(req: 
 }
 
 export async function runDaemonWorker(ctx: WorkerCtx): Promise<DaemonHandle> {
+  const maxRequestBodySize = proxyMaxRequestBodySize()
   installDaemonCrashGuards()
   const { rpxDir, registryDir, httpsPort, hostname, verbose } = ctx
   // Workers are separate processes (RPX_DAEMON_WORKER=1); each appends to the
@@ -2375,9 +2429,11 @@ export async function runDaemonWorker(ctx: WorkerCtx): Promise<DaemonHandle> {
 
   let stopped = false
   const serve = (cfg: ClusterSni): ReturnType<typeof Bun.serve> => Bun.serve({
+    maxRequestBodySize,
     port: httpsPort,
     hostname,
     reusePort: true, // workers share :443; the kernel load-balances (on Linux)
+    idleTimeout: proxyIdleTimeout(),
     tls: clusterTlsFor(cfg),
     fetch(req: Request, server: unknown) {
       return workerDashboardOrProxy(req, server as ProxyServerLike)
@@ -2488,6 +2544,8 @@ async function runDaemonCoordinator(opts: DaemonOptions, ctx: CoordinatorCtx): P
     sniTls = [...local.entries, ...sniTls.filter(e => !localHosts.has(e.serverName))]
     defaultTls = local.defaultTls
   }
+  if (!defaultTls && (sniTls.length > 0 || opts.onDemandTls?.enabled))
+    defaultTls = await fallbackTlsContext(verbose)
   let devSslConfig: SSLConfig | null = null
   if (sniTls.length === 0)
     devSslConfig = await bootstrapTls(opts, registryDir, rpxDir)
@@ -2505,7 +2563,7 @@ async function runDaemonCoordinator(opts: DaemonOptions, ctx: CoordinatorCtx): P
   }
   /** Republish certs (capped at `maxTlsContexts`) then tell workers to reload. */
   async function publishSni(entries: SniEntry[]): Promise<void> {
-    await writeClusterSni(rpxDir, capTlsContexts(entries, opts.maxTlsContexts, verbose), dev, defaultTls)
+    await writeClusterSni(rpxDir, capTlsContexts(entries, opts.maxTlsContexts, verbose), dev, defaultTls, opts.maxTlsContexts)
     signalWorkers('SIGHUP')
   }
 
@@ -2530,10 +2588,16 @@ async function runDaemonCoordinator(opts: DaemonOptions, ctx: CoordinatorCtx): P
   })
     : null
 
-  await writeClusterSni(rpxDir, capTlsContexts(onDemand ? onDemand.sniEntries() : sniTls, opts.maxTlsContexts, verbose), dev, defaultTls)
+  await writeClusterSni(rpxDir, capTlsContexts(onDemand ? onDemand.sniEntries() : sniTls, opts.maxTlsContexts, verbose), dev, defaultTls, opts.maxTlsContexts)
 
   // DNS + hosts + registry GC (workers handle routing themselves).
   const initialEntries = await readAll(registryDir, verbose)
+  // Match the workers' effective host filter, including anonymous/detached
+  // records that are not routable; registry metadata alone is not a route.
+  const routedHosts = (entries: RegistryEntry[]): Set<string> => new Set(entries
+    .filter((entry): entry is RegistryEntry & { to: string } => isRoutableEntry(entry) && typeof entry.to === 'string' && entry.to.length > 0)
+    .map(entry => entry.to))
+  let routeHosts = routedHosts(initialEntries)
   await reconcileStaleDevelopmentDns({ rpxDir, verbose }).catch((err) => {
     debugLog('daemon', `DNS reconcile on start failed: ${err}`, verbose)
   })
@@ -2542,8 +2606,10 @@ async function runDaemonCoordinator(opts: DaemonOptions, ctx: CoordinatorCtx): P
   })
   await gcStaleEntries(registryDir, verbose).catch(() => {})
   await removeStaleRpxHosts({ verbose }).catch(() => {})
+  routeHosts = routedHosts(await readAll(registryDir, verbose))
   const watcher = watchRegistry(
     (entries) => {
+      routeHosts = routedHosts(entries)
       syncDevelopmentDnsFromRegistry(entries, { rpxDir, verbose, ownerPid: process.pid }).catch((err) => {
         debugLog('daemon', `DNS sync on registry change failed: ${err}`, verbose)
       })
@@ -2563,7 +2629,8 @@ async function runDaemonCoordinator(opts: DaemonOptions, ctx: CoordinatorCtx): P
       port: httpPort,
       hostname,
       fetch(req: Request) {
-        return handleHttpRedirect(req, onDemand, opts.acmeChallengeWebroot)
+        return handleHttpRedirect(req, onDemand, opts.acmeChallengeWebroot, host =>
+          daemonReactiveIssuanceAllowed(host, routeHosts, name => !!onDemand?.hasServerName(name)))
       },
       error() {
         return new Response('Bad Request', { status: 400 })

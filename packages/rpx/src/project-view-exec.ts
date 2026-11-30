@@ -11,9 +11,18 @@ import { loadConfigManagedSites } from './managed-site'
 import { readAll } from './registry'
 import { isServiceUid } from './service-identity'
 
+/** 只登记、不启动：跳转入口需要在端口存在之前就写好持久定义。 */
+export interface ProjectRegisterOperation {
+  configPath: string
+  ref: string
+  scopeRoot: string
+}
+
 export interface ProjectExecutor {
   loadConfig: (configPath: string, signal?: AbortSignal) => Promise<ConfigResolveReport>
   run: (operation: ProjectViewOperation, signal?: AbortSignal) => Promise<ProjectCommandOutcome>
+  /** 写入一个配置站点的持久定义，但不启动它。 */
+  register: (operation: ProjectRegisterOperation, signal?: AbortSignal) => Promise<ProjectCommandOutcome>
 }
 
 interface Execution {
@@ -249,6 +258,28 @@ export function createProjectExecutor(options: {
         }) as Record<string, unknown> | undefined
         if (row?.ok !== true || !isServiceUid(row.uid)) throw new ProjectExecutionError('invalid-output')
         return { ok: true, uid: row.uid, ...(typeof row.publicUrl === 'string' ? { publicUrl: row.publicUrl } : {}) }
+      }
+      catch (error) {
+        return { ok: false, reason: error instanceof ProjectExecutionError ? error.code : 'unavailable' }
+      }
+    },
+
+    /**
+     * `register --config --ref` 写持久定义并让 daemon 绑定专用监听器，但不启动进程。
+     * 不解析 stdout 的批次行：那行只有 id 没有 ref，重新解析配置拿 uid 更可靠。
+     */
+    async register(operation: ProjectRegisterOperation, signal?: AbortSignal): Promise<ProjectCommandOutcome> {
+      try {
+        if (!operation.ref || !isAbsolute(operation.configPath) || !isAbsolute(operation.scopeRoot))
+          throw new ProjectExecutionError('invalid-request')
+        const result = await execute(
+          ['register', '--config', operation.configPath, '--ref', operation.ref, '--force', '--scope-root', operation.scopeRoot, ...flags, '--json'],
+          operation.scopeRoot,
+          options.actionTimeoutMs ?? 30000,
+          signal,
+        )
+        parse(result)
+        return { ok: true }
       }
       catch (error) {
         return { ok: false, reason: error instanceof ProjectExecutionError ? error.code : 'unavailable' }

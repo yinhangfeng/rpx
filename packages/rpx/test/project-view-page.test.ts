@@ -1,6 +1,6 @@
 import type { ProjectPageBootstrap, ProjectViewRow, ProjectViewState } from '../src/project-view-types'
 import { describe, expect, it } from 'bun:test'
-import { createProjectViewSession, projectRowIdentity, projectViewEndpoint, safeProjectLink } from '../src/project-view-client'
+import { createProjectViewSession, projectOpenLink, projectRowIdentity, projectViewEndpoint, safeProjectLink } from '../src/project-view-client'
 import { projectViewClientResponse, projectViewStyleResponse, renderProjectViewPage } from '../src/project-view-page'
 // @ts-expect-error Bun text import for template security assertions.
 import template from '../src/project-view.stx' with { type: 'text' }
@@ -8,7 +8,7 @@ import template from '../src/project-view.stx' with { type: 'text' }
 import controllerSource from '../src/project-view-client.ts' with { type: 'text' }
 
 const bootstrap: ProjectPageBootstrap = {
-  apiBase: '/config?path=%2Ftmp%2Fexample%2Frpx.config.ts', managementUrl: 'https://127.0.0.1:7778/',
+  apiBase: '/config?path=%2Ftmp%2Fexample%2Frpx.config.ts', openPath: '/open', managementUrl: 'https://127.0.0.1:7778/',
   name: 'example', branch: 'feature/project', embed: false, theme: 'light', locale: 'zh', expiresAt: Date.now() + 60000,
 }
 function service(overrides: Partial<ProjectViewRow> = {}): ProjectViewRow {
@@ -100,7 +100,7 @@ describe('project view STX page and embedded assets', () => {
     const decoded = decodeBootstrap(html)
     expect(decoded.name).toBe(attack)
     expect(decoded.branch).toBe(attack)
-    expect(Object.keys(decoded).sort()).toEqual(['apiBase', 'branch', 'embed', 'expiresAt', 'locale', 'managementUrl', 'name', 'theme'])
+    expect(Object.keys(decoded).sort()).toEqual(['apiBase', 'branch', 'embed', 'expiresAt', 'locale', 'managementUrl', 'name', 'openPath', 'theme'])
     // No inline script payload has raw or evaluated project data.
     expect(html.match(/<script[^>]*>[\s\S]*?<\/script>/g)).toEqual([`<script type="module" src="/config/client.js"></script>`])
   })
@@ -484,5 +484,30 @@ describe('serial project view state/action controller', () => {
     for (const value of ['javascript:alert(1)', 'data:text/html,x', '//evil.test/', 'https://user:secret@evil.test/', 'https://evil.test/\n'])
       expect(safeProjectLink(value)).toBeNull()
     expect(safeProjectLink(null)).toBeNull()
+  })
+})
+
+describe('project open link', () => {
+  it('builds a same-origin link from the config path and the site ref', () => {
+    expect(projectOpenLink('/open', '/tmp/rpx.config.ts', 'web')).toBe('/open?path=%2Ftmp%2Frpx.config.ts&ref=web')
+    expect(projectOpenLink('/go', '/tmp/rpx.config.ts', 'web')).toBe('/go?path=%2Ftmp%2Frpx.config.ts&ref=web')
+  })
+
+  it('refuses an entry path that is not same-origin and refs that would rewrite the query', () => {
+    for (const openPath of ['//evil.test/open', 'https://evil.test/open', 'open', '/open?x=1', '/open#x', '/op en'])
+      expect(projectOpenLink(openPath, '/tmp/rpx.config.ts', 'web')).toBeNull()
+    for (const ref of ['', 'web#x', 'web?x', 'we b', 'web\\x'])
+      expect(projectOpenLink('/open', '/tmp/rpx.config.ts', ref)).toBeNull()
+    // 其余字符由 URLSearchParams 编码，不会改写入口自己的查询。
+    expect(projectOpenLink('/open', '/tmp/rpx.config.ts', 'web&ref=other')).toBe('/open?path=%2Ftmp%2Frpx.config.ts&ref=web%26ref%3Dother')
+    expect(projectOpenLink('/open', 'relative/rpx.config.ts', 'web')).toBeNull()
+    expect(projectOpenLink('/open', '//tmp/rpx.config.ts', 'web')).toBeNull()
+  })
+
+  it('bootstraps the entry path for every row, defaulting to /open and ignoring hostile values', async () => {
+    expect(decodeBootstrap(await renderProjectViewPage(bootstrap).text()).openPath).toBe('/open')
+    expect(decodeBootstrap(await renderProjectViewPage({ ...bootstrap, openPath: '/go' }).text()).openPath).toBe('/go')
+    for (const openPath of ['//evil.test/open', 'https://evil.test/open', 'open', '/op en'])
+      expect(decodeBootstrap(await renderProjectViewPage({ ...bootstrap, openPath }).text()).openPath).toBe('/open')
   })
 })

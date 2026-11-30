@@ -120,6 +120,39 @@ export function shouldReusePort(): boolean {
   return v === '1' || v === 'true'
 }
 
+/**
+ * How long, in seconds, a proxied request may go without a byte before the
+ * listener closes it. Bun's own default is 10, which for a reverse proxy is
+ * the time an upstream gets to *answer*: a sync, an import or a report that
+ * took longer reached the browser as a dropped connection (Safari's "Load
+ * failed") while the app behind it carried on. 120 by default, matching the
+ * Stacks API server; `RPX_IDLE_TIMEOUT` overrides it, 0 disables it, and Bun
+ * caps it at 255.
+ */
+export function proxyIdleTimeout(): number {
+  const raw = process.env.RPX_IDLE_TIMEOUT
+  const value = raw === undefined || raw.trim() === '' ? Number.NaN : Number(raw)
+  if (!Number.isFinite(value) || value < 0)
+    return 120
+  return Math.min(255, Math.floor(value))
+}
+
+/**
+ * A bounded transport ceiling for streamed uploads, including multipart framing.
+ * Applications enforce their own file limits. Bun's 128 MiB default otherwise
+ * rejects valid larger files before they reach the upstream application.
+ * Operators may set RPX_MAX_REQUEST_BODY_SIZE to a positive safe integer of bytes.
+ */
+export function proxyMaxRequestBodySize(): number {
+  const raw = process.env.RPX_MAX_REQUEST_BODY_SIZE
+  if (raw === undefined || raw.trim() === '')
+    return 512 * 1024 * 1024
+  const value = Number(raw)
+  if (!Number.isSafeInteger(value) || value <= 0)
+    throw new RangeError('RPX_MAX_REQUEST_BODY_SIZE must be a positive safe integer of bytes')
+  return value
+}
+
 const REDACTED = '[redacted]'
 const SENSITIVE_KEYS = new Set([
   'certificate',

@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'bun:test'
-import { DefaultPortManager, portManager } from '../src/port-manager'
+import * as net from 'node:net'
+import { afterEach, describe, expect, it, spyOn } from 'bun:test'
+import { DefaultPortManager, isPortClaimable, portManager } from '../src/port-manager'
 
 describe('Port Manager', () => {
   describe('DefaultPortManager', () => {
@@ -29,5 +30,168 @@ describe('Port Manager', () => {
     it('should be an instance of DefaultPortManager', () => {
       expect(portManager).toBeInstanceOf(DefaultPortManager)
     })
+  })
+})
+
+describe('Port selection', () => {
+  const servers: net.Server[] = []
+
+  afterEach(async () => {
+    await Promise.all(servers.splice(0).map(server => new Promise<void>((resolve) => {
+      server.close(() => resolve())
+    })))
+  })
+
+  function listen(port: number, hostname: string): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const server = net.createServer()
+      servers.push(server)
+      server.once('error', reject)
+      server.listen(port, hostname, () => resolve())
+    })
+  }
+
+  async function freePort(): Promise<number> {
+    const probe = net.createServer()
+    const port = await new Promise<number>((resolve, reject) => {
+      probe.once('error', reject)
+      probe.listen(0, '127.0.0.1', () => resolve((probe.address() as net.AddressInfo).port))
+    })
+    await new Promise<void>(resolve => probe.close(() => resolve()))
+    return port
+  }
+
+  // The verified search used to demand that the candidate port be CONNECTABLE,
+  // which a free port never is, so it rejected every usable port and scanned on
+  // until it hit one owned by an unrelated service. It has to return promptly,
+  // and it has to return a port that is actually free.
+  it('reserves the first free port even when connectivity is verified', async () => {
+    const manager = new DefaultPortManager('127.0.0.1')
+    const start = await freePort()
+
+    const startedAt = Date.now()
+    const port = await manager.getNextAvailablePort(start, true)
+
+    expect(port).toBe(start)
+    expect(manager.usedPorts.has(start)).toBe(true)
+    expect(Date.now() - startedAt).toBeLessThan(5000)
+  })
+
+  it('steps over a port that is already listening', async () => {
+    const manager = new DefaultPortManager('127.0.0.1')
+    const taken = await freePort()
+    await listen(taken, '127.0.0.1')
+
+    const port = await manager.getNextAvailablePort(taken, true)
+    expect(port).toBeGreaterThan(taken)
+  })
+
+  it('steps over a port it has already reserved', async () => {
+    const manager = new DefaultPortManager('127.0.0.1')
+    const start = await freePort()
+    manager.usedPorts.add(start)
+
+    const port = await manager.getNextAvailablePort(start, true)
+    expect(port).toBeGreaterThan(start)
+  })
+
+  // The recursion guard re-derived its budget from the port it had just
+  // rejected, so it could never fire. A bounded scan gives up instead of
+  // walking the whole port space.
+  it('gives up after maxRetries instead of scanning forever', async () => {
+    const manager = new DefaultPortManager('127.0.0.1', false, 2)
+    const first = await freePort()
+    await listen(first, '127.0.0.1')
+    await listen(first + 1, '127.0.0.1')
+
+    await expect(manager.getNextAvailablePort(first, true)).rejects.toThrow(/Unable to find an available port/)
+  })
+})
+
+describe('isPortClaimable', () => {
+  const servers: net.Server[] = []
+
+  afterEach(async () => {
+    await Promise.all(servers.splice(0).map(server => new Promise<void>((resolve) => {
+      server.close(() => resolve())
+    })))
+  })
+
+  function listen(port: number, hostname: string): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const server = net.createServer(socket => socket.end('not-the-probe'))
+      servers.push(server)
+      server.once('error', reject)
+      server.listen(port, hostname, () => resolve())
+    })
+  }
+
+  async function freePort(): Promise<number> {
+    const probe = net.createServer()
+    const port = await new Promise<number>((resolve, reject) => {
+      probe.once('error', reject)
+      probe.listen(0, '127.0.0.1', () => resolve((probe.address() as net.AddressInfo).port))
+    })
+    await new Promise<void>(resolve => probe.close(() => resolve()))
+    return port
+  }
+
+  it('closes a listener whose bind completes after the probe deadline', async () => {
+    const port = await freePort()
+    const originalListen = net.Server.prototype.listen
+    let probe: net.Server | undefined
+    const listenSpy = spyOn(net.Server.prototype, 'listen').mockImplementation(function (this: net.Server, ...args: Parameters<net.Server['listen']>) {
+      probe = this
+      setTimeout(() => Reflect.apply(originalListen, this, args), 20)
+      return this
+    } as net.Server['listen'])
+    try {
+      expect(await isPortClaimable(port, '127.0.0.1', 1)).toBe(false)
+      await new Promise<void>((resolve) => {
+        probe!.once('listening', () => setImmediate(resolve))
+      })
+      expect(probe!.listening).toBe(false)
+    }
+    finally {
+      listenSpy.mockRestore()
+      if (probe?.listening)
+        await new Promise<void>(resolve => probe!.close(() => resolve()))
+    }
+  })
+
+  it('destroys the dial socket when the total probe deadline expires', async () => {
+    const port = await freePort()
+    const socket = new net.Socket()
+    const connectSpy = spyOn(net, 'connect').mockReturnValue(socket)
+    const dataTimer = setInterval(() => socket.emit('data', 'not-the-probe'), 1)
+    try {
+      expect(await isPortClaimable(port, '127.0.0.1', 20)).toBe(false)
+      expect(socket.destroyed).toBe(true)
+    }
+    finally {
+      clearInterval(dataTimer)
+      connectSpy.mockRestore()
+      socket.destroy()
+    }
+  })
+
+  it('claims a free port', async () => {
+    const port = await freePort()
+    expect(await isPortClaimable(port, '127.0.0.1')).toBe(true)
+  })
+
+  it('refuses a port that is already bound', async () => {
+    const port = await freePort()
+    await listen(port, '127.0.0.1')
+    expect(await isPortClaimable(port, '127.0.0.1')).toBe(false)
+  })
+
+  // A wildcard bind can succeed while a loopback-only listener keeps winning
+  // the traffic (Postgres on 127.0.0.1:5432). Binding says yes; the handshake
+  // is what catches it.
+  it('refuses a wildcard port whose traffic a loopback listener steals', async () => {
+    const port = await freePort()
+    await listen(port, '127.0.0.1')
+    expect(await isPortClaimable(port, '0.0.0.0')).toBe(false)
   })
 })

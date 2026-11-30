@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'bun:test'
 import * as fsp from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { brotliCompressSync, deflateSync } from 'node:zlib'
 import { createImageData, decode, encode } from 'ts-images'
 import { ImgxCache, hasImgxParams, parseImgxParams, resolveImgx } from '../src/imgx'
 import { createProxyFetchHandler } from '../src/proxy-handler'
@@ -98,9 +99,17 @@ describe('imgx proxy integration', () => {
   let origin: ReturnType<typeof Bun.serve> | null = null
   let originHost = ''
   let png: Uint8Array<ArrayBuffer>
+  let encodedPng: Record<'gzip' | 'br' | 'deflate', Uint8Array<ArrayBuffer>>
+  let encodedLargeBmp: Record<'gzip' | 'br' | 'deflate', Uint8Array<ArrayBuffer>>
 
   beforeAll(async () => {
     png = await makePng(64, 48)
+    encodedPng = { gzip: Bun.gzipSync(png), br: new Uint8Array(brotliCompressSync(png)), deflate: new Uint8Array(deflateSync(png)) }
+    const bmp = new Uint8Array(await encode(await decode(png), 'bmp', {}))
+    expect(bmp.byteLength).toBeGreaterThan(1024)
+    encodedLargeBmp = { gzip: Bun.gzipSync(bmp), br: new Uint8Array(brotliCompressSync(bmp)), deflate: new Uint8Array(deflateSync(bmp)) }
+    for (const bytes of Object.values(encodedLargeBmp))
+      expect(bytes.byteLength).toBeLessThan(1024)
     origin = Bun.serve({
       port: 0,
       hostname: '127.0.0.1',
@@ -108,6 +117,18 @@ describe('imgx proxy integration', () => {
         const { pathname } = new URL(request.url)
         if (pathname === '/img.png')
           return new Response(png, { headers: { 'content-type': 'image/png', 'cache-control': 'max-age=60', 'etag': '"origin"' } })
+        const encoding = pathname.slice(1, -4) as keyof typeof encodedPng
+        if (pathname.endsWith('.png') && encoding in encodedPng) {
+          const bytes = encodedPng[encoding]
+          return new Response(bytes, { headers: { 'content-type': 'image/png', 'content-encoding': encoding, 'content-length': String(bytes.byteLength), 'etag': '"encoded-origin"' } })
+        }
+        const largeEncoding = pathname.slice(1, -10) as keyof typeof encodedLargeBmp
+        if (pathname.endsWith('-large.bmp') && largeEncoding in encodedLargeBmp) {
+          const bytes = encodedLargeBmp[largeEncoding]
+          return new Response(bytes, { headers: { 'content-type': 'image/bmp', 'content-encoding': largeEncoding, 'content-length': String(bytes.byteLength) } })
+        }
+        if (pathname === '/gzip-broken.png')
+          return new Response(Bun.gzipSync(new Uint8Array([1, 2, 3, 4])), { headers: { 'content-type': 'image/png', 'content-encoding': 'gzip' } })
         if (pathname === '/broken.png')
           return new Response(new Uint8Array([1, 2, 3, 4]), { headers: { 'content-type': 'image/png' } })
         if (pathname === '/plain.txt')
@@ -125,6 +146,50 @@ describe('imgx proxy integration', () => {
   function handlerWith(imgx: ReturnType<typeof resolveImgx>) {
     return createProxyFetchHandler(() => ({ sourceHost: originHost, imgx }))
   }
+
+  for (const encoding of ['gzip', 'br', 'deflate'] as const) {
+    it(`transforms ${encoding}-encoded images through the fetch fallback`, async () => {
+      const res = await handlerWith(resolveImgx(true))(req(`http://app.localhost/${encoding}.png?w=32`, {
+        accept: 'image/png, text/event-stream', 'accept-encoding': encoding,
+      }))
+      expect(res!.headers.get('x-rpx-imgx')).toBe('miss')
+      expect(res!.headers.get('content-encoding')).toBeNull()
+      expect(res!.headers.get('etag')).toBeNull()
+      const bytes = new Uint8Array(await res!.arrayBuffer())
+      expect(res!.headers.get('content-length')).toBe(String(bytes.byteLength))
+      const out = await decode(bytes)
+      expect(out.width).toBe(32)
+      expect(out.height).toBe(24)
+    })
+
+    it(`preserves ${encoding}-encoded bytes when no image transform is requested`, async () => {
+      const res = await handlerWith(resolveImgx(true))(req(`http://app.localhost/${encoding}.png`, {
+        accept: 'image/png, text/event-stream', 'accept-encoding': encoding,
+      }))
+      expect(res!.headers.get('content-encoding')).toBe(encoding)
+      expect(new Uint8Array(await res!.arrayBuffer())).toEqual(encodedPng[encoding])
+    })
+  }
+
+  for (const encoding of ['gzip', 'br', 'deflate'] as const) {
+    it(`bounds ${encoding}-decoded image input and preserves compressed bytes on overflow`, async () => {
+      const res = await handlerWith(resolveImgx({ maxInputBytes: 1024 }))(req(`http://app.localhost/${encoding}-large.bmp?w=32`, {
+        accept: 'image/bmp, text/event-stream', 'accept-encoding': encoding,
+      }))
+      expect(res!.headers.get('x-rpx-imgx')).toBeNull()
+      expect(res!.headers.get('content-encoding')).toBe(encoding)
+      expect(new Uint8Array(await res!.arrayBuffer())).toEqual(encodedLargeBmp[encoding])
+    })
+  }
+
+  it('preserves compressed upstream bytes when image decoding fails', async () => {
+    const res = await handlerWith(resolveImgx(true))(req('http://app.localhost/gzip-broken.png?w=32', {
+      accept: 'image/png, text/event-stream', 'accept-encoding': 'gzip',
+    }))
+    expect(res!.headers.get('x-rpx-imgx')).toBeNull()
+    expect(res!.headers.get('content-encoding')).toBe('gzip')
+    expect(new Uint8Array(await res!.arrayBuffer())).toEqual(Bun.gzipSync(new Uint8Array([1, 2, 3, 4])))
+  })
 
   it('resizes to a requested width preserving aspect ratio', async () => {
     const res = await handlerWith(resolveImgx(true))(req('http://app.localhost/img.png?w=32'))
