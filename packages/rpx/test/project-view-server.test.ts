@@ -14,14 +14,14 @@ afterEach(async () => {
     await rm(path, { recursive: true, force: false })
   }
 })
-async function harness(file = 'rpx.config.ts') {
+async function harness(file = 'rpx.config.ts', options: { openPath?: string; panelPath?: string } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'rpx-project-http-test-'))); fixtures.push(root)
   const rpxDir = join(root, 'state'); await mkdir(rpxDir)
   const configPath = join(root, file); await writeFile(configPath, 'throw new Error("HTML metadata must not import this")')
   let time = Date.now(), loads = 0, runs = 0
   const config: ConfigResolveReport = { schemaVersion: 1, configPath, sites: [{ index: 0, ref: 'web', id: null, to: null, cwd: root, cwdKey: 'web', persistence: 'persistent', dependsOn: [], uid: null, registered: false }] }
   const live = { daemon: { pid: 1 }, services: [] } as unknown as GlobalStatusDto
-  const handle = createProjectViewHandler({ rpxDir, now: () => time, modelDeps: {
+  const handle = createProjectViewHandler({ rpxDir, now: () => time, ...options, modelDeps: {
     loadConfig: async path => { expect(path).toBe(configPath); loads++; return config }, live: async () => live,
     run: async () => { runs++; return { ok: false, reason: 'failed' } }, canonicalDirectory: async path => path,
   } })
@@ -99,5 +99,14 @@ describe('direct config URL HTTP surface', () => {
     const h = await harness()
     expect((await h.handle(new Request(h.endpoint('action'), { method: 'POST', headers: { 'content-type': 'application/json', 'x-rpx-action': '1' }, body: ' '.repeat(4097) })))?.status).toBe(413)
     expect(h.counts().runs).toBe(0)
+  })
+  it('bootstraps the daemon site panel path so unstarted rows keep a preview and panel entry', async () => {
+    const h = await harness('rpx.config.ts', { openPath: '/open', panelPath: '/__rpx__/' })
+    const html = await (await h.handle(new Request(h.endpoint())))!.text()
+    const encoded = html.match(/data-bootstrap="([A-Za-z0-9+/=]+)"/)?.[1]
+    expect(encoded).toBeDefined()
+    const bootstrap = JSON.parse(Buffer.from(encoded!, 'base64').toString('utf8'))
+    expect(bootstrap).toMatchObject({ openPath: '/open', panelPath: '/__rpx__/' })
+    expect(h.counts()).toEqual({ loads: 0, runs: 0 })
   })
 })
