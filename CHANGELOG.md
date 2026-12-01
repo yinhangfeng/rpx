@@ -1,5 +1,19 @@
 # Changelog
 
+[Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.12.0...v0.12.1-alpha.0)
+
+## 🐛 Bug Fixes
+
+- **config**: 未启动服务也给出预览与服务面板入口 ([2baf216](https://github.com/yinhangfeng/rpx/commit/2baf216)) _(by yinhangfeng)_
+
+## 💚 Continuous Integration
+
+- **release**: publish -alpha.N prereleases under the alpha dist-tag ([cf68999](https://github.com/yinhangfeng/rpx/commit/cf68999)) _(by yinhangfeng)_
+
+## Contributors
+
+- _yinhangfeng_
+
 [Compare changes](https://github.com/stacksjs/rpx/compare/v0.11.52...v0.11.53)
 
 ## 🐛 Bug Fixes
