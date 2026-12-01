@@ -1904,6 +1904,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       rpxDir,
       path: projectPath,
       openPath: PROJECT_OPEN_PATH,
+      panelPath: `${dashOpts.sitePath}/`,
       modelDeps: {
         loadConfig: executor.loadConfig,
         run: executor.run,
