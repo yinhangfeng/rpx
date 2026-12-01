@@ -61,9 +61,12 @@ jobs:
         id: version
         run: |
           version=$(node -p "require('./packages/rpx/package.json').version")
+          # -alpha.N is an opt-in preview channel: it must never move `next`
+          # either, so a deliberate alpha cannot be picked up by `npm i pkg@next`.
           case "$version" in
-            *-*) tag=next ;;
-            *)   tag=latest ;;
+            *-alpha.*) tag=alpha ;;
+            *-*)       tag=next ;;
+            *)         tag=latest ;;
           esac
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
@@ -110,7 +113,17 @@ jobs:
           for zip in packages/rpx/bin/rpx-*.zip; do
             [ -e "$zip" ] && files+=("$zip")
           done
-          gh release create "${GITHUB_REF_NAME}" \
-            --title "${GITHUB_REF_NAME}" \
-            --generate-notes \
-            "${files[@]}"
+          # Re-pushing a tag (for example after rewriting the release commit) must
+          # not fail the whole release: reuse the existing release and overwrite
+          # its assets instead of calling `gh release create` a second time.
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            echo "release ${GITHUB_REF_NAME} already exists; overwriting its assets"
+            if [ ${#files[@]} -gt 0 ]; then
+              gh release upload "${GITHUB_REF_NAME}" "${files[@]}" --clobber
+            fi
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              --title "${GITHUB_REF_NAME}" \
+              --generate-notes \
+              "${files[@]}"
+          fi
