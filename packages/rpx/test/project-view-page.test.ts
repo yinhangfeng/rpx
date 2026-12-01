@@ -1,6 +1,6 @@
 import type { ProjectPageBootstrap, ProjectViewRow, ProjectViewState } from '../src/project-view-types'
 import { describe, expect, it } from 'bun:test'
-import { createProjectViewSession, projectOpenLink, projectRowIdentity, projectViewEndpoint, safeProjectLink } from '../src/project-view-client'
+import { DEFAULT_PANEL_PATH, createProjectViewSession, projectEntryConfig, projectOpenLink, projectRowIdentity, projectRowLinks, projectViewEndpoint, safeProjectLink } from '../src/project-view-client'
 import { projectViewClientResponse, projectViewStyleResponse, renderProjectViewPage } from '../src/project-view-page'
 // @ts-expect-error Bun text import for template security assertions.
 import template from '../src/project-view.stx' with { type: 'text' }
@@ -8,7 +8,7 @@ import template from '../src/project-view.stx' with { type: 'text' }
 import controllerSource from '../src/project-view-client.ts' with { type: 'text' }
 
 const bootstrap: ProjectPageBootstrap = {
-  apiBase: '/config?path=%2Ftmp%2Fexample%2Frpx.config.ts', openPath: '/open', managementUrl: 'https://127.0.0.1:7778/',
+  apiBase: '/config?path=%2Ftmp%2Fexample%2Frpx.config.ts', openPath: '/open', panelPath: '/__rpx__/', managementUrl: 'https://127.0.0.1:7778/',
   name: 'example', branch: 'feature/project', embed: false, theme: 'light', locale: 'zh', expiresAt: Date.now() + 60000,
 }
 function service(overrides: Partial<ProjectViewRow> = {}): ProjectViewRow {
@@ -100,7 +100,7 @@ describe('project view STX page and embedded assets', () => {
     const decoded = decodeBootstrap(html)
     expect(decoded.name).toBe(attack)
     expect(decoded.branch).toBe(attack)
-    expect(Object.keys(decoded).sort()).toEqual(['apiBase', 'branch', 'embed', 'expiresAt', 'locale', 'managementUrl', 'name', 'openPath', 'theme'])
+    expect(Object.keys(decoded).sort()).toEqual(['apiBase', 'branch', 'embed', 'expiresAt', 'locale', 'managementUrl', 'name', 'openPath', 'panelPath', 'theme'])
     // No inline script payload has raw or evaluated project data.
     expect(html.match(/<script[^>]*>[\s\S]*?<\/script>/g)).toEqual([`<script type="module" src="/config/client.js"></script>`])
   })
@@ -509,5 +509,61 @@ describe('project open link', () => {
     expect(decodeBootstrap(await renderProjectViewPage({ ...bootstrap, openPath: '/go' }).text()).openPath).toBe('/go')
     for (const openPath of ['//evil.test/open', 'https://evil.test/open', 'open', '/op en'])
       expect(decodeBootstrap(await renderProjectViewPage({ ...bootstrap, openPath }).text()).openPath).toBe('/open')
+  })
+})
+
+describe('project row links', () => {
+  const project = { config: '/tmp/example/rpx.config.ts' }
+
+  it('gives unregistered rows the same-origin entry so preview and panel exist before start', () => {
+    const links = projectRowLinks(service(), project, '/open', DEFAULT_PANEL_PATH)
+    const entry = '/open?path=%2Ftmp%2Fexample%2Frpx.config.ts&ref=web'
+    expect(links.preview).toBe(entry)
+    expect(links.panel).toBe(`${entry}&target=%2F__rpx__%2F`)
+    expect(links.open).toBe(entry)
+  })
+
+  it('prefers the live daemon addresses once the service is running', () => {
+    const row = service({ state: 'running', actions: ['stop'], publicUrl: 'https://10.0.0.1:8214/', dashboardUrl: 'https://10.0.0.1:8214/__rpx__/' })
+    const links = projectRowLinks(row, project, '/open', '/panel/')
+    expect(links.preview).toBe('https://10.0.0.1:8214/')
+    expect(links.panel).toBe('https://10.0.0.1:8214/__rpx__/')
+    expect(links.open).toBe('/open?path=%2Ftmp%2Fexample%2Frpx.config.ts&ref=web')
+  })
+
+  it('invents nothing without a config ref, project state or a same-origin entry', () => {
+    const empty = { preview: null, panel: null, open: null }
+    expect(projectRowLinks(service({ ref: null }), project, '/open')).toEqual(empty)
+    expect(projectRowLinks(service(), null, '/open')).toEqual(empty)
+    expect(projectRowLinks(service({ publicUrl: 'javascript:alert(1)', dashboardUrl: 'data:text/html,x' }), project, '//evil.test/open')).toEqual(empty)
+  })
+
+  it('rejects a panel target that could leave the site', () => {
+    for (const panelPath of ['//evil.test/', 'https://evil.test/', 'panel', '/panel\n'])
+      expect(projectRowLinks(service(), project, '/open', panelPath).panel).toBeNull()
+    // 空格这类普通字符不构成跳转风险，交给 URL 编码。
+    expect(projectRowLinks(service(), project, '/open', '/pa nel').panel).toBe('/open?path=%2Ftmp%2Fexample%2Frpx.config.ts&ref=web&target=%2Fpa+nel')
+    expect(projectRowLinks(service(), project, '/open').panel).toBe('/open?path=%2Ftmp%2Fexample%2Frpx.config.ts&ref=web&target=%2F__rpx__%2F')
+  })
+
+  it('only appends the target parameter when one is given', () => {
+    expect(projectOpenLink('/open', '/tmp/rpx.config.ts', 'web')).toBe('/open?path=%2Ftmp%2Frpx.config.ts&ref=web')
+    expect(projectOpenLink('/open', '/tmp/rpx.config.ts', 'web', '/__rpx__/')).toBe('/open?path=%2Ftmp%2Frpx.config.ts&ref=web&target=%2F__rpx__%2F')
+    expect(projectOpenLink('/open', '/tmp/rpx.config.ts', 'web', '//evil.test/')).toBeNull()
+  })
+
+  it('bootstraps the site panel path, defaulting to the dashboard site path', async () => {
+    expect(decodeBootstrap(await renderProjectViewPage(bootstrap).text()).panelPath).toBe('/__rpx__/')
+    expect(decodeBootstrap(await renderProjectViewPage({ ...bootstrap, panelPath: '/panel/' }).text()).panelPath).toBe('/panel/')
+    for (const panelPath of ['//evil.test/', 'https://evil.test/', 'panel', '/pa nel'])
+      expect(decodeBootstrap(await renderProjectViewPage({ ...bootstrap, panelPath }).text()).panelPath).toBe('/__rpx__/')
+  })
+
+  it('reads the absolute config path from apiBase, not the relative one in state', () => {
+    // state.project.config 是相对路径（'rpx.config.ts'），拼不出 /open 需要的绝对路径。
+    expect(projectEntryConfig('/config?path=%2Ftmp%2Fexample%2Frpx.config.ts')).toBe('/tmp/example/rpx.config.ts')
+    expect(projectEntryConfig('/config?path=%2Ftmp%2Fex%C3%A9cute%2Frpx.config.ts&root=%2Ftmp')).toBe('/tmp/exécute/rpx.config.ts')
+    for (const apiBase of ['/config', '/config?path=rpx.config.ts', '/config?path=%2F%2Fevil.test', '//evil.test/config?path=%2Ftmp%2Fx.ts', '/config?path=%2Ftmp%2Fa%5Cb.ts'])
+      expect(projectEntryConfig(apiBase)).toBeNull()
   })
 })

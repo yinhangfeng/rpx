@@ -1,4 +1,5 @@
 import type { ProjectPageBootstrap } from './project-view-types'
+import { DEFAULT_DASHBOARD_SITE_PATH } from './dashboard-config'
 import { DASHBOARD_ICON } from './dashboard-icon'
 import { renderProjectTemplate } from './project-view-stx.js'
 // @ts-expect-error Bun's text loader embeds this STX asset in the compiled executable.
@@ -81,9 +82,13 @@ export function renderProjectViewPage(input: ProjectPageBootstrap): Response {
   const requestedOpen = input.openPath
   const openPath = typeof requestedOpen === 'string' && requestedOpen.startsWith('/') && !requestedOpen.startsWith('//')
     && !/[\u0000-\u0020\\#?]/.test(requestedOpen) ? requestedOpen : '/open'
+  // 服务面板同样是站点内的同源路径，只接受站点内路径；缺省用 dashboard 的默认 sitePath。
+  const requestedPanel = input.panelPath
+  const panelPath = typeof requestedPanel === 'string' && requestedPanel.startsWith('/') && !requestedPanel.startsWith('//')
+    && !/[\u0000-\u0020\\#?]/.test(requestedPanel) ? requestedPanel : `${DEFAULT_DASHBOARD_SITE_PATH}/`
   // Explicit allowlist is intentional, even when a caller structurally supplies extra fields.
   const bootstrap: ProjectPageBootstrap = {
-    apiBase, openPath, managementUrl: managementLink(input.managementUrl), name: input.name,
+    apiBase, openPath, panelPath, managementUrl: managementLink(input.managementUrl), name: input.name,
     branch: input.branch, embed: input.embed === true, theme, locale, expiresAt: input.expiresAt,
   }
   const context = {

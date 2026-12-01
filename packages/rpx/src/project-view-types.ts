@@ -83,6 +83,8 @@ export interface ProjectPageBootstrap {
   apiBase: string
   /** 管理监听器上的跳转入口路径（同源），页面用它生成每个服务的固定链接。 */
   openPath?: string
+  /** 站点面板路径（同源，daemon 的 dashboard sitePath），未启动行用它拼 /open 的 target。 */
+  panelPath?: string
   managementUrl: string
   name: string
   branch: string | null
