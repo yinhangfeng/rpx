@@ -1,11 +1,11 @@
-import type { ConfigResolveReport } from './config-resolve'
+import type { ConfigDefinitionReport, ConfigResolveReport } from './config-resolve'
 import type { PersistentServiceRecord } from './service-identity'
 import type { ProjectCommandOutcome, ProjectViewErrorCode, ProjectViewOperation } from './project-view-types'
 import { spawn } from 'node:child_process'
 import { existsSync, statSync } from 'node:fs'
 import { lstat, readFile } from 'node:fs/promises'
 import { delimiter, isAbsolute, join } from 'node:path'
-import { buildConfigResolveReport } from './config-resolve'
+import { describeConfigSites, resolveConfigDefinitions } from './config-resolve'
 import { invokingUser } from './file-owner'
 import { loadConfigManagedSites } from './managed-site'
 import { readAll } from './registry'
@@ -19,7 +19,8 @@ export interface ProjectRegisterOperation {
 }
 
 export interface ProjectExecutor {
-  loadConfig: (configPath: string, signal?: AbortSignal) => Promise<ConfigResolveReport>
+  loadConfig: (configPath: string, signal?: AbortSignal) => Promise<ConfigDefinitionReport>
+  resolveConfig: (config: ConfigDefinitionReport, signal?: AbortSignal) => Promise<ConfigResolveReport>
   run: (operation: ProjectViewOperation, signal?: AbortSignal) => Promise<ProjectCommandOutcome>
   /** 写入一个配置站点的持久定义，但不启动它。 */
   register: (operation: ProjectRegisterOperation, signal?: AbortSignal) => Promise<ProjectCommandOutcome>
@@ -206,30 +207,23 @@ export function createProjectExecutor(options: {
     return value
   }
 
-  const resolveReport = async (configPath: string): Promise<ConfigResolveReport> => {
+  const loadReport = async (configPath: string): Promise<ConfigDefinitionReport> => {
     const config = await importProjectConfig(configPath)
     // 归一化与报告构造复用 CLI 的同一套实现，面板看到的身份与服务启动时一致。
     const sites = await loadConfigManagedSites(configPath, {
       config: config as Parameters<typeof loadConfigManagedSites>[1] extends { config?: infer T } ? NonNullable<T> : never,
     })
-    // readAll 只多带一个展示字段；uid 记录已由 registry 校验过，与 CLI 的转换一致。
-    const records = (await readAll(options.registryDir)).map((entry) => {
-      const { source, ...record } = entry
-      void source
-      return record as PersistentServiceRecord
-    })
-    const report = buildConfigResolveReport(configPath, sites, records)
-    if (report.configPath !== configPath || report.sites.length > 256) throw new ProjectExecutionError('invalid-output')
-    return report
+    if (sites.length > 256) throw new ProjectExecutionError('invalid-output')
+    return { schemaVersion: 1, configPath, sites: describeConfigSites(sites) }
   }
 
   return {
-    async loadConfig(configPath: string, signal?: AbortSignal): Promise<ConfigResolveReport> {
+    async loadConfig(configPath: string, signal?: AbortSignal): Promise<ConfigDefinitionReport> {
       if (signal?.aborted) throw new ProjectExecutionError('unavailable')
       const file = await lstat(configPath).catch(() => undefined)
       if (!isAbsolute(configPath) || !file?.isFile() || file.isSymbolicLink()) throw new ProjectExecutionError('invalid-config')
       try {
-        return await resolveReport(configPath)
+        return await loadReport(configPath)
       }
       catch (error) {
         // 走到这一层，任何非取消的失败都是「这份配置没给出可用结果」；具体是语法错、
@@ -239,6 +233,17 @@ export function createProjectExecutor(options: {
       }
     },
 
+    async resolveConfig(config: ConfigDefinitionReport, signal?: AbortSignal): Promise<ConfigResolveReport> {
+      if (signal?.aborted) throw new ProjectExecutionError('unavailable')
+      // Registry results are never part of the cached configuration definition.
+      const entries = await readAll(options.registryDir).catch(() => { throw new ProjectExecutionError('unavailable') })
+      if (signal?.aborted) throw new ProjectExecutionError('unavailable')
+      const records = entries.map(({ source, ...record }) => {
+        void source
+        return record as PersistentServiceRecord
+      })
+      return { schemaVersion: 1, configPath: config.configPath, sites: resolveConfigDefinitions(config.sites, records) }
+    },
 
     async run(operation: ProjectViewOperation, signal?: AbortSignal): Promise<ProjectCommandOutcome> {
       try {

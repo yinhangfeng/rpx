@@ -1,11 +1,13 @@
-import type { ConfigResolveReport, ResolvedConfigSite } from './config-resolve'
+import type { ConfigDefinitionReport, ConfigResolveReport, ConfigSiteDefinition, ResolvedConfigSite } from './config-resolve'
 import type { SiteStatusDto } from './dashboard-status'
 import type { DependencyRecordView, ParsedDependencySelector } from './dependency-selectors'
 import type { ProjectViewAction, ProjectViewActionResult, ProjectViewDescriptor, ProjectViewErrorCode, ProjectViewModel, ProjectViewModelDeps, ProjectViewOperation, ProjectViewRow, ProjectViewState } from './project-view-types'
 import { dirname, isAbsolute, normalize, relative, resolve, sep } from 'node:path'
+import { resolveConfigDefinitions } from './config-resolve'
 import { isValidDependencyAlias, matchesSelector, parseDependencyValue, resolveSelector } from './dependency-selectors'
 import { PROJECT_VIEW_SCHEMA_VERSION } from './project-view-types'
-import { isServiceUid, normalizeServiceHostname } from './service-identity'
+import { isListenerTarget } from './registry'
+import { definitionLocator, isServiceUid, normalizeServiceHostname } from './service-identity'
 
 // Shared by every model in this process, not just by one HTTP request/model.
 const projectOperations = new Set<string>()
@@ -93,6 +95,11 @@ function safeUrl(value: unknown): string | null {
   }
 }
 
+interface ConfigDefinitionSnapshot {
+  sites: ConfigSiteDefinition[]
+  error?: ProjectViewErrorCode
+}
+
 interface ConfigSnapshot {
   sites: ResolvedConfigSite[]
   error?: ProjectViewErrorCode
@@ -170,18 +177,50 @@ function validateConfig(value: ConfigResolveReport, configPath: string): Resolve
   return sites
 }
 
-function fingerprint(site: ResolvedConfigSite): string {
-  return JSON.stringify([site.ref, site.cwd, site.cwdKey, site.id, site.to, site.persistence, site.dependsOn])
+function validateDefinitions(value: ConfigDefinitionReport, configPath: string): ConfigSiteDefinition[] {
+  const invalid = () => { throw new ProjectModelError('invalid-config') }
+  if (!object(value) || value.schemaVersion !== 1 || value.configPath !== configPath || !Array.isArray(value.sites) || value.sites.length > 4096)
+    return invalid()
+  const identities = new Set<string>()
+  const sites = value.sites.map(item => {
+    if (!object(item) || !(item.ref === undefined || typeof item.ref === 'string')
+      || !(item.id === undefined || typeof item.id === 'string') || !(item.to === undefined || typeof item.to === 'string')
+      || !(item.cwdKey === undefined || item.cwdKey === null || typeof item.cwdKey === 'string')
+      || (item.listen !== undefined && !isListenerTarget(item.listen)) || !Array.isArray(item.dependsOn) || item.dependsOn.length > 4096)
+      return invalid()
+    const listen = item.listen
+    const site: ConfigSiteDefinition = {
+      index: item.index, ref: item.ref, id: item.id, to: item.to, cwd: item.cwd, cwdKey: item.cwdKey,
+      dependsOn: [...item.dependsOn], ...(listen ? { listen: {
+        protocol: listen.protocol, address: listen.address, port: listen.port,
+        resolvedAddress: listen.resolvedAddress, resolvedPort: listen.resolvedPort,
+      } } : {}),
+    }
+    const locator = definitionLocator(site)
+    if (locator) {
+      const key = JSON.stringify(locator)
+      if (identities.has(key)) return invalid()
+      identities.add(key)
+    }
+    return site
+  })
+  // Validate display fields and dependency closure without looking up any registry result.
+  validateConfig({ schemaVersion: 1, configPath, sites: resolveConfigDefinitions(sites, []) }, configPath)
+  return sites
+}
+
+function fingerprint(site: ConfigSiteDefinition): string {
+  return JSON.stringify([site.ref, site.cwd, site.cwdKey, site.id, site.to, site.listen, site.dependsOn])
 }
 
 interface Binding { uid: string; identity: string }
-interface ConfigRequest { controller: AbortController; promise: Promise<ConfigSnapshot>; consumers: number }
-interface ViewContext { snapshot: ConfigSnapshot; live: SiteStatusDto[]; byUid: Map<string, SiteStatusDto>; state: ProjectViewState }
+interface ConfigRequest { controller: AbortController; promise: Promise<ConfigDefinitionSnapshot>; consumers: number }
+interface ViewContext { definitions: ConfigDefinitionSnapshot; snapshot: ConfigSnapshot; live: SiteStatusDto[]; byUid: Map<string, SiteStatusDto>; state: ProjectViewState }
 
 export function createProjectViewModel(descriptor: ProjectViewDescriptor, deps: ProjectViewModelDeps): ProjectViewModel {
   // Capture the private descriptor rather than trusting later caller mutation.
   descriptor = { ...descriptor }
-  let cached: ConfigSnapshot | undefined
+  let cached: ConfigDefinitionSnapshot | undefined
   let pending: ConfigRequest | undefined
   const bindings = new Map<string, Binding>()
   const now = deps.now ?? Date.now
@@ -189,7 +228,7 @@ export function createProjectViewModel(descriptor: ProjectViewDescriptor, deps: 
 
   function expired(): boolean { return descriptor.expiresAt !== null && now() >= descriptor.expiresAt }
 
-  async function config(refresh: boolean, signal?: AbortSignal): Promise<ConfigSnapshot> {
+  async function config(refresh: boolean, signal?: AbortSignal): Promise<ConfigDefinitionSnapshot> {
     checkAbort(signal)
     if (!refresh && cached && !pending)
       return cached
@@ -197,17 +236,17 @@ export function createProjectViewModel(descriptor: ProjectViewDescriptor, deps: 
       cached = undefined
       const request: ConfigRequest = { controller: new AbortController(), consumers: 0, promise: Promise.resolve({ sites: [] }) }
       pending = request
-      request.promise = Promise.resolve().then(async (): Promise<ConfigSnapshot> => {
+      request.promise = Promise.resolve().then(async (): Promise<ConfigDefinitionSnapshot> => {
         try {
           const report = await deps.loadConfig(descriptor.configPath, request.controller.signal)
           checkAbort(request.controller.signal)
-          const sites = validateConfig(report, descriptor.configPath)
-          const snapshot: ConfigSnapshot = { sites, ...(sites.length === 0 ? { error: 'invalid-config' as const } : {}) }
+          const sites = validateDefinitions(report, descriptor.configPath)
+          const snapshot: ConfigDefinitionSnapshot = { sites, ...(sites.length === 0 ? { error: 'invalid-config' as const } : {}) }
           if (pending === request && !request.controller.signal.aborted) {
             cached = snapshot
             for (const [ref, binding] of bindings) {
               const site = sites.find(item => item.ref === ref)
-              if (!site || fingerprint(site) !== binding.identity || (site.uid !== null && site.uid !== binding.uid))
+              if (!site || definitionLocator(site) !== null || fingerprint(site) !== binding.identity)
                 bindings.delete(ref)
             }
           }
@@ -238,9 +277,11 @@ export function createProjectViewModel(descriptor: ProjectViewDescriptor, deps: 
     }
   }
 
-  function uidOf(site: ResolvedConfigSite): string | null {
+  function uidOf(site: ResolvedConfigSite, definitions: readonly ConfigSiteDefinition[]): string | null {
+    if (site.uid !== null || site.persistence !== 'ephemeral') return site.uid
     const binding = site.ref === null ? undefined : bindings.get(site.ref)
-    return site.uid ?? (binding?.identity === fingerprint(site) ? binding.uid : null)
+    const definition = definitions.find(item => item.ref === site.ref)
+    return binding && definition && fingerprint(definition) === binding.identity ? binding.uid : null
   }
 
   async function inScope(cwd: string, signal?: AbortSignal): Promise<boolean> {
@@ -275,8 +316,17 @@ export function createProjectViewModel(descriptor: ProjectViewDescriptor, deps: 
   async function context(refresh: boolean, signal?: AbortSignal): Promise<ViewContext> {
     checkAbort(signal)
     if (expired())
-      return { snapshot: { sites: [], error: 'expired' }, live: [], byUid: new Map(), state: page([], 'expired') }
-    const snapshot = await config(refresh, signal)
+      return { definitions: { sites: [] }, snapshot: { sites: [], error: 'expired' }, live: [], byUid: new Map(), state: page([], 'expired') }
+    const definitions = await config(refresh, signal)
+    let snapshot: ConfigSnapshot = { sites: [], error: definitions.error }
+    if (!definitions.error) {
+      try {
+        const report = await cancellable(deps.resolveConfig({ schemaVersion: 1, configPath: descriptor.configPath, sites: definitions.sites }, signal), signal)
+        checkAbort(signal)
+        snapshot = { sites: validateConfig(report, descriptor.configPath) }
+      }
+      catch (error) { checkAbort(signal); snapshot.error = reasonOf(error) }
+    }
     let live: SiteStatusDto[] = []
     let liveError: ProjectViewErrorCode | undefined
     try {
@@ -296,7 +346,7 @@ export function createProjectViewModel(descriptor: ProjectViewDescriptor, deps: 
     const used = new Set<string>()
     const rows: ProjectViewRow[] = []
     for (const site of snapshot.sites) {
-      const uid = uidOf(site)
+      const uid = uidOf(site, definitions.sites)
       const service = uid === null ? undefined : byUid.get(uid)
       if (uid !== null)
         used.add(uid)
@@ -309,7 +359,7 @@ export function createProjectViewModel(descriptor: ProjectViewDescriptor, deps: 
       }
       if (scoped && row.kind === 'managed') {
         if ((site.ref !== null || service) && (!service || service.capabilities?.canStart === true)
-          && (site.ref !== null ? await startScope(site, snapshot.sites, live, signal) : await registryScope(service!, live, signal)) === undefined)
+          && (site.ref !== null ? await startScope(site, snapshot.sites, definitions.sites, live, signal) : await registryScope(service!, live, signal)) === undefined)
         row.actions.push('start')
         if (service?.capabilities?.canStop === true)
           row.actions.push('stop')
@@ -337,7 +387,7 @@ export function createProjectViewModel(descriptor: ProjectViewDescriptor, deps: 
       })
     }
     checkAbort(signal)
-    return { snapshot, live, byUid, state: page(rows, snapshot.error ?? liveError) }
+    return { definitions, snapshot, live, byUid, state: page(rows, snapshot.error ?? liveError) }
   }
 
   function record(service: SiteStatusDto): DependencyRecordView {
@@ -401,7 +451,7 @@ export function createProjectViewModel(descriptor: ProjectViewDescriptor, deps: 
     catch (error) { checkAbort(signal); return error instanceof ProjectModelError ? error.reason : 'invalid-config' }
   }
 
-  async function startScope(site: ResolvedConfigSite, sites: ResolvedConfigSite[], live: SiteStatusDto[], signal?: AbortSignal): Promise<ProjectViewErrorCode | undefined> {
+  async function startScope(site: ResolvedConfigSite, sites: ResolvedConfigSite[], definitions: readonly ConfigSiteDefinition[], live: SiteStatusDto[], signal?: AbortSignal): Promise<ProjectViewErrorCode | undefined> {
     const selected = new Set<ResolvedConfigSite>()
     const collect = (item: ResolvedConfigSite): void => {
       if (selected.has(item))
@@ -419,7 +469,7 @@ export function createProjectViewModel(descriptor: ProjectViewDescriptor, deps: 
       for (const item of selected) {
         if (!await inScope(item.cwd, signal))
           return 'outside-project'
-        const uid = uidOf(item)
+        const uid = uidOf(item, definitions)
         const existing = uid === null ? undefined : live.find(candidate => candidate.uid === uid)
         // A registry identity without a live DTO has no verifiable current cwd
         // or kind. Show unknown, but do not grant a lifecycle operation yet.
@@ -485,7 +535,7 @@ export function createProjectViewModel(descriptor: ProjectViewDescriptor, deps: 
       const site = target.ref === undefined ? undefined : view.snapshot.sites.find(item => item.ref === target.ref)
       if (target.ref !== undefined && !site)
         throw new ProjectModelError(view.snapshot.error ?? 'unknown-service')
-      const uid = site ? uidOf(site) : target.uid!
+      const uid = site ? uidOf(site, view.definitions.sites) : target.uid!
       const service = uid === null ? undefined : view.byUid.get(uid)
       const row = site ? view.state.services.find(item => item.ref === site.ref) : view.state.services.find(item => item.uid === uid)
       if (!row)
@@ -498,7 +548,7 @@ export function createProjectViewModel(descriptor: ProjectViewDescriptor, deps: 
       if (site && verb === 'start') {
         if (!validPath(descriptor.configPath) || !inside(descriptor.root, descriptor.configPath) || !await inScope(dirname(descriptor.configPath), signal))
           throw new ProjectModelError('outside-project')
-        const error = await startScope(site, view.snapshot.sites, view.live, signal)
+        const error = await startScope(site, view.snapshot.sites, view.definitions.sites, view.live, signal)
         if (error)
           throw new ProjectModelError(error)
         operation = { action: 'start', scopeRoot: descriptor.root, configPath: descriptor.configPath, ref: site.ref! }
@@ -531,8 +581,10 @@ export function createProjectViewModel(descriptor: ProjectViewDescriptor, deps: 
       }
       if (!isServiceUid(outcome.uid) || (operation.uid !== undefined && operation.uid !== outcome.uid) || (site?.uid && site.uid !== outcome.uid))
         throw new ProjectModelError('invalid-output')
-      if (site?.ref && verb === 'start')
-        bindings.set(site.ref, { uid: outcome.uid, identity: fingerprint(site) })
+      if (site?.ref && site.persistence === 'ephemeral' && verb === 'start') {
+        const definition = view.definitions.sites.find(item => item.ref === site.ref)!
+        bindings.set(site.ref, { uid: outcome.uid, identity: fingerprint(definition) })
+      }
       output = { ok: true, uid: outcome.uid, state: view.state }
     }
     catch (error) { output = { ok: false, reason: reasonOf(error) } }

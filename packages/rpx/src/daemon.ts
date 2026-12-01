@@ -1904,8 +1904,10 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       rpxDir,
       path: projectPath,
       openPath: PROJECT_OPEN_PATH,
+      panelPath: `${dashOpts.sitePath}/`,
       modelDeps: {
         loadConfig: executor.loadConfig,
+        resolveConfig: executor.resolveConfig,
         run: executor.run,
         live: async () => globalStatus(),
         canonicalDirectory: directory => fsp.realpath(directory),

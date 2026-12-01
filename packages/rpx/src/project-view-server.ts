@@ -25,6 +25,8 @@ export function createProjectViewHandler(options: {
   path?: string
   /** 同源跳转入口路径，渲染进页面 bootstrap 供每行生成固定链接。 */
   openPath?: string
+  /** 站点面板路径（daemon 的 dashboard sitePath），未启动行用它拼 /open 的落地路径。 */
+  panelPath?: string
   now?: () => number
 }): (request: Request) => Promise<Response | null> {
   const prefix = options.path ?? PROJECT_VIEW_PATH
@@ -78,7 +80,7 @@ export function createProjectViewHandler(options: {
         const api = new URL(prefix, 'http://rpx.invalid')
         api.searchParams.set('path', view.descriptor.configPath)
         if (url.searchParams.has('root')) api.searchParams.set('root', view.descriptor.root)
-        return pageHeaders(renderProjectViewPage({ apiBase: api.pathname + api.search, ...(options.openPath ? { openPath: options.openPath } : {}), managementUrl: '/', name: view.descriptor.name, branch: view.descriptor.branch, embed: embed === '1', theme: theme as 'light' | 'dark' | 'system', locale: locale as 'zh' | 'en', expiresAt: null }), request.method === 'HEAD')
+        return pageHeaders(renderProjectViewPage({ apiBase: api.pathname + api.search, ...(options.openPath ? { openPath: options.openPath } : {}), ...(options.panelPath ? { panelPath: options.panelPath } : {}), managementUrl: '/', name: view.descriptor.name, branch: view.descriptor.branch, embed: embed === '1', theme: theme as 'light' | 'dark' | 'system', locale: locale as 'zh' | 'en', expiresAt: null }), request.method === 'HEAD')
       }
       if (suffix === 'state') return json(await view.model.state(url.searchParams.get('refresh') === '1', request.signal))
 

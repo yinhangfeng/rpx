@@ -1,4 +1,4 @@
-import type { ConfigResolveReport } from './config-resolve'
+import type { ConfigDefinitionReport, ConfigResolveReport } from './config-resolve'
 import type { GlobalStatusDto } from './dashboard-status'
 
 /** 项目页面契约独立于 DevKit；只传安全展示字段和已解析的服务身份。 */
@@ -62,8 +62,10 @@ export interface ProjectViewOperation {
 }
 
 export interface ProjectViewModelDeps {
-  /** 实际实现是隔离、超时的 CLI 子进程，不在 daemon 中 import 项目代码。 */
-  loadConfig: (configPath: string, signal?: AbortSignal) => Promise<ConfigResolveReport>
+  /** Load cacheable configuration inputs, without registry bindings. */
+  loadConfig: (configPath: string, signal?: AbortSignal) => Promise<ConfigDefinitionReport>
+  /** Resolve the definition against the current registry on every state request. */
+  resolveConfig: (config: ConfigDefinitionReport, signal?: AbortSignal) => Promise<ConfigResolveReport>
   live: () => Promise<GlobalStatusDto>
   run: (operation: ProjectViewOperation, signal?: AbortSignal) => Promise<ProjectCommandOutcome>
   canonicalDirectory: (path: string) => Promise<string>
@@ -83,6 +85,8 @@ export interface ProjectPageBootstrap {
   apiBase: string
   /** 管理监听器上的跳转入口路径（同源），页面用它生成每个服务的固定链接。 */
   openPath?: string
+  /** 站点面板路径（同源，daemon 的 dashboard sitePath），未启动行用它拼 /open 的 target。 */
+  panelPath?: string
   managementUrl: string
   name: string
   branch: string | null

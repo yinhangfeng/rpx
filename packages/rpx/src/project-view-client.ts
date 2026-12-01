@@ -107,15 +107,20 @@ export function projectRowIdentity(row: ProjectViewRow): string {
 /**
  * 同源跳转入口：登记这个配置站点后 302 到它的公开地址，因此链接在服务未启动、
  * 甚至未登记时也成立。只接受同源路径和合法的 ref，避免把页面变成跳板。
+ * `target` 是落地后的站点内路径（例如服务面板），校验规则与服务端入口一致。
  */
-export function projectOpenLink(openPath: string, configPath: string, ref: string): string | null {
+export function projectOpenLink(openPath: string, configPath: string, ref: string, target?: string): string | null {
   if (!openPath.startsWith('/') || openPath.startsWith('//') || /[\u0000-\u0020\\#?]/.test(openPath))
     return null
   if (!configPath.startsWith('/') || configPath.startsWith('//') || !ref || /[\u0000-\u0020\\#?]/.test(ref))
     return null
+  if (target !== undefined && (!target.startsWith('/') || target.startsWith('//') || target.startsWith('/\\') || /[\u0000-\u001f\u007f]/.test(target)))
+    return null
   const url = new URL(openPath, 'http://rpx.invalid')
   url.searchParams.set('path', configPath)
   url.searchParams.set('ref', ref)
+  if (target !== undefined)
+    url.searchParams.set('target', target)
   return `${url.pathname}${url.search}`
 }
 
@@ -129,6 +134,51 @@ export function safeProjectLink(value: string | null): string | null {
   catch {
     return null
   }
+}
+
+/**
+ * 站点面板的默认路径，与 daemon 的 dashboard `sitePath` 默认值一致。页面会优先使用
+ * bootstrap 里的实际值；这个常量只用于旧页面或缺失 bootstrap 字段时的兜底。
+ */
+export const DEFAULT_PANEL_PATH = '/__rpx__/'
+
+export interface ProjectRowLinks {
+  preview: string | null
+  panel: string | null
+  open: string | null
+}
+
+/**
+ * 页面 bootstrap 的 apiBase 自带绝对配置路径（服务端已经校验过），/open 也只接受绝对
+ * 路径；state 里的 project.config 是给人看的相对路径，不能拿来拼入口。
+ */
+export function projectEntryConfig(apiBase: string): string | null {
+  if (!apiBase.startsWith('/') || apiBase.startsWith('//') || /[\u0000-\u0020\\#]/.test(apiBase))
+    return null
+  let value: string | null
+  try {
+    value = new URL(apiBase, 'http://rpx.invalid').searchParams.get('path')
+  }
+  catch {
+    return null
+  }
+  return value !== null && value.startsWith('/') && !value.startsWith('//') && !/[\u0000-\u0020\\#?]/.test(value) ? value : null
+}
+
+/**
+ * 一行的三个入口。预览和服务面板优先用 daemon 给出的实时地址；服务未登记、未启动时
+ * 还没有监听地址（端口在启动时才分配），就回落到同源 /open——它只登记并 302 到真实
+ * 地址，启动交给落地后的隐式唤醒，所以链接不需要猜端口，也不会指向不存在的服务。
+ */
+export function projectRowLinks(
+  row: Pick<ProjectViewRow, 'ref' | 'publicUrl' | 'dashboardUrl'>,
+  project: { config: string } | null,
+  openPath: string,
+  panelPath: string = DEFAULT_PANEL_PATH,
+): ProjectRowLinks {
+  const open = row.ref !== null && project !== null ? projectOpenLink(openPath, project.config, row.ref) : null
+  const panelEntry = row.ref !== null && project !== null ? projectOpenLink(openPath, project.config, row.ref, panelPath) : null
+  return { preview: safeProjectLink(row.publicUrl) ?? open, panel: safeProjectLink(row.dashboardUrl) ?? panelEntry, open }
 }
 
 function validState(value: unknown): value is ProjectViewState {
@@ -378,6 +428,7 @@ export function mountProjectView(root: ProjectElement, bootstrap: ProjectPageBoo
   const notice = get('project-notice')
   const list = get('service-list')
   const placeholder = get<ProjectTableRowElement>('list-placeholder')
+  const entryConfig = projectEntryConfig(bootstrap.apiBase)
   const rows = new Map<string, { element: ProjectTableRowElement; row: ProjectViewRow }>()
   let sequence = 0
   const setText = (element: ProjectElement, value: string) => { if (element.textContent !== value) element.textContent = value }
@@ -503,14 +554,13 @@ export function mountProjectView(root: ProjectElement, bootstrap: ProjectPageBoo
         setText(query('[data-confirm]'), text[confirmation])
       }
       const links = query('.service-links')
-      // 固定链接按 config + ref 生成，所以未登记、未启动的行也有；启动交给落地后的隐式唤醒。
-      const openLink = row.ref !== null && snapshot.state !== null
-        ? projectOpenLink(bootstrap.openPath ?? '/open', snapshot.state.project.config, row.ref)
-        : null
+      // 预览/面板优先用实时地址；未登记、未启动的行回落到固定链接的同源入口，
+      // 由 /open 登记后跳到真实地址，启动交给落地后的隐式唤醒。
+      const hrefs = projectRowLinks(row, entryConfig === null ? null : { config: entryConfig }, bootstrap.openPath ?? '/open', bootstrap.panelPath ?? DEFAULT_PANEL_PATH)
       for (const [kind, href, label, icon] of [
-        ['preview', safeProjectLink(row.publicUrl), text.preview, previewIcon],
-        ['panel', safeProjectLink(row.dashboardUrl), text.panel, panelIcon],
-        ['open', openLink, text.open, openIcon],
+        ['preview', hrefs.preview, text.preview, previewIcon],
+        ['panel', hrefs.panel, text.panel, panelIcon],
+        ['open', hrefs.open, text.open, openIcon],
       ] as const) {
         let link = links.querySelector<ProjectAnchorElement>(`[data-link="${kind}"]`)
         if (!href) {
