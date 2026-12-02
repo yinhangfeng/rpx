@@ -90,6 +90,12 @@ export interface PersistentServiceRecord {
   /** `undefined` inherits the daemon machine default (`daemon.checkCwdOnIdle`). */
   checkCwdOnIdle?: boolean
   upstreamPort?: number
+  /**
+   * Dashboard-picked upstream, a runtime overlay on {@link upstreamPort}. It is
+   * stripped on definition replace and excluded from change detection, so
+   * re-registering a pinned service does not restart it.
+   */
+  pinnedUpstreamPort?: number
   routes?: import('./types').SiteRouteTemplate[]
   selfRegisters?: boolean
   listen?: false | import('./registry').ListenerTarget

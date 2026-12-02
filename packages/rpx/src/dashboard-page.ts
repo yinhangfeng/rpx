@@ -115,6 +115,17 @@ const STYLE = `
   .relationship-state .dot { margin-right: .35rem }
   .relationship-actions { display: inline-flex; gap: .5rem; margin-left: auto }
   .relationship-unavailable { color: #6b7280; cursor: not-allowed }
+  .upstream-list { margin: .5rem 0 0; padding: 0; list-style: none; border: 1px solid #23262d; border-radius: 8px; overflow: hidden }
+  .upstream-row { display: flex; align-items: center; gap: .6rem; padding: .55rem .8rem; border-bottom: 1px solid #1c1f26 }
+  .upstream-row:last-child { border-bottom: 0 }
+  .upstream-row.selected { background: #131a24; box-shadow: inset 3px 0 0 #4ade80 }
+  .upstream-port { min-width: 4.6ch; color: #e7e9ee }
+  .upstream-kind { color: #9aa1ad; font-size: .92em }
+  .upstream-badge { margin-left: auto; color: #4ade80; font-size: .85em }
+  .upstream-switch { margin-left: auto }
+  .upstream-actions { display: flex; align-items: center; gap: .75rem; margin-top: .6rem }
+  .upstream-actions .meta { margin: 0 }
+  .dot.idle { background: #3f4652 }
   .hidden { display: none }
   /* Boot (interstitial) mode: the dashboard stands in for the app while it
     starts. A banner carries the boot state; incidental detail rows are hidden
@@ -219,6 +230,10 @@ const APP_SCRIPT = `
     return scope === 'global'
       ? '/api/sites/' + encodeURIComponent(uid) + '/action/' + verb
       : sitePath + '/action/' + verb
+  }
+  // Manual upstream switch: a concrete port pins it, 'auto' returns to discovery.
+  function upstreamActionUrl(uid, port) {
+    return actionUrl(uid, 'pin-upstream') + '?port=' + encodeURIComponent(port)
   }
   function logUrl(uid) {
     return scope === 'global' ? '/api/sites/' + encodeURIComponent(uid) + '/log' : sitePath + '/log'
@@ -516,6 +531,89 @@ const APP_SCRIPT = `
       html += '<h2>Used by</h2><ul class="relationship-list">' + usedBy.map(relationshipTargetHtml).join('') + '</ul>'
     return html + '</div>'
   }
+  function upstreamsSig(s) {
+    var list = s.upstreams || []
+    return list.map(function (u) {
+      return u.port + ':' + u.kind + ':' + (u.selected ? '1' : '0') + ':' + (u.pinned ? '1' : '0')
+    }).join(',')
+  }
+  function upstreamKindLabel(kind) {
+    if (kind === 'web') return 'web app'
+    if (kind === 'json') return 'API'
+    return 'unclear'
+  }
+  function upstreamsRegionHtml(s) {
+    var list = s.upstreams || []
+    // A pinned service may report only the pinned port (discovery is skipped on
+    // restart); still render the region so the Auto reset stays reachable.
+    var pinned = list.some(function (u) { return u.pinned })
+    if (list.length < 2 && !pinned) return ''
+    var current = null
+    for (var i = 0; i < list.length; i++) if (list[i].selected) current = list[i]
+    var html = '<div data-region="upstreams" data-sig="' + esc(upstreamsSig(s)) + '"><h2>Upstream ports</h2>'
+      + '<p class="meta">This dev server listens on ' + list.length + ' HTTP port' + (list.length === 1 ? '' : 's') + '. '
+      + (current
+        ? 'rpx proxies <code>' + esc(current.port) + '</code>' + (pinned ? ' (your choice).' : ' (picked automatically).')
+        : 'rpx has not picked a port yet.')
+      + ' The other ports keep running but are not reachable through this URL.'
+      + (!pinned && current && current.kind === 'unclear'
+        ? ' rpx keeps watching for the app port and switches automatically when one answers.'
+        : '') + '</p>'
+      + '<ul class="upstream-list">'
+    html += list.map(function (u) {
+      return '<li class="upstream-row' + (u.selected ? ' selected' : '') + '">'
+        + '<span class="dot ' + (u.selected ? 'running' : 'idle') + '"></span>'
+        + '<code class="upstream-port">' + esc(u.port) + '</code>'
+        + '<span class="upstream-kind">' + esc(upstreamKindLabel(u.kind)) + '</span>'
+        + (u.selected
+          ? '<span class="upstream-badge">current' + (u.pinned ? ' · pinned' : '') + '</span>'
+          : '<button class="upstream-switch" data-upstream="' + esc(u.port) + '">Proxy this port</button>')
+        + '</li>'
+    }).join('')
+    html += '</ul>'
+    if (pinned)
+      html += '<div class="upstream-actions"><button data-upstream="auto">Auto-detect again</button><span class="meta">Your choice is remembered across restarts.</span></div>'
+    return html + '<div class="result"></div></div>'
+  }
+  function patchUpstreams(detail, s) {
+    var region = detail.querySelector('[data-region="upstreams"]')
+    var html = upstreamsRegionHtml(s)
+    if (!html) {
+      if (region) region.remove()
+      return
+    }
+    var holder = document.createElement('div')
+    holder.innerHTML = html
+    var next = holder.firstChild
+    if (!region) {
+      var actions = detail.querySelector('[data-region="actions"]')
+      detail.insertBefore(next, actions || null)
+      bindUpstreams(next, s)
+      return
+    }
+    if (region.dataset.sig !== upstreamsSig(s)) {
+      region.replaceWith(next)
+      bindUpstreams(next, s)
+    }
+  }
+  function bindUpstreams(region, s) {
+    if (!region) return
+    region.querySelectorAll('button[data-upstream]').forEach(function (button) {
+      button.addEventListener('click', function () {
+        var result = region.querySelector('.result')
+        if (!result) return
+        result.className = 'result'; result.textContent = '…'
+        fetch(upstreamActionUrl(s.uid, button.dataset.upstream), { method: 'POST', headers: { 'X-RPX-Action': '1' } })
+          .then(async function (res) {
+            var body = await res.text()
+            if (!res.ok) { result.className = 'error result'; result.textContent = body; return }
+            result.className = 'result'; result.textContent = 'ok'
+            refresh()
+          })
+          .catch(function (err) { result.className = 'error result'; result.textContent = String(err) })
+      })
+    })
+  }
   function actionsSig(s) {
     var c = s.capabilities || {}
     return (c.canStart ? '1' : '0') + (c.canRestart ? '1' : '0')
@@ -552,6 +650,7 @@ const APP_SCRIPT = `
       + '<dt>CWD</dt><dd><code data-field="cwd">' + esc(s.cwd || '-') + '</code></dd>'
       + '<dt data-boot-hide>Connections</dt><dd data-field="connections" data-boot-hide>HTTP ' + esc(a.activeHttp || 0) + ' · WS ' + esc(a.activeWebSockets || 0) + '</dd>'
       + '</dl>'
+      + upstreamsRegionHtml(s)
       + '<div data-region="actions" data-sig="' + esc(actionsSig(s)) + '">' + actionsRegionHtml(s) + '</div>'
       + relationshipsRegionHtml(s.relationships)
       + '<h2 data-boot-hide>Environment</h2><div data-region="env" data-boot-hide>' + envRegionHtml(s) + '</div>'
@@ -671,6 +770,7 @@ const APP_SCRIPT = `
     patchOpenLink(container, s)
     patchResource()
     bindActions(container.querySelector('[data-region="actions"]'), s)
+    bindUpstreams(container.querySelector('[data-region="upstreams"]'), s)
     if (s.capabilities && s.capabilities.canTailLogs) tailLogs(s)
     if (bootMode) patchBootBanner(s)
   }
@@ -697,6 +797,7 @@ const APP_SCRIPT = `
     if (envRegion && envRegion.innerHTML !== nextEnv && !selectionWithin(envRegion))
       envRegion.innerHTML = nextEnv
     patchRelationships(detail, s.relationships)
+    patchUpstreams(detail, s)
     patchRegistration(detail, s.registration)
     var actionsRegion = detail.querySelector('[data-region="actions"]')
     var sig = actionsSig(s)

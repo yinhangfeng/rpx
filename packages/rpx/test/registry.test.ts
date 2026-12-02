@@ -105,6 +105,24 @@ describe('persistent registry transactions', () => {
     })
   }
 
+  it('keeps a dashboard-picked upstream port when a config batch replaces the definition', async () => {
+    const uid = 'f'.repeat(32)
+    await createPersistentService(persistentRecord(uid), { dir: registryDir })
+    await updatePersistentRuntime(uid, 1, { pinnedUpstreamPort: 8000 }, { dir: registryDir })
+    // Re-applying a config batch: the definition has no upstreamPort of its own.
+    await withRegistryTransaction({ dir: registryDir }, transaction => transaction.applyManagedBatch([{
+      record: persistentRecord(uid, { command: ['fixture', 'updated'] }),
+      operation: 'replace',
+      expectedGeneration: 1,
+    }]))
+    const after = await readEntry(uid, registryDir)
+    expect(after?.pinnedUpstreamPort).toBe(8000)
+    // The pin is runtime state: it must not look like a definition change.
+    expect(after?.upstreamPort).toBeUndefined()
+    expect(after?.generation).toBe(2)
+    expect(after?.command).toEqual(['fixture', 'updated'])
+  })
+
   it('cleans a lock when initialization fails before writing its owner', async () => {
     const chmod = fsp.chmod
     const spy = spyOn(fsp, 'chmod').mockImplementation(async (target, mode) => {

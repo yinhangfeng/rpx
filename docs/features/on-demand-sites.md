@@ -154,6 +154,48 @@ Each entry in a project's `routes` is one backend mapped to a request path:
 
 rpx picks a free port per `portEnv`, exports it into the command's env, and publishes the routes once every `readyGate` backend answers — so a slow docs build never holds the frontend behind the splash.
 
+### Several HTTP ports from one command
+
+A dev command may open more than one HTTP port — Vite plus a plugin's companion
+server, an API, a docs server. When a managed service has no `routes` and no
+`upstreamPort`, rpx discovers the child's listening ports and proxies exactly one
+of them:
+
+- **Classification** — each candidate gets a `GET /` probe: an HTML root is
+  `web`, a JSON root is `json`, anything else (4xx/5xx, plain text) is `other`.
+- **Settling** — auxiliary servers usually bind before the app, so rpx keeps
+  watching until the candidate set repeats and either an HTML backend appeared or
+  a short settle window elapsed (about 1.5s). The first sighting is never trusted.
+- **Selection** — `web` services prefer an HTML backend, `api` services prefer a
+  JSON one; the lowest port breaks a tie.
+
+Every candidate is kept with the service and shown in the `/__rpx__` panel under
+**Upstream ports**. Choosing another port re-points the route in place (the dev
+process keeps running) and pins the choice on the record, so it survives
+restarts; **Auto** clears the pin and lets discovery pick again. A pinned port is
+stored as `upstreamPort`, which is also the flag `rpx register --upstream-port`
+sets explicitly.
+
+Four constraints worth knowing:
+
+- Pinning is only offered for single-backend services. `upstreamPort` applies to
+  every route, so pinning a multi-backend site (Stacks' `PORT`/`PORT_API`/…) would
+  collapse them onto one port on the next start.
+- Pinning a sleeping service records the choice for the next boot; it never
+  publishes a route while nothing is listening.
+- A pinned port is re-checked shortly after boot. If the process no longer owns
+  it (another service took it between restarts), rpx logs a warning, clears the
+  pin and re-discovers instead of proxying to someone else's server.
+- When the first decision is not decisive (only auxiliary ports answered), rpx
+  keeps watching for up to a minute and switches to the app port as soon as one
+  appears. A probe that fails outright is retried once first: a dev server can
+  drop the very first request while it is warming up, and treating that as
+  "not the app" is what makes a companion port win by default.
+
+The candidate list is dashboard data only. It is deliberately kept out of the
+daemon's control-status payload, which is a strictly validated CLI/daemon
+contract: an extra field there makes older CLIs reject the whole status.
+
 ## Disabling discovery
 
 Remove the `daemon.onDemand` object from machine config and restart the daemon

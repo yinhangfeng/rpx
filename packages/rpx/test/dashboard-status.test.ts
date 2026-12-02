@@ -30,6 +30,27 @@ function entry(overrides: Partial<RegistryEntry> = {}): RegistryEntry {
 const caps = { start: true, restart: true, stop: true, logs: true }
 
 describe('buildSiteStatus', () => {
+  it('surfaces discovered upstream candidates and validates their shape', () => {
+    const dto = buildSiteStatus({
+      entry: entry(),
+      site: {
+        state: 'running', pid: 4242, ports: { PORT: 8000 },
+        upstreams: [
+          { port: 5678, kind: 'other', selected: false, pinned: false },
+          { port: 8000, kind: 'web', selected: true, pinned: true },
+        ],
+      },
+      capabilities: caps,
+    })
+    expect(dto.upstreams).toEqual([
+      { port: 5678, kind: 'other', selected: false, pinned: false },
+      { port: 8000, kind: 'web', selected: true, pinned: true },
+    ])
+    expect(isSiteStatusDto(dto)).toBe(true)
+    expect(isSiteStatusDto({ ...dto, upstreams: [{ port: 0, kind: 'web', selected: true, pinned: false }] })).toBe(false)
+    expect(isSiteStatusDto({ ...dto, upstreams: [{ port: 8000, kind: 'huh', selected: true, pinned: false }] })).toBe(false)
+  })
+
   it('maps a running managed service with process fields and clear-text env', () => {
     const dto = buildSiteStatus({
       entry: entry(),

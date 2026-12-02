@@ -695,7 +695,7 @@ describe('uid daemon composition', () => {
   })
   const definition = () => ({ cwd: rpxDir, command: ['fixture'], idleTimeoutMs: 30, checkCwdOnIdle: false, listen: { protocol: 'http' as const, address: '127.0.0.1', port: 'auto' as const } })
 
-  async function harness(options: { beforeBind?: () => Promise<void>, probePort?: () => Promise<boolean>, failProtocol?: () => boolean, failLaunch?: () => boolean, failClose?: () => boolean, beforeSignal?: () => void, discoveredPort?: number, pickPort?: (preferred: number) => Promise<number> } = {}) {
+  async function harness(options: { beforeBind?: () => Promise<void>, probePort?: () => Promise<boolean>, failProtocol?: () => boolean, failLaunch?: () => boolean, failClose?: () => boolean, beforeSignal?: () => void, discoveredPort?: number, discoverUpstreams?: () => Promise<Array<{ port: number, kind: 'web' | 'json' | 'other' }>>, pickPort?: (preferred: number) => Promise<number> } = {}) {
     const events: string[] = []
     let launches = 0
     const exits: Array<(code: number) => void> = []
@@ -722,7 +722,9 @@ describe('uid daemon composition', () => {
           exits.push(exit)
           return { pid: process.pid, exited, stop: signal => { options.beforeSignal?.(); events.push(`signal:${signal}`); exit(0) } }
         },
-        discoverPorts: async () => [options.discoveredPort ?? 19001], probePort: options.probePort ?? (async () => true), reapIntervalMs: 10, pollIntervalMs: 1, restartDelayMs: 0,
+        discoverPorts: async () => [options.discoveredPort ?? 19001],
+        ...(options.discoverUpstreams ? { discoverUpstreams: options.discoverUpstreams, upstreamSettleMs: 20 } : {}),
+        probePort: options.probePort ?? (async () => true), reapIntervalMs: 10, pollIntervalMs: 1, restartDelayMs: 0,
       },
     } as DaemonOptions)
     const state = (await readDaemonState(rpxDir))!
@@ -734,6 +736,22 @@ describe('uid daemon composition', () => {
     }
     return { daemon, events, sockets, send, state, controlDir, exits, launches: () => launches }
   }
+
+  it('proxies the HTML upstream when a managed command opens several HTTP ports', async () => {
+    const dir = path.join(rpxDir, 'registry.d')
+    await createPersistentService(record({ upstreamPort: undefined }), { dir })
+    const h = await harness({
+      discoverUpstreams: async () => [{ port: 5678, kind: 'other' }, { port: 8000, kind: 'web' }],
+    })
+    try {
+      expect((await h.send({ action: 'start', uid, generation: 1 })).outcome).toBe('applied')
+      const status = await h.send({ action: 'status' })
+      const service = status.status?.services?.find(item => item.uid === uid)
+      expect(service?.from).toBe('127.0.0.1:8000')
+      expect(h.daemon.listSites()[0]?.ports).toEqual({ PORT: 8000 })
+    }
+    finally { await h.daemon.stop() }
+  })
 
   it('answers status and stop during readiness without replaying an in-flight request', async () => {
     const dir = path.join(rpxDir, 'registry.d')
