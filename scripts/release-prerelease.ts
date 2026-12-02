@@ -54,16 +54,45 @@ if (git('rev-parse', 'HEAD') !== git('rev-parse', 'origin/main'))
 const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+$/, '')
 const temporary = `prerelease/${preid}-${stamp}`
 
+/**
+ * The version `main` advertises is always the last stable release, so bumpx's
+ * own "next prerelease" is the same number every time (`0.12.2-alpha.0`,
+ * `0.12.2-alpha.0`, ...). The sequence lives in the tags instead: find the
+ * highest `<nextCore>-<preid>.N` already cut and tell bumpx to continue from
+ * it. Without this the second alpha of a cycle collides with the first.
+ */
+function nextPrerelease(): { continueFrom?: string, expected: string } {
+  const stable = execFileSync('node', ['-p', 'require("./packages/rpx/package.json").version'], { encoding: 'utf8' }).trim()
+  const [major, minor, patch] = stable.split('-')[0]!.split('.').map(Number) as [number, number, number]
+  const core = `${major}.${minor}.${patch + 1}`
+  const prefix = `v${core}-${preid}.`
+  const published = git('tag', '--list', `${prefix}*`)
+    .split('\n')
+    .filter(Boolean)
+    .map(tag => Number.parseInt(tag.slice(prefix.length), 10))
+    .filter(Number.isInteger)
+  const highest = published.length > 0 ? Math.max(...published) : -1
+  return highest < 0
+    ? { expected: `${core}-${preid}.0` }
+    : { continueFrom: `${core}-${preid}.${highest}`, expected: `${core}-${preid}.${highest + 1}` }
+}
+
+const target = nextPrerelease()
+console.log(`Next prerelease: ${target.expected}${target.continueFrom ? ` (continuing after ${target.continueFrom})` : ''}`)
+
 console.log(`Cutting ${temporary} from main...`)
 git('switch', '--create', temporary)
 
 // `--no-push`: the branch has no upstream yet, and the push below is what makes
 // the branch and its tag appear on origin in one deliberate step.
-run('bunx', ['--bun', '@stacksjs/bumpx', 'prerelease', '--preid', preid, '--recursive', '--yes', '--no-push'])
+run('bunx', [
+  '--bun', '@stacksjs/bumpx', 'prerelease', '--preid', preid, '--recursive', '--yes', '--no-push',
+  ...(target.continueFrom ? ['--current-version', target.continueFrom] : []),
+])
 
 const version = execFileSync('node', ['-p', 'require("./packages/rpx/package.json").version'], { encoding: 'utf8' }).trim()
-if (!version.includes('-'))
-  fail(`expected a prerelease version, got ${version}`)
+if (version !== target.expected)
+  fail(`expected ${target.expected}, but bumpx produced ${version}`)
 const tag = `v${version}`
 
 if (git('tag', '--list', tag) !== tag)
