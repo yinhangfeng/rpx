@@ -542,7 +542,10 @@ describe('SiteSupervisor', () => {
     supervisors.push(sup)
 
     await waitFor(() => removed.length > 0)
-    expect(removed).toEqual([[PERSISTENT_UID, 7]])
+    // The reaper ticks every 5ms, so stop it before asserting an exact call list.
+    await sup.stopAll()
+    expect(removed[0]).toEqual([PERSISTENT_UID, 7])
+    expect(removed.every(([, generation]) => generation === 7)).toBe(true)
   })
 
   it('reaps a uid-only persistent service when its CWD disappears', async () => {
@@ -560,7 +563,9 @@ describe('SiteSupervisor', () => {
     supervisors.push(sup)
 
     await waitFor(() => removed.length > 0)
-    expect(removed).toEqual([[PERSISTENT_UID, 8]])
+    await sup.stopAll()
+    expect(removed[0]).toEqual([PERSISTENT_UID, 8])
+    expect(removed.every(([, generation]) => generation === 8)).toBe(true)
   })
 
   it('keeps a sleeping managed service whose CWD disappears when checking is not opted in', async () => {
@@ -602,7 +607,9 @@ describe('SiteSupervisor', () => {
     supervisors.push(sup)
 
     await waitFor(() => removed.length > 0)
-    expect(removed).toEqual([[PERSISTENT_UID, 3]])
+    await sup.stopAll()
+    expect(removed[0]).toEqual([PERSISTENT_UID, 3])
+    expect(removed.every(([, generation]) => generation === 3)).toBe(true)
   })
 
   it('deletes a sleeping registry definition older than the long-idle TTL and records the sleeping timestamp on stop', async () => {
@@ -628,7 +635,9 @@ describe('SiteSupervisor', () => {
     supervisors.push(sup)
 
     await waitFor(() => removed.length > 0)
-    expect(removed).toEqual([[PERSISTENT_UID, 2]])
+    await sup.stopAll()
+    expect(removed[0]).toEqual([PERSISTENT_UID, 2])
+    expect(removed.every(([, generation]) => generation === 2)).toBe(true)
   })
 
   it('keeps a sleeping definition younger than the long-idle TTL', async () => {

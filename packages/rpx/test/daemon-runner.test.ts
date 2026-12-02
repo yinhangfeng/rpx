@@ -6,6 +6,7 @@ import * as process from 'node:process'
 import { runViaDaemon } from '../src/daemon-runner'
 import { getDaemonPidPath, isDaemonRunning } from '../src/daemon'
 import { gcStaleEntries, readAll, withRegistryTransaction } from '../src/registry'
+import { scaledDeadline, scaledTimeout } from './test-timing'
 
 let rpxDir: string
 let registryDir: string
@@ -192,14 +193,14 @@ describe('runViaDaemon', () => {
       rpxDir,
       spawnCommand: [process.execPath, script, getDaemonPidPath(rpxDir)],
     })
-    for (let i = 0; !onSignal && i < 20; i++)
+    for (let deadline = scaledDeadline(500); !onSignal && Date.now() < deadline;)
       await Bun.sleep(25)
     const pidNum = Number.parseInt((await fsp.readFile(getDaemonPidPath(rpxDir), 'utf8')).trim(), 10)
     adoptedPids.add(pidNum)
     const [beforeCleanup] = await readAll(registryDir)
 
     onSignal!('SIGINT')
-    for (let i = 0; i < 20 && (await readAll(registryDir)).length > 0; i++)
+    for (const deadline = scaledDeadline(500); Date.now() < deadline && (await readAll(registryDir)).length > 0;)
       await Bun.sleep(25)
 
     expect(beforeCleanup.uid).toMatch(/^[0-9a-f]{32}$/)

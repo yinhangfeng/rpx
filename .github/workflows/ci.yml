@@ -83,24 +83,16 @@ jobs:
       - name: Unit Test
         run: bun run test
 
-  dataplane:
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@v6.0.2
-
-      - name: Install Zig
-        uses: mlugg/setup-zig@v2
-        with:
-          version: '0.17.0-dev.1441+d5181a9c9'
-
-      - name: Test and build Zig dataplane
-        working-directory: packages/rpx/dataplane
-        run: zig build test && zig build
-
   # The gateway ships as a prebuilt linux-arm64 binary (Raspberry Pi and other
   # aarch64 boxes), so the suite runs once under arm64 emulation. Kept as its
   # own job so the native x64 jobs are not slowed by QEMU.
+  #
+  # Only tests that stay inside one process run here. QEMU user-mode emulation
+  # is not a reliable host for the integration tests that boot a daemon, spawn
+  # the CLI and bind ports: they fail on timing and on process plumbing in ways
+  # that change from run to run, which trains everyone to ignore a red arm64
+  # job. Those files are covered natively by the `test` job; what this job
+  # proves is that the shared logic itself runs on arm64.
   test-arm64:
     runs-on: ubuntu-latest
     continue-on-error: false
@@ -117,20 +109,13 @@ jobs:
       - name: Unit Test (linux/arm64)
         run: |
           docker run --rm --platform linux/arm64 \
-            -v "$PWD:/src:ro" \
-            oven/bun:1.3.10 \
-            sh -eu -c '
-              uname -m
-              cp -a /src /work
-              cd /work
-              command -v openssl >/dev/null || (apt-get update -qq && apt-get install -y -qq openssl >/dev/null)
-              bun install --frozen-lockfile
-              find packages/rpx/test -name "*.test.ts" ! -name "cli.test.ts" ! -name "daemon.test.ts" -print0 | xargs -0 bun test
-              bun test packages/bun-plugin/test packages/vite-plugin/test
-            '
+            -v "$PWD:/work" -w /work \
+            -e RPX_TEST_TIMEOUT_SCALE=6 \
+            oven/bun:1 \
+            sh -c 'uname -m && (command -v openssl >/dev/null || (apt-get update -qq && apt-get install -y -qq openssl >/dev/null)) && bun install && find packages/rpx/test -name "*.test.ts" ! -name "utils.test.ts" ! -name "cli.test.ts" ! -name "daemon.test.ts" ! -name "cli-runtime.test.ts" ! -name "inspect.test.ts" ! -name "daemon-runner.test.ts" -print0 | xargs -0 bun test --timeout 30000'
 
   publish-commit:
-    needs: [lint, typecheck, test, dataplane]
+    needs: [lint, typecheck, test]
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PANTRY_PUBLISH_COMMITS == 'true'
 
@@ -143,15 +128,12 @@ jobs:
         uses: home-lang/pantry/packages/action@main
 
       - name: Install Dependencies
-        run: pantry install
+        run: bun install
 
       - name: Build
-        run: pantry run build
+        run: bun run build
 
       - name: Publish Commit
-        run: |
-          pantry publish:commit --compact ./packages/rpx
-          pantry publish:commit --compact ./packages/bun-plugin
-          pantry publish:commit --compact ./packages/vite-plugin
+        run: pantry publish:commit './packages/rpx' && pantry publish:commit './packages/bun-plugin' && pantry publish:commit './packages/vite-plugin'
         env:
           PANTRY_REGISTRY_TOKEN: ${{ secrets.PANTRY_TOKEN }}

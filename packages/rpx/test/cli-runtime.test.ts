@@ -10,6 +10,7 @@ import { applyControlRequest, listControlRequests, writeDaemonState, writeEpheme
 import { DEFAULT_MANAGEMENT_PORT } from '../src/dashboard-config'
 import { createPersistentService, isPidAlive } from '../src/registry'
 import { version } from '../src/version'
+import { scaledDeadline, scaledTimeout } from './test-timing'
 
 const CLI = join(import.meta.dir, '..', 'bin', 'cli.ts')
 let rpxDir: string
@@ -38,7 +39,7 @@ function argv(args: string[]) {
   return [process.execPath, CLI, ...(index < 0 ? [...args, ...flags] : [...args.slice(0, index), ...flags, ...args.slice(index)])]
 }
 function run(args: string[]) {
-  const result = spawnSync(argv(args)[0]!, argv(args).slice(1), { encoding: 'utf8', cwd: rpxDir, timeout: 10_000 })
+  const result = spawnSync(argv(args)[0]!, argv(args).slice(1), { encoding: 'utf8', cwd: rpxDir, timeout: scaledTimeout(10_000) })
   return { exitCode: result.status ?? -1, stdout: result.stdout, stderr: result.stderr }
 }
 async function runAsync(args: string[]) {
@@ -53,7 +54,7 @@ async function boot(discoveredPort?: number) {
 const handle = await runDaemon({ rpxDir: Bun.argv[2], registryDir: Bun.argv[3], https: false, httpPort: 0, hostname: '127.0.0.1', onDemand: true, gcIntervalMs: 60000, verbose: false, ${discoveredPort ? `supervisorOptions: { discoverPorts: async () => [${discoveredPort}] },` : ''} })
 await handle.done`)
   daemon = Bun.spawn([process.execPath, script, rpxDir, registryDir], { stdout: 'ignore', stderr: 'ignore' })
-  const deadline = Date.now() + 5000
+  const deadline = scaledDeadline(5000)
   while (Date.now() < deadline) {
     if (await fsp.access(join(rpxDir, 'daemon.state.json')).then(() => true).catch(() => false)) return
     await Bun.sleep(25)
@@ -68,7 +69,7 @@ async function bootWithPorts(httpPort: number, httpsPort: number) {
     + 'await handle.done\n'
   await fsp.writeFile(script, source)
   daemon = Bun.spawn([process.execPath, script, rpxDir, registryDir, String(httpPort), String(httpsPort)], { stdout: 'ignore', stderr: 'ignore' })
-  const deadline = Date.now() + 5000
+  const deadline = scaledDeadline(5000)
   while (Date.now() < deadline) {
     if (await fsp.access(join(rpxDir, 'daemon.state.json')).then(() => true).catch(() => false)) return
     await Bun.sleep(25)
@@ -104,7 +105,7 @@ function sites() {
   return JSON.parse(result.stdout)
 }
 async function waitForState(uid: string, state: string) {
-  const deadline = Date.now() + 5000
+  const deadline = scaledDeadline(5000)
   do {
     const entry = sites().find((item: { uid: string }) => item.uid === uid)
     if (entry?.state === state) return entry
@@ -126,8 +127,8 @@ describe('CLI daemon auto-upgrade', () => {
   afterEach(async () => {
     const pid = Number.parseInt(await fsp.readFile(join(rpxDir, 'daemon.pid'), 'utf8').catch(() => ''), 10)
     if (Number.isInteger(pid) && pid > 0 && pid !== process.pid)
-      spawnSync(process.execPath, [CLI, 'daemon:stop', '--rpx-dir', rpxDir], { encoding: 'utf8', cwd: rpxDir, timeout: 10_000 })
-  }, 20_000)
+      spawnSync(process.execPath, [CLI, 'daemon:stop', '--rpx-dir', rpxDir], { encoding: 'utf8', cwd: rpxDir, timeout: scaledTimeout(10_000) })
+  }, scaledTimeout(20_000))
 
   test('upgrades an idle outdated daemon before a connected command continues', async () => {
     await configureReplacementDaemon()
@@ -142,7 +143,7 @@ describe('CLI daemon auto-upgrade', () => {
     expect(after.pid).not.toBe(before.pid)
     expect(after.instanceId).not.toBe(before.instanceId)
     expect(after.version).toBe(version)
-  }, 20_000)
+  }, scaledTimeout(20_000))
 
   test('daemon:start upgrades an idle outdated daemon', async () => {
     await configureReplacementDaemon()
@@ -155,7 +156,7 @@ describe('CLI daemon auto-upgrade', () => {
     const after = JSON.parse(await fsp.readFile(join(rpxDir, 'daemon.state.json'), 'utf8'))
     expect(after.pid).not.toBe(before.pid)
     expect(after.version).toBe(version)
-  }, 20_000)
+  }, scaledTimeout(20_000))
 
   test('daemon:status remains read-only for an outdated daemon and does not start an absent one', async () => {
     expect(run(['daemon:status']).stdout).toContain('rpx daemon: not running')
@@ -171,7 +172,7 @@ describe('CLI daemon auto-upgrade', () => {
     const after = JSON.parse(await fsp.readFile(join(rpxDir, 'daemon.state.json'), 'utf8'))
     expect(after.pid).toBe(before.pid)
     expect(after.version).toBe('0.0.1')
-  }, 20_000)
+  }, scaledTimeout(20_000))
 
   test('runs upgrade preflight before register mutates the persistent registry', async () => {
     await boot()
@@ -182,7 +183,7 @@ describe('CLI daemon auto-upgrade', () => {
     expect(result.exitCode).not.toBe(0)
     expect(result.stderr).toContain('listenPortStart')
     expect(await fsp.readdir(registryDir).catch(() => [])).toEqual([])
-  }, 20_000)
+  }, scaledTimeout(20_000))
 
   test('keeps an outdated daemon while a managed service is running', async () => {
     await configureReplacementDaemon()
@@ -204,7 +205,7 @@ describe('CLI daemon auto-upgrade', () => {
     const after = JSON.parse(await fsp.readFile(join(rpxDir, 'daemon.state.json'), 'utf8'))
     expect(after.pid).toBe(before.pid)
     expect(after.instanceId).toBe(before.instanceId)
-  }, 20_000)
+  }, scaledTimeout(20_000))
 
   test('does not upgrade an outdated daemon for local logs', async () => {
     await configureReplacementDaemon()
@@ -222,7 +223,7 @@ describe('CLI daemon auto-upgrade', () => {
     expect(result.stderr).not.toContain('daemon upgrade')
     const after = JSON.parse(await fsp.readFile(join(rpxDir, 'daemon.state.json'), 'utf8'))
     expect(after.pid).toBe(before.pid)
-  }, 20_000)
+  }, scaledTimeout(20_000))
 
   test('upgrades a legacy idle daemon and preserves persistent registrations', async () => {
     await configureReplacementDaemon()
@@ -243,7 +244,7 @@ describe('CLI daemon auto-upgrade', () => {
     const { sleepingSinceAt: _beforeSleeping, pid: _beforePid, from: _beforeFrom, ...beforeDefinition } = beforeRecord
     const { sleepingSinceAt: _afterSleeping, pid: _afterPid, from: _afterFrom, ...afterDefinition } = afterRecord
     expect(afterDefinition).toEqual(beforeDefinition)
-  }, 20_000)
+  }, scaledTimeout(20_000))
 })
 
 describe('uid lifecycle CLI against real daemon', () => {
@@ -275,7 +276,7 @@ describe('uid lifecycle CLI against real daemon', () => {
     expect(sites()[0].state).toBe('sleeping')
     expect(run(['unregister', 'worker']).exitCode).toBe(0)
     expect(sites()).toEqual([])
-  }, 30_000)
+  }, scaledTimeout(30_000))
 
   test('lifecycle JSON uses publicUrl without the legacy url field', async () => {
     const port = freePort()
@@ -300,7 +301,7 @@ describe('uid lifecycle CLI against real daemon', () => {
       expect(row).not.toHaveProperty('url')
     }
     expect(JSON.parse(started.stdout).publicUrl).toBe(registerRow.publicUrl)
-  }, 30_000)
+  }, scaledTimeout(30_000))
 
   test('ps reports daemon and selected service process trees', async () => {
     const port = freePort()
@@ -326,7 +327,7 @@ describe('uid lifecycle CLI against real daemon', () => {
     expect(serviceResult.exitCode, serviceResult.stderr).toBe(0)
     expect(JSON.parse(serviceResult.stdout)).toMatchObject({ rootPid: running.pid, processCount: expect.any(Number) })
     expect(run(['ps', 'worker']).stdout).toMatch(/worker\s+pid=\d+\s+children=\d+\s+cpu=\d+\.\d%\s+rss=/)
-  }, 20_000)
+  }, scaledTimeout(20_000))
 
   test('ephemeral synchronous launch failure exits nonzero without a success message', async () => {
     await boot()
@@ -356,7 +357,7 @@ describe('uid lifecycle CLI against real daemon', () => {
     expect(run(['stop', '--listen-port', String(entry.listen.resolvedPort)]).exitCode).toBe(0)
     expect(sites()).toEqual([])
     expect(run(['start', entry.uid]).exitCode).not.toBe(0)
-  }, 20_000)
+  }, scaledTimeout(20_000))
 
   test('config start includes ephemeral items in declaration order and stops after launch failure', async () => {
     const port = freePort()
@@ -380,7 +381,7 @@ describe('uid lifecycle CLI against real daemon', () => {
     const ephemeral = entries.find((entry: { persistence: string }) => entry.persistence === 'ephemeral')
     expect(ephemeral).toBeDefined()
     expect((await waitForState(ephemeral.uid, 'running')).state).toBe('running')
-  }, 20_000)
+  }, scaledTimeout(20_000))
 
   test('config start launches a local ref prerequisite before its dependent', async () => {
     const apiPort = freePort()
@@ -405,7 +406,7 @@ describe('uid lifecycle CLI against real daemon', () => {
     expect(web?.dependsOn).toEqual([{ uid: api?.uid, alias: 'api' }])
     await waitForState(api.uid, 'running')
     await waitForState(web.uid, 'running')
-  }, 20_000)
+  }, scaledTimeout(20_000))
 
   test('includes active static routes in running output and rejects static process actions', async () => {
     await boot()
@@ -420,7 +421,7 @@ describe('uid lifecycle CLI against real daemon', () => {
     expect(shared.exitCode).not.toBe(0)
     expect(shared.stderr).toContain('not_found')
     expect(run(['unregister', 'static.localhost']).exitCode).toBe(0)
-  }, 15_000)
+  }, scaledTimeout(15_000))
 
   test('selects domain services by the daemon configured shared ports', async () => {
     const httpPort = freePort()
@@ -432,18 +433,18 @@ describe('uid lifecycle CLI against real daemon', () => {
     expect(selected.stderr).not.toContain('not_found')
     const defaultPort = run(['logs', '--listen-port', '80'])
     expect({ exitCode: defaultPort.exitCode, stderr: defaultPort.stderr }).toEqual({ exitCode: 1, stderr: expect.stringContaining('not_found') })
-  }, 15_000)
+  }, scaledTimeout(15_000))
 })
 
 describe('detached daemon:start', () => {
   async function stopDetached(): Promise<void> {
     const pid = Number.parseInt(await fsp.readFile(join(rpxDir, 'daemon.pid'), 'utf8').catch(() => ''), 10)
     // daemon:stop does not accept --registry-dir, so bypass argv()/run().
-    const result = spawnSync(process.execPath, [CLI, 'daemon:stop', '--rpx-dir', rpxDir], { encoding: 'utf8', cwd: rpxDir, timeout: 10_000 })
+    const result = spawnSync(process.execPath, [CLI, 'daemon:stop', '--rpx-dir', rpxDir], { encoding: 'utf8', cwd: rpxDir, timeout: scaledTimeout(10_000) })
     expect(result.status, `stdout=${result.stdout} stderr=${result.stderr}`).toBe(0)
     // The daemon can exit before its asynchronous lock cleanup completes. The
     // process lifecycle is what matters here; afterEach removes the temp dir.
-    const deadline = Date.now() + 5000
+    const deadline = scaledDeadline(5000)
     while (Date.now() < deadline) {
       if (!isPidAlive(pid)) return
       await Bun.sleep(25)
@@ -480,7 +481,7 @@ describe('detached daemon:start', () => {
       expect(state.version).toBe(version)
 
       let dashboard: { management?: { port?: number } } | null = null
-      const dashboardDeadline = Date.now() + 5000
+      const dashboardDeadline = scaledDeadline(5000)
       while (Date.now() < dashboardDeadline && !dashboard) {
         dashboard = await fsp.readFile(join(rpxDir, 'dashboard.json'), 'utf8').then(JSON.parse).catch(() => null)
         if (!dashboard) await Bun.sleep(25)
@@ -507,7 +508,7 @@ describe('detached daemon:start', () => {
     finally {
       await stopDetached()
     }
-  }, 30_000)
+  }, scaledTimeout(30_000))
 
   test('daemon:restart stops a running daemon before starting its replacement', async () => {
     try {
@@ -526,7 +527,7 @@ describe('detached daemon:start', () => {
     finally {
       await stopDetached()
     }
-  }, 30_000)
+  }, scaledTimeout(30_000))
 
   test('daemon:restart starts the daemon when it is not running', async () => {
     try {
@@ -540,7 +541,7 @@ describe('detached daemon:start', () => {
     finally {
       await stopDetached()
     }
-  }, 30_000)
+  }, scaledTimeout(30_000))
 
   test('daemon:restart resolves a relative rpx directory from the caller cwd', async () => {
     try {
@@ -550,7 +551,7 @@ describe('detached daemon:start', () => {
       const invoke = (command: string) => spawnSync(process.execPath, [CLI, command, '--rpx-dir', relativeRpxDir, '--registry-dir', relativeRegistryDir], {
         encoding: 'utf8',
         cwd: tmpdir(),
-        timeout: 30_000,
+        timeout: scaledTimeout(30_000),
       })
       const started = invoke('daemon:start')
       expect(started.status, started.stderr).toBe(0)
@@ -565,7 +566,7 @@ describe('detached daemon:start', () => {
     finally {
       await stopDetached()
     }
-  }, 40_000)
+  }, scaledTimeout(40_000))
 
   test('daemon:start reports startup failure with a daemon.log tail instead of hanging', async () => {
     try {
@@ -580,7 +581,7 @@ describe('detached daemon:start', () => {
     finally {
       await stopDetached()
     }
-  }, 15_000)
+  }, scaledTimeout(15_000))
 
   test('--foreground serves in-process and exits cleanly on SIGTERM', async () => {
     const child = Bun.spawn(argv(['daemon:start', '--foreground', '--https-port', '0', '--http-port', '0']), {
@@ -589,7 +590,7 @@ describe('detached daemon:start', () => {
       stderr: 'ignore',
     })
     try {
-      const deadline = Date.now() + 10_000
+      const deadline = scaledDeadline(10_000)
       while (Date.now() < deadline) {
         if (await fsp.access(join(rpxDir, 'daemon.state.json')).then(() => true).catch(() => false)) break
         await Bun.sleep(25)
@@ -606,7 +607,7 @@ describe('detached daemon:start', () => {
       // The async shutdown chain releases the pid lock (poll briefly for slow
       // DNS teardown); a stale lock is reaped by daemon:stop regardless.
       let gone = await (async () => {
-        const deadline = Date.now() + 1000
+        const deadline = scaledDeadline(1000)
         while (Date.now() < deadline) {
           if (!await fsp.access(join(rpxDir, 'daemon.pid')).then(() => true).catch(() => false)) return true
           await Bun.sleep(25)
@@ -616,7 +617,7 @@ describe('detached daemon:start', () => {
       if (!gone) {
         // daemon:stop has no --registry-dir option, so invoke without the
         // shared argv() flags.
-        const reaped = spawnSync(process.execPath, [CLI, 'daemon:stop', '--rpx-dir', rpxDir], { encoding: 'utf8', cwd: rpxDir, timeout: 10_000 })
+        const reaped = spawnSync(process.execPath, [CLI, 'daemon:stop', '--rpx-dir', rpxDir], { encoding: 'utf8', cwd: rpxDir, timeout: scaledTimeout(10_000) })
         expect(reaped.status, `stdout=${reaped.stdout} stderr=${reaped.stderr}`).toBe(0)
         gone = !await fsp.access(join(rpxDir, 'daemon.pid')).then(() => true).catch(() => false)
       }
@@ -626,7 +627,7 @@ describe('detached daemon:start', () => {
       child.kill('SIGKILL')
       await stopDetached()
     }
-  }, 20_000)
+  }, scaledTimeout(20_000))
 })
 
 describe('control snapshot and failure boundaries', () => {
@@ -654,7 +655,7 @@ describe('control snapshot and failure boundaries', () => {
         }
       }
       finally { busy = false }
-    }, 10)
+    }, scaledTimeout(10))
     try {
       const result = await runAsync(['unregister', 'worker'])
       expect(result.exitCode).not.toBe(0)
@@ -686,7 +687,7 @@ describe('control snapshot and failure boundaries', () => {
         }
       }
       finally { busy = false }
-    }, 10)
+    }, scaledTimeout(10))
     try {
       const result = await runAsync(['stop', 'worker'])
       expect(result.exitCode).not.toBe(0)
@@ -697,7 +698,7 @@ describe('control snapshot and failure boundaries', () => {
       expect(statuses).toBe(1)
     }
     finally { clearInterval(timer) }
-  }, 10_000)
+  }, scaledTimeout(10_000))
 
   test('timeout and unavailable status never report lifecycle success or mutate definitions', async () => {
     const uid = 'b'.repeat(32)
@@ -715,5 +716,5 @@ describe('control snapshot and failure boundaries', () => {
     expect(result.stderr).toContain('dependency_failed')
     const persisted = JSON.parse(await fsp.readFile(join(registryDir, `${uid}.json`), 'utf8'))
     expect(persisted.generation).toBe(1)
-  }, 15_000)
+  }, scaledTimeout(15_000))
 })

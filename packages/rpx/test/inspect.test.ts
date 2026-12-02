@@ -9,6 +9,7 @@ import { buildInspectReport, collectInspectReport, INSPECT_SCHEMA_VERSION, inspe
 import type { ServiceView } from '../src/service-selector'
 import type { PersistentServiceRecord } from '../src/service-identity'
 import { createPersistentService } from '../src/registry'
+import { scaledDeadline, scaledTimeout } from './test-timing'
 
 const CLI = path.join(import.meta.dir, '..', 'bin', 'cli.ts')
 const INSPECT_SOURCE = path.join(import.meta.dir, '..', 'src', 'inspect.ts')
@@ -29,11 +30,11 @@ function run(args: string[], cwd = rpxDir) {
   const separator = args.indexOf('--')
   const flags = ['--rpx-dir', rpxDir, '--registry-dir', registryDir]
   const argv = separator < 0 ? [...args, ...flags] : [...args.slice(0, separator), ...flags, ...args.slice(separator)]
-  const result = spawnSync(process.execPath, [CLI, ...argv], { encoding: 'utf8', cwd, timeout: 10_000 })
+  const result = spawnSync(process.execPath, [CLI, ...argv], { encoding: 'utf8', cwd, timeout: scaledTimeout(10_000) })
   return { exitCode: result.status ?? -1, stdout: result.stdout, stderr: result.stderr }
 }
 function runStandalone(args: string[], cwd = rpxDir) {
-  const result = spawnSync(process.execPath, [CLI, ...args], { encoding: 'utf8', cwd, timeout: 10_000 })
+  const result = spawnSync(process.execPath, [CLI, ...args], { encoding: 'utf8', cwd, timeout: scaledTimeout(10_000) })
   return { exitCode: result.status ?? -1, stdout: result.stdout, stderr: result.stderr }
 }
 async function seed(uid: string, fields: Partial<PersistentServiceRecord> = {}) {
@@ -74,7 +75,7 @@ async function spawnStatusResponder(instanceId: string): Promise<{ pid: number, 
   const reader = child.stdout.getReader()
   const decoder = new TextDecoder()
   let output = ''
-  const deadline = Date.now() + 5000
+  const deadline = scaledDeadline(5000)
   while (Date.now() < deadline && !output.includes('ready')) {
     const chunk = await Promise.race([
       reader.read(),
@@ -144,7 +145,9 @@ describe('rpx inspect command', () => {
     expect(text.exitCode).toBe(0)
     expect(text.stdout).toContain('id=alpha')
     expect(text.stdout).not.toContain('id=beta')
-  })
+    // Six selectors times two CLI spawns: budget for emulated runs, where each
+    // spawn costs seconds.
+  }, scaledTimeout(30_000))
 
   it('rejects unknown, ambiguous and malformed selectors without a fatal state change', async () => {
     await seed(a, { id: 'alpha' })
@@ -189,7 +192,7 @@ describe('rpx inspect command', () => {
       expect(controlDir.filter(name => name.endsWith('.execution.json'))).toEqual([])
     }
     finally { await stub.stop() }
-  })
+  }, scaledTimeout(20_000))
 
   it('reports a running daemon that cannot answer status as unavailable, not fatal', async () => {
     await seed(a, { id: 'alpha' })
