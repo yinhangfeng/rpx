@@ -30,8 +30,8 @@ on `main`:
 1. it refuses to run unless the tree is clean and `main` matches `origin/main`;
 2. it creates `prerelease/<preid>-<timestamp>` from `main`;
 3. `bumpx` bumps, regenerates the changelog and tags **on that branch**;
-4. it pushes the branch and the tag, so the tag keeps the commit alive;
-5. it returns to `main` and deletes the branch locally and on origin.
+4. it pushes the tag, so the tag keeps the commit alive;
+5. it returns to `main` and deletes the branch.
 
 `main` never sees the version bump, so its history stays a straight line of
 features plus one `chore: release` per shipped stable version.
@@ -39,6 +39,20 @@ features plus one `chore: release` per shipped stable version.
 Prereleases publish under their own dist-tag — `-alpha.N` → `alpha`, any other
 prerelease → `next`, stable → `latest` — so `npm i @vuact/rpx` never picks up an
 unfinished build.
+
+### Version numbering
+
+The number comes from the tags, not from `main`. `main` always advertises the
+last stable version, so bumpx alone would produce the same `0.12.2-alpha.0`
+every time; the script reads the highest existing `v<next>-<preid>.N` tag and
+tells bumpx to continue after it (`alpha.0` → `alpha.1`).
+
+### Interrupted runs
+
+The tag push is retried with backoff, because a dropped connection must not
+abort a release half-way. If a run dies after the tag was created but before it
+reached origin, running `bun run release:alpha` again finds that tag and pushes
+it instead of cutting a second version. `main` is untouched either way.
 
 ## Why the split is enforced
 
