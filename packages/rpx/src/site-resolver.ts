@@ -72,6 +72,8 @@ export interface ResolvedSite {
   sleepingSinceAt?: string
   /** Fixed upstream requested by a registry definition. */
   upstreamPort?: number
+  /** Dashboard-picked upstream overlay (runtime, not a definition field). */
+  pinnedUpstreamPort?: number
   /** Optional dedicated public listener. */
   listen?: false | ListenerTarget
   /** Starting port for automatic listener allocation; not a claim or selector. */
@@ -561,7 +563,8 @@ export function resolvedSiteFromRegistry(entry: ManagedRegistryEntry): ResolvedS
       env: entry.env,
       idleTimeoutMs: entry.idleTimeoutMs,
       checkCwdOnIdle: entry.checkCwdOnIdle,
-      upstreamPort: entry.upstreamPort,
+      // A dashboard pin behaves like a fixed upstream for this run.
+      upstreamPort: entry.upstreamPort ?? entry.pinnedUpstreamPort,
       listenPortStart: entry.listenPortStart,
       routes: entry.routes,
       selfRegisters: entry.selfRegisters,
@@ -584,7 +587,10 @@ export function resolvedSiteFromRegistry(entry: ManagedRegistryEntry): ResolvedS
     generation: entry.generation,
     checkCwdOnIdle: entry.checkCwdOnIdle,
     sleepingSinceAt: entry.sleepingSinceAt,
-    upstreamPort: entry.upstreamPort,
+    upstreamPort: entry.upstreamPort ?? entry.pinnedUpstreamPort,
+    // The dashboard pin is only in effect when the definition has no fixed
+    // upstream of its own; the supervisor checks ownership only for this pin.
+    pinnedUpstreamPort: entry.upstreamPort === undefined ? entry.pinnedUpstreamPort : undefined,
     listen: entry.listen,
   }
 }

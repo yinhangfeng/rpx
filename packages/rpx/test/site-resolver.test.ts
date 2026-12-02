@@ -46,6 +46,25 @@ describe('resolvedSiteFromRegistry', () => {
     expect(resolvedSiteFromRegistry(entry).idleTimeoutMs).toBe(idleTimeoutMs ?? 900_000)
   })
 
+  it('uses a dashboard pin as the effective upstream only when the definition sets none', () => {
+    const base: ManagedRegistryEntry = {
+      uid: UID,
+      kind: 'managed',
+      persistence: 'persistent',
+      cwd: '/srv/app',
+      command: ['bun', 'dev'],
+      generation: 1,
+      createdAt: '2026-09-13T00:00:00.000Z',
+    }
+    const pinned = resolvedSiteFromRegistry({ ...base, pinnedUpstreamPort: 8000 })
+    expect(pinned.upstreamPort).toBe(8000)
+    expect(pinned.pinnedUpstreamPort).toBe(8000)
+    // A definition port wins; the stale pin is not effective and is not checked.
+    const fixed = resolvedSiteFromRegistry({ ...base, upstreamPort: 3000, pinnedUpstreamPort: 8000 })
+    expect(fixed.upstreamPort).toBe(3000)
+    expect(fixed.pinnedUpstreamPort).toBeUndefined()
+  })
+
   it('carries API type and defaults legacy registry records to web', () => {
     const api = resolvedSiteFromRegistry({
       uid: UID,

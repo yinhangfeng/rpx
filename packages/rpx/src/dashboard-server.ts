@@ -46,10 +46,24 @@ function localHostSet(): Set<string> {
 }
 
 export const ACTION_HEADER = 'x-rpx-action'
-export const ACTION_VERBS = ['start', 'restart', 'stop'] as const
+export const ACTION_VERBS = ['start', 'restart', 'stop', 'pin-upstream'] as const
 export type ActionVerb = (typeof ACTION_VERBS)[number]
 
 export type ActionResult = { ok: true, changed?: boolean } | { status: number; error: string }
+
+/**
+ * Parse the `port` query parameter of a `pin-upstream` action: a concrete port
+ * pins it, `auto` returns the service to discovery, anything else is invalid.
+ */
+function parseUpstreamPort(value: string | null): number | null | undefined {
+  if (value === 'auto')
+    return null
+  // A missing value is invalid: an accidental request must not clear a pin.
+  if (value === null || !/^\d+$/.test(value))
+    return undefined
+  const port = Number(value)
+  return port >= 1 && port <= 65535 ? port : undefined
+}
 
 const NO_STORE_JSON = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }
 
@@ -232,7 +246,7 @@ export interface DashboardSiteDeps {
   /** Absolute log path for a uid; return undefined when the site has none. */
   logPathFor?: (uid: ServiceUid) => string | undefined
   /** Run a mutating action (daemon mode only). */
-  action?: (uid: ServiceUid, verb: ActionVerb) => Promise<ActionResult>
+  action?: (uid: ServiceUid, verb: ActionVerb, upstreamPort?: number | null) => Promise<ActionResult>
   /** Rebind or clear one dependency alias (daemon mode only). */
   setDependency?: (uid: ServiceUid, input: DependencyBindingInput) => Promise<ActionResult>
 }
@@ -343,7 +357,7 @@ export function createDashboardSiteMiddleware(deps: DashboardSiteDeps): (req: Re
       return createLogStreamResponse({ logPath, tailLines: deps.config.tailLines, signal: req.signal })
     }
 
-    const actionMatch = /^\/action\/([a-z]+)$/.exec(rest)
+    const actionMatch = /^\/action\/([a-z-]+)$/.exec(rest)
     if (actionMatch) {
       if (deps.mode !== 'daemon' || !deps.action)
         return json({ error: 'actions unavailable in this mode' }, 405)
@@ -354,10 +368,13 @@ export function createDashboardSiteMiddleware(deps: DashboardSiteDeps): (req: Re
         return json({ error: 'POST required' }, 405)
       if (req.headers.get(ACTION_HEADER) !== '1')
         return json({ error: `missing ${ACTION_HEADER} header` }, 403)
+      const upstreamPort = verbRaw === 'pin-upstream' ? parseUpstreamPort(url.searchParams.get('port')) : undefined
+      if (verbRaw === 'pin-upstream' && upstreamPort === undefined)
+        return json({ error: 'invalid port' }, 400)
       const status = await deps.resolveSite(hostOf(req))
       if (!status)
         return notFound('no service for this host')
-      const result = await deps.action(status.uid as ServiceUid, verbRaw)
+      const result = await deps.action(status.uid as ServiceUid, verbRaw, upstreamPort)
       if (!('ok' in result))
         return json({ error: result.error }, result.status)
       return json({ ok: true })
@@ -380,7 +397,7 @@ export interface ManagementListenerDeps {
   globalResources: () => Promise<ProcessTreeResourceDto>
   siteResources: (uid: ServiceUid) => Promise<ProcessTreeResourceDto>
   logPathFor: (uid: ServiceUid) => string | undefined
-  action: (uid: ServiceUid, verb: ActionVerb) => Promise<ActionResult>
+  action: (uid: ServiceUid, verb: ActionVerb, upstreamPort?: number | null) => Promise<ActionResult>
   /** Absent on embedders that do not offer dependency editing; the route 405s. */
   setDependency?: (uid: ServiceUid, input: DependencyBindingInput) => Promise<ActionResult>
   caCertPem: string
@@ -527,7 +544,7 @@ export async function startManagementListener(deps: ManagementListenerDeps): Pro
       return createLogStreamResponse({ logPath, tailLines: deps.config.tailLines, signal: req.signal })
     }
 
-    const actionMatch = /^\/api\/sites\/([^/]+)\/action\/([a-z]+)$/.exec(pathname)
+    const actionMatch = /^\/api\/sites\/([^/]+)\/action\/([a-z-]+)$/.exec(pathname)
     if (actionMatch) {
       const [, uidRaw, verbRaw] = actionMatch
       if (!isActionVerb(verbRaw!))
@@ -536,7 +553,10 @@ export async function startManagementListener(deps: ManagementListenerDeps): Pro
         return json({ error: 'POST required' }, 405)
       if (req.headers.get(ACTION_HEADER) !== '1')
         return json({ error: `missing ${ACTION_HEADER} header` }, 403)
-      const result = await deps.action(decodeURIComponent(uidRaw!) as ServiceUid, verbRaw)
+      const upstreamPort = verbRaw === 'pin-upstream' ? parseUpstreamPort(url.searchParams.get('port')) : undefined
+      if (verbRaw === 'pin-upstream' && upstreamPort === undefined)
+        return json({ error: 'invalid port' }, 400)
+      const result = await deps.action(decodeURIComponent(uidRaw!) as ServiceUid, verbRaw, upstreamPort)
       if (!('ok' in result))
         return json({ error: result.error }, result.status)
       return json({ ok: true })

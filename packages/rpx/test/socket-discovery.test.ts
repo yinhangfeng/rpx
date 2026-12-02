@@ -2,7 +2,7 @@ import { describe, expect, it } from 'bun:test'
 import * as fsp from 'node:fs/promises'
 import * as os from 'node:os'
 import { join } from 'node:path'
-import { discoverChildHttpPorts } from '../src/socket-discovery'
+import { classifyHttpProbe, discoverChildHttpPorts, discoverChildHttpPortsDetailed } from '../src/socket-discovery'
 
 describe('discoverChildHttpPorts', () => {
   it('finds only listening HTTP sockets owned by the process tree', async () => {
@@ -75,5 +75,59 @@ describe('discoverChildHttpPorts', () => {
         runCommand: run(ps, lsof), probe: async port => port === 5173,
       })).toEqual([5173])
     })
+  })
+})
+
+describe('upstream classification', () => {
+  it('treats an HTML root document as the app', () => {
+    expect(classifyHttpProbe({ status: 200, contentType: 'text/html; charset=utf-8', html: true })).toBe('web')
+    expect(classifyHttpProbe({ status: 302, contentType: '', html: true })).toBe('web')
+  })
+
+  it('recognizes JSON roots and auxiliary servers', () => {
+    expect(classifyHttpProbe({ status: 200, contentType: 'application/json', html: false })).toBe('json')
+    expect(classifyHttpProbe({ status: 400, contentType: 'text/plain', html: false })).toBe('other')
+    expect(classifyHttpProbe({ status: 500, contentType: 'text/html', html: true })).toBe('other')
+  })
+
+  it('returns every candidate port with its classification, sorted', async () => {
+    const root = await fsp.mkdtemp(join(os.tmpdir(), 'rpx-proc-'))
+    await fsp.mkdir(join(root, '10/task/10'), { recursive: true })
+    await fsp.mkdir(join(root, '10/fd'), { recursive: true })
+    await fsp.mkdir(join(root, '11/task/11'), { recursive: true })
+    await fsp.mkdir(join(root, '11/fd'), { recursive: true })
+    await fsp.mkdir(join(root, 'net'), { recursive: true })
+    await fsp.writeFile(join(root, '10/task/10/children'), '11')
+    await fsp.writeFile(join(root, '11/task/11/children'), '')
+    await fsp.symlink('socket:[123]', join(root, '11/fd/5'), 'file')
+    await fsp.symlink('socket:[124]', join(root, '11/fd/6'), 'file')
+    await fsp.writeFile(join(root, 'net/tcp'), 'h\n   0: 0100007F:1F40 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1001        0 123 1 0000000000000000 100 0 0 10 0\n   0: 0100007F:162E 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1001        0 124 1 0000000000000000 100 0 0 10 0\n', 'utf8')
+    await fsp.writeFile(join(root, 'net/tcp6'), 'h\n', 'utf8')
+    const found = await discoverChildHttpPortsDetailed(10, {
+      procRoot: root,
+      probeDetail: async (port) => {
+        if (port === 8000)
+          return { status: 200, contentType: 'text/html', html: true }
+        if (port === 5678)
+          return { status: 400, contentType: 'text/plain', html: false }
+        return null
+      },
+    })
+    expect(found).toEqual([{ port: 5678, kind: 'other' }, { port: 8000, kind: 'web' }])
+    await fsp.rm(root, { recursive: true, force: true })
+  })
+
+  it('keeps listeners as unclassified candidates when every probe fails', async () => {
+    const root = await fsp.mkdtemp(join(os.tmpdir(), 'rpx-proc-'))
+    await fsp.mkdir(join(root, '10/task/10'), { recursive: true })
+    await fsp.mkdir(join(root, '10/fd'), { recursive: true })
+    await fsp.mkdir(join(root, 'net'), { recursive: true })
+    await fsp.writeFile(join(root, '10/task/10/children'), '')
+    await fsp.symlink('socket:[123]', join(root, '10/fd/5'), 'file')
+    await fsp.writeFile(join(root, 'net/tcp'), 'h\n   0: 0100007F:1F40 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1001        0 123 1 0000000000000000 100 0 0 10 0\n', 'utf8')
+    await fsp.writeFile(join(root, 'net/tcp6'), 'h\n', 'utf8')
+    const found = await discoverChildHttpPortsDetailed(10, { procRoot: root, probeDetail: async () => null })
+    expect(found).toEqual([{ port: 8000, kind: 'other' }])
+    await fsp.rm(root, { recursive: true, force: true })
   })
 })

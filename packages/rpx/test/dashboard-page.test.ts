@@ -66,6 +66,29 @@ describe('renderDashboardHtml', () => {
     expect(html).toContain('height: clamp(360px, 60vh, 800px)')
   })
 
+  it('renders discovered upstream candidates with a switch control', async () => {
+    const html = await htmlOf(renderDashboardHtml({
+      scope: 'site',
+      bootstrap: {
+        scope: 'site',
+        status: {
+          ...siteBootstrap.status,
+          upstreams: [
+            { port: 5678, kind: 'other', selected: false, pinned: false },
+            { port: 8000, kind: 'web', selected: true, pinned: true },
+          ],
+        },
+      },
+      sitePath: '/__rpx__',
+    }))
+    // The detail body is rendered client-side from the bootstrap DTO.
+    expect(html).toContain('"upstreams":[{"port":5678,"kind":"other","selected":false,"pinned":false},{"port":8000,"kind":"web","selected":true,"pinned":true}]')
+    expect(html).toContain('data-region="upstreams"')
+    expect(html).toContain('data-upstream="')
+    expect(html).toContain('data-upstream="auto"')
+    expect(html).toContain('pin-upstream')
+  })
+
   it('renders the services table only in global scope', async () => {
     const globalPage = await htmlOf(renderDashboardHtml({
       scope: 'global',

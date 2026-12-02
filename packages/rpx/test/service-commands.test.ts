@@ -56,6 +56,25 @@ describe('service commands', () => {
     expect((await readAll(registryDir))[0]).toMatchObject({ generation: 2, serviceType: 'api' })
   })
 
+  it('does not treat a dashboard upstream pin as a definition change', async () => {
+    const existing = record()
+    await createPersistentService(existing, { dir: registryDir })
+    const { updatePersistentRuntime } = await import('../src/registry')
+    await updatePersistentRuntime(uid, existing.generation, { pinnedUpstreamPort: 8000 }, { dir: registryDir })
+
+    // Re-applying the same definition must be a no-op: the pin is runtime state,
+    // so a pinned service is not restarted by `rpx start --config`.
+    const result = await commitManagedConfigBatch([
+      { record: record(), operation: 'replace', expectedGeneration: existing.generation },
+    ], deps())
+
+    expect(result).toMatchObject([{ ok: true, uid, action: 'unchanged' }])
+    expect(controls).toEqual([])
+    const stored = (await readAll(registryDir))[0]!
+    expect(stored.pinnedUpstreamPort).toBe(8000)
+    expect(stored.upstreamPort).toBeUndefined()
+  })
+
   it('atomically commits a new managed record and a forced replacement', async () => {
     const existing = record()
     await createPersistentService(existing, { dir: registryDir })
