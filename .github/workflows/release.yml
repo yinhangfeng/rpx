@@ -26,6 +26,34 @@ jobs:
         with:
           fetch-depth: 0
 
+      # Stable versions ship from main; a prerelease is cut on a throwaway branch
+      # by `bun run release:alpha`, so its bump commit is deliberately absent
+      # from main. Enforcing both directions keeps `git log v<stable>` a straight
+      # line of features and stops a prerelease version from landing on main,
+      # where it would advertise an unfinished build as the next release.
+      - name: Check the tag belongs where it should
+        run: |
+          git fetch --no-tags origin main:refs/remotes/origin/main
+          if git merge-base --is-ancestor "$(git rev-parse HEAD)" origin/main; then
+            on_main=1
+          else
+            on_main=0
+          fi
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            if [[ "$on_main" == 1 ]]; then
+              echo "${GITHUB_REF_NAME} is a prerelease but its commit is on main." >&2
+              echo "Cut prereleases with 'bun run release:alpha' so the version bump stays off main." >&2
+              exit 1
+            fi
+            echo "${GITHUB_REF_NAME} is a prerelease shipping from a temporary branch."
+          else
+            if [[ "$on_main" != 1 ]]; then
+              echo "stable tag ${GITHUB_REF_NAME} must point at a commit on main." >&2
+              exit 1
+            fi
+            echo "${GITHUB_REF_NAME} is a stable release from main."
+          fi
+
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:

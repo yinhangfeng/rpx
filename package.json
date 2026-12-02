@@ -55,6 +55,8 @@
     "release:patch": "bunx --bun @stacksjs/bumpx patch --recursive --yes",
     "release:minor": "bunx --bun @stacksjs/bumpx minor --recursive --yes",
     "release:major": "bunx --bun @stacksjs/bumpx major --recursive --yes",
+    "release:alpha": "bun scripts/release-prerelease.ts alpha",
+    "release:beta": "bun scripts/release-prerelease.ts beta",
     "release:vuact": "bunx --bun @stacksjs/bumpx prerelease --preid vuact --recursive --yes",
     "postinstall": "bunx bun-git-hooks",
     "typecheck": "bunx tsc --noEmit",
