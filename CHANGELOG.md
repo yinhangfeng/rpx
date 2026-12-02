@@ -1,5 +1,16 @@
 # Changelog
 
+[Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.12.1...v0.12.2-alpha.0)
+
+## 💚 Continuous Integration
+
+- **release**: continue the prerelease sequence from the tags ([30d8669](https://github.com/yinhangfeng/rpx/commit/30d8669)) _(by yinhangfeng)_
+- **release**: keep prerelease version bumps off main ([72b0b46](https://github.com/yinhangfeng/rpx/commit/72b0b46)) _(by yinhangfeng)_
+
+## Contributors
+
+- _yinhangfeng_
+
 [Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.12.1-alpha.0...v0.12.1)
 
 ## 🐛 Bug Fixes

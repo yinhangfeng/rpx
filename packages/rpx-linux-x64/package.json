@@ -1,6 +1,6 @@
 {
   "name": "@vuact/rpx-linux-x64",
-  "version": "0.12.1",
+  "version": "0.12.2-alpha.0",
   "description": "Prebuilt rpx CLI for linux-x64. Installed automatically by @vuact/rpx.",
   "license": "MIT",
   "homepage": "https://github.com/yinhangfeng/rpx",
