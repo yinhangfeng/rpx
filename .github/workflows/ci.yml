@@ -86,6 +86,13 @@ jobs:
   # The gateway ships as a prebuilt linux-arm64 binary (Raspberry Pi and other
   # aarch64 boxes), so the suite runs once under arm64 emulation. Kept as its
   # own job so the native x64 jobs are not slowed by QEMU.
+  #
+  # Only tests that stay inside one process run here. QEMU user-mode emulation
+  # is not a reliable host for the integration tests that boot a daemon, spawn
+  # the CLI and bind ports: they fail on timing and on process plumbing in ways
+  # that change from run to run, which trains everyone to ignore a red arm64
+  # job. Those files are covered natively by the `test` job; what this job
+  # proves is that the shared logic itself runs on arm64.
   test-arm64:
     runs-on: ubuntu-latest
     continue-on-error: false
@@ -103,8 +110,9 @@ jobs:
         run: |
           docker run --rm --platform linux/arm64 \
             -v "$PWD:/work" -w /work \
+            -e RPX_TEST_TIMEOUT_SCALE=6 \
             oven/bun:1 \
-            sh -c 'uname -m && (command -v openssl >/dev/null || (apt-get update -qq && apt-get install -y -qq openssl >/dev/null)) && bun install && find packages/rpx/test -name "*.test.ts" ! -name "utils.test.ts" ! -name "cli.test.ts" ! -name "daemon.test.ts" -print0 | xargs -0 bun test'
+            sh -c 'uname -m && (command -v openssl >/dev/null || (apt-get update -qq && apt-get install -y -qq openssl >/dev/null)) && bun install && find packages/rpx/test -name "*.test.ts" ! -name "utils.test.ts" ! -name "cli.test.ts" ! -name "daemon.test.ts" ! -name "cli-runtime.test.ts" ! -name "inspect.test.ts" ! -name "daemon-runner.test.ts" -print0 | xargs -0 bun test --timeout 30000'
 
   publish-commit:
     needs: [lint, typecheck, test]
