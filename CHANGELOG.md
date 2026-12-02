@@ -1,5 +1,24 @@
 # Changelog
 
+[Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.12.1-alpha.0...v0.12.1)
+
+## 🐛 Bug Fixes
+
+- **config**: 未启动服务也给出预览与服务面板入口 ([90c6421](https://github.com/yinhangfeng/rpx/commit/90c6421)) _(by yinhangfeng)_
+
+## ✅ Tests
+
+- stop the reaper before asserting its exact call list ([58c225d](https://github.com/yinhangfeng/rpx/commit/58c225d)) _(by yinhangfeng)_
+
+## 💚 Continuous Integration
+
+- make the arm64 job deterministic under QEMU ([2406aa6](https://github.com/yinhangfeng/rpx/commit/2406aa6)) _(by yinhangfeng)_
+- **release**: tag alphas as alpha and make release creation idempotent ([21ba1dc](https://github.com/yinhangfeng/rpx/commit/21ba1dc)) _(by yinhangfeng)_
+
+## Contributors
+
+- _yinhangfeng_
+
 [Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.12.0...v0.12.1-alpha.0)
 
 ## 🐛 Bug Fixes
