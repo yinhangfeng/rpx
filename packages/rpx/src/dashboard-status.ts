@@ -18,6 +18,18 @@ export interface SiteActivityDto {
   lastAccess: number
 }
 
+/**
+ * One HTTP port the managed process opened, as shown in the `/__rpx__` panel.
+ * `selected` marks the port rpx proxies to; `pinned` marks a manual choice that
+ * survives restarts (stored as the service's `upstreamPort`).
+ */
+export interface UpstreamCandidateDto {
+  port: number
+  kind: 'web' | 'json' | 'other'
+  selected: boolean
+  pinned: boolean
+}
+
 export interface SiteCapabilities {
   canStart: boolean
   canRestart: boolean
@@ -63,6 +75,8 @@ export interface SiteStatusDto {
   error?: string
   upstream?: string
   upstreamPort?: number
+  /** Discovered HTTP ports of the managed process, with the current pick. */
+  upstreams?: UpstreamCandidateDto[]
   ports?: Record<string, number>
   pathRewrites?: RegistryEntry['pathRewrites']
   command?: string[]
@@ -117,6 +131,7 @@ export interface BuildSiteStatusInput {
     uptimeMs?: number
     idleMs?: number
     ports?: Record<string, number>
+    upstreams?: UpstreamCandidateDto[]
     error?: string
   }
   activity?: SiteActivitySnapshot
@@ -234,6 +249,8 @@ export function buildSiteStatus(input: BuildSiteStatusInput): SiteStatusDto {
     dto.upstreamPort = entry.upstreamPort
   if (site?.ports && Object.keys(site.ports).length > 0)
     dto.ports = site.ports
+  if (site?.upstreams && site.upstreams.length > 0)
+    dto.upstreams = site.upstreams.map(item => ({ ...item }))
   if (entry.pathRewrites?.length)
     dto.pathRewrites = entry.pathRewrites
   if (entry.command)
@@ -311,7 +328,7 @@ function hasOnlyKeys(value: Record<string, unknown>, keys: readonly string[]): b
 
 const SITE_KEYS = [
   'uid', 'id', 'host', 'kind', 'persistence', 'state', 'pid', 'uptimeMs', 'idleMs',
-  'idleTimeoutMs', 'error', 'upstream', 'upstreamPort', 'ports', 'pathRewrites',
+  'idleTimeoutMs', 'error', 'upstream', 'upstreamPort', 'upstreams', 'ports', 'pathRewrites',
   'command', 'cwd', 'env', 'createdAt', 'generation', 'listener', 'registration', 'publicUrl', 'dashboardUrl', 'relationships',
   'wakeBlocked', 'activity', 'capabilities',
 ]
@@ -320,6 +337,15 @@ const DASHBOARD_STATES: readonly DashboardServiceState[] = ['sleeping', 'startin
 const RELATIONSHIP_TARGET_KEYS = ['uid', 'id', 'host', 'state', 'siteUrl', 'dashboardUrl', 'alias']
 const UNRESOLVED_DEPENDENCY_KEYS = ['selector', 'alias', 'state']
 const RELATIONSHIPS_KEYS = ['dependencies', 'usedBy', 'unresolvedDependencies']
+
+function isUpstreamCandidateDto(value: unknown): boolean {
+  if (!isPlainObject(value) || !hasOnlyKeys(value, ['port', 'kind', 'selected', 'pinned']))
+    return false
+  return typeof value.port === 'number' && Number.isInteger(value.port) && value.port > 0 && value.port <= 65535
+    && (value.kind === 'web' || value.kind === 'json' || value.kind === 'other')
+    && typeof value.selected === 'boolean'
+    && typeof value.pinned === 'boolean'
+}
 
 function isOptionalString(value: unknown): boolean {
   return value === undefined || typeof value === 'string'
@@ -387,6 +413,7 @@ export function isSiteStatusDto(value: unknown): value is SiteStatusDto {
     && typeof value.state === 'string' && DASHBOARD_STATES.includes(value.state as DashboardServiceState)
     && (value.pid === null || typeof value.pid === 'number')
     && (value.registration === undefined || isRegistration(value.registration))
+    && (value.upstreams === undefined || (Array.isArray(value.upstreams) && value.upstreams.every(isUpstreamCandidateDto)))
     && isOptionalString(value.dashboardUrl)
     && (value.relationships === undefined || isRelationshipsDto(value.relationships))
     && (value.wakeBlocked === undefined || isAutoStartGate(value.wakeBlocked))

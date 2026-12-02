@@ -39,6 +39,8 @@ export interface RegistryEntry {
   /** `undefined` inherits the daemon machine default; `true`/`false` are explicit per-service choices. */
   checkCwdOnIdle?: boolean
   upstreamPort?: number
+  /** Dashboard-picked upstream overlay; runtime only, never part of a definition. */
+  pinnedUpstreamPort?: number
   generation?: number
   pendingReplacement?: PersistentServiceRecord['pendingReplacement']
   /** ISO timestamp recorded when the process becomes sleeping; cleared when it runs or the definition changes. */
@@ -73,6 +75,8 @@ export interface ServiceRuntimeFields {
   pid?: RegistryEntry['pid']
   to?: RegistryEntry['to']
   listen?: RegistryEntry['listen']
+  /** Manual upstream choice; present-with-undefined clears a previous pin. */
+  pinnedUpstreamPort?: RegistryEntry['pinnedUpstreamPort']
   sleepingSinceAt?: string
 }
 
@@ -313,6 +317,8 @@ function commonFieldValidation(value: Partial<PersistentServiceRecord> & Pick<Pa
   const serviceTypeOk = value.serviceType === undefined || value.serviceType === 'web' || value.serviceType === 'api'
   const upstreamPortOk = value.upstreamPort === undefined
     || (typeof value.upstreamPort === 'number' && Number.isInteger(value.upstreamPort) && value.upstreamPort > 0 && value.upstreamPort <= 65535)
+  const pinnedUpstreamPortOk = value.pinnedUpstreamPort === undefined
+    || (typeof value.pinnedUpstreamPort === 'number' && Number.isInteger(value.pinnedUpstreamPort) && value.pinnedUpstreamPort > 0 && value.pinnedUpstreamPort <= 65535)
   const listenPortStartOk = value.listenPortStart === undefined
     || (typeof value.listenPortStart === 'number' && Number.isInteger(value.listenPortStart) && value.listenPortStart >= 1024 && value.listenPortStart <= 65535)
   const listenOk = value.listen === undefined || value.listen === false || isListenerTarget(value.listen)
@@ -321,7 +327,7 @@ function commonFieldValidation(value: Partial<PersistentServiceRecord> & Pick<Pa
   const dependsOnSelectorOk = value.dependsOnSelector === undefined
     || (Array.isArray(value.dependsOnSelector) && value.dependsOnSelector.every(item => item && typeof item.selector === 'string'))
 
-  return pidOk && pathOk && envOk && idleOk && checkCwdOk && sleepingSinceOk && routesOk && selfRegistersOk && serviceTypeOk && upstreamPortOk && listenPortStartOk && listenOk && dependsOnOk && dependsOnSelectorOk
+  return pidOk && pathOk && envOk && idleOk && checkCwdOk && sleepingSinceOk && routesOk && selfRegistersOk && serviceTypeOk && upstreamPortOk && pinnedUpstreamPortOk && listenPortStartOk && listenOk && dependsOnOk && dependsOnSelectorOk
 }
 
 function isValidEntry(value: unknown): value is RegistryEntry {
@@ -595,6 +601,7 @@ function stripRuntimeFields(record: PersistentServiceRecord): PersistentServiceR
     from: undefined,
     pid: undefined,
     sleepingSinceAt: undefined,
+    pinnedUpstreamPort: undefined,
   }
 }
 
@@ -909,6 +916,9 @@ export async function withRegistryTransaction<T>(
             createdAt: current.createdAt,
             generation: current.generation + 1,
             listen: normalizeDefinitionListener(current.listen, requested.listen),
+            // A port picked in the dashboard is a user decision, not part of the
+            // config file: re-applying a batch must not silently drop it.
+            pinnedUpstreamPort: current.pinnedUpstreamPort,
             pendingReplacement: undefined,
           }
           if (!isValidPersistentRecord(replacement))
@@ -983,6 +993,8 @@ export async function withRegistryTransaction<T>(
           createdAt: current.createdAt,
           generation: expectedGeneration + 1,
           listen: normalizeDefinitionListener(current.listen, definition.listen),
+          // Keep a dashboard-picked upstream unless the new definition sets one.
+          pinnedUpstreamPort: current.pinnedUpstreamPort,
           pendingReplacement: reservePrevious ? { previous: current } : undefined,
         }
         if (!isValidPersistentRecord(next))
@@ -1048,6 +1060,9 @@ export async function withRegistryTransaction<T>(
           // `sleepingSinceAt` is a partial field: absent leaves it untouched,
           // an explicit value (including undefined) overwrites/clears it.
           ...('sleepingSinceAt' in runtime ? { sleepingSinceAt: runtime.sleepingSinceAt } : {}),
+          // Same partial semantics for the manual upstream pin: `null`-ish
+          // absence keeps the current value, an explicit undefined clears it.
+          ...('pinnedUpstreamPort' in runtime ? { pinnedUpstreamPort: runtime.pinnedUpstreamPort } : {}),
         }
         if (!isValidPersistentRecord(next))
           throw new Error(`invalid persistent runtime update for ${uid}`)

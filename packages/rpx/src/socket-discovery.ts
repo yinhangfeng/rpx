@@ -24,9 +24,57 @@ const defaultRunCommand: RunCommand = async (command, args) => {
   }
 }
 
-const defaultProbe = async (port: number): Promise<boolean> => {
-  try { await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(500) }); return true }
-  catch { return false }
+/**
+ * Coarse guess at what a listening port serves, so the supervisor can pick the
+ * right upstream when a dev command opens more than one HTTP port (e.g. Vite
+ * plus a plugin's companion server).
+ *
+ * - `web` — the root document is HTML: this is the app the user wants to open.
+ * - `json` — the root answers JSON: an API-only backend.
+ * - `other` — anything else (4xx/5xx, plain text, unknown): auxiliary servers.
+ */
+export type UpstreamKind = 'web' | 'json' | 'other'
+
+/** A listening port plus its {@link UpstreamKind} classification. */
+export interface DiscoveredPort {
+  port: number
+  kind: UpstreamKind
+}
+
+/** What `GET /` on a candidate port answered. */
+export interface HttpProbe {
+  status: number
+  contentType: string
+  /** True when the response body opens like an HTML document. */
+  html: boolean
+}
+
+const PROBE_BODY_LIMIT = 2048
+
+const defaultProbeDetail = async (port: number): Promise<HttpProbe | null> => {
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(1_500) })
+    const contentType = response.headers.get('content-type') ?? ''
+    const body = await response.text().catch(() => '')
+    return {
+      status: response.status,
+      contentType,
+      html: /<!doctype\s+html|<html[\s>]/i.test(body.slice(0, PROBE_BODY_LIMIT)),
+    }
+  }
+  catch { return null }
+}
+
+/** Classify one probe answer into an {@link UpstreamKind}. */
+export function classifyHttpProbe(probe: HttpProbe): UpstreamKind {
+  if (probe.status >= 200 && probe.status < 400) {
+    const type = probe.contentType.toLowerCase()
+    if (type.includes('text/html') || probe.html)
+      return 'web'
+    if (type.includes('application/json'))
+      return 'json'
+  }
+  return 'other'
 }
 
 export interface DiscoverOptions {
@@ -34,8 +82,16 @@ export interface DiscoverOptions {
   procRoot?: string
   /** External-command runner (the macOS `ps`/`lsof` test seam). */
   runCommand?: RunCommand
-  /** HTTP liveness probe; defaults to a 500ms GET on loopback. */
+  /** HTTP liveness probe; defaults to a 700ms GET on loopback. */
   probe?: (port: number) => Promise<boolean>
+  /** Classifying HTTP probe; takes precedence over {@link probe}. */
+  probeDetail?: (port: number) => Promise<HttpProbe | null>
+  /**
+   * Delay before retrying a probe that failed (connection refused, timeout).
+   * A warming dev server can drop the first request; retrying once keeps the
+   * app port from being misclassified as `other`. Default 150ms, `0` disables.
+   */
+  probeRetryDelayMs?: number
 }
 
 function parseListenSockets(text: string): Map<string, number> {
@@ -136,26 +192,52 @@ async function discoverViaLsof(rootPid: number, run: RunCommand): Promise<number
 }
 
 /**
- * HTTP listeners owned by a process or its descendants.
+ * HTTP listeners owned by a process or its descendants, with a classification.
  *
  * Linux reads `/proc`; macOS shells out to `ps` + `lsof`. Both paths probe each
  * candidate port with an HTTP GET so only live HTTP servers are returned.
  */
-export async function discoverChildHttpPorts(rootPid: number, options: DiscoverOptions = {}): Promise<number[]> {
+/**
+ * Every TCP listen port owned by a process or its descendants, without the HTTP
+ * probe. Used to check that a pinned upstream really belongs to the child
+ * (a port can be taken by another service after a restart).
+ */
+export async function discoverChildListenPorts(rootPid: number, options: DiscoverOptions = {}): Promise<number[]> {
   const useProc = options.procRoot !== undefined || (options.runCommand === undefined && process.platform === 'linux')
   const useLsof = !useProc && (options.runCommand !== undefined || process.platform === 'darwin')
   if (!useProc && !useLsof)
     throw new Error('automatic upstream discovery is supported on Linux and macOS only; provide --upstream-port')
+  return useProc
+    ? discoverViaProc(rootPid, options.procRoot ?? '/proc')
+    : discoverViaLsof(rootPid, options.runCommand ?? defaultRunCommand)
+}
 
-  const ports = useProc
-    ? await discoverViaProc(rootPid, options.procRoot ?? '/proc')
-    : await discoverViaLsof(rootPid, options.runCommand ?? defaultRunCommand)
+export async function discoverChildHttpPortsDetailed(rootPid: number, options: DiscoverOptions = {}): Promise<DiscoveredPort[]> {
+  const ports = await discoverChildListenPorts(rootPid, options)
 
-  const probe = options.probe ?? defaultProbe
-  const valid: number[] = []
-  for (const port of ports) {
-    if (await probe(port))
-      valid.push(port)
+  const probe = options.probeDetail ?? (options.probe
+    ? async (port: number): Promise<HttpProbe | null> => (await options.probe!(port) ? { status: 200, contentType: '', html: false } : null)
+    : defaultProbeDetail)
+  const retryDelay = options.probeRetryDelayMs ?? 150
+  const probed = await Promise.all(ports.map(async (port) => {
+    let detail = await probe(port)
+    if (!detail && retryDelay > 0) {
+      await new Promise(resolve => setTimeout(resolve, retryDelay))
+      detail = await probe(port)
+    }
+    return detail ? { port, kind: classifyHttpProbe(detail) } : null
+  }))
+  const found = probed.filter((item): item is DiscoveredPort => item !== null)
+  if (found.length === 0 && ports.length > 0) {
+    // Every probe failed (a busy dev server can exceed the timeout). Keep the
+    // listeners as unclassified candidates rather than reporting "no port",
+    // which would leave a service stuck without an upstream.
+    return ports.map(port => ({ port, kind: 'other' as const })).sort((a, b) => a.port - b.port)
   }
-  return valid.sort((a, b) => a - b)
+  return found.sort((a, b) => a.port - b.port)
+}
+
+/** {@link discoverChildHttpPortsDetailed} without the classification. */
+export async function discoverChildHttpPorts(rootPid: number, options: DiscoverOptions = {}): Promise<number[]> {
+  return (await discoverChildHttpPortsDetailed(rootPid, options)).map(item => item.port)
 }

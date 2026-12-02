@@ -233,6 +233,10 @@ function isListenerTarget(value: unknown): boolean {
     && (value.resolvedPort === undefined || isPort(value.resolvedPort))
 }
 
+// NOTE: this validator is strict about keys. The control status payload is a
+// CLI/daemon contract: adding a field here makes an older CLI reject the whole
+// result (its commands then time out), so new per-site data belongs in the
+// dashboard DTO instead — see SiteSupervisor.upstreamsFor.
 function isSiteSnapshot(value: unknown): boolean {
   if (!isPlainObject(value) || !hasOnlyKeys(value, ['uid', 'persistence', 'state', 'id', 'host', 'dir', 'source', 'status', 'pid', 'ports', 'uptimeMs', 'idleMs', 'activeConnections', 'error'])) return false
   return isUid(value.uid)
