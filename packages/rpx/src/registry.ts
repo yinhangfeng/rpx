@@ -254,7 +254,7 @@ function isNonEmptyStringArray(value: unknown): value is string[] {
     && value.every(item => typeof item === 'string')
 }
 
-function isListenerTarget(value: unknown): value is ListenerTarget {
+export function isListenerTarget(value: unknown): value is ListenerTarget {
   if (!isPlainObject(value))
     return false
 

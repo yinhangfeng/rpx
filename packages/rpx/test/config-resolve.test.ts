@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test'
-import { buildConfigResolveReport, CONFIG_RESOLVE_SCHEMA_VERSION, resolveConfigSites } from '../src/config-resolve'
+import { buildConfigResolveReport, CONFIG_RESOLVE_SCHEMA_VERSION, describeConfigSites, resolveConfigDefinitions, resolveConfigSites } from '../src/config-resolve'
 import type { NormalizedConfigManagedSite } from '../src/managed-site'
 import type { PersistentServiceRecord } from '../src/service-identity'
 
@@ -81,6 +81,50 @@ describe('resolveConfigSites', () => {
     const resolved = resolveConfigSites(sites, [])
     expect(resolved.map(item => item.ref)).toEqual(['db', 'web'])
     expect(resolved[1]!.dependsOn).toEqual(['db'])
+  })
+})
+
+describe('cacheable config definitions', () => {
+  it('keeps every locator input without caching registry results or secrets', () => {
+    const listen = { protocol: 'https' as const, address: '127.0.0.1', port: 8443, resolvedAddress: '127.0.0.1', resolvedPort: 8443 }
+    const input = site({ id: 'web-id', cwdKey: undefined, listen, env: { TOKEN: 'secret' } })
+    const definitions = describeConfigSites([input])
+    expect(definitions[0]).toMatchObject({ id: 'web-id', listen })
+    expect(definitions[0]!.cwdKey).toBeUndefined()
+    const serialized = JSON.stringify(definitions)
+    for (const hidden of ['secret', 'command', 'registered', 'uid']) expect(serialized).not.toContain(hidden)
+    listen.port = 9000
+    input.dependsOn.push('ref:db')
+    expect(definitions[0]!.listen!.port).toBe(8443)
+    expect(definitions[0]!.dependsOn).toEqual([])
+  })
+
+  it('preserves absent cwdKey versus the explicit cwd-only locator', () => {
+    const definitions = describeConfigSites([site({ cwdKey: undefined }), site({ cwdKey: null }, 1, 'cwd-only')])
+    expect(resolveConfigDefinitions(definitions, [record({ cwdKey: null })]).map(item => [item.persistence, item.registered]))
+      .toEqual([['ephemeral', false], ['persistent', true]])
+  })
+
+  it('resolves the same cached definitions against new registry snapshots for every locator', () => {
+    const listen = { protocol: 'https' as const, address: '127.0.0.1', port: 8443, resolvedAddress: '127.0.0.1', resolvedPort: 8443 }
+    for (const identity of [{ id: 'web-id' }, { to: 'web.test' }, { cwdKey: 'app-dev' }, { cwdKey: null }, { cwdKey: undefined, listen }]) {
+      const definitions = describeConfigSites([site(identity)])
+      const first = record(identity)
+      const second = record({ ...identity, uid: 'b'.repeat(32) })
+      expect(resolveConfigDefinitions(definitions, [])[0]).toMatchObject({ uid: null, registered: false })
+      expect(resolveConfigDefinitions(definitions, [first])[0]).toMatchObject({ uid: first.uid, registered: true })
+      expect(resolveConfigDefinitions(definitions, [])[0]).toMatchObject({ uid: null, registered: false })
+      expect(resolveConfigDefinitions(definitions, [second])[0]).toMatchObject({ uid: second.uid, registered: true })
+      expect(resolveConfigDefinitions(definitions, [second])).toEqual(resolveConfigSites([site(identity)], [second]))
+    }
+  })
+
+  it('retains the shared identity precedence instead of falling back to a matching cwd', () => {
+    const preferred = record({ id: 'web-id', cwd: '/repo/other' })
+    const cwdMatch = record({ uid: 'b'.repeat(32) })
+    const definitions = describeConfigSites([site({ id: 'web-id' })])
+    expect(resolveConfigDefinitions(definitions, [cwdMatch])[0]!.uid).toBeNull()
+    expect(resolveConfigDefinitions(definitions, [cwdMatch, preferred])[0]!.uid).toBe(preferred.uid)
   })
 })
 

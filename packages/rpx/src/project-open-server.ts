@@ -102,7 +102,8 @@ export function createProjectOpenHandler(options: {
     try {
       const resolved = await resolveProjectConfigPath(config, url.searchParams.get('root') ?? undefined)
       const descriptor = await describeProjectConfig(resolved.configPath, resolved.root)
-      let report = await options.executor.loadConfig(descriptor.configPath, request.signal)
+      const definitions = await options.executor.loadConfig(descriptor.configPath, request.signal)
+      let report = await options.executor.resolveConfig(definitions, request.signal)
       let site = findSite(report, ref)
       if (!site)
         return json({ ok: false, reason: 'unknown-service', available: availableRefs(report) }, 404)
@@ -117,7 +118,8 @@ export function createProjectOpenHandler(options: {
           return json({ ok: false, reason }, FAILURE_STATUS[reason])
         }
         // 登记后才会有 uid；重新解析一次比从 CLI 行里猜 ref 更可靠。
-        report = await options.executor.loadConfig(descriptor.configPath, request.signal)
+        const refreshed = await options.executor.loadConfig(descriptor.configPath, request.signal)
+        report = await options.executor.resolveConfig(refreshed, request.signal)
         site = findSite(report, ref)
         if (!site)
           return json({ ok: false, reason: 'unknown-service', available: availableRefs(report) }, 404)

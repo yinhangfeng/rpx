@@ -1,4 +1,4 @@
-import type { ConfigResolveReport, ResolvedConfigSite } from '../src/config-resolve'
+import type { ConfigDefinitionReport, ConfigResolveReport, ResolvedConfigSite } from '../src/config-resolve'
 import type { ProjectCommandOutcome } from '../src/project-view-types'
 import type { ProjectRegisterOperation } from '../src/project-view-exec'
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test'
@@ -35,8 +35,15 @@ function executor(options: {
   const registrations: ProjectRegisterOperation[] = []
   let loads = 0
   const stub = {
-    async loadConfig(): Promise<ConfigResolveReport> {
+    async loadConfig(): Promise<ConfigDefinitionReport> {
       loads++
+      return { schemaVersion: 1, configPath, sites: options.sites().map(item => ({
+        index: item.index, ref: item.ref ?? undefined, id: item.id ?? undefined,
+        to: item.to ?? undefined, cwd: item.cwd, cwdKey: item.cwdKey, dependsOn: item.dependsOn,
+      })) }
+    },
+    async resolveConfig(config: ConfigDefinitionReport): Promise<ConfigResolveReport> {
+      expect(config.configPath).toBe(configPath)
       return { schemaVersion: 1, configPath, sites: options.sites() }
     },
     async run(): Promise<ProjectCommandOutcome> {
