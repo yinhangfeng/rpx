@@ -1,11 +1,15 @@
-import type { ConfigResolveReport } from '../src/config-resolve'
-import type { GlobalStatusDto } from '../src/dashboard-status'
+import type { ConfigDefinitionReport } from '../src/config-resolve'
+import type { PersistentServiceRecord } from '../src/service-identity'
+import { resolveConfigDefinitions } from '../src/config-resolve'
+import type { GlobalStatusDto, SiteStatusDto } from '../src/dashboard-status'
 import type { ProjectViewState } from '../src/project-view-types'
 import { afterEach, describe, expect, it } from 'bun:test'
 import { lstat, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createProjectViewHandler } from '../src/project-view-server'
+import { createProjectExecutor } from '../src/project-view-exec'
+import { withRegistryTransaction } from '../src/registry'
 
 const fixtures: string[] = []
 afterEach(async () => {
@@ -19,10 +23,13 @@ async function harness(file = 'rpx.config.ts', options: { openPath?: string; pan
   const rpxDir = join(root, 'state'); await mkdir(rpxDir)
   const configPath = join(root, file); await writeFile(configPath, 'throw new Error("HTML metadata must not import this")')
   let time = Date.now(), loads = 0, runs = 0
-  const config: ConfigResolveReport = { schemaVersion: 1, configPath, sites: [{ index: 0, ref: 'web', id: null, to: null, cwd: root, cwdKey: 'web', persistence: 'persistent', dependsOn: [], uid: null, registered: false }] }
+  const config: ConfigDefinitionReport = { schemaVersion: 1, configPath, sites: [{ index: 0, ref: 'web', cwd: root, cwdKey: 'web', dependsOn: [] }] }
+  const records: PersistentServiceRecord[] = []
   const live = { daemon: { pid: 1 }, services: [] } as unknown as GlobalStatusDto
   const handle = createProjectViewHandler({ rpxDir, now: () => time, ...options, modelDeps: {
-    loadConfig: async path => { expect(path).toBe(configPath); loads++; return config }, live: async () => live,
+    loadConfig: async path => { expect(path).toBe(configPath); loads++; return config },
+    resolveConfig: async definitions => ({ schemaVersion: 1, configPath, sites: resolveConfigDefinitions(definitions.sites, records) }),
+    live: async () => live,
     run: async () => { runs++; return { ok: false, reason: 'failed' } }, canonicalDirectory: async path => path,
   } })
   const endpoint = (suffix = '', extra: Record<string, string> = {}) => {
@@ -31,7 +38,7 @@ async function harness(file = 'rpx.config.ts', options: { openPath?: string; pan
     for (const [key, value] of Object.entries(extra)) url.searchParams.set(key, value)
     return url.href
   }
-  return { handle, endpoint, configPath, rpxDir, counts: () => ({ loads, runs }), advance: () => { time += 2*60*60*1000 } }
+  return { handle, endpoint, configPath, rpxDir, root, records, live, counts: () => ({ loads, runs }), advance: () => { time += 2*60*60*1000 } }
 }
 
 describe('direct config URL HTTP surface', () => {
@@ -74,6 +81,59 @@ describe('direct config URL HTTP surface', () => {
     h.advance()
     expect((await h.handle(new Request(h.endpoint())))?.status).toBe(200)
     expect((await h.handle(new Request(h.endpoint('state'))))?.status).toBe(200)
+  })
+  it('joins an externally registered service on the next HTTP poll without refreshing config', async () => {
+    const h = await harness()
+    const initial = await (await h.handle(new Request(h.endpoint('state'))))!.json() as ProjectViewState
+    expect(initial.services[0]).toMatchObject({ ref: 'web', state: 'unregistered', uid: null })
+    const uid = 'a'.repeat(32)
+    h.records.push({ uid, kind: 'managed', persistence: 'persistent', cwd: h.root, cwdKey: 'web',
+      command: ['true'], generation: 1, createdAt: new Date().toISOString() })
+    h.live.services.push({ uid, cwd: h.root, host: 'localhost', pid: 123, kind: 'managed', persistence: 'persistent', state: 'running',
+      publicUrl: 'https://localhost:8443/', dashboardUrl: 'https://localhost:8443/__rpx/',
+      activity: { activeHttp: 0, activeWebSockets: 0, lastAccess: 0 },
+      capabilities: { canStart: false, canStop: true, canRestart: true, canTailLogs: true } })
+    const current = await (await h.handle(new Request(h.endpoint('state'))))!.json() as ProjectViewState
+    expect(current.services).toHaveLength(1)
+    expect(current.services[0]).toMatchObject({ ref: 'web', name: 'web', source: 'config', state: 'running', uid })
+    expect(h.counts()).toEqual({ loads: 1, runs: 0 })
+  })
+  it('uses the real loader and disk registry without rerunning TS on registry changes', async () => {
+    const h = await harness()
+    await writeFile(h.configPath, 'export default { sites: [{ ref: "dev-single", cwd: ".", cwdKey: "dev-single", command: ["true"] }] }')
+    const registryDir = join(h.rpxDir, 'registry.d')
+    const executor = createProjectExecutor({ command: [process.execPath], rpxDir: h.rpxDir, registryDir })
+    const handle = createProjectViewHandler({ modelDeps: {
+      loadConfig: executor.loadConfig, resolveConfig: executor.resolveConfig, run: executor.run,
+      live: async () => h.live, canonicalDirectory: realpath,
+    } })
+    const poll = async () => (await (await handle(new Request(h.endpoint('state'))))!.json()) as ProjectViewState
+    expect((await poll()).services[0]).toMatchObject({ ref: 'dev-single', uid: null, state: 'unregistered' })
+    const service: SiteStatusDto = { uid: 'a'.repeat(32), cwd: h.root, host: 'localhost', pid: 123,
+      kind: 'managed', persistence: 'persistent', state: 'running',
+      publicUrl: 'https://localhost:8443/', dashboardUrl: 'https://localhost:8443/__rpx/',
+      activity: { activeHttp: 0, activeWebSockets: 0, lastAccess: 0 },
+      capabilities: { canStart: false, canStop: true, canRestart: true, canTailLogs: true } }
+    // If a poll reloads configuration instead of just resolving it, this deliberately fails.
+    await writeFile(h.configPath, 'throw new Error("poll must not execute configuration again")')
+    for (const uid of ['a'.repeat(32), 'b'.repeat(32)]) {
+      await withRegistryTransaction({ dir: registryDir }, async transaction => {
+        await transaction.create({ uid, cwd: h.root, cwdKey: 'dev-single', kind: 'managed', persistence: 'persistent',
+          command: ['true'], generation: 1, createdAt: new Date().toISOString() })
+      })
+      h.live.services = [{ ...service, uid }]
+      const registered = await poll()
+      expect(registered.configError).toBeUndefined()
+      expect(registered.services).toHaveLength(1)
+      expect(registered.services[0]).toMatchObject({ ref: 'dev-single', uid, name: 'dev-single', state: 'running', source: 'config' })
+      await withRegistryTransaction({ dir: registryDir }, transaction => transaction.remove(uid, 1))
+      h.live.services = []
+      const removed = await poll()
+      expect(removed.configError).toBeUndefined()
+      expect(removed.services[0]).toMatchObject({ ref: 'dev-single', uid: null, state: 'unregistered' })
+    }
+    const refreshed = await (await handle(new Request(h.endpoint('state', { refresh: '1' }))))!.json() as ProjectViewState
+    expect(refreshed.configError).toBe('invalid-config')
   })
   it('validates missing/relative/duplicate configuration parameters', async () => {
     const h = await harness()

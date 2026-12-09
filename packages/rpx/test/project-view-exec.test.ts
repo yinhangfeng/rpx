@@ -3,6 +3,7 @@ import { lstat, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises
 import { basename, dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createProjectExecutor } from '../src/project-view-exec'
+import { removeEntry, writeEntry } from '../src/registry'
 
 const roots: string[] = []
 async function fixture(code: string, options: { outputBytes?: number } = {}) {
@@ -33,6 +34,42 @@ describe('bounded project CLI subprocess', () => {
     const report = await f.exec.loadConfig(f.config)
     expect(report).toMatchObject({ schemaVersion: 1, configPath: f.config })
     expect(report.sites.map(site => site.ref)).toEqual(['web'])
+  })
+  it('caches safe definitions once and re-resolves actual registry create/delete/recreate without importing TS again', async () => {
+    const f = await configFixture('export default { sites: [{ ref: "web", id: "web", cwd: ".", cwdKey: null, command: ["secret-command"], env: { SECRET: "private" }, listen: { protocol: "http", address: "127.0.0.1", port: 43123, uid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", command: ["nested-private-command"], env: { NESTED_SECRET: "private" } } }, { ref: "temporary", cwd: ".", command: ["true"], upstreamPort: 41000, listen: { protocol: "https", address: "auto", port: "upstream", uid: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", command: ["nested-private-command"], env: { NESTED_SECRET: "private" } } }] }')
+    const definitions = await f.exec.loadConfig(f.config)
+    const listener = { protocol: 'http' as const, address: '127.0.0.1', port: 43123, resolvedAddress: '127.0.0.1', resolvedPort: 43123 }
+    expect(definitions.sites).toEqual([
+      { index: 0, ref: 'web', id: 'web', to: undefined, cwd: f.root, cwdKey: null, dependsOn: [], listen: listener },
+      { index: 1, ref: 'temporary', id: undefined, to: undefined, cwd: f.root, cwdKey: undefined, dependsOn: [], listen: { protocol: 'https', address: 'auto', port: 'upstream' } },
+    ])
+    const original = JSON.stringify(definitions)
+    for (const value of ['uid', 'registered', 'persistence', 'command', 'env', 'SECRET', 'NESTED_SECRET', 'private', 'a'.repeat(32), 'b'.repeat(32)])
+      expect(original).not.toContain(value)
+    await f.write('throw new Error("polling must not import project TS")')
+    const registryDir = join(f.root, 'state/registry.d')
+    const entry = { id: 'web', kind: 'managed' as const, persistence: 'persistent' as const, cwd: f.root, command: ['true'], generation: 1, createdAt: '2026-01-01', listen: listener }
+    expect((await f.exec.resolveConfig(definitions)).sites[0]).toMatchObject({ uid: null, registered: false, persistence: 'persistent' })
+    await writeEntry(entry, registryDir)
+    const registered = await f.exec.resolveConfig(definitions)
+    const firstUid = registered.sites[0]!.uid
+    expect(firstUid).toMatch(/^[0-9a-f]{32}$/)
+    expect(registered.sites[0]!.registered).toBe(true)
+    expect(registered.sites[1]).toMatchObject({ uid: null, registered: false, persistence: 'ephemeral' })
+    await removeEntry('web', registryDir)
+    expect((await f.exec.resolveConfig(definitions)).sites[0]).toMatchObject({ uid: null, registered: false })
+    await writeEntry(entry, registryDir)
+    const recreated = await f.exec.resolveConfig(definitions)
+    expect(recreated.sites[0]!.uid).toMatch(/^[0-9a-f]{32}$/)
+    expect(recreated.sites[0]!.uid).not.toBe(firstUid)
+    expect(JSON.stringify(definitions)).toBe(original)
+    const controller = new AbortController(); controller.abort()
+    await expect(f.exec.resolveConfig(definitions, controller.signal)).rejects.toThrow('unavailable')
+  })
+  it('retains the bounded definition count when splitting config loading from registry resolution', async () => {
+    const sites = Array.from({ length: 257 }, (_, index) => ({ ref: `site-${index}`, cwd: '.', command: ['true'] }))
+    const f = await configFixture(`export default ${JSON.stringify({ sites })}`)
+    await expect(f.exec.loadConfig(f.config)).rejects.toThrow('invalid-output')
   })
   it('re-reads a changed config instead of serving the module cache', async () => {
     // 刷新按钮必须读得到改动：同进程 import 会缓存，这里用 mtime 查询串绕开。
