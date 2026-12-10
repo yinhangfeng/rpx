@@ -1,6 +1,6 @@
 {
   "name": "@vuact/rpx-darwin-arm64",
-  "version": "0.12.1",
+  "version": "0.12.2",
   "description": "Prebuilt rpx CLI for darwin-arm64. Installed automatically by @vuact/rpx.",
   "license": "MIT",
   "homepage": "https://github.com/yinhangfeng/rpx",

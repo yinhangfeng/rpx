@@ -1,5 +1,21 @@
 # Changelog
 
+[Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.12.1...v0.12.2)
+
+## 🐛 Bug Fixes
+
+- **config**: resolve project services against current registry ([97f4011](https://github.com/yinhangfeng/rpx/commit/97f4011)) _(by yinhangfeng)_
+
+## 💚 Continuous Integration
+
+- **release**: retry the prerelease push and resume an interrupted run ([44fa498](https://github.com/yinhangfeng/rpx/commit/44fa498)) _(by yinhangfeng)_
+- **release**: continue the prerelease sequence from the tags ([30d8669](https://github.com/yinhangfeng/rpx/commit/30d8669)) _(by yinhangfeng)_
+- **release**: keep prerelease version bumps off main ([72b0b46](https://github.com/yinhangfeng/rpx/commit/72b0b46)) _(by yinhangfeng)_
+
+## Contributors
+
+- _yinhangfeng_
+
 [Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.12.1-alpha.0...v0.12.1)
 
 ## 🐛 Bug Fixes
