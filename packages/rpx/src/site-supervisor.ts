@@ -38,7 +38,7 @@ import { spawn } from 'node:child_process'
 import { closeSync, openSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { assertSameNumberUpstreamIsLoopback } from './dedicated-listeners'
-import { renderDependencyEnv, UnresolvedDependencyError } from './dependency-env'
+import { applyRenderedEnv, renderDependencyEnv, UnresolvedDependencyError } from './dependency-env'
 import { dependencyStartupOrder } from './dependency-selectors'
 import { chownToInvokingUser, invokingUser } from './file-owner'
 import { normalizePathPrefix } from './host-routes'
@@ -608,9 +608,10 @@ export class SiteSupervisor {
     await fsp.chmod(logPath, 0o600).catch(() => {})
     await chownToInvokingUser(logPath)
 
-    // Render dependency references in env against the current registry. An
-    // unresolved template is a hard spawn blocker (the address is unknown);
-    // ordering-only dangling dependencies do not block.
+    // Render dependency references in env against the current registry. A
+    // non-optional template whose alias cannot resolve is a hard spawn blocker
+    // (the address is unknown); `${alias.helper?}` drops the key instead, and
+    // ordering-only dangling dependencies never block.
     let env = this.buildEnv(site, ports)
     let startError: string | undefined
     if (site.persistence === 'persistent' && site.uid && Object.keys(site.env).length > 0) {
@@ -628,8 +629,10 @@ export class SiteSupervisor {
           }
           records.push(owner)
         }
-        const rendered = renderDependencyEnv({ owner, records, env: site.env })
-        env = { ...env, ...rendered }
+        // An optional template with no usable binding must leave the variable
+        // absent, not empty: the inherited (daemon) environment may still carry
+        // it, and an empty value would shadow a `.env` file the child reads.
+        env = applyRenderedEnv(env, renderDependencyEnv({ owner, records, env: site.env }))
       }
       catch (error) {
         if (error instanceof UnresolvedDependencyError)

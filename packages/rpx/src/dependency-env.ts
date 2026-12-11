@@ -17,15 +17,58 @@ export class UnresolvedDependencyError extends Error {
   }
 }
 
+/**
+ * A template names an alias this service never declared. That is a *soft*
+ * binding: a runtime `--depends-on` may bind it later, so rendering decides
+ * per template whether to leave an empty value, drop the key, or fail.
+ */
+export class UnknownDependencyReferenceError extends Error {
+  constructor(name: string) {
+    super(`unknown dependency reference ${JSON.stringify(name)}`)
+    this.name = 'UnknownDependencyReferenceError'
+  }
+}
+
 type Helper = 'url' | 'host' | 'port'
 const HELPERS: Helper[] = ['url', 'host', 'port']
 const TEMPLATE_RE = /\$\{([^}]+)\}/g
+
+interface ParsedTemplate {
+  name: string
+  helper: Helper
+  /** Trailing `?` marks the whole environment key optional. */
+  optional: boolean
+}
 
 export interface DependencyEnvOptions {
   owner: DependencyRecordView
   records: readonly DependencyRecordView[]
   /** Explicit environment values to render (typically the owner's raw env). */
   env?: Record<string, string>
+}
+
+export interface RenderedDependencyEnv {
+  /** Values to merge over the inherited environment. */
+  env: Record<string, string>
+  /**
+   * Keys whose optional template (`${alias.helper?}`) had no usable binding —
+   * the alias is unknown, or it is bound to a record that no longer resolves.
+   * They must be deleted from the inherited environment rather than set to an
+   * empty string, so the child sees no value at all.
+   */
+  unset: string[]
+  /**
+   * Keys rendered as `''` because a non-optional whole-value template had no
+   * binding. The child sees an empty value and falls back to its own default,
+   * which is what distinguishes these from {@link unset}.
+   */
+  empty: string[]
+  /**
+   * Keys whose value contained a dependency template. Reporting surfaces use
+   * this to show only what a binding contributed: a literal value may be a
+   * secret that must not be echoed back.
+   */
+  templated: string[]
 }
 
 interface NamedTarget {
@@ -118,16 +161,24 @@ function findNamedTarget(
   if (/^[0-9a-f]{1,3}$/i.test(name))
     throw new Error(`dependency uid prefix ${JSON.stringify(name)} is too short; use at least 4 hex characters`)
 
-  throw new Error(`unknown dependency reference ${JSON.stringify(name)}`)
+  throw new UnknownDependencyReferenceError(name)
 }
 
-function applyHelper(helper: string, resolved: ResolvedTarget | undefined, target: NamedTarget): string {
+function parseTemplate(expression: string): ParsedTemplate {
+  const dot = expression.lastIndexOf('.')
+  if (dot <= 0)
+    throw new Error(`invalid dependency template \${${expression}}; expected <name>.<helper>`)
+  const name = expression.slice(0, dot)
+  let helper = expression.slice(dot + 1)
+  const optional = helper.endsWith('?')
+  if (optional)
+    helper = helper.slice(0, -1)
   if (!HELPERS.includes(helper as Helper))
     throw new Error(`unknown dependency helper ${JSON.stringify(helper)}; expected one of ${HELPERS.join(', ')}`)
-  if (!resolved) {
-    const selector = target.rawSelector ?? target.uid
-    throw new Error(`dependency ${JSON.stringify(selector)} is not resolved to a public address`)
-  }
+  return { name, helper: helper as Helper, optional }
+}
+
+function applyHelper(helper: Helper, resolved: ResolvedTarget): string {
   if (helper === 'host')
     return resolved.host
   if (helper === 'port')
@@ -137,41 +188,154 @@ function applyHelper(helper: string, resolved: ResolvedTarget | undefined, targe
 
 /**
  * Render environment values, replacing `${name.helper}` references with the
- * dependency's public listener address. Only declared dependencies are
- * reachable. Throws {@link UnresolvedDependencyError} when an environment
- * value references a selector that currently cannot resolve.
+ * dependency's public listener address.
+ *
+ * Two binding kinds are distinguished:
+ *
+ * - **Soft**: the alias is not declared at all, so a runtime `--depends-on` may
+ *   bind it. When it is unbound, a whole-value template renders `''` so the
+ *   child falls back to its own default.
+ * - **Optional** (`${a.b?}`): the key is dropped instead, which the caller
+ *   applies by deleting it from the inherited environment (see
+ *   {@link RenderedDependencyEnv.unset}). This holds for an unknown alias *and*
+ *   for a declared alias whose record no longer resolves — pruning the backend
+ *   checkout must not stop the dependent from starting.
+ * - **Hard**: a non-optional template whose alias is declared but cannot be
+ *   resolved is an {@link UnresolvedDependencyError} — a spawn blocker.
+ *
+ * An unbound alias inside a larger value (`https://${a.host}:${a.port}`) is an
+ * error: neither an empty value nor a dropped key would produce a usable URL.
  */
-export function renderDependencyEnv(options: DependencyEnvOptions): Record<string, string> {
+export function renderDependencyEnv(options: DependencyEnvOptions): RenderedDependencyEnv {
   const env = options.env ?? {}
   const rendered: Record<string, string> = {}
+  const unset: string[] = []
+  const empty: string[] = []
+  const templated: string[] = []
 
   for (const [key, rawValue] of Object.entries(env)) {
-    rendered[key] = rawValue.replace(TEMPLATE_RE, (match, expression: string) => {
-      const dot = expression.lastIndexOf('.')
-      if (dot <= 0)
-        throw new Error(`invalid dependency template ${match}; expected <name>.<helper>`)
-      const name = expression.slice(0, dot)
-      const helper = expression.slice(dot + 1)
+    const expressions = [...rawValue.matchAll(TEMPLATE_RE)].map(match => match[1] as string)
+    if (expressions.length === 0) {
+      rendered[key] = rawValue
+      continue
+    }
 
-      const target = findNamedTarget(name, options.owner, options.records)
+    templated.push(key)
+    const templates = expressions.map(parseTemplate)
+    const wholeValueIsOneTemplate = templates.length === 1 && rawValue.trim() === `\${${expressions[0]}}`
+    if (!wholeValueIsOneTemplate && templates.some(template => template.optional))
+      throw new Error(`env ${key}: an optional "\${...?}" template must be the whole value, not part of ${JSON.stringify(rawValue)}`)
+
+    let index = 0
+    let dropped = false
+    const value = rawValue.replace(TEMPLATE_RE, (match: string) => {
+      const template = templates[index++]!
+      let target: NamedTarget
       try {
-        return applyHelper(helper, resolveTarget(target, options.records), target)
+        target = findNamedTarget(template.name, options.owner, options.records)
       }
       catch (error) {
-        if (target.rawSelector) {
-          throw new UnresolvedDependencyError(
-            key,
-            target.rawSelector,
-            `cannot resolve env ${key}: dependency selector ${JSON.stringify(target.rawSelector)} is unresolved (${(error as Error).message})`,
-          )
+        if (!(error instanceof UnknownDependencyReferenceError))
+          throw error
+        // Soft binding: unbound until a runtime --depends-on names this alias.
+        if (wholeValueIsOneTemplate) {
+          dropped = template.optional
+          return ''
         }
-        throw error
+        throw new Error(`env ${key}: cannot leave ${match} unbound inside a larger value; use the template as the whole value`)
       }
+
+      const resolved = resolveTarget(target, options.records)
+      if (!resolved) {
+        // The alias is declared but its record has no public address (it was
+        // unregistered, or the checkout it pointed at is gone). An optional
+        // template tolerates that; anything else is a spawn blocker.
+        if (wholeValueIsOneTemplate && template.optional) {
+          dropped = true
+          return ''
+        }
+        const selector = target.rawSelector ?? target.uid
+        throw new UnresolvedDependencyError(
+          key,
+          selector,
+          `cannot resolve env ${key}: dependency selector ${JSON.stringify(selector)} is unresolved`,
+        )
+      }
+      return applyHelper(template.helper, resolved)
     })
+
+    if (dropped) {
+      unset.push(key)
+      continue
+    }
+    if (value === '' && wholeValueIsOneTemplate)
+      empty.push(key)
+    rendered[key] = value
   }
 
-  return rendered
+  return { env: rendered, unset, empty, templated }
+}
+
+/**
+ * Merge a rendered dependency env over an inherited one.
+ *
+ * The delete pass is what makes `${alias.helper?}` mean "not defined": the
+ * inherited environment (the daemon's own `process.env`) may still carry the
+ * key, and writing an empty string would shadow a `.env` file the child reads.
+ */
+export function applyRenderedEnv(
+  inherited: Record<string, string>,
+  rendered: RenderedDependencyEnv,
+): Record<string, string> {
+  const env = { ...inherited, ...rendered.env }
+  for (const key of rendered.unset) delete env[key]
+  return env
 }
 
 // Kept for type consumers that previously imported ResolvedDependency here.
 export type { ResolvedDependency, SelectorDependency }
+
+/** How a record's env templates resolve right now. */
+export interface DependencyEnvProjection {
+  /** Template keys that produced a value. */
+  injected: Record<string, string>
+  /** Template keys left empty because no alias is bound. */
+  empty: string[]
+  /** Template keys dropped because an optional alias has no usable binding. */
+  unset: string[]
+  /** Set when rendering itself failed, e.g. a declared dependency has no address. */
+  error?: string
+}
+
+/**
+ * Project a record's env templates for reporting surfaces (`sites --json`, the
+ * Dashboard panel).
+ *
+ * Only templated keys are reported: a literal value may be a secret and has
+ * never been echoed back. Returns `undefined` when the record has no template at
+ * all, so callers do not have to re-derive that.
+ */
+export function projectDependencyEnv(
+  owner: DependencyRecordView,
+  records: readonly DependencyRecordView[],
+  env: Record<string, string> | undefined,
+): DependencyEnvProjection | undefined {
+  if (!env || Object.keys(env).length === 0)
+    return undefined
+  try {
+    const rendered = renderDependencyEnv({ owner, records, env })
+    if (rendered.templated.length === 0)
+      return undefined
+    const skipped = new Set([...rendered.empty, ...rendered.unset])
+    const injected = Object.fromEntries(
+      Object.entries(rendered.env)
+        .filter(([key]) => rendered.templated.includes(key) && !skipped.has(key)),
+    )
+    return Object.keys(injected).length || rendered.empty.length || rendered.unset.length
+      ? { injected, empty: rendered.empty, unset: rendered.unset }
+      : undefined
+  }
+  catch (error) {
+    return { injected: {}, empty: [], unset: [], error: error instanceof Error ? error.message : String(error) }
+  }
+}

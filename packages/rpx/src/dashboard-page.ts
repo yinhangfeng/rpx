@@ -115,6 +115,31 @@ const STYLE = `
   .relationship-state .dot { margin-right: .35rem }
   .relationship-actions { display: inline-flex; gap: .5rem; margin-left: auto }
   .relationship-unavailable { color: #6b7280; cursor: not-allowed }
+  .dependency-cwd { color: #9aa1ad; max-width: min(46ch, 60vw); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+  /* Dependency editor: alias | registered service | selector | Bind, with the
+    selector taking the slack. Every control shares one themed look; the grid
+    keeps the row from reflowing as option labels change length. */
+  .deps-editor {
+    display: grid; grid-template-columns: 10ch 22ch minmax(18ch, 1fr) auto auto;
+    gap: .5rem; align-items: center; margin: 0; max-width: 980px;
+  }
+  .deps-editor input, .deps-editor select {
+    width: 100%; min-width: 0; padding: .35rem .55rem;
+    background: #0a0b0e; color: #e7e9ee; font: inherit;
+    border: 1px solid #323846; border-radius: 6px;
+  }
+  .deps-editor input::placeholder { color: #6b7280 }
+  .deps-editor input:focus, .deps-editor select:focus { outline: none; border-color: #4a5264 }
+  .deps-editor button { white-space: nowrap }
+  .deps-hint { margin: 0; font-size: .92em; color: #9aa1ad }
+  .deps-editors-head { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; margin: .6rem 0 0 }
+  .deps-editors-head button { padding: .25rem .6rem; font-size: .95em }
+  [data-dep-rows] { display: grid; gap: .4rem; margin: .5rem 0 0 }
+  @media (max-width: 720px) {
+    .deps-editor { grid-template-columns: 1fr 1fr auto auto }
+    .deps-editor [data-dep-selector] { grid-column: 1 / -1 }
+    .deps-editor [data-dep-alias] { grid-column: 1 / 2 }
+  }
   .hidden { display: none }
   /* Boot (interstitial) mode: the dashboard stands in for the app while it
     starts. A banner carries the boot state; incidental detail rows are hidden
@@ -167,6 +192,9 @@ const APP_SCRIPT = `
   var latestResource = null
   var resourceStale = false
   var logSource = null
+  // Candidates for a new dependency row. The editor region is client-owned, so
+  // it reads the freshest list instead of baking options into the DOM once.
+  var latestCandidates = []
   // uid -> latest DTO, so delegated row actions act on the freshest capabilities
   // without re-reading the DOM.
   var servicesByUid = Object.create(null)
@@ -215,14 +243,15 @@ const APP_SCRIPT = `
     if (!value) return '-'
     return 'CPU ' + value.cpuPercent.toFixed(1) + '% · RSS ' + fmtBytes(value.rssBytes) + ' · ' + value.processCount + ' processes'
   }
-  function actionUrl(uid, verb) {
+  // The console addresses one service under /api/sites/<uid>; a site panel is
+  // already scoped to its own service, so the suffix alone is enough there.
+  function siteUrl(uid, suffix) {
     return scope === 'global'
-      ? '/api/sites/' + encodeURIComponent(uid) + '/action/' + verb
-      : sitePath + '/action/' + verb
+      ? '/api/sites/' + encodeURIComponent(uid) + suffix
+      : sitePath + suffix
   }
-  function logUrl(uid) {
-    return scope === 'global' ? '/api/sites/' + encodeURIComponent(uid) + '/log' : sitePath + '/log'
-  }
+  function actionUrl(uid, verb) { return siteUrl(uid, '/action/' + verb) }
+  function logUrl(uid) { return siteUrl(uid, '/log') }
 
   // Polling must not destroy DOM the user is interacting with: skip a text
   // update while the live selection lives inside its node.
@@ -467,12 +496,23 @@ const APP_SCRIPT = `
   }
 
   // --- site detail: structure is built once, polls patch fields in place ---
+  function envResolvedCell(resolved, key) {
+    var injected = resolved.injected || {}
+    if (Object.prototype.hasOwnProperty.call(injected, key)) return '<code>' + esc(injected[key]) + '</code>'
+    if ((resolved.empty || []).indexOf(key) >= 0) return '<span class="relationship-unavailable">empty — alias unbound</span>'
+    if ((resolved.unset || []).indexOf(key) >= 0) return '<span class="relationship-unavailable">not defined — alias unbound</span>'
+    return '<span class="meta">literal</span>'
+  }
   function envRegionHtml(s) {
     if (!s.env || !Object.keys(s.env).length) return '<p class="meta">—</p>'
+    var resolved = s.envResolved || {}
     var rows = Object.keys(s.env).sort().map(function (k) {
-      return '<tr><td>' + esc(k) + '</td><td>' + esc(s.env[k]) + '</td></tr>'
+      return '<tr><td>' + esc(k) + '</td><td><code>' + esc(s.env[k]) + '</code></td><td>'
+        + envResolvedCell(resolved, k) + '</td></tr>'
     }).join('')
-    return '<table class="env-table"><tbody>' + rows + '</tbody></table>'
+    var error = resolved.error ? '<p class="error">' + esc(resolved.error) + '</p>' : ''
+    return '<table class="env-table"><thead><tr><th>Variable</th><th>Template</th><th>Resolved</th></tr></thead><tbody>'
+      + rows + '</tbody></table>' + error
   }
   function registrationSignature(registration) { return JSON.stringify(registration || null) }
   function registrationHtml(s) {
@@ -516,6 +556,143 @@ const APP_SCRIPT = `
       html += '<h2>Used by</h2><ul class="relationship-list">' + usedBy.map(relationshipTargetHtml).join('') + '</ul>'
     return html + '</div>'
   }
+  function depsUrl(uid) { return siteUrl(uid, '/deps') }
+  function dependencyRowHtml(dep) {
+    var alias = dep.alias || ''
+    var label = dep.id || dep.cwdKey || (dep.uid || '').slice(0, 8)
+    var cwd = dep.cwd
+      ? '<code class="dependency-cwd" title="' + esc(dep.cwd) + '">' + esc(dep.cwd) + '</code>'
+      : ''
+    var state = dep.state
+      ? '<span class="relationship-state"><span class="dot ' + esc(dep.state) + '"></span>' + esc(dep.state) + '</span>'
+      : '<span class="relationship-state">' + esc(dep.selector || '') + '</span>'
+    return '<li class="relationship-row"><code>' + esc(alias || label) + '</code>'
+      + '<span class="meta">&#8594; ' + esc(label) + '</span>' + cwd + state
+      + '<span class="relationship-actions">'
+      + (alias ? '<button type="button" data-dep-clear="' + esc(alias) + '">Unbind</button>' : '')
+      + '</span></li>'
+  }
+  function dependencyEditable(s) { return s.kind === 'managed' && s.persistence === 'persistent' }
+  // The bound list is server-owned and repainted on every poll; the editor is
+  // client-owned so a poll can never wipe a half-filled row.
+  function dependenciesBodyHtml(s) {
+    if (!dependencyEditable(s)) return ''
+    var relationships = s.relationships || {}
+    var bound = relationships.dependencies || []
+    var unresolved = relationships.unresolvedDependencies || []
+    var html = '<h2>Dependencies</h2>'
+    if (bound.length || unresolved.length)
+      html += '<ul class="relationship-list">' + bound.map(dependencyRowHtml).join('')
+        + unresolved.map(function (item) {
+          return dependencyRowHtml({ alias: item.alias, selector: item.selector, state: '' })
+        }).join('') + '</ul>'
+    else
+      html += '<p class="meta">No dependencies. Add one to bind an env alias to a checkout.</p>'
+    return html
+  }
+  function editorRowHtml() {
+    var candidates = latestCandidates || []
+    var options = candidates.map(function (c) {
+      return '<option value="' + esc(c.selector) + '">' + esc(c.label) + (c.cwd ? ' &#8212; ' + esc(c.cwd) : '') + '</option>'
+    }).join('')
+    return '<div class="deps-editor">'
+      + '<input data-dep-alias placeholder="alias" aria-label="dependency alias" title="Alias used by env templates">'
+      + '<select data-dep-candidate aria-label="registered service" title="Pick a registered service">'
+      + '<option value="">pick registered&hellip;</option>' + options + '</select>'
+      + '<input data-dep-selector placeholder="cwd:/path/to/checkout#key" aria-label="dependency selector" title="cwd:/id:/host: selector">'
+      + '<button type="button" data-dep-bind>Bind</button>'
+      + '<button type="button" data-dep-cancel title="Remove this row">Cancel</button>'
+      + '</div>'
+  }
+  function dependencyEditorsShellHtml(s) {
+    if (!dependencyEditable(s)) return ''
+    return '<div class="deps-editors-head">'
+      + '<button type="button" data-dep-add>+ Add dependency</button>'
+      + '<p class="deps-hint">The alias is what <code>' + '\${alias.url}' + '</code> in this service env refers to.</p>'
+      + '</div>'
+      + '<div data-dep-rows></div>'
+      + '<div class="result" data-dep-result></div>'
+  }
+  function patchDependencies(detail, s) {
+    var region = detail.querySelector('[data-region="dependencies"]')
+    if (!region) return
+    var next = dependenciesBodyHtml(s)
+    if (region.dataset.sig === next) return
+    if (selectionWithin(region)) return
+    region.innerHTML = next
+    region.dataset.sig = next
+    region.dataset.bound = ''
+    bindDependencyList(s)
+  }
+  function postDependency(uid, alias, selector, result, done) {
+    if (!result) return
+    result.className = 'result'
+    result.textContent = '\u2026'
+    fetch(depsUrl(uid), {
+      method: 'POST',
+      headers: { 'X-RPX-Action': '1', 'content-type': 'application/json' },
+      body: JSON.stringify({ alias: alias, selector: selector }),
+    }).then(async function (res) {
+      var text = await res.text()
+      if (!res.ok) { result.className = 'error result'; result.textContent = text; return }
+      var unchanged = false
+      try { unchanged = JSON.parse(text).changed === false } catch (error) { /* plain text is fine */ }
+      result.className = 'result'
+      result.textContent = unchanged ? 'unchanged' : 'ok'
+      if (done) done()
+      refresh()
+    }).catch(function (err) { result.className = 'error result'; result.textContent = String(err) })
+  }
+  function bindDependencyList(s) {
+    var region = document.querySelector('[data-region="dependencies"]')
+    if (!region || region.dataset.bound === '1') return
+    region.dataset.bound = '1'
+    region.querySelectorAll('button[data-dep-clear]').forEach(function (button) {
+      button.addEventListener('click', function () {
+        var alias = button.getAttribute('data-dep-clear') || ''
+        if (!alias) return
+        button.disabled = true
+        postDependency(s.uid, alias, '', document.querySelector('[data-dep-result]'), function () { button.disabled = false })
+      })
+    })
+  }
+  function bindDependencyEditors(s) {
+    var shell = document.querySelector('[data-region="dependency-editors"]')
+    if (!shell || shell.dataset.bound === '1') return
+    shell.dataset.bound = '1'
+    var rows = shell.querySelector('[data-dep-rows]')
+    var result = shell.querySelector('[data-dep-result]')
+    var add = shell.querySelector('[data-dep-add]')
+    if (add) add.addEventListener('click', function () {
+      if (!rows) return
+      var holder = document.createElement('div')
+      holder.innerHTML = editorRowHtml()
+      var row = holder.firstChild
+      if (!row) return
+      rows.appendChild(row)
+      var aliasInput = row.querySelector('[data-dep-alias]')
+      var selectorInput = row.querySelector('[data-dep-selector]')
+      var candidateSelect = row.querySelector('[data-dep-candidate]')
+      if (candidateSelect && selectorInput)
+        candidateSelect.addEventListener('change', function () {
+          if (candidateSelect.value) selectorInput.value = candidateSelect.value
+        })
+      var cancel = row.querySelector('[data-dep-cancel]')
+      if (cancel) cancel.addEventListener('click', function () { row.remove() })
+      var bind = row.querySelector('[data-dep-bind]')
+      if (bind) bind.addEventListener('click', function () {
+        var alias = (aliasInput && aliasInput.value || '').trim()
+        var selector = (selectorInput && selectorInput.value || '').trim()
+        if (!alias || !selector) {
+          if (result) { result.className = 'error result'; result.textContent = 'alias and selector are both required' }
+          return
+        }
+        bind.disabled = true
+        postDependency(s.uid, alias, selector, result, function () { row.remove() })
+      })
+      if (aliasInput) aliasInput.focus()
+    })
+  }
   function actionsSig(s) {
     var c = s.capabilities || {}
     return (c.canStart ? '1' : '0') + (c.canRestart ? '1' : '0')
@@ -554,6 +731,8 @@ const APP_SCRIPT = `
       + '</dl>'
       + '<div data-region="actions" data-sig="' + esc(actionsSig(s)) + '">' + actionsRegionHtml(s) + '</div>'
       + relationshipsRegionHtml(s.relationships)
+      + '<div data-region="dependencies">' + dependenciesBodyHtml(s) + '</div>'
+      + '<div data-region="dependency-editors">' + dependencyEditorsShellHtml(s) + '</div>'
       + '<h2 data-boot-hide>Environment</h2><div data-region="env" data-boot-hide>' + envRegionHtml(s) + '</div>'
       + registrationHtml(s)
       + (s.capabilities && s.capabilities.canTailLogs
@@ -667,10 +846,13 @@ const APP_SCRIPT = `
     if (logSource) { logSource.close(); logSource = null }
     var container = el('detail-container')
     if (!container) return
+    latestCandidates = s.dependencyCandidates || []
     container.innerHTML = detailHtml(s)
     patchOpenLink(container, s)
     patchResource()
     bindActions(container.querySelector('[data-region="actions"]'), s)
+    bindDependencyList(s)
+    bindDependencyEditors(s)
     if (s.capabilities && s.capabilities.canTailLogs) tailLogs(s)
     if (bootMode) patchBootBanner(s)
   }
@@ -697,6 +879,8 @@ const APP_SCRIPT = `
     if (envRegion && envRegion.innerHTML !== nextEnv && !selectionWithin(envRegion))
       envRegion.innerHTML = nextEnv
     patchRelationships(detail, s.relationships)
+    latestCandidates = s.dependencyCandidates || []
+    patchDependencies(detail, s)
     patchRegistration(detail, s.registration)
     var actionsRegion = detail.querySelector('[data-region="actions"]')
     var sig = actionsSig(s)

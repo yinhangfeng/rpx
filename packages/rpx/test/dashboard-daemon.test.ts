@@ -463,7 +463,7 @@ describe('daemon dashboard site prefix', () => {
         headers: { host },
       }).then(response => response.json() as Promise<{
         relationships?: {
-          dependencies: Array<{ uid: string, id?: string, host: string, state: string, alias?: string, siteUrl?: string, dashboardUrl?: string }>
+          dependencies: Array<{ uid: string, id?: string, host: string, state: string, alias?: string, siteUrl?: string, dashboardUrl?: string, cwd?: string, cwdKey?: string | null }>
           usedBy: Array<{ id?: string, alias?: string }>
           unresolvedDependencies: Array<{ selector: string, alias?: string, state: string }>
         }
@@ -478,6 +478,8 @@ describe('daemon dashboard site prefix', () => {
         siteUrl: 'https://api.localhost',
         dashboardUrl: 'https://api.localhost/__rpx__/',
         alias: 'api',
+        // The checkout identifies which worktree a per-task binding points at.
+        cwd: rpxDir,
       }])
       expect(web.relationships?.usedBy).toEqual([])
       expect(web.relationships?.unresolvedDependencies).toEqual([

@@ -64,8 +64,8 @@ export async function resolveDependencyRefs(
   }
 
   for (const value of values) {
-    if (value.parsed.kind === 'ref')
-      throw new Error('config ref dependency must be resolved by the config batch planner')
+    if (value.parsed.kind === 'ref' || value.parsed.kind === 'config')
+      throw new Error('config dependency must be resolved by the config batch planner')
     assertAlias(value.alias)
     const parsed = await canonicalizeCwdSelector(value.parsed, options.baseCwd, realpath)
     const selectorText = serializeSelector(parsed)
@@ -192,4 +192,22 @@ export function hasDependentReferences(
       dependents.push(record.uid)
   }
   return dependents
+}
+
+/**
+ * True when two dependency field sets describe the same edges.
+ *
+ * Edges are sets, not sequences: reordering `dependsOn` must not look like a
+ * change, or a re-save would bump the generation and restart a running service
+ * for nothing. Selector edges are compared by their serialized text plus alias.
+ */
+export function sameDependencyEdges(
+  left: { dependsOn?: readonly ResolvedDependency[], dependsOnSelector?: readonly SelectorDependency[] },
+  right: { dependsOn?: readonly ResolvedDependency[], dependsOnSelector?: readonly SelectorDependency[] },
+): boolean {
+  const edgeKey = (edge: ResolvedDependency) => `${edge.uid}\u0000${edge.alias ?? ''}`
+  const selectorKey = (edge: SelectorDependency) => `${edge.selector}\u0000${edge.alias ?? ''}`
+  const normalize = (values: readonly string[]) => [...new Set(values)].sort().join('\u0001')
+  return normalize((left.dependsOn ?? []).map(edgeKey)) === normalize((right.dependsOn ?? []).map(edgeKey))
+    && normalize((left.dependsOnSelector ?? []).map(selectorKey)) === normalize((right.dependsOnSelector ?? []).map(selectorKey))
 }

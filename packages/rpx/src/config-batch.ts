@@ -1,8 +1,12 @@
 import type { NormalizedConfigManagedSite, NormalizedManagedServiceInput } from './managed-site'
 import type { PersistentServiceRecord, ServiceClaim, ServiceUid } from './service-identity'
 import type { ResolvedDependency, SelectorDependency } from './types'
+import { realpath as defaultRealpath } from 'node:fs/promises'
+import { dirname, resolve } from 'node:path'
+import { selectConfigSites } from './config-select'
 import { resolveDependencyRefs } from './dependencies'
 import { assertDependencyAcyclic, canonicalizeCwdSelector, isValidDependencyAlias, matchesSelector, parseDependencyValue, resolveSelector, serializeSelector } from './dependency-selectors'
+import { loadConfigManagedSites } from './managed-site'
 import { findDefinitionRecord } from './service-commands'
 import { claimsForService, definitionLocator, generateServiceUid } from './service-identity'
 
@@ -229,13 +233,13 @@ export async function planConfigBatch(
     for (const raw of source.dependsOn) {
       const value = parseDependencyValue(raw, { allowConfigRef: true })
       if (value.parsed.kind === 'ref') {
-        if (value.alias)
-          throw new Error('config ref dependency cannot declare an alias')
         const targetSource = refs.get(value.parsed.value)
         const target = targetSource ? byIndex.get(targetSource.index) : undefined
         if (!target || !target.persistent || !target.uid)
           throw new Error(`config ref dependency must target a persistent config site: ${JSON.stringify(value.raw)}`)
-        addEdge({ uid: target.uid, alias: value.parsed.value })
+        // An explicit alias lets a runtime --depends-on name the imported site
+        // (`ibn=config:<path>#dev`); otherwise the ref itself is the alias.
+        addEdge({ uid: target.uid, alias: value.alias ?? value.parsed.value })
         continue
       }
 
@@ -281,4 +285,113 @@ export async function planConfigBatch(
     ...(item.existing ? { expectedGeneration: item.existing.generation } : {}),
   }))
   return { items, persistentRecords, commitItems, selectorAssumptions, startOrder: stableBatchOrder(items) }
+}
+
+/** How many config files one import may chain through. */
+const MAX_CONFIG_IMPORT_DEPTH = 5
+
+export interface ExpandConfigRefsOptions {
+  /** Absolute path of the config file being imported. */
+  configPath: string
+  /** Override the config loader (tests inject fixtures). */
+  loadFile?: (path: string) => Promise<NormalizedConfigManagedSite[]>
+  realpath?: (path: string) => Promise<string>
+  maxDepth?: number
+}
+
+async function canonicalConfigPath(
+  path: string,
+  realpath: (path: string) => Promise<string>,
+): Promise<string> {
+  return realpath(path).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT')
+      throw new Error(`config dependency file not found: ${path}`)
+    throw error
+  })
+}
+
+/**
+ * Flatten `config:<path>#<ref>` dependencies into same-batch `ref:` ones.
+ *
+ * Each imported file is loaded on its own (so its `cwd` resolves against its
+ * own directory), selected by ref together with that file's `ref:` closure,
+ * and appended to the batch. The planner then sees a single ref namespace,
+ * which keeps the import inside one registry transaction.
+ *
+ * Refs stay un-namespaced: a ref declared by two different files is an error
+ * rather than a silent rename, so `${alias.url}` templates in either file keep
+ * working.
+ */
+export async function expandConfigRefs(
+  sites: readonly NormalizedConfigManagedSite[],
+  options: ExpandConfigRefsOptions,
+): Promise<NormalizedConfigManagedSite[]> {
+  const loadFile = options.loadFile ?? (async (path: string) => loadConfigManagedSites(path))
+  const realpath = options.realpath ?? defaultRealpath
+  const maxDepth = options.maxDepth ?? MAX_CONFIG_IMPORT_DEPTH
+  const rootPath = await canonicalConfigPath(options.configPath, realpath)
+
+  const expanded: NormalizedConfigManagedSite[] = []
+  const refOwners = new Map<string, string>()
+  const addedSites = new Set<string>()
+
+  async function addFile(fileSites: readonly NormalizedConfigManagedSite[], filePath: string, chain: readonly string[]): Promise<void> {
+    // `chain` holds every file already visited on this branch, so its length is
+    // the nesting depth — no separate counter that could disagree with it.
+    if (chain.length > maxDepth)
+      throw new Error(`config import nested deeper than ${maxDepth} files: ${[...chain, filePath].join(' -> ')}`)
+
+    for (const site of fileSites) {
+      // The loader numbers sites per file, so (file, index) identifies one site
+      // across repeated imports while duplicate refs in one file still reach the
+      // planner and fail there.
+      const siteKey = `${filePath}#${site.index}`
+      if (addedSites.has(siteKey))
+        continue
+      addedSites.add(siteKey)
+
+      if (site.ref !== undefined) {
+        const owner = refOwners.get(site.ref)
+        if (owner !== undefined && owner !== filePath)
+          throw new Error(`config ref ${JSON.stringify(site.ref)} is declared by both ${owner} and ${filePath}; rename one of them`)
+        refOwners.set(site.ref, filePath)
+      }
+
+      const dependsOn: string[] = []
+      for (const raw of site.dependsOn) {
+        const value = parseDependencyValue(raw, { allowConfigRef: true })
+        if (value.parsed.kind !== 'config') {
+          // A relative cwd selector belongs to the file that wrote it: the
+          // planner only ever sees the importing file's directory, so freeze it
+          // against this file now.
+          const canonical = await canonicalizeCwdSelector(value.parsed, dirname(filePath), realpath)
+          dependsOn.push(value.alias
+            ? `${value.alias}=${serializeSelector(canonical)}`
+            : serializeSelector(canonical))
+          continue
+        }
+
+        const ref = value.parsed.ref!
+        const targetPath = await canonicalConfigPath(resolve(dirname(filePath), value.parsed.value), realpath)
+        if (chain.includes(targetPath))
+          throw new Error(`config import cycle: ${[...chain, targetPath].join(' -> ')}`)
+
+        const targetSites = await loadFile(targetPath)
+        let selected: NormalizedConfigManagedSite[]
+        try {
+          selected = selectConfigSites(targetSites, [ref])
+        }
+        catch (error) {
+          throw new Error(`config ref not found: ${targetPath}#${ref} (${(error as Error).message})`)
+        }
+        await addFile(selected, targetPath, [...chain, targetPath])
+        dependsOn.push(value.alias ? `${value.alias}=ref:${ref}` : `ref:${ref}`)
+      }
+
+      expanded.push({ ...site, index: expanded.length, dependsOn })
+    }
+  }
+
+  await addFile(sites, rootPath, [rootPath])
+  return expanded
 }

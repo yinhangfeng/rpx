@@ -272,7 +272,12 @@ managed/static conversion preserves uid.
 Tables normally show eight-character uids, extending them on collision.
 `sites --long` and `sites --json` show full uids; JSON includes `id`, `cwdKey`,
 `kind`, `persistence`, `state`, `cwd`, `to`, `listen`, `upstream`, `publicUrl`,
-`pid`, `idleTimeoutMs`, and `activeConnections`. `sites --running` includes only
+`pid`, `idleTimeoutMs`, and `activeConnections`, plus `dependsOn` (each edge's
+alias, target uid, target `cwd`/`cwdKey` and state, or `pending` when the target
+left the registry) and `envResolved` (which env templates injected a value, which
+rendered empty, and which keys were dropped because no alias was bound). The text
+form prints the same facts as `deps=ibn→dev(running /work/api)` and
+`unbound=VITE_IBN_BASE_API`. `sites --running` includes only
 starting/running managed services and active static routes. When the daemon is
 unavailable, persistent definitions still list, runtime fields are unavailable
 (null in JSON), and a warning explains that ephemeral services are omitted.
@@ -287,6 +292,27 @@ upstream target objects.
 Config items are equivalent parameter sets with the same lifecycle and claims,
 not a special service kind or ownership relationship. See
 [service parameters](/config#service-parameters) for ordered config execution.
+
+### Dependencies at start time
+
+A dependency normally lives in the config file. When the checkout it points at
+changes per task, keep only the env template in the file and bind the dependency
+at start time instead:
+
+```bash
+rpx start --config rpx.config.ts --ref web --force \
+  --depends-on 'ibn=config:${env:IBN_BE_DIR}/rpx.config.ts#dev'
+```
+
+- `config:<path>#<ref>` imports that file's ref (and its `ref:` closure) into the
+  same batch: one registry transaction, dependency started first.
+- `--depends-on` and `--env` apply to the refs named by `--ref`; `--depends-on`
+  requires an explicit `--ref` so a backend is never attached to every site.
+- `--env KEY=VALUE` merges over the file's `env` for the selected refs and
+  accepts dependency templates.
+- `--force` rebuilds the definition from the file plus this invocation, so pass
+  both flags whenever the binding must stay. `rpx start <uid>` without `--force`
+  keeps the stored definition, including its dependency edges.
 
 The old `--replace` and `--unique-by` flags and implicit ids have been removed,
 without aliases. Old `<id>.json` registry files are ignored with a warning and

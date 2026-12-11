@@ -17,8 +17,8 @@
  */
 /* eslint-disable no-console */
 import type { DashboardConfig, DashboardOptions } from './dashboard-config'
-import type { ActionResult, ActionVerb, ManagementListenerHandle } from './dashboard-server'
-import type { DashboardRelationshipsDto, DashboardRelationshipTarget, DashboardUnresolvedDependency, GlobalStatusDto, SiteStatusDto } from './dashboard-status'
+import type { ActionResult, ActionVerb, DependencyBindingInput, ManagementListenerHandle } from './dashboard-server'
+import type { DashboardDependencyCandidate, DashboardEnvResolution, DashboardRelationshipsDto, DashboardRelationshipTarget, DashboardUnresolvedDependency, GlobalStatusDto, SiteStatusDto } from './dashboard-status'
 import type { DedicatedListenerHandle, ListenerTargetDeps } from './dedicated-listeners'
 import type { HostRoutes } from './host-routes'
 import type { UpstreamPool } from './load-balancer'
@@ -46,7 +46,10 @@ import { daemonLogPath, installDaemonFileLogger, readDaemonLogTail } from './dae
 import { loadDashboardConfig } from './dashboard-config'
 import { renderDashboardHtml } from './dashboard-page'
 import { createDashboardSiteMiddleware, startManagementListener } from './dashboard-server'
-import { buildGlobalStatus, buildSiteStatus, publicUrlForEntry } from './dashboard-status'
+import { buildGlobalStatus, buildSiteStatus, normalizeState, publicUrlForEntry } from './dashboard-status'
+import { projectDependencyEnv } from './dependency-env'
+import { isValidDependencyAlias, parseDependencyValue, serializeSelector } from './dependency-selectors'
+import { resolveDependencyRefs, sameDependencyEdges } from './dependencies'
 import { DedicatedListenerRegistry } from './dedicated-listeners'
 import { promoteDependencySelectors } from './dependencies'
 import { effectiveDependencyUids, parseDependencySelector, resolveRawSelector, resolveSelector } from './dependency-selectors'
@@ -68,7 +71,7 @@ import { createProjectExecutor } from './project-view-exec'
 import { createProjectOpenHandler, PROJECT_OPEN_PATH } from './project-open-server'
 import { createProjectViewHandler, PROJECT_VIEW_PATH } from './project-view-server'
 import { createProxyFetchHandler, createProxyWebSocketHandler } from './proxy-handler'
-import { gcStaleEntries, isManagedEntry, isPidAlive, isRoutableEntry, readAll, readEntry, updatePersistentRuntime, watchRegistry, withRegistryTransaction } from './registry'
+import { gcStaleEntries, isManagedEntry, isPersistentManagedEntry, isPidAlive, isRoutableEntry, readAll, readEntry, runOutsideRegistryTransaction, updatePersistentRuntime, validateDependencyEdges, watchRegistry, withRegistryTransaction } from './registry'
 import { generateServiceUid } from './service-identity'
 import { createManagedSiteResolver, createSiteResolver } from './site-resolver'
 import { renderAutoStartPausedPage, renderFailedPage, renderStartingPage } from './site-splash'
@@ -1073,6 +1076,8 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       ...(status.publicUrl ? { siteUrl: status.publicUrl } : {}),
       ...(dashboardUrl ? { dashboardUrl } : {}),
       ...(alias ? { alias } : {}),
+      ...(status.cwd ? { cwd: status.cwd } : {}),
+      ...(status.cwdKey !== undefined ? { cwdKey: status.cwdKey } : {}),
     }
     return target
   }
@@ -1128,7 +1133,55 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     const relationships = relationshipsForEntry(entry, entries)
     if (relationships)
       dto.relationships = relationships
+    const envResolved = envResolutionForEntry(entry, entries)
+    if (envResolved)
+      dto.envResolved = envResolved
+    const candidates = dependencyCandidatesFor(entry, entries)
+    if (candidates.length)
+      dto.dependencyCandidates = candidates
     return dto
+  }
+
+  /**
+   * Render the record's env templates against the live registry so the panel can
+   * show which variables a binding actually injects, and which stay empty or
+   * absent because no alias is bound.
+   */
+  function envResolutionForEntry(entry: RegistryEntry, entries: readonly RegistryEntry[]): DashboardEnvResolution | undefined {
+    return projectDependencyEnv(entry, entries, entry.env)
+  }
+
+  /** Every other registered managed service, with a selector that names it. */
+  function dependencyCandidatesFor(owner: RegistryEntry, entries: readonly RegistryEntry[]): DashboardDependencyCandidate[] {
+    if (!isPersistentManagedEntry(owner))
+      return []
+    // One state lookup per entry, not one whole status DTO per candidate.
+    const states = new Map(entries.map(entry => [entry.uid, stateForEntry(entry)]))
+    return entries
+      .filter((entry): entry is RegistryEntry & { uid: ServiceUid } =>
+        !!entry.uid && entry.uid !== owner.uid && isPersistentManagedEntry(entry) && !!(entry.cwdKey || entry.id))
+      .map((entry) => {
+        const label = entry.id ?? entry.cwdKey ?? entry.uid.slice(0, 8)
+        // Reuse the one selector serializer so the dashboard cannot drift from
+        // the syntax the CLI accepts.
+        const selector = entry.cwdKey && entry.cwd
+          ? serializeSelector({ kind: 'cwd', value: entry.cwd, cwdKey: entry.cwdKey })
+          : serializeSelector({ kind: 'id', value: entry.id! })
+        return {
+          uid: entry.uid,
+          label,
+          selector,
+          ...(entry.cwd ? { cwd: entry.cwd } : {}),
+          state: states.get(entry.uid)!,
+        }
+      })
+      .sort((left, right) => left.label.localeCompare(right.label))
+  }
+
+  /** Just the public state of an entry, without building a whole status DTO. */
+  function stateForEntry(entry: RegistryEntry): SiteStatusDto['state'] {
+    const site = supervisor?.list().find(item => item.uid === entry.uid)
+    return normalizeState(entry.kind, site?.status)
   }
 
   /**
@@ -1196,7 +1249,13 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     return snap ? siteDtoForSnapshot(snap) : null
   }
 
-  async function runDashboardAction(uid: ServiceUid, verb: ActionVerb): Promise<ActionResult> {
+  function runDashboardAction(uid: ServiceUid, verb: ActionVerb): Promise<ActionResult> {
+    // A Dashboard request is not a registry transaction, even when the listener
+    // that serves it was created inside one.
+    return runOutsideRegistryTransaction(() => runDashboardActionIn(uid, verb))
+  }
+
+  async function runDashboardActionIn(uid: ServiceUid, verb: ActionVerb): Promise<ActionResult> {
     if (!supervisor)
       return { status: 503, error: 'daemon does not support service control; restart with --on-demand' }
     const entry = entryForUid(uid)
@@ -1215,6 +1274,97 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       const message = error instanceof Error ? error.message : String(error)
       const status = /in progress/i.test(message) ? 409 : 500
       return { status, error: message }
+    }
+  }
+
+  /**
+   * Rebind one dependency alias from the dashboard.
+   *
+   * `selector` is a registry selector (`cwd:`/`id:`/`host:`/uid); an empty or
+   * null selector removes the alias. The record is rewritten with a new
+   * generation, so the registry watcher reinstalls it and restarts a running
+   * service. `config:` imports stay a CLI concern: importing another project
+   * file needs the batch planner, not a single-record edit.
+   */
+  function setDashboardDependency(
+    uid: ServiceUid,
+    input: DependencyBindingInput,
+  ): Promise<{ ok: true, changed?: boolean } | { status: number, error: string }> {
+    return runOutsideRegistryTransaction(() => setDashboardDependencyIn(uid, input))
+  }
+
+  async function setDashboardDependencyIn(
+    uid: ServiceUid,
+    input: DependencyBindingInput,
+  ): Promise<{ ok: true, changed?: boolean } | { status: number, error: string }> {
+    const alias = input.alias?.trim() ?? ''
+    if (!isValidDependencyAlias(alias))
+      return { status: 400, error: 'invalid dependency alias' }
+    const selector = input.selector?.trim() ?? ''
+
+    let parsed: ReturnType<typeof parseDependencyValue> | undefined
+    if (selector !== '') {
+      try {
+        parsed = parseDependencyValue(`${alias}=${selector}`)
+      }
+      catch (error) {
+        return { status: 400, error: (error as Error).message }
+      }
+      if (parsed.parsed.kind === 'config')
+        return { status: 400, error: 'config: imports are registered with the CLI; bind a cwd:/id:/host: selector here' }
+    }
+
+    try {
+      return await withRegistryTransaction({ dir: registryDir, verbose }, async (transaction) => {
+        // Read the base edges from the record inside the transaction, never from
+        // the daemon's cached entry: that copy can lag one registry event behind,
+        // which would both miss an unchanged binding and undo a pending one.
+        const record = transaction.records.find(item => item.uid === uid)
+        if (!record)
+          return { status: 404, error: 'unknown service' }
+        if (!isPersistentManagedEntry(record))
+          return { status: 400, error: 'only persistent managed services accept dependencies' }
+
+        let dependsOn = (record.dependsOn ?? []).filter(edge => edge.alias !== alias)
+        let dependsOnSelector = (record.dependsOnSelector ?? []).filter(edge => edge.alias !== alias)
+
+        if (parsed) {
+          try {
+            const resolved = await resolveDependencyRefs(
+              [parsed],
+              transaction.records.filter(item => item.uid !== uid),
+              { baseCwd: record.cwd ?? rpxDir },
+            )
+            dependsOn = [...dependsOn, ...resolved.dependsOn]
+            dependsOnSelector = [...dependsOnSelector, ...resolved.dependsOnSelector]
+          }
+          catch (error) {
+            return { status: 400, error: (error as Error).message }
+          }
+        }
+
+        // Re-saving the same edges must not bump the generation: that would
+        // reinstall the definition and restart a running service for nothing.
+        if (sameDependencyEdges(record, { dependsOn, dependsOnSelector }))
+          return { ok: true, changed: false }
+
+        const prospective = { ...record, dependsOn, dependsOnSelector }
+        // A cycle or an unusable edge is the caller's mistake, not a server
+        // failure: validate here so the answer is 400 with the reason, instead
+        // of a 500 from inside the transaction.
+        try {
+          validateDependencyEdges(transaction.records.map(item => item.uid === uid ? prospective : item))
+        }
+        catch (error) {
+          return { status: 400, error: error instanceof Error ? error.message : String(error) }
+        }
+
+        await transaction.replace(uid, record.generation, prospective)
+        return { ok: true, changed: true }
+      })
+    }
+    catch (error) {
+      return { status: 500, error: error instanceof Error ? error.message : String(error) }
     }
   }
 
@@ -1240,6 +1390,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     resources: siteResources,
     logPathFor: siteLogPath,
     action: runDashboardAction,
+    setDependency: setDashboardDependency,
   })
     : null
 
@@ -1464,6 +1615,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       resources: siteResources,
       logPathFor: siteLogPath,
       action: runDashboardAction,
+      setDependency: setDashboardDependency,
     })      : null
     const fetchHandler = async (req: Request, bunServer: unknown): Promise<Response | undefined> => {
       if (dedicatedDashboard) {
@@ -1924,6 +2076,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       tls: { cert: local.cert, key: local.key },
       globalStatus: async () => globalStatus(),
       siteStatus: async (uid) => siteDtoForUid(uid),
+      setDependency: setDashboardDependency,
       globalResources: daemonResources,
       siteResources,
       logPathFor: siteLogPath,

@@ -52,6 +52,28 @@ describe('buildSiteStatus', () => {
     expect(isSiteStatusDto(dto)).toBe(true)
   })
 
+  it('validates the dependency projection fields it now builds', () => {
+    const dto = buildSiteStatus({
+      entry: entry({ cwdKey: 'dev-single' }),
+      capabilities: caps,
+      envResolved: { injected: { VITE_IBN_BASE_API: 'http://127.0.0.1:8301' }, empty: [], unset: ['VITE_OTN_BASE_API'] },
+      dependencyCandidates: [{ uid: 'c'.repeat(32), label: 'api', selector: 'cwd:/work/api#api', cwd: '/work/api', state: 'sleeping' }],
+      relationships: {
+        dependencies: [{ uid: 'c'.repeat(32), host: 'api.localhost', state: 'sleeping', alias: 'ibn', cwd: '/work/api', cwdKey: 'api' }],
+        usedBy: [],
+        unresolvedDependencies: [],
+      },
+    })
+    expect(dto.cwdKey).toBe('dev-single')
+    expect(dto.envResolved?.unset).toEqual(['VITE_OTN_BASE_API'])
+    expect(isSiteStatusDto(dto)).toBe(true)
+
+    // The allowlists must keep rejecting genuinely unknown fields.
+    expect(isSiteStatusDto({ ...dto, surprise: true })).toBe(false)
+    expect(isSiteStatusDto({ ...dto, envResolved: { injected: {}, empty: 'no', unset: [] } })).toBe(false)
+    expect(isSiteStatusDto({ ...dto, dependencyCandidates: [{ uid: 'c'.repeat(32) }] })).toBe(false)
+  })
+
   it('carries the auto-start gate reason for a sleeping service', () => {
     const dto = buildSiteStatus({
       entry: entry(),

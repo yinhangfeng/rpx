@@ -45,6 +45,57 @@ function req(method: string, url: string, init: RequestInit = {}): Request {
   return new Request(url, { method, ...init })
 }
 
+describe('dashboard dependency editing', () => {
+  const config = defaultDashboardOptions()
+
+  it('requires the action header and forwards alias + selector', async () => {
+    const calls: Array<{ uid: string, alias?: string, selector?: string }> = []
+    const mw = createDashboardSiteMiddleware({
+      config,
+      mode: 'daemon',
+      resolveSite: () => site,
+      setDependency: async (target, input) => {
+        calls.push({ uid: target, ...input })
+        return { ok: true }
+      },
+    })
+
+    const missingHeader = await mw(req('POST', 'https://demo.localhost/__rpx__/deps', {
+      body: JSON.stringify({ alias: 'ibn', selector: 'cwd:/work/api#api' }),
+    }))
+    expect(missingHeader?.status).toBe(403)
+
+    const ok = await mw(req('POST', 'https://demo.localhost/__rpx__/deps', {
+      headers: { [ACTION_HEADER]: '1', 'content-type': 'application/json' },
+      body: JSON.stringify({ alias: 'ibn', selector: 'cwd:/work/api#api' }),
+    }))
+    expect(ok?.status).toBe(200)
+    expect(calls).toEqual([{ uid, alias: 'ibn', selector: 'cwd:/work/api#api' }])
+  })
+
+  it('reports the handler error status and refuses non-daemon modes', async () => {
+    const failing = createDashboardSiteMiddleware({
+      config,
+      mode: 'daemon',
+      resolveSite: () => site,
+      setDependency: async () => ({ status: 400, error: 'invalid dependency alias' }),
+    })
+    const result = await failing(req('POST', 'https://demo.localhost/__rpx__/deps', {
+      headers: { [ACTION_HEADER]: '1', 'content-type': 'application/json' },
+      body: JSON.stringify({ alias: '', selector: '' }),
+    }))
+    expect(result?.status).toBe(400)
+    expect(await result?.text()).toContain('invalid dependency alias')
+
+    const library = createDashboardSiteMiddleware({ config, mode: 'single', resolveSite: () => site })
+    const refused = await library(req('POST', 'https://demo.localhost/__rpx__/deps', {
+      headers: { [ACTION_HEADER]: '1' },
+      body: '{}',
+    }))
+    expect(refused?.status).toBe(405)
+  })
+})
+
 describe('createDashboardSiteMiddleware', () => {
   const config = defaultDashboardOptions()
 
