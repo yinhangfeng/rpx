@@ -115,6 +115,27 @@ const STYLE = `
   .relationship-state .dot { margin-right: .35rem }
   .relationship-actions { display: inline-flex; gap: .5rem; margin-left: auto }
   .relationship-unavailable { color: #6b7280; cursor: not-allowed }
+  .dependency-cwd { color: #9aa1ad; max-width: min(46ch, 60vw); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+  /* Dependency editor: alias | registered service | selector | Bind, with the
+    selector taking the slack. Every control shares one themed look; the grid
+    keeps the row from reflowing as option labels change length. */
+  .deps-editor {
+    display: grid; grid-template-columns: 10ch 22ch minmax(18ch, 1fr) auto;
+    gap: .5rem; align-items: center; margin: .75rem 0 0; max-width: 980px;
+  }
+  .deps-editor input, .deps-editor select {
+    width: 100%; min-width: 0; padding: .35rem .55rem;
+    background: #0a0b0e; color: #e7e9ee; font: inherit;
+    border: 1px solid #323846; border-radius: 6px;
+  }
+  .deps-editor input::placeholder { color: #6b7280 }
+  .deps-editor input:focus, .deps-editor select:focus { outline: none; border-color: #4a5264 }
+  .deps-editor button { white-space: nowrap }
+  .deps-hint { margin: .35rem 0 0; font-size: .92em; color: #9aa1ad }
+  @media (max-width: 720px) {
+    .deps-editor { grid-template-columns: 1fr 1fr }
+    .deps-editor [data-dep-selector] { grid-column: 1 / -1 }
+  }
   .hidden { display: none }
   /* Boot (interstitial) mode: the dashboard stands in for the app while it
     starts. A banner carries the boot state; incidental detail rows are hidden
@@ -535,14 +556,17 @@ const APP_SCRIPT = `
   function dependencyRowHtml(dep) {
     var alias = dep.alias || ''
     var label = dep.id || dep.cwdKey || (dep.uid || '').slice(0, 8)
-    var cwd = dep.cwd ? '<code class="meta">' + esc(dep.cwd) + '</code>' : ''
+    var cwd = dep.cwd
+      ? '<code class="dependency-cwd" title="' + esc(dep.cwd) + '">' + esc(dep.cwd) + '</code>'
+      : ''
     var state = dep.state
       ? '<span class="relationship-state"><span class="dot ' + esc(dep.state) + '"></span>' + esc(dep.state) + '</span>'
       : '<span class="relationship-state">' + esc(dep.selector || '') + '</span>'
     return '<li class="relationship-row"><code>' + esc(alias || label) + '</code>'
       + '<span class="meta">&#8594; ' + esc(label) + '</span>' + cwd + state
+      + '<span class="relationship-actions">'
       + (alias ? '<button type="button" data-dep-clear="' + esc(alias) + '">Unbind</button>' : '')
-      + '</li>'
+      + '</span></li>'
   }
   function dependenciesBodyHtml(s) {
     if (!(s.kind === 'managed' && s.persistence === 'persistent')) return ''
@@ -556,16 +580,17 @@ const APP_SCRIPT = `
         + unresolved.map(function (item) {
           return dependencyRowHtml({ alias: item.alias, selector: item.selector, state: '' })
         }).join('') + '</ul>'
-    html += '<div class="actions deps-editor">'
-      + '<input data-dep-alias placeholder="alias" size="10" aria-label="dependency alias">'
-      + '<select data-dep-candidate aria-label="registered service">'
-      + '<option value="">registered service&hellip;</option>'
+    html += '<div class="deps-editor">'
+      + '<input data-dep-alias placeholder="alias" aria-label="dependency alias" title="Alias used by env templates">'
+      + '<select data-dep-candidate aria-label="registered service" title="Pick a registered service">'
+      + '<option value="">pick registered&hellip;</option>'
       + candidates.map(function (c) {
         return '<option value="' + esc(c.selector) + '">' + esc(c.label) + (c.cwd ? ' &#8212; ' + esc(c.cwd) : '') + '</option>'
       }).join('')
       + '</select>'
-      + '<input data-dep-selector placeholder="cwd:/path/to/checkout#key" size="32" aria-label="dependency selector">'
+      + '<input data-dep-selector placeholder="cwd:/path/to/checkout#key" aria-label="dependency selector" title="cwd:/id:/host: selector">'
       + '<button type="button" data-dep-bind>Bind</button></div>'
+      + '<p class="deps-hint">The alias is what <code>' + '\${alias.url}' + '</code> in this service env refers to.</p>'
       + '<div class="result" data-dep-result></div>'
     return html
   }
