@@ -80,6 +80,27 @@ async function readDependencyInput(req: Request): Promise<DependencyBindingInput
   }
 }
 
+/**
+ * Handle `POST …/deps` for either listener: the console addresses one service
+ * under `/api/sites/<uid>`, a site panel is already scoped to its own service.
+ */
+async function handleDependencyPost(
+  req: Request,
+  uid: ServiceUid,
+  setDependency: DashboardSiteDeps['setDependency'],
+): Promise<Response> {
+  if (!setDependency)
+    return json({ error: 'dependency editing unavailable in this mode' }, 405)
+  if (req.method !== 'POST')
+    return json({ error: 'POST required' }, 405)
+  if (req.headers.get(ACTION_HEADER) !== '1')
+    return json({ error: `missing ${ACTION_HEADER} header` }, 403)
+  const result = await setDependency(uid, await readDependencyInput(req))
+  if (!('ok' in result))
+    return json({ error: result.error }, result.status)
+  return json({ ok: true, ...(result.changed === undefined ? {} : { changed: result.changed }) })
+}
+
 function isActionVerb(value: string): value is ActionVerb {
   return (ACTION_VERBS as readonly string[]).includes(value)
 }
@@ -258,18 +279,13 @@ export function createDashboardSiteMiddleware(deps: DashboardSiteDeps): (req: Re
       }
     }
 
-    if (rest === '/deps' && req.method === 'POST') {
-      if (deps.mode !== 'daemon' || !deps.setDependency)
+    if (rest === '/deps') {
+      if (deps.mode !== 'daemon')
         return json({ error: 'dependency editing unavailable in this mode' }, 405)
-      if (req.headers.get(ACTION_HEADER) !== '1')
-        return json({ error: `missing ${ACTION_HEADER} header` }, 403)
       const status = await deps.resolveSite(hostOf(req))
       if (!status)
         return notFound('no service for this host')
-      const result = await deps.setDependency(status.uid as ServiceUid, await readDependencyInput(req))
-      if (!('ok' in result))
-        return json({ error: result.error }, result.status)
-      return json({ ok: true, ...(result.changed === undefined ? {} : { changed: result.changed }) })
+      return handleDependencyPost(req, status.uid as ServiceUid, deps.setDependency)
     }
 
     const logMatch = /^\/log$/.exec(rest)
@@ -450,18 +466,8 @@ export async function startManagementListener(deps: ManagementListenerDeps): Pro
     }
 
     const depsMatch = /^\/api\/sites\/([^/]+)\/deps$/.exec(pathname)
-    if (depsMatch) {
-      if (!deps.setDependency)
-        return json({ error: 'dependency editing unavailable in this mode' }, 405)
-      if (req.method !== 'POST')
-        return json({ error: 'POST required' }, 405)
-      if (req.headers.get(ACTION_HEADER) !== '1')
-        return json({ error: `missing ${ACTION_HEADER} header` }, 403)
-      const result = await deps.setDependency(decodeURIComponent(depsMatch[1]!) as ServiceUid, await readDependencyInput(req))
-      if (!('ok' in result))
-        return json({ error: result.error }, result.status)
-      return json({ ok: true, ...(result.changed === undefined ? {} : { changed: result.changed }) })
-    }
+    if (depsMatch)
+      return handleDependencyPost(req, decodeURIComponent(depsMatch[1]!) as ServiceUid, deps.setDependency)
 
     if (pathname === '/ca.crt' && req.method === 'GET') {
       return new Response(deps.caCertPem, {

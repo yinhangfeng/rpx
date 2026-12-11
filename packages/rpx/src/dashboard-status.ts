@@ -6,6 +6,7 @@
  * surface and must not change when daemon-control request versions evolve.
  */
 import type { DedicatedListenerSnapshot } from './dedicated-listeners'
+import type { DependencyEnvProjection } from './dependency-env'
 import type { RegistryEntry } from './registry'
 import type { SiteActivitySnapshot } from './site-activity'
 import type { AutoStartGate } from './site-supervisor'
@@ -50,16 +51,8 @@ export interface DashboardDependencyCandidate {
   state: DashboardServiceState
 }
 
-/** How the record's env templates currently resolve. */
-export interface DashboardEnvResolution {
-  injected: Record<string, string>
-  /** Whole-value templates whose alias is unbound: the child sees an empty value. */
-  empty: string[]
-  /** Optional (`${alias.helper?}`) templates that are unbound: the key is absent. */
-  unset: string[]
-  /** Set when rendering failed, e.g. a declared dependency has no public listener. */
-  error?: string
-}
+/** How the record's env templates currently resolve (shared with the CLI projection). */
+export type DashboardEnvResolution = DependencyEnvProjection
 
 /** A dependency selector that does not currently identify one service. */
 export interface DashboardUnresolvedDependency {
@@ -208,7 +201,7 @@ function hostOf(entry: RegistryEntry, publicUrl?: string): string {
   return entry.uid ?? ''
 }
 
-function normalizeState(kind: RegistryEntry['kind'], state: string | undefined): DashboardServiceState {
+export function normalizeState(kind: RegistryEntry['kind'], state: string | undefined): DashboardServiceState {
   if (state === 'ready')
     return 'running'
   if (state === 'sleeping' || state === 'starting' || state === 'running' || state === 'failed' || state === 'active')

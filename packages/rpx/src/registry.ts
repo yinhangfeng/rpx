@@ -56,6 +56,14 @@ export interface RegistryEntry {
   source?: 'registry' | 'config'
 }
 
+/**
+ * A definition the daemon supervises and persists: only these can carry
+ * dependencies, and only these are offered as a dependency target.
+ */
+export function isPersistentManagedEntry(entry: Pick<RegistryEntry, 'kind' | 'persistence'>): boolean {
+  return entry.kind === 'managed' && entry.persistence === 'persistent'
+}
+
 export interface ManagedRegistryEntry extends RegistryEntry {
   command: string[]
   cwd: string

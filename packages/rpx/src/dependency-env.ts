@@ -294,3 +294,48 @@ export function applyRenderedEnv(
 
 // Kept for type consumers that previously imported ResolvedDependency here.
 export type { ResolvedDependency, SelectorDependency }
+
+/** How a record's env templates resolve right now. */
+export interface DependencyEnvProjection {
+  /** Template keys that produced a value. */
+  injected: Record<string, string>
+  /** Template keys left empty because no alias is bound. */
+  empty: string[]
+  /** Template keys dropped because an optional alias has no usable binding. */
+  unset: string[]
+  /** Set when rendering itself failed, e.g. a declared dependency has no address. */
+  error?: string
+}
+
+/**
+ * Project a record's env templates for reporting surfaces (`sites --json`, the
+ * Dashboard panel).
+ *
+ * Only templated keys are reported: a literal value may be a secret and has
+ * never been echoed back. Returns `undefined` when the record has no template at
+ * all, so callers do not have to re-derive that.
+ */
+export function projectDependencyEnv(
+  owner: DependencyRecordView,
+  records: readonly DependencyRecordView[],
+  env: Record<string, string> | undefined,
+): DependencyEnvProjection | undefined {
+  if (!env || Object.keys(env).length === 0)
+    return undefined
+  try {
+    const rendered = renderDependencyEnv({ owner, records, env })
+    if (rendered.templated.length === 0)
+      return undefined
+    const skipped = new Set([...rendered.empty, ...rendered.unset])
+    const injected = Object.fromEntries(
+      Object.entries(rendered.env)
+        .filter(([key]) => rendered.templated.includes(key) && !skipped.has(key)),
+    )
+    return Object.keys(injected).length || rendered.empty.length || rendered.unset.length
+      ? { injected, empty: rendered.empty, unset: rendered.unset }
+      : undefined
+  }
+  catch (error) {
+    return { injected: {}, empty: [], unset: [], error: error instanceof Error ? error.message : String(error) }
+  }
+}

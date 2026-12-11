@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'bun:test'
+import { projectDependencyEnv } from '../src/dependency-env'
 import { sameDependencyEdges } from '../src/dependencies'
 
 const a = 'a'.repeat(32)
@@ -35,5 +36,53 @@ describe('sameDependencyEdges', () => {
 
   it('does not confuse a uid edge with a selector edge', () => {
     expect(sameDependencyEdges({ dependsOn: [{ uid: a, alias: 'ibn' }] }, { dependsOnSelector: [{ selector: a, alias: 'ibn' }] })).toBe(false)
+  })
+})
+
+describe('projectDependencyEnv', () => {
+  const owner = {
+    uid: a,
+    kind: 'managed' as const,
+    persistence: 'persistent' as const,
+    dependsOn: [{ uid: b, alias: 'ibn' }],
+  }
+  const target = {
+    uid: b,
+    kind: 'managed' as const,
+    persistence: 'persistent' as const,
+    listen: { protocol: 'http' as const, resolvedAddress: '127.0.0.1', resolvedPort: 8301 },
+  }
+
+  it('reports only templated keys, so a literal secret is never echoed', () => {
+    const projected = projectDependencyEnv(owner, [owner, target], {
+      VITE_IBN_BASE_API: '${ibn.url}',
+      TOKEN: 'secret-literal',
+    })
+    expect(projected).toEqual({
+      injected: { VITE_IBN_BASE_API: 'http://localhost:8301' },
+      empty: [],
+      unset: [],
+    })
+  })
+
+  it('returns undefined when nothing is templated', () => {
+    expect(projectDependencyEnv(owner, [owner], { TOKEN: 'secret' })).toBeUndefined()
+    expect(projectDependencyEnv(owner, [owner], {})).toBeUndefined()
+  })
+
+  it('separates empty from unset and reports a render failure', () => {
+    const projected = projectDependencyEnv(owner, [owner], {
+      A: '${ibn.url}',
+      B: '${ibn.url?}',
+    })
+    // The declared alias has no address here: the hard form fails the render.
+    expect(projected?.error).toContain('unresolved')
+    expect(projected?.injected).toEqual({})
+
+    const soft = projectDependencyEnv(owner, [owner, target], {
+      C: '${unknown.url}',
+      D: '${unknown.url?}',
+    })
+    expect(soft).toEqual({ injected: {}, empty: ['C'], unset: ['D'] })
   })
 })

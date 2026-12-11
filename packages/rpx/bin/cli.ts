@@ -40,7 +40,8 @@ import {
 } from '../src/linux-user-daemon-lifecycle'
 import { getRegistryDir, isPidAlive, readAll, removePersistentService } from '../src/registry'
 import type { ListenerTarget, RegistryEntry } from '../src/registry'
-import { renderDependencyEnv } from '../src/dependency-env'
+import type { DashboardEnvResolution } from '../src/dashboard-status'
+import { projectDependencyEnv } from '../src/dependency-env'
 import { maybeUpgradeIdleDaemon, type DaemonUpgradeResult } from '../src/daemon-upgrade'
 import type { DefinitionCommand, DefinitionCommandResult, ServiceCommandDeps } from '../src/service-commands'
 import { commitManagedConfigBatch, executeDefinitionCommand } from '../src/service-commands'
@@ -874,32 +875,11 @@ function serviceRows(view: Snapshot) {
   })
 }
 
-interface CliEnvResolution {
-  injected: Record<string, string>
-  empty: string[]
-  unset: string[]
-  error?: string
-}
-
 /** How a service's env templates resolve right now, or null when it has none. */
-function envResolution(service: RegistryEntry, view: Snapshot): CliEnvResolution | null {
-  if (!service.env || Object.keys(service.env).length === 0)
-    return null
-  try {
-    const rendered = renderDependencyEnv({ owner: service, records: view.services, env: service.env })
-    if (rendered.templated.length === 0)
-      return null
-    const skipped = new Set([...rendered.empty, ...rendered.unset])
-    // Only templated keys: a literal value may be a secret and `sites` output
-    // has never echoed env values.
-    const injected = Object.fromEntries(
-      Object.entries(rendered.env).filter(([key]) => rendered.templated.includes(key) && !skipped.has(key)),
-    )
-    return { injected, empty: rendered.empty, unset: rendered.unset }
-  }
-  catch (error) {
-    return { injected: {}, empty: [], unset: [], error: error instanceof Error ? error.message : String(error) }
-  }
+function envResolution(service: RegistryEntry, view: Snapshot): DashboardEnvResolution | null {
+  // One projection shared with the Dashboard: only templated keys are reported,
+  // because a literal value may be a secret.
+  return projectDependencyEnv(service, view.services, service.env) ?? null
 }
 
 type ServiceRow = ReturnType<typeof serviceRows>[number]

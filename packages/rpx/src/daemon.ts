@@ -46,8 +46,8 @@ import { daemonLogPath, installDaemonFileLogger, readDaemonLogTail } from './dae
 import { loadDashboardConfig } from './dashboard-config'
 import { renderDashboardHtml } from './dashboard-page'
 import { createDashboardSiteMiddleware, startManagementListener } from './dashboard-server'
-import { buildGlobalStatus, buildSiteStatus, publicUrlForEntry } from './dashboard-status'
-import { renderDependencyEnv } from './dependency-env'
+import { buildGlobalStatus, buildSiteStatus, normalizeState, publicUrlForEntry } from './dashboard-status'
+import { projectDependencyEnv } from './dependency-env'
 import { isValidDependencyAlias, parseDependencyValue, serializeSelector } from './dependency-selectors'
 import { resolveDependencyRefs, sameDependencyEdges } from './dependencies'
 import { DedicatedListenerRegistry } from './dedicated-listeners'
@@ -71,7 +71,7 @@ import { createProjectExecutor } from './project-view-exec'
 import { createProjectOpenHandler, PROJECT_OPEN_PATH } from './project-open-server'
 import { createProjectViewHandler, PROJECT_VIEW_PATH } from './project-view-server'
 import { createProxyFetchHandler, createProxyWebSocketHandler } from './proxy-handler'
-import { gcStaleEntries, isManagedEntry, isPidAlive, isRoutableEntry, readAll, readEntry, runOutsideRegistryTransaction, updatePersistentRuntime, watchRegistry, withRegistryTransaction } from './registry'
+import { gcStaleEntries, isManagedEntry, isPersistentManagedEntry, isPidAlive, isRoutableEntry, readAll, readEntry, runOutsideRegistryTransaction, updatePersistentRuntime, validateDependencyEdges, watchRegistry, withRegistryTransaction } from './registry'
 import { generateServiceUid } from './service-identity'
 import { createManagedSiteResolver, createSiteResolver } from './site-resolver'
 import { renderAutoStartPausedPage, renderFailedPage, renderStartingPage } from './site-splash'
@@ -1148,48 +1148,31 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
    * absent because no alias is bound.
    */
   function envResolutionForEntry(entry: RegistryEntry, entries: readonly RegistryEntry[]): DashboardEnvResolution | undefined {
-    const env = entry.env
-    if (!env || Object.keys(env).length === 0)
-      return undefined
-    try {
-      // The renderer already classifies every key: anything it reports as empty
-      // or unset is not injected, and the rest is.
-      const rendered = renderDependencyEnv({ owner: entry, records: entries, env })
-      const skipped = new Set([...rendered.empty, ...rendered.unset])
-      const injected = Object.fromEntries(
-        Object.entries(rendered.env)
-          .filter(([key]) => rendered.templated.includes(key) && !skipped.has(key)),
-      )
-      return Object.keys(injected).length || rendered.empty.length || rendered.unset.length
-        ? { injected, empty: rendered.empty, unset: rendered.unset }
-        : undefined
-    }
-    catch (error) {
-      return { injected: {}, empty: [], unset: [], error: error instanceof Error ? error.message : String(error) }
-    }
+    return projectDependencyEnv(entry, entries, entry.env)
   }
 
   /** Every other registered managed service, with a selector that names it. */
   function dependencyCandidatesFor(owner: RegistryEntry, entries: readonly RegistryEntry[]): DashboardDependencyCandidate[] {
-    if (owner.kind !== 'managed' || owner.persistence !== 'persistent')
+    if (!isPersistentManagedEntry(owner))
       return []
+    // One state lookup per entry, not one whole status DTO per candidate.
+    const states = new Map(entries.map(entry => [entry.uid, stateForEntry(entry)]))
     return entries
-      .filter((entry): entry is RegistryEntry & { uid: ServiceUid } => !!entry.uid && entry.uid !== owner.uid && entry.kind === 'managed')
+      .filter((entry): entry is RegistryEntry & { uid: ServiceUid } =>
+        !!entry.uid && entry.uid !== owner.uid && isPersistentManagedEntry(entry) && !!(entry.cwdKey || entry.id))
       .map((entry) => {
         const label = entry.id ?? entry.cwdKey ?? entry.uid.slice(0, 8)
         // Reuse the one selector serializer so the dashboard cannot drift from
         // the syntax the CLI accepts.
         const selector = entry.cwdKey && entry.cwd
           ? serializeSelector({ kind: 'cwd', value: entry.cwd, cwdKey: entry.cwdKey })
-          : entry.id
-            ? serializeSelector({ kind: 'id', value: entry.id })
-            : entry.uid
+          : serializeSelector({ kind: 'id', value: entry.id! })
         return {
           uid: entry.uid,
           label,
           selector,
           ...(entry.cwd ? { cwd: entry.cwd } : {}),
-          state: stateForEntry(entry),
+          state: states.get(entry.uid)!,
         }
       })
       .sort((left, right) => left.label.localeCompare(right.label))
@@ -1197,7 +1180,8 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
 
   /** Just the public state of an entry, without building a whole status DTO. */
   function stateForEntry(entry: RegistryEntry): SiteStatusDto['state'] {
-    return siteDtoBaseForEntry(entry).state
+    const site = supervisor?.list().find(item => item.uid === entry.uid)
+    return normalizeState(entry.kind, site?.status)
   }
 
   /**
@@ -1338,7 +1322,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
         const record = transaction.records.find(item => item.uid === uid)
         if (!record)
           return { status: 404, error: 'unknown service' }
-        if (record.kind !== 'managed' || record.persistence !== 'persistent')
+        if (!isPersistentManagedEntry(record))
           return { status: 400, error: 'only persistent managed services accept dependencies' }
 
         let dependsOn = (record.dependsOn ?? []).filter(edge => edge.alias !== alias)
@@ -1364,7 +1348,18 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
         if (sameDependencyEdges(record, { dependsOn, dependsOnSelector }))
           return { ok: true, changed: false }
 
-        await transaction.replace(uid, record.generation, { ...record, dependsOn, dependsOnSelector })
+        const prospective = { ...record, dependsOn, dependsOnSelector }
+        // A cycle or an unusable edge is the caller's mistake, not a server
+        // failure: validate here so the answer is 400 with the reason, instead
+        // of a 500 from inside the transaction.
+        try {
+          validateDependencyEdges(transaction.records.map(item => item.uid === uid ? prospective : item))
+        }
+        catch (error) {
+          return { status: 400, error: error instanceof Error ? error.message : String(error) }
+        }
+
+        await transaction.replace(uid, record.generation, prospective)
         return { ok: true, changed: true }
       })
     }

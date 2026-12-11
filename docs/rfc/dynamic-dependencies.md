@@ -1,6 +1,6 @@
 # 动态依赖（Dynamic Dependencies）v1 设计说明
 
-- 状态：已定稿，待实现
+- 状态：已实现（v1），dashboard 写操作已并入 v1；`rpx deps` 子命令仍在 v2
 - 范围：`rpx.config.ts` 项目服务（daemon registry）路径；不涉及库模式 `startProxy`/`startProxies`
 - 目标读者：实现者、评审者
 
@@ -29,7 +29,7 @@
 
 ### 非目标（v1 不做）
 
-- dashboard 写操作、`rpx deps add|rm|ls`（v2）。
+- `rpx deps add|rm|ls` 子命令（v2）。dashboard 的依赖重绑最初列为非目标，实际按需求并入 v1，见 §7.3。
 - 工作区/`gwm` 感知的自动配对（拉错后端比不拉起更糟；路径由启动器或环境变量给）。
 - 依赖方 stop/idle 时连带停被依赖服务（`--stop-linked` 留待以后）。
 
@@ -62,7 +62,7 @@ ibn=config:<path>#<ref>
 
 1. 加载被引用文件（TS 在此时执行），按 `#ref` 选出 site 及其同文件依赖闭包；
 2. 对每个 site 按**它自己的** `configDir` 归一化 `cwd`（每个文件一个基准）；`dependsOn` 里的相对 `cwd:` 选择器也在这一步按声明它的文件冻结成绝对路径（planner 只拿到根文件的目录）；
-3. 把这些 site 并入本批次，`ref:` 空间按文件隔离（避免两个文件的同名 ref 相撞），依赖边重映射到合并后的 uid；
+3. 把这些 site 并入本批次，依赖边重映射到合并后的 uid。**ref 不按文件命名空间隔离**：跨文件同名 ref 直接拒绝（见 4.4），因为 ref 就是 `${alias.url}` 的 alias 来源，静默改名会让两侧模板失效；
 4. 与被引用文件构成的图做环检测，深度上限 5；
 5. 校验通过后，整批（含导入的 site）在**同一个 registry 事务**里提交。
 
@@ -167,19 +167,28 @@ rpx register --config <file> [--ref <ref>…] [--depends-on …] [--env …] [--
 }
 ```
 
-`dependsOn[].state`：`running` / `sleeping` / `pending`（目标 uid 不在 registry）/ `failed`；`cwd` 让「这次绑的是哪个 worktree」一眼可见。`envResolved` 只列**模板键**，字面量值（可能是密钥）不回显。
+`dependsOn[].state`：`running` / `starting` / `sleeping` / `failed` / `active` / `pending`（目标 uid 不在 registry）/ `null`（daemon 离线，运行时未知）；`cwd` 让「这次绑的是哪个 worktree」一眼可见。没有依赖或没有模板时两个字段为 `null`，不改变行形状。`envResolved` 只列**模板键**，字面量值（可能是密钥）不回显；渲染失败时带 `error`。
 
 ### 7.2 文本输出
 
 ```
-deps=ibn→3f2a(running /…/ibn-be@a)  unset=VITE_OTN_BASE_API(ibn)
+deps=ibn→dev(running /…/ibn-be@a)  unbound=VITE_OTN_BASE_API
 ```
+
+目标标签优先 `cwdKey`（退回 uid 前 8 位），括号里是状态与 checkout；`unbound=` 列出所有未注入的模板键（置空与删除都算），因为两者都需要人去看一眼。
 
 `pending` 必须显式出现，不能静默——这是现有 dangling 机制最大的可发现性问题。
 
 ### 7.3 dashboard
 
-服务详情页显示同一份清单：依赖 alias、目标 cwd 与状态、已注入/置空/删除的变量。v1 只读。
+服务详情页显示同一份清单：依赖 alias、目标 cwd 与状态、已注入/置空/删除的变量，并支持重绑：
+
+- `+ Add dependency` 逐行添加（alias、已注册服务下拉、`cwd:`/`id:`/`host:` 选择器、Bind、Cancel），默认不展示编辑行；
+- `Unbind` 清除某个 alias；
+- 写入走 `POST /deps`（站点面板）或 `POST /api/sites/<uid>/deps`（管理控制台），均需 `X-RPX-Action: 1`；`config:` 导入仍归 CLI（需要 batch planner）；
+- 边未变化时不写库、不 bump generation、不重启（返回 `changed: false`），非法绑定（成环、目标缺失）返回 400。
+
+依赖方处于 `sleeping` 时重绑只改记录，不启动依赖方也不启动依赖；处于 `running` 时 generation 变化触发重装并重启，重启前按拓扑序先拉起依赖。
 
 ## 8. 生命周期与不变量
 
@@ -198,14 +207,14 @@ deps=ibn→3f2a(running /…/ibn-be@a)  unset=VITE_OTN_BASE_API(ibn)
 
 ## 10. 实现清单
 
-> 实现进度：全部 12 节已落地并有测试——`dependency-env`（`?` / `unset` / `empty` / 软硬绑定 / `applyRenderedEnv`）、`dependency-selectors`（`config:` 解析 + `${env:VAR}`）、`config-batch`（`expandConfigRefs` + 每文件 `cwd:` 归一化 + CLI 合并）、`cli`（放开 `--depends-on`/`--env`，`sites` 输出依赖目标与 `envResolved`）、`site-supervisor`（`applyRenderedEnv`）、dashboard（依赖目标含 checkout、env 解析结果、重绑/解绑；`config:` 导入仍走 CLI）。
+> 实现进度：全部 12 节已落地——`dependency-env`（`?` / `unset` / `empty` / 软硬绑定 / `applyRenderedEnv` / `projectDependencyEnv` 共用投影）、`dependency-selectors`（`config:` 解析 + `${env:VAR}`）、`config-batch`（`expandConfigRefs` + 每文件 `cwd:` 归一化 + CLI 合并）、`cli`（放开 `--depends-on`/`--env`，`sites` 输出依赖目标与 `envResolved`）、`site-supervisor`（`applyRenderedEnv`）、dashboard（依赖目标含 checkout、env 解析结果、逐行添加与重绑/解绑；`config:` 导入仍走 CLI）。未覆盖：§10 测试计划里的「目标注销后转 pending」只有投影层用例（registry 的删除守卫不允许正常途径删掉被引用的目标）。
 
 | 文件 | 改动 |
 | --- | --- |
 | `packages/rpx/src/dependency-selectors.ts` | 解析 `config:` 种类（与 `ref` 一样标记为「由 planner 解析」）；`matchesSelector` 返回 false |
 | `packages/rpx/src/dependency-env.ts` | helper 允许 `?` 后缀；返回值改为 `{ env, unset }`；软/硬绑定区分；混拼写法报错 |
 | `packages/rpx/src/config-batch.ts` | `expandConfigRefs`：`config:` 展开（跨文件 ref 唯一性、环检测、深度上限、`(文件,index)` 去重）；`ref:` 依赖允许显式 alias；CLI 依赖/env 合并进选中 ref；带 `--depends-on` 时要求 `--ref` |
-| `packages/rpx/src/site-supervisor.ts` | `unset` 删除；渲染前置条件不再只看 `site.env` 非空 |
+| `packages/rpx/src/site-supervisor.ts` | 用 `applyRenderedEnv` 合并渲染结果并从继承环境删除 `unset` 键（spawn 前置条件未变） |
 | `packages/rpx/src/daemon-control.ts` | 控制请求校验（依赖边仍是 `dependsOn`，无新字段） |
 | `packages/rpx/bin/cli.ts` | 放开 `--config` + `--depends-on`/`--env`；`sites` 输出 `dependsOn` 目标信息与 `envResolved` |
 | `docs/config.md`、`docs/usage.md` | 选择器、`?` 语法、`--depends-on` + `--force` 的用法 |
