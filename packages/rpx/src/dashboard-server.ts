@@ -325,7 +325,8 @@ export interface ManagementListenerDeps {
   siteResources: (uid: ServiceUid) => Promise<ProcessTreeResourceDto>
   logPathFor: (uid: ServiceUid) => string | undefined
   action: (uid: ServiceUid, verb: ActionVerb) => Promise<ActionResult>
-  setDependency: (uid: ServiceUid, input: DependencyBindingInput) => Promise<ActionResult>
+  /** Absent on embedders that do not offer dependency editing; the route 405s. */
+  setDependency?: (uid: ServiceUid, input: DependencyBindingInput) => Promise<ActionResult>
   caCertPem: string
   /** 可选的受限项目视图，只在独立管理监听器下提供，不进入代理唤醒路径。 */
   projectView?: (request: Request) => Promise<Response | null>
@@ -450,6 +451,8 @@ export async function startManagementListener(deps: ManagementListenerDeps): Pro
 
     const depsMatch = /^\/api\/sites\/([^/]+)\/deps$/.exec(pathname)
     if (depsMatch) {
+      if (!deps.setDependency)
+        return json({ error: 'dependency editing unavailable in this mode' }, 405)
       if (req.method !== 'POST')
         return json({ error: 'POST required' }, 405)
       if (req.headers.get(ACTION_HEADER) !== '1')

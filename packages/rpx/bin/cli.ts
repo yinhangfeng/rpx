@@ -848,10 +848,12 @@ function serviceRows(view: Snapshot) {
     const dependencies = (service.dependsOn ?? []).map((edge) => {
       const target = view.services.find(item => item.uid === edge.uid)
       const targetLive = target ? view.runtime?.services?.find(item => item.uid === target.uid) : undefined
+      // The daemon's internal `ready` is the public `running`.
+      const targetState = targetLive?.state as string | undefined
       return {
         alias: edge.alias ?? null,
         uid: edge.uid,
-        state: target ? (targetLive?.state === 'ready' ? 'running' : targetLive?.state ?? null) : 'pending',
+        state: target ? (targetState === 'ready' ? 'running' : targetState ?? null) : 'pending',
         cwd: target?.cwd ?? null,
         cwdKey: target?.cwdKey ?? null,
       }
@@ -872,8 +874,15 @@ function serviceRows(view: Snapshot) {
   })
 }
 
+interface CliEnvResolution {
+  injected: Record<string, string>
+  empty: string[]
+  unset: string[]
+  error?: string
+}
+
 /** How a service's env templates resolve right now, or null when it has none. */
-function envResolution(service: RegistryEntry, view: Snapshot): Record<string, unknown> | null {
+function envResolution(service: RegistryEntry, view: Snapshot): CliEnvResolution | null {
   if (!service.env || Object.keys(service.env).length === 0)
     return null
   try {

@@ -463,7 +463,7 @@ describe('daemon dashboard site prefix', () => {
         headers: { host },
       }).then(response => response.json() as Promise<{
         relationships?: {
-          dependencies: Array<{ uid: string, id?: string, host: string, state: string, alias?: string, siteUrl?: string, dashboardUrl?: string }>
+          dependencies: Array<{ uid: string, id?: string, host: string, state: string, alias?: string, siteUrl?: string, dashboardUrl?: string, cwd?: string, cwdKey?: string | null }>
           usedBy: Array<{ id?: string, alias?: string }>
           unresolvedDependencies: Array<{ selector: string, alias?: string, state: string }>
         }
