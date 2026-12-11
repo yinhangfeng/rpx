@@ -236,14 +236,15 @@ const APP_SCRIPT = `
     if (!value) return '-'
     return 'CPU ' + value.cpuPercent.toFixed(1) + '% · RSS ' + fmtBytes(value.rssBytes) + ' · ' + value.processCount + ' processes'
   }
-  function actionUrl(uid, verb) {
+  // The console addresses one service under /api/sites/<uid>; a site panel is
+  // already scoped to its own service, so the suffix alone is enough there.
+  function siteUrl(uid, suffix) {
     return scope === 'global'
-      ? '/api/sites/' + encodeURIComponent(uid) + '/action/' + verb
-      : sitePath + '/action/' + verb
+      ? '/api/sites/' + encodeURIComponent(uid) + suffix
+      : sitePath + suffix
   }
-  function logUrl(uid) {
-    return scope === 'global' ? '/api/sites/' + encodeURIComponent(uid) + '/log' : sitePath + '/log'
-  }
+  function actionUrl(uid, verb) { return siteUrl(uid, '/action/' + verb) }
+  function logUrl(uid) { return siteUrl(uid, '/log') }
 
   // Polling must not destroy DOM the user is interacting with: skip a text
   // update while the live selection lives inside its node.
@@ -548,11 +549,7 @@ const APP_SCRIPT = `
       html += '<h2>Used by</h2><ul class="relationship-list">' + usedBy.map(relationshipTargetHtml).join('') + '</ul>'
     return html + '</div>'
   }
-  function depsUrl(uid) {
-    return scope === 'global'
-      ? '/api/sites/' + encodeURIComponent(uid) + '/deps'
-      : sitePath + '/deps'
-  }
+  function depsUrl(uid) { return siteUrl(uid, '/deps') }
   function dependencyRowHtml(dep) {
     var alias = dep.alias || ''
     var label = dep.id || dep.cwdKey || (dep.uid || '').slice(0, 8)

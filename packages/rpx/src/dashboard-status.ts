@@ -247,6 +247,10 @@ export function buildSiteStatus(input: BuildSiteStatusInput): SiteStatusDto {
     dto.dashboardUrl = input.dashboardUrl
   if (input.relationships)
     dto.relationships = input.relationships
+  if (input.envResolved)
+    dto.envResolved = input.envResolved
+  if (input.dependencyCandidates?.length)
+    dto.dependencyCandidates = input.dependencyCandidates
   if (input.wakeBlocked)
     dto.wakeBlocked = input.wakeBlocked
   const registration = registrationFor(entry)
@@ -348,12 +352,13 @@ function hasOnlyKeys(value: Record<string, unknown>, keys: readonly string[]): b
 const SITE_KEYS = [
   'uid', 'id', 'host', 'kind', 'persistence', 'state', 'pid', 'uptimeMs', 'idleMs',
   'idleTimeoutMs', 'error', 'upstream', 'upstreamPort', 'ports', 'pathRewrites',
-  'command', 'cwd', 'env', 'createdAt', 'generation', 'listener', 'registration', 'publicUrl', 'dashboardUrl', 'relationships',
+  'command', 'cwd', 'cwdKey', 'env', 'createdAt', 'generation', 'listener', 'registration', 'publicUrl', 'dashboardUrl', 'relationships',
+  'envResolved', 'dependencyCandidates',
   'wakeBlocked', 'activity', 'capabilities',
 ]
 
 const DASHBOARD_STATES: readonly DashboardServiceState[] = ['sleeping', 'starting', 'running', 'failed', 'active']
-const RELATIONSHIP_TARGET_KEYS = ['uid', 'id', 'host', 'state', 'siteUrl', 'dashboardUrl', 'alias']
+const RELATIONSHIP_TARGET_KEYS = ['uid', 'id', 'host', 'state', 'siteUrl', 'dashboardUrl', 'alias', 'cwd', 'cwdKey']
 const UNRESOLVED_DEPENDENCY_KEYS = ['selector', 'alias', 'state']
 const RELATIONSHIPS_KEYS = ['dependencies', 'usedBy', 'unresolvedDependencies']
 
@@ -387,6 +392,30 @@ function isRelationshipTarget(value: unknown): value is DashboardRelationshipTar
     && isOptionalString(value.siteUrl)
     && isOptionalString(value.dashboardUrl)
     && isOptionalString(value.alias)
+    && isOptionalString(value.cwd)
+    && (value.cwdKey === undefined || value.cwdKey === null || typeof value.cwdKey === 'string')
+}
+
+function isEnvResolution(value: unknown): value is DashboardEnvResolution {
+  if (!isPlainObject(value) || !hasOnlyKeys(value, ['injected', 'empty', 'unset', 'error']))
+    return false
+  if (!isPlainObject(value.injected) || !Object.values(value.injected).every(item => typeof item === 'string'))
+    return false
+  if (!Array.isArray(value.empty) || !value.empty.every(item => typeof item === 'string'))
+    return false
+  if (!Array.isArray(value.unset) || !value.unset.every(item => typeof item === 'string'))
+    return false
+  return isOptionalString(value.error)
+}
+
+function isDependencyCandidate(value: unknown): value is DashboardDependencyCandidate {
+  return isPlainObject(value)
+    && hasOnlyKeys(value, ['uid', 'label', 'selector', 'cwd', 'state'])
+    && typeof value.uid === 'string' && value.uid.length > 0
+    && typeof value.label === 'string' && value.label.length > 0
+    && typeof value.selector === 'string' && value.selector.length > 0
+    && isOptionalString(value.cwd)
+    && typeof value.state === 'string' && DASHBOARD_STATES.includes(value.state as DashboardServiceState)
 }
 
 function isAutoStartGate(value: unknown): value is AutoStartGate {
@@ -425,6 +454,9 @@ export function isSiteStatusDto(value: unknown): value is SiteStatusDto {
     && (value.registration === undefined || isRegistration(value.registration))
     && isOptionalString(value.dashboardUrl)
     && (value.relationships === undefined || isRelationshipsDto(value.relationships))
+    && (value.envResolved === undefined || isEnvResolution(value.envResolved))
+    && (value.dependencyCandidates === undefined
+      || (Array.isArray(value.dependencyCandidates) && value.dependencyCandidates.every(isDependencyCandidate)))
     && (value.wakeBlocked === undefined || isAutoStartGate(value.wakeBlocked))
     && isPlainObject(value.activity)
     && isPlainObject(value.capabilities)

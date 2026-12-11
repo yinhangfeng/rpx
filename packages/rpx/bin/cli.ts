@@ -39,7 +39,8 @@ import {
   tryRestartLinuxUserDaemon,
 } from '../src/linux-user-daemon-lifecycle'
 import { getRegistryDir, isPidAlive, readAll, removePersistentService } from '../src/registry'
-import type { ListenerTarget } from '../src/registry'
+import type { ListenerTarget, RegistryEntry } from '../src/registry'
+import { renderDependencyEnv } from '../src/dependency-env'
 import { maybeUpgradeIdleDaemon, type DaemonUpgradeResult } from '../src/daemon-upgrade'
 import type { DefinitionCommand, DefinitionCommandResult, ServiceCommandDeps } from '../src/service-commands'
 import { commitManagedConfigBatch, executeDefinitionCommand } from '../src/service-commands'
@@ -842,12 +843,28 @@ function serviceRows(view: Snapshot) {
       const { resolvedAddress: _address, resolvedPort: _port, ...requested } = listen
       listen = requested
     }
+    // Resolve each dependency edge against the same snapshot so a caller sees
+    // which checkout an alias points at and whether that target still exists.
+    const dependencies = (service.dependsOn ?? []).map((edge) => {
+      const target = view.services.find(item => item.uid === edge.uid)
+      const targetLive = target ? view.runtime?.services?.find(item => item.uid === target.uid) : undefined
+      return {
+        alias: edge.alias ?? null,
+        uid: edge.uid,
+        state: target ? (targetLive?.state === 'ready' ? 'running' : targetLive?.state ?? null) : 'pending',
+        cwd: target?.cwd ?? null,
+        cwdKey: target?.cwdKey ?? null,
+      }
+    })
     return {
       uid: service.uid, id: service.id ?? null, cwdKey: service.cwdKey ?? null,
       kind: service.kind, persistence: service.persistence, state: state === 'ready' ? 'running' : state ?? null,
       cwd: service.cwd ?? null, to: service.to ?? null, listen,
-      dependsOn: service.dependsOn ?? null,
+      // Keep `null` for "no edges" so the row schema does not change shape for
+      // every service that has none.
+      dependsOn: dependencies.length ? dependencies : null,
       dependsOnSelector: service.dependsOnSelector ?? null,
+      envResolved: envResolution(service, view),
       upstream: live ? service.from ?? null : null, publicUrl: live ? publicUrl(service) ?? null : null,
       pid: live ? site?.pid ?? service.pid ?? null : null, idleTimeoutMs: service.idleTimeoutMs ?? null,
       activeConnections: live ? site?.activeConnections ?? 0 : null,
@@ -855,19 +872,51 @@ function serviceRows(view: Snapshot) {
   })
 }
 
+/** How a service's env templates resolve right now, or null when it has none. */
+function envResolution(service: RegistryEntry, view: Snapshot): Record<string, unknown> | null {
+  if (!service.env || Object.keys(service.env).length === 0)
+    return null
+  try {
+    const rendered = renderDependencyEnv({ owner: service, records: view.services, env: service.env })
+    if (rendered.templated.length === 0)
+      return null
+    const skipped = new Set([...rendered.empty, ...rendered.unset])
+    // Only templated keys: a literal value may be a secret and `sites` output
+    // has never echoed env values.
+    const injected = Object.fromEntries(
+      Object.entries(rendered.env).filter(([key]) => rendered.templated.includes(key) && !skipped.has(key)),
+    )
+    return { injected, empty: rendered.empty, unset: rendered.unset }
+  }
+  catch (error) {
+    return { injected: {}, empty: [], unset: [], error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
 type ServiceRow = ReturnType<typeof serviceRows>[number]
 
 function formatDependencyRow(row: ServiceRow): string {
-  const resolved = row.dependsOn?.map(edge => edge.alias ?? edge.uid.slice(0, 8)) ?? []
+  // `alias→target(state /checkout)` keeps the two facts a per-task binding
+  // needs: which service, and which checkout it is. An edge whose target left
+  // the registry reads `pending` instead of disappearing.
+  const resolved = (row.dependsOn ?? []).map((edge) => {
+    const name = edge.alias ?? edge.uid.slice(0, 8)
+    const label = edge.cwdKey ?? edge.uid.slice(0, 8)
+    const where = edge.cwd ? ` ${edge.cwd}` : ''
+    return `${name}\u2192${label}(${edge.state ?? 'unknown'}${where})`
+  })
   const dangling = row.dependsOnSelector?.map(entry => entry.alias ? `${entry.alias}=${entry.selector}` : entry.selector) ?? []
-  if (resolved.length === 0 && dangling.length === 0)
-    return 'depends=-'
+  const unresolvedEnv = row.envResolved
+    ? [...(row.envResolved.unset ?? []), ...(row.envResolved.empty ?? [])]
+    : []
   const parts: string[] = []
   if (resolved.length)
-    parts.push(`depends=${resolved.join(',')}`)
+    parts.push(`deps=${resolved.join(',')}`)
   if (dangling.length)
     parts.push(`pending=${dangling.join(',')}`)
-  return parts.join('  ')
+  if (unresolvedEnv.length)
+    parts.push(`unbound=${unresolvedEnv.join(',')}`)
+  return parts.length ? parts.join('  ') : 'deps=-'
 }
 
 function printServiceRow(row: ServiceRow, view: Snapshot, long?: boolean) {

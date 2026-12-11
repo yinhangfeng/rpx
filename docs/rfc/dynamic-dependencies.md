@@ -61,7 +61,7 @@ ibn=config:<path>#<ref>
 `config:` 选择器**不在** selector 匹配阶段解析（`matchesSelector` 对它永远返回 false），由 config batch planner 在 preflight 阶段处理：
 
 1. 加载被引用文件（TS 在此时执行），按 `#ref` 选出 site 及其同文件依赖闭包；
-2. 对每个 site 按**它自己的** `configDir` 归一化 `cwd`（每个文件一个基准）；
+2. 对每个 site 按**它自己的** `configDir` 归一化 `cwd`（每个文件一个基准）；`dependsOn` 里的相对 `cwd:` 选择器也在这一步按声明它的文件冻结成绝对路径（planner 只拿到根文件的目录）；
 3. 把这些 site 并入本批次，`ref:` 空间按文件隔离（避免两个文件的同名 ref 相撞），依赖边重映射到合并后的 uid；
 4. 与被引用文件构成的图做环检测，深度上限 5；
 5. 校验通过后，整批（含导入的 site）在**同一个 registry 事务**里提交。
@@ -103,7 +103,7 @@ rpx start --config rpx.config.ts --ref dev-single --force \
 | --- | --- |
 | 被引用 site 没有持久身份（无 `id`/`to`/`cwdKey`） | 拒绝：`config dependency must target a persistent site` |
 | 被引用 site 的身份与本批次或 registry 冲突 | 拒绝，并指出冲突字段（跨任务并行必须用 `cwd`+`cwdKey` 身份） |
-| 两个被导入文件声明了同名 ref | 拒绝，并指出两个文件路径（不做静默改名，否则 `${alias.url}` 模板会失效） |
+| 两个被导入文件声明了同名 ref | 拒绝，并指出两个文件路径。**这是对 4.2 第 3 条（按文件隔离 ref 空间）的修正**：ref 是 `${alias.url}` 模板的 alias 来源，改名会让两侧模板失效，所以宁可报错让人显式改名 |
 | 同一文件里重复 ref | 仍由 planner 拒绝（导入不做去重，只按 `(文件, index)` 去重） |
 | `#ref` 在目标文件里不存在 | 拒绝：`config ref not found: <path>#<ref>` |
 | 文件图成环 / 深度超限 | 拒绝 |
@@ -128,15 +128,15 @@ rpx register --config <file> [--ref <ref>…] [--depends-on …] [--env …] [--
 
 模板语法保持 `${<alias>.<helper>}`，`helper ∈ {url, host, port}`。
 
-| 写法 | 解析成功 | 解析失败（软绑定） | 解析失败（硬绑定） |
+| 写法 | 解析成功 | 解析失败（alias 未声明） | 解析失败（alias 已声明但目标无法解析） |
 | --- | --- | --- | --- |
-| `${ibn.url}` | 注入地址 | 注入 `''` | 启动失败（现状不变） |
-| `${ibn.url?}` | 注入地址 | **删除该 key** | 启动失败 |
+| `${ibn.url}` | 注入地址 | 注入 `''` | 启动失败 |
+| `${ibn.url?}` | 注入地址 | **删除该 key** | **删除该 key** |
 
 补充规则：
 
-1. **`?` 只在「整个值就是一个模板」时生效**。`https://${ibn.host}:${ibn.port}` 这类混拼写法在 preflight 直接报错（删 key 无意义、注空会拼出坏 URL），要求拆成整值模板。
-2. **`?` 不豁免硬绑定**：alias 已在文件里声明为依赖却解析不到，仍然启动失败。
+1. **`?` 只在「整个值就是一个模板」时生效**。含 `?` 的混拼写法（`https://${ibn.host?}:${ibn.port?}`）直接报错：删 key 无意义、注空会拼出坏 URL。**纯混拼（`https://${api.host}:${api.port}`，alias 已绑定）是合法用法**，不受此限；只有混拼里出现未绑定 alias 才报错。
+2. **`?` 同样兜住「绑定过但目标消失」**：alias 已声明、但目标记录被注销或 worktree 被清理导致解析不到时，`?` 仍删除 key 让依赖方按默认环境启动——否则清理后端 checkout 会让前端起不来。**这一条取代早先「`?` 不豁免硬绑定」的说法**；需要严格失败就不要写 `?`。
 3. **「删除 key」= 从合并后的 env 里 delete**。`buildEnv` 先铺 daemon 的 `process.env`，再叠记录的 `env`；如果只是「不写入」，daemon 启动时 shell 里残留的同名变量会漏进 dev server。因此渲染结果带一份 `unset` 清单，合并后逐个删除：
    ```ts
    env = { ...env, ...rendered.env }
@@ -155,8 +155,9 @@ rpx register --config <file> [--ref <ref>…] [--depends-on …] [--env …] [--
 
 ```jsonc
 {
+  // 每条边投影目标信息；`state` 为 `pending` 表示目标已不在 registry
   "dependsOn": [
-    { "alias": "ibn", "target": "3f2a…", "state": "running", "cwd": "/…/ibn-be@a" }
+    { "alias": "ibn", "uid": "3f2a…", "state": "running", "cwd": "/…/ibn-be@a", "cwdKey": "dev" }
   ],
   "envResolved": {
     "injected": { "VITE_IBN_BASE_API": "http://127.0.0.1:8301" },
@@ -166,7 +167,7 @@ rpx register --config <file> [--ref <ref>…] [--depends-on …] [--env …] [--
 }
 ```
 
-`dependsOn[].state`：`running` / `sleeping` / `pending`（目标 uid 不在 registry）/ `failed`；`cwd` 让「这次绑的是哪个 worktree」一眼可见。
+`dependsOn[].state`：`running` / `sleeping` / `pending`（目标 uid 不在 registry）/ `failed`；`cwd` 让「这次绑的是哪个 worktree」一眼可见。`envResolved` 只列**模板键**，字面量值（可能是密钥）不回显。
 
 ### 7.2 文本输出
 
@@ -197,7 +198,7 @@ deps=ibn→3f2a(running /…/ibn-be@a)  unset=VITE_OTN_BASE_API(ibn)
 
 ## 10. 实现清单
 
-> 实现进度：`dependency-env`（`?` / `unset` / 软硬绑定）、`dependency-selectors`（`config:` 解析 + `${env:VAR}`）、`config-batch`（`expandConfigRefs` + CLI 合并）、`cli`（放开 `--depends-on`/`--env`）、`site-supervisor`（`unset` 删除）已完成并有测试。dashboard 侧已显示依赖目标（含 checkout）与 env 解析结果，并支持重绑/解绑（registry 选择器；`config:` 导入仍走 CLI）。`sites --json` 的 `envResolved` 尚未输出。
+> 实现进度：全部 12 节已落地并有测试——`dependency-env`（`?` / `unset` / `empty` / 软硬绑定 / `applyRenderedEnv`）、`dependency-selectors`（`config:` 解析 + `${env:VAR}`）、`config-batch`（`expandConfigRefs` + 每文件 `cwd:` 归一化 + CLI 合并）、`cli`（放开 `--depends-on`/`--env`，`sites` 输出依赖目标与 `envResolved`）、`site-supervisor`（`applyRenderedEnv`）、dashboard（依赖目标含 checkout、env 解析结果、重绑/解绑；`config:` 导入仍走 CLI）。
 
 | 文件 | 改动 |
 | --- | --- |

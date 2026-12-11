@@ -17,7 +17,7 @@
  */
 /* eslint-disable no-console */
 import type { DashboardConfig, DashboardOptions } from './dashboard-config'
-import type { ActionResult, ActionVerb, ManagementListenerHandle } from './dashboard-server'
+import type { ActionResult, ActionVerb, DependencyBindingInput, ManagementListenerHandle } from './dashboard-server'
 import type { DashboardDependencyCandidate, DashboardEnvResolution, DashboardRelationshipsDto, DashboardRelationshipTarget, DashboardUnresolvedDependency, GlobalStatusDto, SiteStatusDto } from './dashboard-status'
 import type { DedicatedListenerHandle, ListenerTargetDeps } from './dedicated-listeners'
 import type { HostRoutes } from './host-routes'
@@ -48,7 +48,7 @@ import { renderDashboardHtml } from './dashboard-page'
 import { createDashboardSiteMiddleware, startManagementListener } from './dashboard-server'
 import { buildGlobalStatus, buildSiteStatus, publicUrlForEntry } from './dashboard-status'
 import { renderDependencyEnv } from './dependency-env'
-import { isValidDependencyAlias, parseDependencyValue } from './dependency-selectors'
+import { isValidDependencyAlias, parseDependencyValue, serializeSelector } from './dependency-selectors'
 import { resolveDependencyRefs } from './dependencies'
 import { DedicatedListenerRegistry } from './dedicated-listeners'
 import { promoteDependencySelectors } from './dependencies'
@@ -1151,29 +1151,22 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     const env = entry.env
     if (!env || Object.keys(env).length === 0)
       return undefined
-    const injected: Record<string, string> = {}
-    const empty: string[] = []
-    const unset: string[] = []
     try {
+      // The renderer already classifies every key: anything it reports as empty
+      // or unset is not injected, and the rest is.
       const rendered = renderDependencyEnv({ owner: entry, records: entries, env })
-      for (const [key, value] of Object.entries(rendered.env)) {
-        if (value === '' && hasDependencyTemplate(env[key] ?? ''))
-          empty.push(key)
-        else
-          injected[key] = value
-      }
-      unset.push(...rendered.unset)
+      const skipped = new Set([...rendered.empty, ...rendered.unset])
+      const injected = Object.fromEntries(
+        Object.entries(rendered.env)
+          .filter(([key]) => rendered.templated.includes(key) && !skipped.has(key)),
+      )
+      return Object.keys(injected).length || rendered.empty.length || rendered.unset.length
+        ? { injected, empty: rendered.empty, unset: rendered.unset }
+        : undefined
     }
     catch (error) {
-      return { injected, empty, unset, error: error instanceof Error ? error.message : String(error) }
+      return { injected: {}, empty: [], unset: [], error: error instanceof Error ? error.message : String(error) }
     }
-    return Object.keys(injected).length || empty.length || unset.length
-      ? { injected, empty, unset }
-      : undefined
-  }
-
-  function hasDependencyTemplate(value: string): boolean {
-    return value.includes('${')
   }
 
   /** Every other registered managed service, with a selector that names it. */
@@ -1184,18 +1177,27 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       .filter((entry): entry is RegistryEntry & { uid: ServiceUid } => !!entry.uid && entry.uid !== owner.uid && entry.kind === 'managed')
       .map((entry) => {
         const label = entry.id ?? entry.cwdKey ?? entry.uid.slice(0, 8)
+        // Reuse the one selector serializer so the dashboard cannot drift from
+        // the syntax the CLI accepts.
         const selector = entry.cwdKey && entry.cwd
-          ? `cwd:${entry.cwd}#${entry.cwdKey}`
-          : entry.id ? `id:${entry.id}` : entry.uid
+          ? serializeSelector({ kind: 'cwd', value: entry.cwd, cwdKey: entry.cwdKey })
+          : entry.id
+            ? serializeSelector({ kind: 'id', value: entry.id })
+            : entry.uid
         return {
           uid: entry.uid,
           label,
           selector,
           ...(entry.cwd ? { cwd: entry.cwd } : {}),
-          state: siteDtoBaseForEntry(entry).state,
+          state: stateForEntry(entry),
         }
       })
       .sort((left, right) => left.label.localeCompare(right.label))
+  }
+
+  /** Just the public state of an entry, without building a whole status DTO. */
+  function stateForEntry(entry: RegistryEntry): SiteStatusDto['state'] {
+    return siteDtoBaseForEntry(entry).state
   }
 
   /**
@@ -1296,12 +1298,12 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
    */
   async function setDashboardDependency(
     uid: ServiceUid,
-    input: { alias?: unknown, selector?: unknown },
+    input: DependencyBindingInput,
   ): Promise<{ ok: true } | { status: number, error: string }> {
-    const alias = typeof input.alias === 'string' ? input.alias.trim() : ''
+    const alias = input.alias?.trim() ?? ''
     if (!isValidDependencyAlias(alias))
       return { status: 400, error: 'invalid dependency alias' }
-    const selector = typeof input.selector === 'string' ? input.selector.trim() : ''
+    const selector = input.selector?.trim() ?? ''
     const entry = entryForUid(uid)
     if (!entry)
       return { status: 404, error: 'unknown service' }

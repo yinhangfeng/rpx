@@ -424,6 +424,8 @@ describe('offline selectors and normalized output', () => {
       uid: a, id: 'web', cwdKey: null, kind: 'managed', persistence: 'persistent', state: null,
       cwd: rpxDir, to: 'web.localhost', listen: null, upstream: null, publicUrl: null, pid: null,
       idleTimeoutMs: null, activeConnections: null, dependsOn: null, dependsOnSelector: null,
+      // Reported only for templated keys; a literal value is never echoed.
+      envResolved: null,
     }])
     expect(result.stdout).not.toContain('secret')
     expect(JSON.parse(run(['sites', '--running', '--json']).stdout)).toEqual([])

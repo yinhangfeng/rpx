@@ -94,16 +94,20 @@ batch planner.
 | `${alias.host}` / `${alias.port}` | host / port | same |
 | `${alias.url?}` | the URL | the variable is **not defined** at all |
 
-An alias declared by `dependsOn` is a hard binding: failing to resolve it blocks
-the spawn. An alias that only appears in a template is a soft binding — a
-runtime `--depends-on` may bind it, and when it does not, the whole-value
-template renders `''` so the dev server falls back to its own default. The `?`
-form instead removes the variable from the child environment (rather than
-setting it empty), which keeps an inherited shell value from leaking in while
-still letting a `.env` file supply it.
+An alias that only appears in a template is a soft binding — a runtime
+`--depends-on` may bind it, and when it does not, the whole-value template
+renders `''` so the dev server falls back to its own default. The `?` form
+instead removes the variable from the child environment (rather than setting it
+empty), which keeps an inherited shell value from leaking in while still letting
+a `.env` file supply it.
 
-`?` only applies when the template is the whole value: `https://${a.host}:${a.port}`
-is rejected, and so is an unbound alias inside a larger value.
+`?` also covers a declared alias whose target no longer resolves — pruning the
+backend checkout must not stop the frontend from starting. Without `?`, a
+declared alias that cannot resolve still blocks the spawn.
+
+`?` only applies when the template is the whole value. A mixed value of bound
+aliases (`https://${api.host}:${api.port}`) is fine; a mixed value carrying `?`,
+or one naming an unbound alias, is rejected.
 
 | Config field | Equivalent service parameter |
 | --- | --- |

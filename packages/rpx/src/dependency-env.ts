@@ -51,11 +51,24 @@ export interface RenderedDependencyEnv {
   /** Values to merge over the inherited environment. */
   env: Record<string, string>
   /**
-   * Keys whose optional template (`${alias.helper?}`) had no binding. They must
-   * be deleted from the inherited environment rather than set to an empty
-   * string, so the child sees no value at all.
+   * Keys whose optional template (`${alias.helper?}`) had no usable binding —
+   * the alias is unknown, or it is bound to a record that no longer resolves.
+   * They must be deleted from the inherited environment rather than set to an
+   * empty string, so the child sees no value at all.
    */
   unset: string[]
+  /**
+   * Keys rendered as `''` because a non-optional whole-value template had no
+   * binding. The child sees an empty value and falls back to its own default,
+   * which is what distinguishes these from {@link unset}.
+   */
+  empty: string[]
+  /**
+   * Keys whose value contained a dependency template. Reporting surfaces use
+   * this to show only what a binding contributed: a literal value may be a
+   * secret that must not be echoed back.
+   */
+  templated: string[]
 }
 
 interface NamedTarget {
@@ -179,14 +192,16 @@ function applyHelper(helper: Helper, resolved: ResolvedTarget): string {
  *
  * Two binding kinds are distinguished:
  *
- * - **Hard**: the alias is declared by this service (`dependsOn` /
- *   `dependsOnSelector`). Failing to resolve it is an
- *   {@link UnresolvedDependencyError} — a spawn blocker.
  * - **Soft**: the alias is not declared at all, so a runtime `--depends-on` may
  *   bind it. When it is unbound, a whole-value template renders `''` so the
- *   child falls back to its own default; the same template written `${a.b?}`
- *   instead drops the key, which the caller applies by deleting it from the
- *   inherited environment (see {@link RenderedDependencyEnv.unset}).
+ *   child falls back to its own default.
+ * - **Optional** (`${a.b?}`): the key is dropped instead, which the caller
+ *   applies by deleting it from the inherited environment (see
+ *   {@link RenderedDependencyEnv.unset}). This holds for an unknown alias *and*
+ *   for a declared alias whose record no longer resolves — pruning the backend
+ *   checkout must not stop the dependent from starting.
+ * - **Hard**: a non-optional template whose alias is declared but cannot be
+ *   resolved is an {@link UnresolvedDependencyError} — a spawn blocker.
  *
  * An unbound alias inside a larger value (`https://${a.host}:${a.port}`) is an
  * error: neither an empty value nor a dropped key would produce a usable URL.
@@ -195,6 +210,8 @@ export function renderDependencyEnv(options: DependencyEnvOptions): RenderedDepe
   const env = options.env ?? {}
   const rendered: Record<string, string> = {}
   const unset: string[] = []
+  const empty: string[] = []
+  const templated: string[] = []
 
   for (const [key, rawValue] of Object.entries(env)) {
     const expressions = [...rawValue.matchAll(TEMPLATE_RE)].map(match => match[1] as string)
@@ -203,6 +220,7 @@ export function renderDependencyEnv(options: DependencyEnvOptions): RenderedDepe
       continue
     }
 
+    templated.push(key)
     const templates = expressions.map(parseTemplate)
     const wholeValueIsOneTemplate = templates.length === 1 && rawValue.trim() === `\${${expressions[0]}}`
     if (!wholeValueIsOneTemplate && templates.some(template => template.optional))
@@ -229,6 +247,13 @@ export function renderDependencyEnv(options: DependencyEnvOptions): RenderedDepe
 
       const resolved = resolveTarget(target, options.records)
       if (!resolved) {
+        // The alias is declared but its record has no public address (it was
+        // unregistered, or the checkout it pointed at is gone). An optional
+        // template tolerates that; anything else is a spawn blocker.
+        if (wholeValueIsOneTemplate && template.optional) {
+          dropped = true
+          return ''
+        }
         const selector = target.rawSelector ?? target.uid
         throw new UnresolvedDependencyError(
           key,
@@ -243,10 +268,28 @@ export function renderDependencyEnv(options: DependencyEnvOptions): RenderedDepe
       unset.push(key)
       continue
     }
+    if (value === '' && wholeValueIsOneTemplate)
+      empty.push(key)
     rendered[key] = value
   }
 
-  return { env: rendered, unset }
+  return { env: rendered, unset, empty, templated }
+}
+
+/**
+ * Merge a rendered dependency env over an inherited one.
+ *
+ * The delete pass is what makes `${alias.helper?}` mean "not defined": the
+ * inherited environment (the daemon's own `process.env`) may still carry the
+ * key, and writing an empty string would shadow a `.env` file the child reads.
+ */
+export function applyRenderedEnv(
+  inherited: Record<string, string>,
+  rendered: RenderedDependencyEnv,
+): Record<string, string> {
+  const env = { ...inherited, ...rendered.env }
+  for (const key of rendered.unset) delete env[key]
+  return env
 }
 
 // Kept for type consumers that previously imported ResolvedDependency here.

@@ -335,8 +335,10 @@ export async function expandConfigRefs(
   const refOwners = new Map<string, string>()
   const addedSites = new Set<string>()
 
-  async function addFile(fileSites: readonly NormalizedConfigManagedSite[], filePath: string, depth: number, chain: readonly string[]): Promise<void> {
-    if (depth > maxDepth)
+  async function addFile(fileSites: readonly NormalizedConfigManagedSite[], filePath: string, chain: readonly string[]): Promise<void> {
+    // `chain` holds every file already visited on this branch, so its length is
+    // the nesting depth — no separate counter that could disagree with it.
+    if (chain.length > maxDepth)
       throw new Error(`config import nested deeper than ${maxDepth} files: ${[...chain, filePath].join(' -> ')}`)
 
     for (const site of fileSites) {
@@ -359,7 +361,13 @@ export async function expandConfigRefs(
       for (const raw of site.dependsOn) {
         const value = parseDependencyValue(raw, { allowConfigRef: true })
         if (value.parsed.kind !== 'config') {
-          dependsOn.push(raw)
+          // A relative cwd selector belongs to the file that wrote it: the
+          // planner only ever sees the importing file's directory, so freeze it
+          // against this file now.
+          const canonical = await canonicalizeCwdSelector(value.parsed, dirname(filePath), realpath)
+          dependsOn.push(value.alias
+            ? `${value.alias}=${serializeSelector(canonical)}`
+            : serializeSelector(canonical))
           continue
         }
 
@@ -376,7 +384,7 @@ export async function expandConfigRefs(
         catch (error) {
           throw new Error(`config ref not found: ${targetPath}#${ref} (${(error as Error).message})`)
         }
-        await addFile(selected, targetPath, depth + 1, [...chain, targetPath])
+        await addFile(selected, targetPath, [...chain, targetPath])
         dependsOn.push(value.alias ? `${value.alias}=ref:${ref}` : `ref:${ref}`)
       }
 
@@ -384,6 +392,6 @@ export async function expandConfigRefs(
     }
   }
 
-  await addFile(sites, rootPath, 0, [rootPath])
+  await addFile(sites, rootPath, [rootPath])
   return expanded
 }

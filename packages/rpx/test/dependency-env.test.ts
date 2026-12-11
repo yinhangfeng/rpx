@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test'
-import { UnresolvedDependencyError, renderDependencyEnv } from '../src/dependency-env'
+import { applyRenderedEnv, UnresolvedDependencyError, renderDependencyEnv } from '../src/dependency-env'
 import type { PersistentServiceRecord } from '../src/service-identity'
 
 const apiUid = 'a'.repeat(32)
@@ -173,6 +173,38 @@ describe('dependency environment rendering', () => {
     const { env, unset } = renderDependencyEnv({ owner, records: [api, owner], env: { X: '${ibn.url?}' } })
     expect(env).toEqual({ X: 'http://localhost:8201' })
     expect(unset).toEqual([])
+  })
+
+  it('drops an optional key whose declared target no longer resolves', () => {
+    // Pruning the backend checkout must not stop the dependent from starting.
+    const owner = record({ uid: webUid, dependsOn: [{ uid: apiUid, alias: 'ibn' }] })
+    const orphan = record({ uid: apiUid, cwd: '/gone' })
+    const { env, unset } = renderDependencyEnv({ owner, records: [orphan, owner], env: { X: '${ibn.url?}' } })
+    expect(env).toEqual({})
+    expect(unset).toEqual(['X'])
+  })
+
+  it('still blocks a non-optional template whose declared target vanished', () => {
+    const owner = record({ uid: webUid, dependsOn: [{ uid: apiUid, alias: 'ibn' }] })
+    const orphan = record({ uid: apiUid, cwd: '/gone' })
+    expect(() => renderDependencyEnv({ owner, records: [orphan, owner], env: { X: '${ibn.url}' } }))
+      .toThrow(UnresolvedDependencyError)
+  })
+
+  it('reports soft-unbound keys as empty rather than injected', () => {
+    const { env, empty, unset } = renderDependencyEnv({ owner: web, records: [api, web], env: { X: '${ibn.url}', Y: '${ibn.url?}' } })
+    expect(env).toEqual({ X: '' })
+    expect(empty).toEqual(['X'])
+    expect(unset).toEqual(['Y'])
+  })
+
+  it('applyRenderedEnv deletes an unset key from the inherited environment', () => {
+    // The daemon's own process.env may carry the variable; writing '' would
+    // shadow a .env file the child reads, so the key must be absent.
+    const rendered = renderDependencyEnv({ owner: web, records: [api, web], env: { VITE_IBN_BASE_API: '${ibn.url?}' } })
+    const merged = applyRenderedEnv({ PATH: '/bin', VITE_IBN_BASE_API: 'http://stale' }, rendered)
+    expect(merged).toEqual({ PATH: '/bin' })
+    expect('VITE_IBN_BASE_API' in merged).toBe(false)
   })
 
   it('rejects an optional template that is part of a larger value', () => {
