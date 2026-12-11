@@ -64,8 +64,8 @@ export async function resolveDependencyRefs(
   }
 
   for (const value of values) {
-    if (value.parsed.kind === 'ref')
-      throw new Error('config ref dependency must be resolved by the config batch planner')
+    if (value.parsed.kind === 'ref' || value.parsed.kind === 'config')
+      throw new Error('config dependency must be resolved by the config batch planner')
     assertAlias(value.alias)
     const parsed = await canonicalizeCwdSelector(value.parsed, options.baseCwd, realpath)
     const selectorText = serializeSelector(parsed)

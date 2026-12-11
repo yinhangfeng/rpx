@@ -12,7 +12,7 @@ if (packageDirectory)
 import { CLI } from '@stacksjs/clapp'
 import type { ManagedServiceInput } from '../src/managed-site'
 import { loadConfigManagedSites, normalizeManagedServiceInput } from '../src/managed-site'
-import { planConfigBatch, validateConfigBatchSelectorAssumptions } from '../src/config-batch'
+import { expandConfigRefs, planConfigBatch, validateConfigBatchSelectorAssumptions } from '../src/config-batch'
 import { buildConfigResolveReport } from '../src/config-resolve'
 import { selectConfigSites } from '../src/config-select'
 import { assertProjectCwd, assertScopedDefinitions, assertScopedPlan, canonicalProjectRoot } from '../src/project-view-scope'
@@ -599,7 +599,8 @@ async function define(verb: 'start' | 'register', token: string | undefined, opt
   if (opts.from && (rawValues('env').length || opts.idleTimeout !== undefined || opts.upstreamPort !== undefined || opts.serviceType !== undefined || checkCwdChoice() !== undefined)) throw new Error('managed process options are not valid for static registration')
   if (opts.config && separator >= 0) throw new Error('--config and a command after -- are mutually exclusive')
   if (rawValues('ref').length > 0 && !opts.config) throw new Error('--ref requires --config')
-  if (opts.config && (token || opts.uid || opts.id || opts.to || opts.cwd || cwdKey() !== undefined || opts.from || rawValues('env').length || rawValues('depends-on').length || opts.listenPort !== undefined || opts.listenPortStart !== undefined || opts.listenProtocol !== undefined || opts.listenAddress !== undefined || opts.listen === false || opts.idleTimeout !== undefined || opts.upstreamPort !== undefined || opts.serviceType !== undefined || checkCwdChoice() !== undefined)) throw new Error('--config accepts only --force; register may additionally use --skip-spawn')
+  if (opts.config && rawValues('depends-on').length > 0 && rawValues('ref').length === 0) throw new Error('--depends-on with --config requires an explicit --ref')
+  if (opts.config && (token || opts.uid || opts.id || opts.to || opts.cwd || cwdKey() !== undefined || opts.from || opts.listenPort !== undefined || opts.listenPortStart !== undefined || opts.listenProtocol !== undefined || opts.listenAddress !== undefined || opts.listen === false || opts.idleTimeout !== undefined || opts.upstreamPort !== undefined || opts.serviceType !== undefined || checkCwdChoice() !== undefined)) throw new Error('--config accepts only --force; register may additionally use --skip-spawn')
   if (verb === 'start' && opts.config && opts.skipSpawn) throw new Error('start --config does not accept --skip-spawn')
   if (verb === 'start' && !opts.config && separator < 0 && !opts.from) return manage('start', token, opts)
   if (opts.from && (verb !== 'register' || separator >= 0 || !opts.to)) throw new Error('static registration requires --from and --to without command argv')
@@ -676,7 +677,20 @@ async function define(verb: 'start' | 'register', token: string | undefined, opt
   }
   if (opts.config) {
     const configPath = resolve(originalCwd, opts.config)
-    const sites = selectConfigSites(await loadConfigManagedSites(configPath), refValues())
+    // A runtime --depends-on / --env applies to the selected refs only: the
+    // checkout it names belongs to this start, not to the config file.
+    const cliDependencies = rawValues('depends-on').map((value) => {
+      if (typeof value !== 'string' || value === '') throw new Error('--depends-on requires a non-empty selector')
+      return value
+    })
+    const cliEnv = parseEnv()
+    const selected = selectConfigSites(await loadConfigManagedSites(configPath), refValues())
+    const withCliOverrides = selected.map((site) => {
+      const dependsOn = cliDependencies.length > 0 ? [...site.dependsOn, ...cliDependencies] : site.dependsOn
+      const input = cliEnv ? { ...site.input, env: { ...site.input.env, ...cliEnv } } : site.input
+      return { ...site, dependsOn, input }
+    })
+    const sites = await expandConfigRefs(withCliOverrides, { configPath })
     const records = await registryRecords(registryDir)
     const scope = opts.scopeRoot ? await canonicalProjectRoot(opts.scopeRoot) : undefined
     if (scope) await assertScopedDefinitions(scope, sites.map(site => site.input), records)

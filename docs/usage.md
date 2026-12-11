@@ -288,6 +288,27 @@ Config items are equivalent parameter sets with the same lifecycle and claims,
 not a special service kind or ownership relationship. See
 [service parameters](/config#service-parameters) for ordered config execution.
 
+### Dependencies at start time
+
+A dependency normally lives in the config file. When the checkout it points at
+changes per task, keep only the env template in the file and bind the dependency
+at start time instead:
+
+```bash
+rpx start --config rpx.config.ts --ref web --force \
+  --depends-on 'ibn=config:${env:IBN_BE_DIR}/rpx.config.ts#dev'
+```
+
+- `config:<path>#<ref>` imports that file's ref (and its `ref:` closure) into the
+  same batch: one registry transaction, dependency started first.
+- `--depends-on` and `--env` apply to the refs named by `--ref`; `--depends-on`
+  requires an explicit `--ref` so a backend is never attached to every site.
+- `--env KEY=VALUE` merges over the file's `env` for the selected refs and
+  accepts dependency templates.
+- `--force` rebuilds the definition from the file plus this invocation, so pass
+  both flags whenever the binding must stay. `rpx start <uid>` without `--force`
+  keeps the stored definition, including its dependency edges.
+
 The old `--replace` and `--unique-by` flags and implicit ids have been removed,
 without aliases. Old `<id>.json` registry files are ignored with a warning and
 left untouched; there is no migration command. `runViaDaemon()` no longer

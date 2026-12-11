@@ -92,10 +92,19 @@ describe('config batch planning', () => {
     ['duplicate', [site(0, { ref: 'api' }), site(1, { ref: 'api' })], /duplicate/i],
     ['invalid', [site(0, { ref: 'bad ref' })], /invalid/i],
     ['missing', [site(0, { dependsOn: ['ref:missing'] })], /ref/i],
-    ['assigned ref', [site(0, { ref: 'api' }), site(1, { dependsOn: ['api=ref:api'] })], /alias/i],
     ['alias collision', [site(0, { ref: 'api' }), site(1, { dependsOn: ['ref:api', 'api=id:external'] })], /alias/i],
   ])('rejects %s local ref declarations', async (_name, sites, error) => {
     await expect(planConfigBatch(sites, [], options())).rejects.toThrow(error)
+  })
+
+  it('accepts an explicit alias on a local ref', async () => {
+    const plan = await planConfigBatch([
+      site(0, { ref: 'api', input: { id: 'project-api', to: 'api.localhost' } }),
+      site(1, { ref: 'web', dependsOn: ['ibn=ref:api'], input: { id: 'project-web', to: 'web.localhost' } }),
+    ], [record()], options())
+
+    const web = plan.persistentRecords.find(item => item.id === 'project-web')
+    expect(web?.dependsOn).toEqual([{ uid: apiUid, alias: 'ibn' }])
   })
 
   it('resolves an ordinary selector to a same-batch site', async () => {

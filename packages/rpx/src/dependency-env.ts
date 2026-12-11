@@ -17,15 +17,45 @@ export class UnresolvedDependencyError extends Error {
   }
 }
 
+/**
+ * A template names an alias this service never declared. That is a *soft*
+ * binding: a runtime `--depends-on` may bind it later, so rendering decides
+ * per template whether to leave an empty value, drop the key, or fail.
+ */
+export class UnknownDependencyReferenceError extends Error {
+  constructor(name: string) {
+    super(`unknown dependency reference ${JSON.stringify(name)}`)
+    this.name = 'UnknownDependencyReferenceError'
+  }
+}
+
 type Helper = 'url' | 'host' | 'port'
 const HELPERS: Helper[] = ['url', 'host', 'port']
 const TEMPLATE_RE = /\$\{([^}]+)\}/g
+
+interface ParsedTemplate {
+  name: string
+  helper: Helper
+  /** Trailing `?` marks the whole environment key optional. */
+  optional: boolean
+}
 
 export interface DependencyEnvOptions {
   owner: DependencyRecordView
   records: readonly DependencyRecordView[]
   /** Explicit environment values to render (typically the owner's raw env). */
   env?: Record<string, string>
+}
+
+export interface RenderedDependencyEnv {
+  /** Values to merge over the inherited environment. */
+  env: Record<string, string>
+  /**
+   * Keys whose optional template (`${alias.helper?}`) had no binding. They must
+   * be deleted from the inherited environment rather than set to an empty
+   * string, so the child sees no value at all.
+   */
+  unset: string[]
 }
 
 interface NamedTarget {
@@ -118,16 +148,24 @@ function findNamedTarget(
   if (/^[0-9a-f]{1,3}$/i.test(name))
     throw new Error(`dependency uid prefix ${JSON.stringify(name)} is too short; use at least 4 hex characters`)
 
-  throw new Error(`unknown dependency reference ${JSON.stringify(name)}`)
+  throw new UnknownDependencyReferenceError(name)
 }
 
-function applyHelper(helper: string, resolved: ResolvedTarget | undefined, target: NamedTarget): string {
+function parseTemplate(expression: string): ParsedTemplate {
+  const dot = expression.lastIndexOf('.')
+  if (dot <= 0)
+    throw new Error(`invalid dependency template \${${expression}}; expected <name>.<helper>`)
+  const name = expression.slice(0, dot)
+  let helper = expression.slice(dot + 1)
+  const optional = helper.endsWith('?')
+  if (optional)
+    helper = helper.slice(0, -1)
   if (!HELPERS.includes(helper as Helper))
     throw new Error(`unknown dependency helper ${JSON.stringify(helper)}; expected one of ${HELPERS.join(', ')}`)
-  if (!resolved) {
-    const selector = target.rawSelector ?? target.uid
-    throw new Error(`dependency ${JSON.stringify(selector)} is not resolved to a public address`)
-  }
+  return { name, helper: helper as Helper, optional }
+}
+
+function applyHelper(helper: Helper, resolved: ResolvedTarget): string {
   if (helper === 'host')
     return resolved.host
   if (helper === 'port')
@@ -137,40 +175,78 @@ function applyHelper(helper: string, resolved: ResolvedTarget | undefined, targe
 
 /**
  * Render environment values, replacing `${name.helper}` references with the
- * dependency's public listener address. Only declared dependencies are
- * reachable. Throws {@link UnresolvedDependencyError} when an environment
- * value references a selector that currently cannot resolve.
+ * dependency's public listener address.
+ *
+ * Two binding kinds are distinguished:
+ *
+ * - **Hard**: the alias is declared by this service (`dependsOn` /
+ *   `dependsOnSelector`). Failing to resolve it is an
+ *   {@link UnresolvedDependencyError} — a spawn blocker.
+ * - **Soft**: the alias is not declared at all, so a runtime `--depends-on` may
+ *   bind it. When it is unbound, a whole-value template renders `''` so the
+ *   child falls back to its own default; the same template written `${a.b?}`
+ *   instead drops the key, which the caller applies by deleting it from the
+ *   inherited environment (see {@link RenderedDependencyEnv.unset}).
+ *
+ * An unbound alias inside a larger value (`https://${a.host}:${a.port}`) is an
+ * error: neither an empty value nor a dropped key would produce a usable URL.
  */
-export function renderDependencyEnv(options: DependencyEnvOptions): Record<string, string> {
+export function renderDependencyEnv(options: DependencyEnvOptions): RenderedDependencyEnv {
   const env = options.env ?? {}
   const rendered: Record<string, string> = {}
+  const unset: string[] = []
 
   for (const [key, rawValue] of Object.entries(env)) {
-    rendered[key] = rawValue.replace(TEMPLATE_RE, (match, expression: string) => {
-      const dot = expression.lastIndexOf('.')
-      if (dot <= 0)
-        throw new Error(`invalid dependency template ${match}; expected <name>.<helper>`)
-      const name = expression.slice(0, dot)
-      const helper = expression.slice(dot + 1)
+    const expressions = [...rawValue.matchAll(TEMPLATE_RE)].map(match => match[1] as string)
+    if (expressions.length === 0) {
+      rendered[key] = rawValue
+      continue
+    }
 
-      const target = findNamedTarget(name, options.owner, options.records)
+    const templates = expressions.map(parseTemplate)
+    const wholeValueIsOneTemplate = templates.length === 1 && rawValue.trim() === `\${${expressions[0]}}`
+    if (!wholeValueIsOneTemplate && templates.some(template => template.optional))
+      throw new Error(`env ${key}: an optional "\${...?}" template must be the whole value, not part of ${JSON.stringify(rawValue)}`)
+
+    let index = 0
+    let dropped = false
+    const value = rawValue.replace(TEMPLATE_RE, (match: string) => {
+      const template = templates[index++]!
+      let target: NamedTarget
       try {
-        return applyHelper(helper, resolveTarget(target, options.records), target)
+        target = findNamedTarget(template.name, options.owner, options.records)
       }
       catch (error) {
-        if (target.rawSelector) {
-          throw new UnresolvedDependencyError(
-            key,
-            target.rawSelector,
-            `cannot resolve env ${key}: dependency selector ${JSON.stringify(target.rawSelector)} is unresolved (${(error as Error).message})`,
-          )
+        if (!(error instanceof UnknownDependencyReferenceError))
+          throw error
+        // Soft binding: unbound until a runtime --depends-on names this alias.
+        if (wholeValueIsOneTemplate) {
+          dropped = template.optional
+          return ''
         }
-        throw error
+        throw new Error(`env ${key}: cannot leave ${match} unbound inside a larger value; use the template as the whole value`)
       }
+
+      const resolved = resolveTarget(target, options.records)
+      if (!resolved) {
+        const selector = target.rawSelector ?? target.uid
+        throw new UnresolvedDependencyError(
+          key,
+          selector,
+          `cannot resolve env ${key}: dependency selector ${JSON.stringify(selector)} is unresolved`,
+        )
+      }
+      return applyHelper(template.helper, resolved)
     })
+
+    if (dropped) {
+      unset.push(key)
+      continue
+    }
+    rendered[key] = value
   }
 
-  return rendered
+  return { env: rendered, unset }
 }
 
 // Kept for type consumers that previously imported ResolvedDependency here.

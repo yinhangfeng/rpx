@@ -629,7 +629,10 @@ export class SiteSupervisor {
           records.push(owner)
         }
         const rendered = renderDependencyEnv({ owner, records, env: site.env })
-        env = { ...env, ...rendered }
+        env = { ...env, ...rendered.env }
+        // An optional template with no binding must leave the variable absent,
+        // not empty: the inherited (daemon) environment may still carry it.
+        for (const key of rendered.unset) delete env[key]
       }
       catch (error) {
         if (error instanceof UnresolvedDependencyError)
