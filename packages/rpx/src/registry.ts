@@ -784,6 +784,19 @@ function findRecordById(records: readonly PersistentServiceRecord[], id: string)
   return records.find(record => record.id === id)
 }
 
+/**
+ * Run `fn` in a fresh registry-transaction context.
+ *
+ * `Bun.serve` handlers can inherit the async context that existed when the
+ * server was created, and a dedicated listener is created while a registry
+ * transaction is open — so every request it later serves would look like it is
+ * already inside a transaction and any write would be rejected as nested. A
+ * request boundary is not a transaction, so it starts clean here.
+ */
+export function runOutsideRegistryTransaction<T>(fn: () => Promise<T>): Promise<T> {
+  return activeRegistryTransactions.run(new Set(), fn)
+}
+
 export async function withRegistryTransaction<T>(
   options: RegistryTransactionOptions,
   operation: (transaction: RegistryTransaction) => Promise<T>,

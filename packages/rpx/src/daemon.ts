@@ -71,7 +71,7 @@ import { createProjectExecutor } from './project-view-exec'
 import { createProjectOpenHandler, PROJECT_OPEN_PATH } from './project-open-server'
 import { createProjectViewHandler, PROJECT_VIEW_PATH } from './project-view-server'
 import { createProxyFetchHandler, createProxyWebSocketHandler } from './proxy-handler'
-import { gcStaleEntries, isManagedEntry, isPidAlive, isRoutableEntry, readAll, readEntry, updatePersistentRuntime, watchRegistry, withRegistryTransaction } from './registry'
+import { gcStaleEntries, isManagedEntry, isPidAlive, isRoutableEntry, readAll, readEntry, runOutsideRegistryTransaction, updatePersistentRuntime, watchRegistry, withRegistryTransaction } from './registry'
 import { generateServiceUid } from './service-identity'
 import { createManagedSiteResolver, createSiteResolver } from './site-resolver'
 import { renderAutoStartPausedPage, renderFailedPage, renderStartingPage } from './site-splash'
@@ -1265,7 +1265,13 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     return snap ? siteDtoForSnapshot(snap) : null
   }
 
-  async function runDashboardAction(uid: ServiceUid, verb: ActionVerb): Promise<ActionResult> {
+  function runDashboardAction(uid: ServiceUid, verb: ActionVerb): Promise<ActionResult> {
+    // A Dashboard request is not a registry transaction, even when the listener
+    // that serves it was created inside one.
+    return runOutsideRegistryTransaction(() => runDashboardActionIn(uid, verb))
+  }
+
+  async function runDashboardActionIn(uid: ServiceUid, verb: ActionVerb): Promise<ActionResult> {
     if (!supervisor)
       return { status: 503, error: 'daemon does not support service control; restart with --on-demand' }
     const entry = entryForUid(uid)
@@ -1296,7 +1302,14 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
    * service. `config:` imports stay a CLI concern: importing another project
    * file needs the batch planner, not a single-record edit.
    */
-  async function setDashboardDependency(
+  function setDashboardDependency(
+    uid: ServiceUid,
+    input: DependencyBindingInput,
+  ): Promise<{ ok: true } | { status: number, error: string }> {
+    return runOutsideRegistryTransaction(() => setDashboardDependencyIn(uid, input))
+  }
+
+  async function setDashboardDependencyIn(
     uid: ServiceUid,
     input: DependencyBindingInput,
   ): Promise<{ ok: true } | { status: number, error: string }> {
@@ -1372,6 +1385,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     resources: siteResources,
     logPathFor: siteLogPath,
     action: runDashboardAction,
+    setDependency: setDashboardDependency,
   })
     : null
 
