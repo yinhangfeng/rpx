@@ -34,6 +34,31 @@ export interface DashboardRelationshipTarget {
   siteUrl?: string
   dashboardUrl?: string
   alias?: string
+  /** Checkout the target runs from, so a per-task worktree is identifiable. */
+  cwd?: string
+  cwdKey?: string | null
+}
+
+/** One service the dashboard may bind as a dependency. */
+export interface DashboardDependencyCandidate {
+  uid: string
+  /** Human label: id, cwd key, or uid prefix. */
+  label: string
+  /** Ready-to-store selector, e.g. `cwd:/work/api#api`. */
+  selector: string
+  cwd?: string
+  state: DashboardServiceState
+}
+
+/** How the record's env templates currently resolve. */
+export interface DashboardEnvResolution {
+  injected: Record<string, string>
+  /** Whole-value templates whose alias is unbound: the child sees an empty value. */
+  empty: string[]
+  /** Optional (`${alias.helper?}`) templates that are unbound: the key is absent. */
+  unset: string[]
+  /** Set when rendering failed, e.g. a declared dependency has no public listener. */
+  error?: string
 }
 
 /** A dependency selector that does not currently identify one service. */
@@ -67,6 +92,7 @@ export interface SiteStatusDto {
   pathRewrites?: RegistryEntry['pathRewrites']
   command?: string[]
   cwd?: string
+  cwdKey?: string | null
   env?: Record<string, string>
   createdAt?: string
   generation?: number
@@ -77,6 +103,10 @@ export interface SiteStatusDto {
   /** Target-specific reserved-prefix Dashboard URL, when the service is publicly reachable. */
   dashboardUrl?: string
   relationships?: DashboardRelationshipsDto
+  /** How this service's env templates resolve right now. */
+  envResolved?: DashboardEnvResolution
+  /** Other registered services this one may bind as a dependency. */
+  dependencyCandidates?: DashboardDependencyCandidate[]
   /**
    * Set on a sleeping service when an implicit (page-open) start was refused
    * because the machine already runs the configured maximum of services. The
@@ -129,6 +159,10 @@ export interface BuildSiteStatusInput {
   publicUrl?: string
   dashboardUrl?: string
   relationships?: DashboardRelationshipsDto
+  /** How this service's env templates resolve right now. */
+  envResolved?: DashboardEnvResolution
+  /** Other registered services this one may bind as a dependency. */
+  dependencyCandidates?: DashboardDependencyCandidate[]
   /** Present when an implicit start was refused by the auto-start cap. */
   wakeBlocked?: AutoStartGate
 }
@@ -240,6 +274,8 @@ export function buildSiteStatus(input: BuildSiteStatusInput): SiteStatusDto {
     dto.command = entry.command
   if (entry.cwd)
     dto.cwd = entry.cwd
+  if (entry.cwdKey !== undefined)
+    dto.cwdKey = entry.cwdKey
   if (entry.env)
     dto.env = entry.env
   dto.createdAt = entry.createdAt

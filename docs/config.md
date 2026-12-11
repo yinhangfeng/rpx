@@ -78,6 +78,12 @@ file keeps only the env template, and the binding is supplied per start. Because
 never attached to every site in the file. `--env` is accepted the same way and
 overrides the file's value for the selected refs.
 
+The per-site dashboard panel lists the resolved dependencies (alias, target
+checkout, state) and the env variables they inject, and can rebind an alias:
+pick a registered service or type a `cwd:`/`id:`/`host:` selector. `config:`
+imports stay a CLI concern, because importing another project file needs the
+batch planner.
+
 ### Env templates
 
 `env` values may reference a dependency's public listener:

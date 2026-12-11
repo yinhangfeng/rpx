@@ -32,6 +32,8 @@ export interface RegistryEntry {
   command?: string[]
   serviceType?: ServiceType
   cwd?: string
+  /** Canonical-cwd identity marker, persisted with the record. */
+  cwdKey?: string | null
   env?: Record<string, string>
   routes?: SiteRouteTemplate[]
   selfRegisters?: boolean

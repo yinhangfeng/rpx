@@ -197,7 +197,7 @@ deps=ibn→3f2a(running /…/ibn-be@a)  unset=VITE_OTN_BASE_API(ibn)
 
 ## 10. 实现清单
 
-> 实现进度：`dependency-env`（`?` / `unset` / 软硬绑定）、`dependency-selectors`（`config:` 解析 + `${env:VAR}`）、`config-batch`（`expandConfigRefs` + CLI 合并）、`cli`（放开 `--depends-on`/`--env`）、`site-supervisor`（`unset` 删除）已完成并有测试；`sites --json` 的 `envResolved` 与 dashboard 展示待做。
+> 实现进度：`dependency-env`（`?` / `unset` / 软硬绑定）、`dependency-selectors`（`config:` 解析 + `${env:VAR}`）、`config-batch`（`expandConfigRefs` + CLI 合并）、`cli`（放开 `--depends-on`/`--env`）、`site-supervisor`（`unset` 删除）已完成并有测试。dashboard 侧已显示依赖目标（含 checkout）与 env 解析结果，并支持重绑/解绑（registry 选择器；`config:` 导入仍走 CLI）。`sites --json` 的 `envResolved` 尚未输出。
 
 | 文件 | 改动 |
 | --- | --- |

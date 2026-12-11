@@ -478,6 +478,8 @@ describe('daemon dashboard site prefix', () => {
         siteUrl: 'https://api.localhost',
         dashboardUrl: 'https://api.localhost/__rpx__/',
         alias: 'api',
+        // The checkout identifies which worktree a per-task binding points at.
+        cwd: rpxDir,
       }])
       expect(web.relationships?.usedBy).toEqual([])
       expect(web.relationships?.unresolvedDependencies).toEqual([

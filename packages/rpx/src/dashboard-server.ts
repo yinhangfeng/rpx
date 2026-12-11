@@ -55,6 +55,31 @@ function hostOf(req: Request): string {
   }
 }
 
+/**
+ * One dashboard dependency edit. An empty `selector` clears the alias; anything
+ * else is stored as a registry selector (`cwd:`/`id:`/`host:`/uid).
+ */
+export interface DependencyBindingInput {
+  alias?: string
+  selector?: string
+}
+
+async function readDependencyInput(req: Request): Promise<DependencyBindingInput> {
+  try {
+    const body: unknown = await req.json()
+    if (!body || typeof body !== 'object')
+      return {}
+    const { alias, selector } = body as Record<string, unknown>
+    return {
+      ...(typeof alias === 'string' ? { alias } : {}),
+      ...(typeof selector === 'string' ? { selector } : {}),
+    }
+  }
+  catch {
+    return {}
+  }
+}
+
 function isActionVerb(value: string): value is ActionVerb {
   return (ACTION_VERBS as readonly string[]).includes(value)
 }
@@ -154,6 +179,8 @@ export interface DashboardSiteDeps {
   logPathFor?: (uid: ServiceUid) => string | undefined
   /** Run a mutating action (daemon mode only). */
   action?: (uid: ServiceUid, verb: ActionVerb) => Promise<ActionResult>
+  /** Rebind or clear one dependency alias (daemon mode only). */
+  setDependency?: (uid: ServiceUid, input: DependencyBindingInput) => Promise<ActionResult>
 }
 
 /**
@@ -231,6 +258,20 @@ export function createDashboardSiteMiddleware(deps: DashboardSiteDeps): (req: Re
       }
     }
 
+    if (rest === '/deps' && req.method === 'POST') {
+      if (deps.mode !== 'daemon' || !deps.setDependency)
+        return json({ error: 'dependency editing unavailable in this mode' }, 405)
+      if (req.headers.get(ACTION_HEADER) !== '1')
+        return json({ error: `missing ${ACTION_HEADER} header` }, 403)
+      const status = await deps.resolveSite(hostOf(req))
+      if (!status)
+        return notFound('no service for this host')
+      const result = await deps.setDependency(status.uid as ServiceUid, await readDependencyInput(req))
+      if (!('ok' in result))
+        return json({ error: result.error }, result.status)
+      return json({ ok: true })
+    }
+
     const logMatch = /^\/log$/.exec(rest)
     if (logMatch && req.method === 'GET') {
       if (deps.mode !== 'daemon' || !deps.logPathFor)
@@ -284,6 +325,7 @@ export interface ManagementListenerDeps {
   siteResources: (uid: ServiceUid) => Promise<ProcessTreeResourceDto>
   logPathFor: (uid: ServiceUid) => string | undefined
   action: (uid: ServiceUid, verb: ActionVerb) => Promise<ActionResult>
+  setDependency: (uid: ServiceUid, input: DependencyBindingInput) => Promise<ActionResult>
   caCertPem: string
   /** 可选的受限项目视图，只在独立管理监听器下提供，不进入代理唤醒路径。 */
   projectView?: (request: Request) => Promise<Response | null>
@@ -401,6 +443,18 @@ export async function startManagementListener(deps: ManagementListenerDeps): Pro
       if (req.headers.get(ACTION_HEADER) !== '1')
         return json({ error: `missing ${ACTION_HEADER} header` }, 403)
       const result = await deps.action(decodeURIComponent(uidRaw!) as ServiceUid, verbRaw)
+      if (!('ok' in result))
+        return json({ error: result.error }, result.status)
+      return json({ ok: true })
+    }
+
+    const depsMatch = /^\/api\/sites\/([^/]+)\/deps$/.exec(pathname)
+    if (depsMatch) {
+      if (req.method !== 'POST')
+        return json({ error: 'POST required' }, 405)
+      if (req.headers.get(ACTION_HEADER) !== '1')
+        return json({ error: `missing ${ACTION_HEADER} header` }, 403)
+      const result = await deps.setDependency(decodeURIComponent(depsMatch[1]!) as ServiceUid, await readDependencyInput(req))
       if (!('ok' in result))
         return json({ error: result.error }, result.status)
       return json({ ok: true })

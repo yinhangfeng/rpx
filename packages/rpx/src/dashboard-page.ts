@@ -467,12 +467,23 @@ const APP_SCRIPT = `
   }
 
   // --- site detail: structure is built once, polls patch fields in place ---
+  function envResolvedCell(resolved, key) {
+    var injected = resolved.injected || {}
+    if (Object.prototype.hasOwnProperty.call(injected, key)) return '<code>' + esc(injected[key]) + '</code>'
+    if ((resolved.empty || []).indexOf(key) >= 0) return '<span class="relationship-unavailable">empty — alias unbound</span>'
+    if ((resolved.unset || []).indexOf(key) >= 0) return '<span class="relationship-unavailable">not defined — alias unbound</span>'
+    return '<span class="meta">literal</span>'
+  }
   function envRegionHtml(s) {
     if (!s.env || !Object.keys(s.env).length) return '<p class="meta">—</p>'
+    var resolved = s.envResolved || {}
     var rows = Object.keys(s.env).sort().map(function (k) {
-      return '<tr><td>' + esc(k) + '</td><td>' + esc(s.env[k]) + '</td></tr>'
+      return '<tr><td>' + esc(k) + '</td><td><code>' + esc(s.env[k]) + '</code></td><td>'
+        + envResolvedCell(resolved, k) + '</td></tr>'
     }).join('')
-    return '<table class="env-table"><tbody>' + rows + '</tbody></table>'
+    var error = resolved.error ? '<p class="error">' + esc(resolved.error) + '</p>' : ''
+    return '<table class="env-table"><thead><tr><th>Variable</th><th>Template</th><th>Resolved</th></tr></thead><tbody>'
+      + rows + '</tbody></table>' + error
   }
   function registrationSignature(registration) { return JSON.stringify(registration || null) }
   function registrationHtml(s) {
@@ -516,6 +527,98 @@ const APP_SCRIPT = `
       html += '<h2>Used by</h2><ul class="relationship-list">' + usedBy.map(relationshipTargetHtml).join('') + '</ul>'
     return html + '</div>'
   }
+  function depsUrl(uid) {
+    return scope === 'global'
+      ? '/api/sites/' + encodeURIComponent(uid) + '/deps'
+      : sitePath + '/deps'
+  }
+  function dependencyRowHtml(dep) {
+    var alias = dep.alias || ''
+    var label = dep.id || dep.cwdKey || (dep.uid || '').slice(0, 8)
+    var cwd = dep.cwd ? '<code class="meta">' + esc(dep.cwd) + '</code>' : ''
+    var state = dep.state
+      ? '<span class="relationship-state"><span class="dot ' + esc(dep.state) + '"></span>' + esc(dep.state) + '</span>'
+      : '<span class="relationship-state">' + esc(dep.selector || '') + '</span>'
+    return '<li class="relationship-row"><code>' + esc(alias || label) + '</code>'
+      + '<span class="meta">&#8594; ' + esc(label) + '</span>' + cwd + state
+      + (alias ? '<button type="button" data-dep-clear="' + esc(alias) + '">Unbind</button>' : '')
+      + '</li>'
+  }
+  function dependenciesBodyHtml(s) {
+    if (!(s.kind === 'managed' && s.persistence === 'persistent')) return ''
+    var relationships = s.relationships || {}
+    var bound = relationships.dependencies || []
+    var unresolved = relationships.unresolvedDependencies || []
+    var candidates = s.dependencyCandidates || []
+    var html = '<h2>Dependencies</h2>'
+    if (bound.length || unresolved.length)
+      html += '<ul class="relationship-list">' + bound.map(dependencyRowHtml).join('')
+        + unresolved.map(function (item) {
+          return dependencyRowHtml({ alias: item.alias, selector: item.selector, state: '' })
+        }).join('') + '</ul>'
+    html += '<div class="actions deps-editor">'
+      + '<input data-dep-alias placeholder="alias" size="10" aria-label="dependency alias">'
+      + '<select data-dep-candidate aria-label="registered service">'
+      + '<option value="">registered service&hellip;</option>'
+      + candidates.map(function (c) {
+        return '<option value="' + esc(c.selector) + '">' + esc(c.label) + (c.cwd ? ' &#8212; ' + esc(c.cwd) : '') + '</option>'
+      }).join('')
+      + '</select>'
+      + '<input data-dep-selector placeholder="cwd:/path/to/checkout#key" size="32" aria-label="dependency selector">'
+      + '<button type="button" data-dep-bind>Bind</button></div>'
+      + '<div class="result" data-dep-result></div>'
+    return html
+  }
+  function patchDependencies(detail, s) {
+    var region = detail.querySelector('[data-region="dependencies"]')
+    if (!region) return
+    var next = dependenciesBodyHtml(s)
+    if (region.dataset.sig === next) return
+    if (selectionWithin(region)) return
+    region.innerHTML = next
+    region.dataset.sig = next
+    region.dataset.bound = ''
+    bindDependencyEditor(s)
+  }
+  function bindDependencyEditor(s) {
+    var region = document.querySelector('[data-region="dependencies"]')
+    if (!region || region.dataset.bound === '1') return
+    region.dataset.bound = '1'
+    var aliasInput = region.querySelector('[data-dep-alias]')
+    var selectorInput = region.querySelector('[data-dep-selector]')
+    var candidateSelect = region.querySelector('[data-dep-candidate]')
+    var result = region.querySelector('[data-dep-result]')
+    if (candidateSelect && selectorInput)
+      candidateSelect.addEventListener('change', function () {
+        if (candidateSelect.value) selectorInput.value = candidateSelect.value
+      })
+    function submit(alias, selector) {
+      if (!result) return
+      result.className = 'result'
+      result.textContent = '\u2026'
+      fetch(depsUrl(s.uid), {
+        method: 'POST',
+        headers: { 'X-RPX-Action': '1', 'content-type': 'application/json' },
+        body: JSON.stringify({ alias: alias, selector: selector }),
+      }).then(async function (res) {
+        var text = await res.text()
+        if (!res.ok) { result.className = 'error result'; result.textContent = text; return }
+        result.className = 'result'
+        result.textContent = 'ok'
+        refresh()
+      }).catch(function (err) { result.className = 'error result'; result.textContent = String(err) })
+    }
+    var bind = region.querySelector('[data-dep-bind]')
+    if (bind) bind.addEventListener('click', function () {
+      submit((aliasInput && aliasInput.value || '').trim(), (selectorInput && selectorInput.value || '').trim())
+    })
+    region.querySelectorAll('button[data-dep-clear]').forEach(function (button) {
+      button.addEventListener('click', function () {
+        var alias = button.getAttribute('data-dep-clear') || ''
+        if (alias) submit(alias, '')
+      })
+    })
+  }
   function actionsSig(s) {
     var c = s.capabilities || {}
     return (c.canStart ? '1' : '0') + (c.canRestart ? '1' : '0')
@@ -554,6 +657,7 @@ const APP_SCRIPT = `
       + '</dl>'
       + '<div data-region="actions" data-sig="' + esc(actionsSig(s)) + '">' + actionsRegionHtml(s) + '</div>'
       + relationshipsRegionHtml(s.relationships)
+      + '<div data-region="dependencies">' + dependenciesBodyHtml(s) + '</div>'
       + '<h2 data-boot-hide>Environment</h2><div data-region="env" data-boot-hide>' + envRegionHtml(s) + '</div>'
       + registrationHtml(s)
       + (s.capabilities && s.capabilities.canTailLogs
@@ -671,6 +775,7 @@ const APP_SCRIPT = `
     patchOpenLink(container, s)
     patchResource()
     bindActions(container.querySelector('[data-region="actions"]'), s)
+    bindDependencyEditor(s)
     if (s.capabilities && s.capabilities.canTailLogs) tailLogs(s)
     if (bootMode) patchBootBanner(s)
   }
