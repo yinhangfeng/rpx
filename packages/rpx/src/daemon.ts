@@ -25,7 +25,7 @@ import type { UpstreamPool } from './load-balancer'
 import type { ProcessResourceCoordinatorOptions, ProcessTreeResourceDto } from './process-resources'
 import type { OnNoRoute, ProxyFetchHandler, ProxyRoute, ProxyServer as ProxyServerLike } from './proxy-handler'
 import type { ListenerTarget, RegistryEntry } from './registry'
-import type { PersistentServiceRecord, ServiceUid } from './service-identity'
+import type { ServiceUid } from './service-identity'
 import type { ServiceView } from './service-selector'
 import type { ResolvedSite } from './site-resolver'
 import type { SiteSnapshot, SiteSupervisorOptions } from './site-supervisor'
@@ -1317,19 +1317,9 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     if (!isValidDependencyAlias(alias))
       return { status: 400, error: 'invalid dependency alias' }
     const selector = input.selector?.trim() ?? ''
-    const entry = entryForUid(uid)
-    if (!entry)
-      return { status: 404, error: 'unknown service' }
-    if (entry.kind !== 'managed' || entry.persistence !== 'persistent')
-      return { status: 400, error: 'only persistent managed services accept dependencies' }
 
-    const entries = (await readAll(registryDir, verbose))
-      .filter((item): item is PersistentServiceRecord => !!item.uid)
-    let dependsOn = (entry.dependsOn ?? []).filter(edge => edge.alias !== alias)
-    let dependsOnSelector = (entry.dependsOnSelector ?? []).filter(edge => edge.alias !== alias)
-
+    let parsed: ReturnType<typeof parseDependencyValue> | undefined
     if (selector !== '') {
-      let parsed: ReturnType<typeof parseDependencyValue>
       try {
         parsed = parseDependencyValue(`${alias}=${selector}`)
       }
@@ -1338,34 +1328,49 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       }
       if (parsed.parsed.kind === 'config')
         return { status: 400, error: 'config: imports are registered with the CLI; bind a cwd:/id:/host: selector here' }
-      try {
-        const resolved = await resolveDependencyRefs([parsed], entries.filter(item => item.uid !== uid), { baseCwd: entry.cwd ?? rpxDir })
-        dependsOn = [...dependsOn, ...resolved.dependsOn]
-        dependsOnSelector = [...dependsOnSelector, ...resolved.dependsOnSelector]
-      }
-      catch (error) {
-        return { status: 400, error: (error as Error).message }
-      }
     }
 
-    // Re-saving the same edges must not bump the generation: that would
-    // reinstall the definition and restart a running service for nothing.
-    if (sameDependencyEdges(entry, { dependsOn, dependsOnSelector }))
-      return { ok: true, changed: false }
-
     try {
-      await withRegistryTransaction({ dir: registryDir, verbose }, async (transaction) => {
+      return await withRegistryTransaction({ dir: registryDir, verbose }, async (transaction) => {
+        // Read the base edges from the record inside the transaction, never from
+        // the daemon's cached entry: that copy can lag one registry event behind,
+        // which would both miss an unchanged binding and undo a pending one.
         const record = transaction.records.find(item => item.uid === uid)
         if (!record)
-          throw new Error(`registry entry ${uid} is missing`)
-        const next = { ...record, dependsOn, dependsOnSelector }
-        await transaction.replace(uid, record.generation, next)
+          return { status: 404, error: 'unknown service' }
+        if (record.kind !== 'managed' || record.persistence !== 'persistent')
+          return { status: 400, error: 'only persistent managed services accept dependencies' }
+
+        let dependsOn = (record.dependsOn ?? []).filter(edge => edge.alias !== alias)
+        let dependsOnSelector = (record.dependsOnSelector ?? []).filter(edge => edge.alias !== alias)
+
+        if (parsed) {
+          try {
+            const resolved = await resolveDependencyRefs(
+              [parsed],
+              transaction.records.filter(item => item.uid !== uid),
+              { baseCwd: record.cwd ?? rpxDir },
+            )
+            dependsOn = [...dependsOn, ...resolved.dependsOn]
+            dependsOnSelector = [...dependsOnSelector, ...resolved.dependsOnSelector]
+          }
+          catch (error) {
+            return { status: 400, error: (error as Error).message }
+          }
+        }
+
+        // Re-saving the same edges must not bump the generation: that would
+        // reinstall the definition and restart a running service for nothing.
+        if (sameDependencyEdges(record, { dependsOn, dependsOnSelector }))
+          return { ok: true, changed: false }
+
+        await transaction.replace(uid, record.generation, { ...record, dependsOn, dependsOnSelector })
+        return { ok: true, changed: true }
       })
     }
     catch (error) {
       return { status: 500, error: error instanceof Error ? error.message : String(error) }
     }
-    return { ok: true, changed: true }
   }
 
   function siteLogPath(uid: ServiceUid): string | undefined {
