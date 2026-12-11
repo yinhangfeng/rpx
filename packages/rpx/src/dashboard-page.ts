@@ -635,8 +635,10 @@ const APP_SCRIPT = `
     }).then(async function (res) {
       var text = await res.text()
       if (!res.ok) { result.className = 'error result'; result.textContent = text; return }
+      var unchanged = false
+      try { unchanged = JSON.parse(text).changed === false } catch (error) { /* plain text is fine */ }
       result.className = 'result'
-      result.textContent = 'ok'
+      result.textContent = unchanged ? 'unchanged' : 'ok'
       if (done) done()
       refresh()
     }).catch(function (err) { result.className = 'error result'; result.textContent = String(err) })

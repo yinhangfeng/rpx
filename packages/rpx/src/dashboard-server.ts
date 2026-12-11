@@ -20,7 +20,7 @@ export const ACTION_HEADER = 'x-rpx-action'
 export const ACTION_VERBS = ['start', 'restart', 'stop'] as const
 export type ActionVerb = (typeof ACTION_VERBS)[number]
 
-export type ActionResult = { ok: true } | { status: number; error: string }
+export type ActionResult = { ok: true, changed?: boolean } | { status: number; error: string }
 
 const NO_STORE_JSON = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }
 
@@ -269,7 +269,7 @@ export function createDashboardSiteMiddleware(deps: DashboardSiteDeps): (req: Re
       const result = await deps.setDependency(status.uid as ServiceUid, await readDependencyInput(req))
       if (!('ok' in result))
         return json({ error: result.error }, result.status)
-      return json({ ok: true })
+      return json({ ok: true, ...(result.changed === undefined ? {} : { changed: result.changed }) })
     }
 
     const logMatch = /^\/log$/.exec(rest)
@@ -460,7 +460,7 @@ export async function startManagementListener(deps: ManagementListenerDeps): Pro
       const result = await deps.setDependency(decodeURIComponent(depsMatch[1]!) as ServiceUid, await readDependencyInput(req))
       if (!('ok' in result))
         return json({ error: result.error }, result.status)
-      return json({ ok: true })
+      return json({ ok: true, ...(result.changed === undefined ? {} : { changed: result.changed }) })
     }
 
     if (pathname === '/ca.crt' && req.method === 'GET') {

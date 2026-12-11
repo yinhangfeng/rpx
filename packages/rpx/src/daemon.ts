@@ -49,7 +49,7 @@ import { createDashboardSiteMiddleware, startManagementListener } from './dashbo
 import { buildGlobalStatus, buildSiteStatus, publicUrlForEntry } from './dashboard-status'
 import { renderDependencyEnv } from './dependency-env'
 import { isValidDependencyAlias, parseDependencyValue, serializeSelector } from './dependency-selectors'
-import { resolveDependencyRefs } from './dependencies'
+import { resolveDependencyRefs, sameDependencyEdges } from './dependencies'
 import { DedicatedListenerRegistry } from './dedicated-listeners'
 import { promoteDependencySelectors } from './dependencies'
 import { effectiveDependencyUids, parseDependencySelector, resolveRawSelector, resolveSelector } from './dependency-selectors'
@@ -1305,14 +1305,14 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
   function setDashboardDependency(
     uid: ServiceUid,
     input: DependencyBindingInput,
-  ): Promise<{ ok: true } | { status: number, error: string }> {
+  ): Promise<{ ok: true, changed?: boolean } | { status: number, error: string }> {
     return runOutsideRegistryTransaction(() => setDashboardDependencyIn(uid, input))
   }
 
   async function setDashboardDependencyIn(
     uid: ServiceUid,
     input: DependencyBindingInput,
-  ): Promise<{ ok: true } | { status: number, error: string }> {
+  ): Promise<{ ok: true, changed?: boolean } | { status: number, error: string }> {
     const alias = input.alias?.trim() ?? ''
     if (!isValidDependencyAlias(alias))
       return { status: 400, error: 'invalid dependency alias' }
@@ -1348,6 +1348,11 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       }
     }
 
+    // Re-saving the same edges must not bump the generation: that would
+    // reinstall the definition and restart a running service for nothing.
+    if (sameDependencyEdges(entry, { dependsOn, dependsOnSelector }))
+      return { ok: true, changed: false }
+
     try {
       await withRegistryTransaction({ dir: registryDir, verbose }, async (transaction) => {
         const record = transaction.records.find(item => item.uid === uid)
@@ -1360,7 +1365,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     catch (error) {
       return { status: 500, error: error instanceof Error ? error.message : String(error) }
     }
-    return { ok: true }
+    return { ok: true, changed: true }
   }
 
   function siteLogPath(uid: ServiceUid): string | undefined {
