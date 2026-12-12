@@ -84,19 +84,19 @@
     "zip:darwin-arm64": "zip -j bin/rpx-darwin-arm64.zip bin/rpx-darwin-arm64"
   },
   "optionalDependencies": {
-    "@vuact/rpx-linux-x64": "0.12.0",
-    "@vuact/rpx-linux-arm64": "0.12.0",
-    "@vuact/rpx-darwin-x64": "0.12.0",
-    "@vuact/rpx-darwin-arm64": "0.12.0"
+    "@vuact/rpx-linux-x64": "0.12.2",
+    "@vuact/rpx-linux-arm64": "0.12.2",
+    "@vuact/rpx-darwin-x64": "0.12.2",
+    "@vuact/rpx-darwin-arm64": "0.12.2"
   },
   "devDependencies": {
     "@stacksjs/clapp": "^0.2.17",
-    "@stacksjs/stx": "^0.2.947",
+    "@stacksjs/stx": "^0.2.1030",
     "@stacksjs/tlsx": "^0.13.19",
     "bunfig": "^0.15.21",
     "mitata": "^1.0.34",
     "qrcode-terminal": "^0.12.0",
-    "ts-images": "^0.2.32",
+    "ts-images": "^0.2.41",
     "typescript": "^7.0.2"
   },
   "simple-git-hooks": {

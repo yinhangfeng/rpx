@@ -72,12 +72,12 @@
   },
   "devDependencies": {
     "@cwcss/crosswind": "^0.2.19",
-    "@stacksjs/bumpx": "^0.2.35",
+    "@stacksjs/bumpx": "^0.2.36",
     "@stacksjs/tlsx": "^0.13.19",
-    "better-dx": "^0.2.40",
+    "better-dx": "^0.2.47",
     "bun-plugin-dtsx": "^0.11.38",
     "typescript": "^7.0.2",
-    "vite": "^8.3.8"
+    "vite": "^8.4.2"
   },
   "engines": {
     "bun": ">=1.3.14",
