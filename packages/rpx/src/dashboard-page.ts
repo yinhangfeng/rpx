@@ -111,10 +111,38 @@ const STYLE = `
   .relationship-list { margin: .5rem 0; padding: 0; list-style: none }
   .relationship-row { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .65rem; padding: .4rem 0; border-bottom: 1px solid #1c1f26 }
   .relationship-row:last-child { border-bottom: 0 }
+  /* .meta is a block caption elsewhere; inside a row it must sit on the
+    same line as the code chips instead of dropping by its margin. */
+  .relationship-row > .meta { margin-top: 0 }
   .relationship-state { display: inline-flex; align-items: center; color: #9aa1ad; font-size: .9em }
   .relationship-state .dot { margin-right: .35rem }
   .relationship-actions { display: inline-flex; gap: .5rem; margin-left: auto }
   .relationship-unavailable { color: #6b7280; cursor: not-allowed }
+  .dependency-cwd { color: #9aa1ad; max-width: min(46ch, 60vw); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+  /* Dependency editor: alias | registered service | selector | Bind, with the
+    selector taking the slack. Every control shares one themed look; the grid
+    keeps the row from reflowing as option labels change length. */
+  .deps-editor {
+    display: grid; grid-template-columns: 10ch 22ch minmax(18ch, 1fr) auto auto;
+    gap: .5rem; align-items: center; margin: 0; max-width: 980px;
+  }
+  .deps-editor input, .deps-editor select {
+    width: 100%; min-width: 0; padding: .35rem .55rem;
+    background: #0a0b0e; color: #e7e9ee; font: inherit;
+    border: 1px solid #323846; border-radius: 6px;
+  }
+  .deps-editor input::placeholder { color: #6b7280 }
+  .deps-editor input:focus, .deps-editor select:focus { outline: none; border-color: #4a5264 }
+  .deps-editor button { white-space: nowrap }
+  .deps-hint { margin: 0; font-size: .92em; color: #9aa1ad }
+  .deps-editors-head { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; margin: .6rem 0 0 }
+  .deps-editors-head button { padding: .25rem .6rem; font-size: .95em }
+  [data-dep-rows] { display: grid; gap: .4rem; margin: .5rem 0 0 }
+  @media (max-width: 720px) {
+    .deps-editor { grid-template-columns: 1fr 1fr auto auto }
+    .deps-editor [data-dep-selector] { grid-column: 1 / -1 }
+    .deps-editor [data-dep-alias] { grid-column: 1 / 2 }
+  }
   .hidden { display: none }
   /* Boot (interstitial) mode: the dashboard stands in for the app while it
     starts. A banner carries the boot state; incidental detail rows are hidden
@@ -167,6 +195,21 @@ const APP_SCRIPT = `
   var latestResource = null
   var resourceStale = false
   var logSource = null
+  // Candidates for a new dependency row. The editor region is client-owned, so
+  // it reads the freshest list instead of baking options into the DOM once.
+  var latestCandidates = []
+  // Both are refreshed with each status patch and read when a row is created,
+  // so they live beside latestCandidates rather than inside the row HTML.
+  var latestUnboundAliases = []
+  var aliasListSeq = 0
+  var depResultTimer = 0
+  var NO_DEPENDENCIES_HINT = 'No dependencies. Add one to bind an env alias to a checkout.'
+  // Optimistic dependency edits awaiting the server's own DTO: the POST returns
+  // before the next status patch reflects it, so keep the local change visible.
+  // One entry per alias: the last intent wins, so an add and a remove of the
+  // same alias can never both be pending. A null selector means "unbind".
+  var pendingEdits = Object.create(null)
+  var PENDING_TTL_MS = 8000
   // uid -> latest DTO, so delegated row actions act on the freshest capabilities
   // without re-reading the DOM.
   var servicesByUid = Object.create(null)
@@ -215,14 +258,15 @@ const APP_SCRIPT = `
     if (!value) return '-'
     return 'CPU ' + value.cpuPercent.toFixed(1) + '% · RSS ' + fmtBytes(value.rssBytes) + ' · ' + value.processCount + ' processes'
   }
-  function actionUrl(uid, verb) {
+  // The console addresses one service under /api/sites/<uid>; a site panel is
+  // already scoped to its own service, so the suffix alone is enough there.
+  function siteUrl(uid, suffix) {
     return scope === 'global'
-      ? '/api/sites/' + encodeURIComponent(uid) + '/action/' + verb
-      : sitePath + '/action/' + verb
+      ? '/api/sites/' + encodeURIComponent(uid) + suffix
+      : sitePath + suffix
   }
-  function logUrl(uid) {
-    return scope === 'global' ? '/api/sites/' + encodeURIComponent(uid) + '/log' : sitePath + '/log'
-  }
+  function actionUrl(uid, verb) { return siteUrl(uid, '/action/' + verb) }
+  function logUrl(uid) { return siteUrl(uid, '/log') }
 
   // Polling must not destroy DOM the user is interacting with: skip a text
   // update while the live selection lives inside its node.
@@ -467,12 +511,23 @@ const APP_SCRIPT = `
   }
 
   // --- site detail: structure is built once, polls patch fields in place ---
+  function envResolvedCell(resolved, key) {
+    var injected = resolved.injected || {}
+    if (Object.prototype.hasOwnProperty.call(injected, key)) return '<code>' + esc(injected[key]) + '</code>'
+    if ((resolved.empty || []).indexOf(key) >= 0) return '<span class="relationship-unavailable">empty — alias unbound</span>'
+    if ((resolved.unset || []).indexOf(key) >= 0) return '<span class="relationship-unavailable">not defined — alias unbound</span>'
+    return '<span class="meta">literal</span>'
+  }
   function envRegionHtml(s) {
     if (!s.env || !Object.keys(s.env).length) return '<p class="meta">—</p>'
+    var resolved = s.envResolved || {}
     var rows = Object.keys(s.env).sort().map(function (k) {
-      return '<tr><td>' + esc(k) + '</td><td>' + esc(s.env[k]) + '</td></tr>'
+      return '<tr><td>' + esc(k) + '</td><td><code>' + esc(s.env[k]) + '</code></td><td>'
+        + envResolvedCell(resolved, k) + '</td></tr>'
     }).join('')
-    return '<table class="env-table"><tbody>' + rows + '</tbody></table>'
+    var error = resolved.error ? '<p class="error">' + esc(resolved.error) + '</p>' : ''
+    return '<table class="env-table"><thead><tr><th>Variable</th><th>Template</th><th>Resolved</th></tr></thead><tbody>'
+      + rows + '</tbody></table>' + error
   }
   function registrationSignature(registration) { return JSON.stringify(registration || null) }
   function registrationHtml(s) {
@@ -516,6 +571,301 @@ const APP_SCRIPT = `
       html += '<h2>Used by</h2><ul class="relationship-list">' + usedBy.map(relationshipTargetHtml).join('') + '</ul>'
     return html + '</div>'
   }
+  function depsUrl(uid) { return siteUrl(uid, '/deps') }
+  function dependencyRowHtml(dep, unresolved) {
+    var alias = dep.alias || ''
+    var label = dep.id || dep.cwdKey || (dep.uid || '').slice(0, 8)
+    var cwd = dep.cwd
+      ? '<code class="dependency-cwd" title="' + esc(dep.cwd) + '">' + esc(dep.cwd) + '</code>'
+      : ''
+    var state = dep.state
+      ? '<span class="relationship-state"><span class="dot ' + esc(dep.state) + '"></span>' + esc(dep.state) + '</span>'
+      : '<span class="relationship-state">' + esc(dep.selector || '') + '</span>'
+    // Only a bound edge may claim data-dep-row: an unresolved selector is not
+    // the server's answer about that alias, and the optimistic layer keys on it.
+    var marker = !alias ? '' : unresolved ? ' data-dep-unresolved="' + esc(alias) + '"' : ' data-dep-row="' + esc(alias) + '"'
+    return '<li class="relationship-row"' + marker + '><code>' + esc(alias || label) + '</code>'
+      + '<span class="meta">&#8594; ' + esc(label) + '</span>' + cwd + state
+      + '<span class="relationship-actions">'
+      + (alias ? '<button type="button" data-dep-clear="' + esc(alias) + '">Unbind</button>' : '')
+      + '</span></li>'
+  }
+  function dependencyEditable(s) { return s.kind === 'managed' && s.persistence === 'persistent' }
+  // The bound list is server-owned and repainted on every poll; the editor is
+  // client-owned so a poll can never wipe a half-filled row.
+  function dependenciesBodyHtml(s) {
+    if (!dependencyEditable(s)) return ''
+    var relationships = s.relationships || {}
+    var bound = relationships.dependencies || []
+    var unresolved = relationships.unresolvedDependencies || []
+    var html = '<h2>Dependencies</h2>'
+    if (bound.length || unresolved.length)
+      html += '<ul class="relationship-list">' + bound.map(dependencyRowHtml).join('')
+        + unresolved.map(function (item) {
+          return dependencyRowHtml({ alias: item.alias, selector: item.selector, state: '' }, true)
+        }).join('') + '</ul>'
+    else
+      html += '<p class="meta">' + NO_DEPENDENCIES_HINT + '</p>'
+    return html
+  }
+  function unboundAliasesOf(s) {
+    var resolved = (s && s.envResolved) || {}
+    return resolved.unboundAliases || []
+  }
+  function editorRowHtml() {
+    var candidates = latestCandidates || []
+    var options = candidates.map(function (c) {
+      return '<option value="' + esc(c.selector) + '">' + esc(c.label) + (c.cwd ? ' &#8212; ' + esc(c.cwd) : '') + '</option>'
+    }).join('')
+    var hints = latestUnboundAliases || []
+    var aliasValue = hints.length === 1 ? esc(hints[0]) : ''
+    var aliasHint = hints.length === 1
+      ? 'Prefilled with the only unbound env alias'
+      : hints.length > 1
+        ? 'Unbound env aliases: ' + hints.join(', ')
+        : 'Alias used by env templates'
+    // One datalist per row: a fixed id would repeat across rows, and each
+    // input list attribute would bind to the first (stale) candidate set.
+    var listId = 'dep-alias-options-' + (++aliasListSeq)
+    var aliasList = hints.length
+      ? '<datalist id="' + listId + '">' + hints.map(function (name) { return '<option value="' + esc(name) + '"></option>' }).join('') + '</datalist>'
+      : ''
+    var listAttr = hints.length ? ' list="' + listId + '"' : ''
+    return '<div class="deps-editor">'
+      + '<input data-dep-alias value="' + aliasValue + '"' + listAttr + ' placeholder="alias" aria-label="dependency alias" title="' + esc(aliasHint) + '">'
+      + aliasList
+      + '<select data-dep-candidate aria-label="registered service" title="Pick a registered service">'
+      + '<option value="">pick registered&hellip;</option>' + options + '</select>'
+      + '<input data-dep-selector placeholder="cwd:/path/to/checkout#key" aria-label="dependency selector" title="cwd:/id:/host: selector">'
+      + '<button type="button" data-dep-bind>Bind</button>'
+      + '<button type="button" data-dep-cancel title="Remove this row">Cancel</button>'
+      + '</div>'
+  }
+  function dependencyEditorsShellHtml(s) {
+    if (!dependencyEditable(s)) return ''
+    return '<div class="deps-editors-head">'
+      + '<button type="button" data-dep-add>+ Add dependency</button>'
+      + '<p class="deps-hint">The alias is what <code>' + '\${alias.url}' + '</code> in this service env refers to.</p>'
+      + '</div>'
+      + '<div data-dep-rows></div>'
+      + '<div class="result" data-dep-result role="status" aria-live="polite"></div>'
+  }
+  function patchDependencies(detail, s) {
+    var region = detail.querySelector('[data-region="dependencies"]')
+    if (!region) return
+    var next = dependenciesBodyHtml(s)
+    if (region.dataset.sig !== next && !selectionWithin(region)) {
+      region.innerHTML = next
+      region.dataset.sig = next
+      region.dataset.bound = ''
+      bindDependencyList(s)
+    }
+    // A service that is no longer dependency-editable has no list to annotate.
+    if (!next) return
+    // The poll is the authority. Reconcile on every tick, not only on repaint:
+    // when the server's body never changes, a repaint-gated reconcile would
+    // leave an optimistic row waiting forever.
+    reconcilePending(region, s)
+  }
+  // #region reconcile
+  // Decide what the local view should do about edits the server has not
+  // confirmed yet. Pure, so the state machine is testable without a DOM.
+  function reconcilePlan(serverAliases, edits, now) {
+    var plan = []
+    Object.keys(edits).forEach(function (alias) {
+      var edit = edits[alias]
+      var onServer = serverAliases[alias] === true
+      var expired = now > edit.until
+      if (edit.selector === null) {
+        plan.push({ alias: alias, op: onServer && !expired ? 'hide' : 'restore' })
+        return
+      }
+      if (onServer) { plan.push({ alias: alias, op: 'confirm' }); return }
+      if (expired) { plan.push({ alias: alias, op: 'drop' }); return }
+      plan.push({ alias: alias, op: 'render', selector: edit.selector })
+    })
+    return plan
+  }
+  // #endregion reconcile
+  function reconcilePending(region, s) {
+    // Truth comes from the DTO, not from the DOM: an unresolved selector row
+    // also renders for that alias, and counting it would look like a confirm.
+    var serverAliases = Object.create(null)
+    var bound = ((s && s.relationships) || {}).dependencies || []
+    bound.forEach(function (dep) {
+      if (dep.alias) serverAliases[dep.alias] = true
+    })
+    reconcilePlan(serverAliases, pendingEdits, Date.now()).forEach(function (op) {
+      if (op.op === 'render') { renderPendingRow(region, op.alias, op.selector); return }
+      if (op.op === 'hide') { dropDependencyRow(op.alias); return }
+      delete pendingEdits[op.alias]
+      if (op.op === 'confirm') { dropPendingRow(region, op.alias); return }
+      dropDependencyRow(op.alias)
+      // 'restore' hands the alias back to the server view on the next patch.
+      if (op.op === 'restore') region.dataset.sig = ''
+    })
+  }
+  // A success note is transient; an error stays until the next action.
+  function showResult(node, text, isError) {
+    if (!node) return
+    node.className = isError ? 'error result' : 'result'
+    node.textContent = text
+    if (depResultTimer) { clearTimeout(depResultTimer); depResultTimer = 0 }
+    if (text && text !== '\u2026' && !isError)
+      depResultTimer = setTimeout(function () { node.textContent = ''; depResultTimer = 0 }, 2000)
+  }
+  function postDependency(uid, alias, selector, result, applied, failed) {
+    showResult(result, '\u2026')
+    fetch(depsUrl(uid), {
+      method: 'POST',
+      headers: { 'X-RPX-Action': '1', 'content-type': 'application/json' },
+      body: JSON.stringify({ alias: alias, selector: selector }),
+    }).then(async function (res) {
+      var text = await res.text()
+      if (!res.ok) { showResult(result, text, true); if (failed) failed(); return }
+      var unchanged = false
+      try { unchanged = JSON.parse(text).changed === false } catch (error) { /* plain text is fine */ }
+      showResult(result, unchanged ? 'unchanged' : 'ok')
+      if (applied) applied()
+      refresh()
+    }).catch(function (err) { showResult(result, String(err), true); if (failed) failed() })
+  }
+  function dependencyRegion() { return document.querySelector('[data-region="dependencies"]') }
+  function dependencyRowElement(alias) {
+    var region = dependencyRegion()
+    if (!region) return null
+    var rows = region.querySelectorAll('[data-dep-row]')
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i].getAttribute('data-dep-row') === alias) return rows[i]
+    }
+    return null
+  }
+  function dependencyListFor(region) {
+    var list = region.querySelector('.relationship-list')
+    if (list) return list
+    var placeholder = region.querySelector('p.meta')
+    if (placeholder) placeholder.remove()
+    list = document.createElement('ul')
+    list.className = 'relationship-list'
+    region.appendChild(list)
+    return list
+  }
+  function pruneDependencyList(region) {
+    var list = region.querySelector('.relationship-list')
+    if (!list || list.children.length) return
+    list.remove()
+    var placeholder = document.createElement('p')
+    placeholder.className = 'meta'
+    placeholder.textContent = NO_DEPENDENCIES_HINT
+    region.appendChild(placeholder)
+  }
+  // The POST returns before the next poll reflects it, and waiting for that poll
+  // meant the editor row vanished (bind) or the bound row lingered (unbind).
+  // Show the intent now; the poll corrects it, and the TTL bounds the wait.
+  function insertPendingDependencyRow(alias, selector) {
+    pendingEdits[alias] = { selector: selector, until: Date.now() + PENDING_TTL_MS }
+    var region = dependencyRegion()
+    if (region) renderPendingRow(region, alias, selector)
+  }
+  function pendingRowElement(region, alias) {
+    var rows = region.querySelectorAll('[data-dep-pending="1"]')
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i].getAttribute('data-dep-row') === alias) return rows[i]
+    }
+    return null
+  }
+  function renderPendingRow(region, alias, selector) {
+    if (pendingRowElement(region, alias)) return
+    var row = document.createElement('li')
+    row.className = 'relationship-row'
+    row.setAttribute('data-dep-row', alias)
+    row.setAttribute('data-dep-pending', '1')
+    row.setAttribute('aria-busy', 'true')
+    row.title = 'waiting for the daemon to confirm'
+    row.innerHTML = '<code>' + esc(alias) + '</code>'
+      + '<span class="meta">&#8594; ' + esc(selector) + '</span>'
+      + '<span class="relationship-state">applying&#8230;</span>'
+    dependencyListFor(region).appendChild(row)
+  }
+  function dropPendingRow(region, alias) {
+    var row = pendingRowElement(region, alias)
+    if (row) row.remove()
+    pruneDependencyList(region)
+  }
+  function dropDependencyRow(alias) {
+    var region = dependencyRegion()
+    if (!region) return
+    var rows = region.querySelectorAll('[data-dep-row]')
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i].getAttribute('data-dep-row') === alias) rows[i].remove()
+    }
+    pruneDependencyList(region)
+  }
+  function removeDependencyRow(alias) {
+    pendingEdits[alias] = { selector: null, until: Date.now() + PENDING_TTL_MS }
+    dropDependencyRow(alias)
+  }
+  function bindDependencyList(s) {
+    var region = document.querySelector('[data-region="dependencies"]')
+    if (!region || region.dataset.bound === '1') return
+    region.dataset.bound = '1'
+    region.querySelectorAll('button[data-dep-clear]').forEach(function (button) {
+      bindUnbindButton(s, button)
+    })
+  }
+  function bindUnbindButton(s, button) {
+    var alias = button.getAttribute('data-dep-clear') || ''
+    if (!alias) return
+    button.addEventListener('click', function () {
+      if (button.disabled) return
+      button.disabled = true
+      postDependency(s.uid, alias, '', document.querySelector('[data-dep-result]'), function () {
+        removeDependencyRow(alias)
+      }, function () { button.disabled = false })
+    })
+  }
+  function bindDependencyEditors(s) {
+    var shell = document.querySelector('[data-region="dependency-editors"]')
+    if (!shell || shell.dataset.bound === '1') return
+    shell.dataset.bound = '1'
+    var rows = shell.querySelector('[data-dep-rows]')
+    var result = shell.querySelector('[data-dep-result]')
+    var add = shell.querySelector('[data-dep-add]')
+    if (add) add.addEventListener('click', function () {
+      if (!rows) return
+      var holder = document.createElement('div')
+      holder.innerHTML = editorRowHtml()
+      var row = holder.firstChild
+      if (!row) return
+      rows.appendChild(row)
+      var aliasInput = row.querySelector('[data-dep-alias]')
+      var selectorInput = row.querySelector('[data-dep-selector]')
+      var candidateSelect = row.querySelector('[data-dep-candidate]')
+      if (candidateSelect && selectorInput)
+        candidateSelect.addEventListener('change', function () {
+          if (candidateSelect.value) selectorInput.value = candidateSelect.value
+        })
+      var cancel = row.querySelector('[data-dep-cancel]')
+      if (cancel) cancel.addEventListener('click', function () { row.remove() })
+      var bind = row.querySelector('[data-dep-bind]')
+      if (bind) bind.addEventListener('click', function () {
+        var alias = (aliasInput && aliasInput.value || '').trim()
+        var selector = (selectorInput && selectorInput.value || '').trim()
+        if (!alias || !selector) {
+          showResult(result, 'alias and selector are both required', true)
+          return
+        }
+        bind.disabled = true
+        postDependency(s.uid, alias, selector, result, function () {
+          row.remove()
+          insertPendingDependencyRow(alias, selector)
+        })
+      })
+      // A prefilled alias means the next choice is the service, not the alias.
+      var focusTarget = aliasInput && aliasInput.value ? (candidateSelect || aliasInput) : aliasInput
+      if (focusTarget) focusTarget.focus()
+    })
+  }
   function actionsSig(s) {
     var c = s.capabilities || {}
     return (c.canStart ? '1' : '0') + (c.canRestart ? '1' : '0')
@@ -554,6 +904,8 @@ const APP_SCRIPT = `
       + '</dl>'
       + '<div data-region="actions" data-sig="' + esc(actionsSig(s)) + '">' + actionsRegionHtml(s) + '</div>'
       + relationshipsRegionHtml(s.relationships)
+      + '<div data-region="dependencies">' + dependenciesBodyHtml(s) + '</div>'
+      + '<div data-region="dependency-editors">' + dependencyEditorsShellHtml(s) + '</div>'
       + '<h2 data-boot-hide>Environment</h2><div data-region="env" data-boot-hide>' + envRegionHtml(s) + '</div>'
       + registrationHtml(s)
       + (s.capabilities && s.capabilities.canTailLogs
@@ -667,10 +1019,15 @@ const APP_SCRIPT = `
     if (logSource) { logSource.close(); logSource = null }
     var container = el('detail-container')
     if (!container) return
+    latestCandidates = s.dependencyCandidates || []
+    latestUnboundAliases = unboundAliasesOf(s)
+    pendingEdits = {}
     container.innerHTML = detailHtml(s)
     patchOpenLink(container, s)
     patchResource()
     bindActions(container.querySelector('[data-region="actions"]'), s)
+    bindDependencyList(s)
+    bindDependencyEditors(s)
     if (s.capabilities && s.capabilities.canTailLogs) tailLogs(s)
     if (bootMode) patchBootBanner(s)
   }
@@ -697,6 +1054,9 @@ const APP_SCRIPT = `
     if (envRegion && envRegion.innerHTML !== nextEnv && !selectionWithin(envRegion))
       envRegion.innerHTML = nextEnv
     patchRelationships(detail, s.relationships)
+    latestCandidates = s.dependencyCandidates || []
+    latestUnboundAliases = unboundAliasesOf(s)
+    patchDependencies(detail, s)
     patchRegistration(detail, s.registration)
     var actionsRegion = detail.querySelector('[data-region="actions"]')
     var sig = actionsSig(s)
