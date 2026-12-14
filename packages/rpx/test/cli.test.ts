@@ -424,12 +424,43 @@ describe('offline selectors and normalized output', () => {
       uid: a, id: 'web', cwdKey: null, kind: 'managed', persistence: 'persistent', state: null,
       cwd: rpxDir, to: 'web.localhost', listen: null, upstream: null, publicUrl: null, pid: null,
       idleTimeoutMs: null, activeConnections: null, dependsOn: null, dependsOnSelector: null,
+      // Reported only for templated keys; a literal value is never echoed.
+      envResolved: null,
     }])
     expect(result.stdout).not.toContain('secret')
     expect(JSON.parse(run(['sites', '--running', '--json']).stdout)).toEqual([])
     expect(run(['sites']).stdout).toContain(a.slice(0, 8))
     expect(run(['sites']).stdout).not.toContain(a)
     expect(run(['sites', '--long']).stdout).toContain(a)
+  })
+
+  it('projects dependency targets and unbound env keys, including a pending edge', async () => {
+    const missingUid = 'e'.repeat(32)
+    // A target removed out of band leaves the uid edge behind: the registry's
+    // deletion guard and create-time validation both prevent reaching this state
+    // through the CLI, so the record is written directly.
+    await fsp.mkdir(registryDir, { recursive: true })
+    await fsp.writeFile(path.join(registryDir, `${a}.json`), JSON.stringify({
+      uid: a,
+      id: 'web',
+      kind: 'managed',
+      persistence: 'persistent',
+      generation: 1,
+      createdAt: '2026-09-13T00:00:00Z',
+      cwd: rpxDir,
+      command: ['bun', 'dev'],
+      listen: false,
+      dependsOn: [{ uid: missingUid, alias: 'ibn' }],
+      env: { VITE_IBN_BASE_API: '${ibn.url?}', VITE_OTN_BASE_API: '${otn.url}' },
+    }))
+
+    const [row] = JSON.parse(run(['sites', '--json']).stdout)
+    expect(row.dependsOn).toEqual([{ alias: 'ibn', uid: missingUid, state: 'pending', cwd: null, cwdKey: null }])
+    expect(row.envResolved).toEqual({ injected: {}, empty: ['VITE_OTN_BASE_API'], unset: ['VITE_IBN_BASE_API'] })
+
+    const text = run(['sites']).stdout
+    expect(text).toContain(`deps=ibn\u2192${missingUid.slice(0, 8)}(pending)`)
+    expect(text).toContain('unbound=VITE_IBN_BASE_API,VITE_OTN_BASE_API')
   })
 
   it('shows a single service selected by uid, id, hostname, port or cwd', async () => {

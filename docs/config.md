@@ -13,9 +13,14 @@ provides the base for relative values such as `cwd`.
 ```ts
 export default {
   sites: [
-    { ref: 'api', id: 'project-api', to: 'api.localhost', cwd: './apps/api', command: ['pnpm', 'dev'] },
+    // `${api.url}` reads a public listener, so the dependency declares one.
     {
-      ref: 'web', id: 'project-web', cwd: './apps/web',
+      ref: 'api', cwd: './apps/api', cwdKey: 'api',
+      listen: { protocol: 'http', address: '127.0.0.1', port: 'auto' },
+      command: ['pnpm', 'dev'],
+    },
+    {
+      ref: 'web', cwd: './apps/web', cwdKey: 'web',
       dependsOn: ['ref:api', 'auth=id:shared-auth'],
       env: { API_BASE: '${api.url}', AUTH_BASE: '${auth.url}' },
       command: ['pnpm', 'dev'],
@@ -41,12 +46,68 @@ without contacting the daemon; `start --config --skip-spawn` is rejected.
 `ref` is optional, must be unique inside this one config file, and is never
 persisted as a service field. `ref:api` targets this file's `ref: 'api'`
 entry and automatically supplies dependency alias `api`, so `${api.url}`
-is available to the dependent command. It cannot be written as `api=ref:api`.
-Other dependency strings retain normal `alias=selector` syntax, such as
+is available to the dependent command. Write `ibn=ref:api` to choose a
+different alias. Other dependency strings retain normal `alias=selector`
+syntax, such as
 `auth=id:shared-auth`, `host:cache.localhost`, `cwd:../worker#worker`,
 or a uid selector. They resolve against the final virtual registry, so ordinary
 selectors can also point to an item in the same batch. All aliases for one site
 share a namespace; duplicates fail preflight.
+
+### Runtime dependencies
+
+A dependency may also name another project file:
+
+```bash
+rpx start --config rpx.config.ts --ref web --force \
+  --depends-on 'ibn=config:${env:IBN_BE_DIR}/rpx.config.ts#dev'
+```
+
+`config:<path>#<ref>` imports that file's ref (plus its `ref:` closure) into the
+same batch, so both services are registered in one transaction and the
+dependency starts first. The path is absolute, relative to the importing config
+file, or carries `${env:NAME}` placeholders. Nested imports are followed up to
+five files, cycles and a ref declared by two files are rejected.
+
+Use this when the checkout a task depends on changes between tasks: the config
+file keeps only the env template, and the binding is supplied per start. Because
+`--force` rebuilds the definition from the file plus this invocation, pass both
+`--depends-on` and `--force` every time the dependency should stay bound;
+`rpx start <uid>` without `--force` keeps whatever the last registration stored.
+`--depends-on` with `--config` requires an explicit `--ref`, so a backend is
+never attached to every site in the file. `--env` is accepted the same way and
+overrides the file's value for the selected refs.
+
+The per-site dashboard panel lists the resolved dependencies (alias, target
+checkout, state) and the env variables they inject, and can rebind an alias:
+pick a registered service or type a `cwd:`/`id:`/`host:` selector. `config:`
+imports stay a CLI concern, because importing another project file needs the
+batch planner.
+
+### Env templates
+
+`env` values may reference a dependency's public listener:
+
+| Template | Resolved | Unresolved |
+| --- | --- | --- |
+| `${alias.url}` | `http://127.0.0.1:8301` | `''` when the alias is not declared by this service |
+| `${alias.host}` / `${alias.port}` | host / port | same |
+| `${alias.url?}` | the URL | the variable is **not defined** at all |
+
+An alias that only appears in a template is a soft binding — a runtime
+`--depends-on` may bind it, and when it does not, the whole-value template
+renders `''` so the dev server falls back to its own default. The `?` form
+instead removes the variable from the child environment (rather than setting it
+empty), which keeps an inherited shell value from leaking in while still letting
+a `.env` file supply it.
+
+`?` also covers a declared alias whose target no longer resolves — pruning the
+backend checkout must not stop the frontend from starting. Without `?`, a
+declared alias that cannot resolve still blocks the spawn.
+
+`?` only applies when the template is the whole value. A mixed value of bound
+aliases (`https://${api.host}:${api.port}`) is fine; a mixed value carrying `?`,
+or one naming an unbound alias, is rejected.
 
 | Config field | Equivalent service parameter |
 | --- | --- |

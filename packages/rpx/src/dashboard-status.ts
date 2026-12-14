@@ -6,6 +6,7 @@
  * surface and must not change when daemon-control request versions evolve.
  */
 import type { DedicatedListenerSnapshot } from './dedicated-listeners'
+import type { DependencyEnvProjection } from './dependency-env'
 import type { RegistryEntry } from './registry'
 import type { SiteActivitySnapshot } from './site-activity'
 import type { AutoStartGate } from './site-supervisor'
@@ -34,7 +35,24 @@ export interface DashboardRelationshipTarget {
   siteUrl?: string
   dashboardUrl?: string
   alias?: string
+  /** Checkout the target runs from, so a per-task worktree is identifiable. */
+  cwd?: string
+  cwdKey?: string | null
 }
+
+/** One service the dashboard may bind as a dependency. */
+export interface DashboardDependencyCandidate {
+  uid: string
+  /** Human label: id, cwd key, or uid prefix. */
+  label: string
+  /** Ready-to-store selector, e.g. `cwd:/work/api#api`. */
+  selector: string
+  cwd?: string
+  state: DashboardServiceState
+}
+
+/** How the record's env templates currently resolve (shared with the CLI projection). */
+export type DashboardEnvResolution = DependencyEnvProjection
 
 /** A dependency selector that does not currently identify one service. */
 export interface DashboardUnresolvedDependency {
@@ -67,6 +85,7 @@ export interface SiteStatusDto {
   pathRewrites?: RegistryEntry['pathRewrites']
   command?: string[]
   cwd?: string
+  cwdKey?: string | null
   env?: Record<string, string>
   createdAt?: string
   generation?: number
@@ -77,6 +96,10 @@ export interface SiteStatusDto {
   /** Target-specific reserved-prefix Dashboard URL, when the service is publicly reachable. */
   dashboardUrl?: string
   relationships?: DashboardRelationshipsDto
+  /** How this service's env templates resolve right now. */
+  envResolved?: DashboardEnvResolution
+  /** Other registered services this one may bind as a dependency. */
+  dependencyCandidates?: DashboardDependencyCandidate[]
   /**
    * Set on a sleeping service when an implicit (page-open) start was refused
    * because the machine already runs the configured maximum of services. The
@@ -129,6 +152,10 @@ export interface BuildSiteStatusInput {
   publicUrl?: string
   dashboardUrl?: string
   relationships?: DashboardRelationshipsDto
+  /** How this service's env templates resolve right now. */
+  envResolved?: DashboardEnvResolution
+  /** Other registered services this one may bind as a dependency. */
+  dependencyCandidates?: DashboardDependencyCandidate[]
   /** Present when an implicit start was refused by the auto-start cap. */
   wakeBlocked?: AutoStartGate
 }
@@ -174,7 +201,7 @@ function hostOf(entry: RegistryEntry, publicUrl?: string): string {
   return entry.uid ?? ''
 }
 
-function normalizeState(kind: RegistryEntry['kind'], state: string | undefined): DashboardServiceState {
+export function normalizeState(kind: RegistryEntry['kind'], state: string | undefined): DashboardServiceState {
   if (state === 'ready')
     return 'running'
   if (state === 'sleeping' || state === 'starting' || state === 'running' || state === 'failed' || state === 'active')
@@ -213,6 +240,10 @@ export function buildSiteStatus(input: BuildSiteStatusInput): SiteStatusDto {
     dto.dashboardUrl = input.dashboardUrl
   if (input.relationships)
     dto.relationships = input.relationships
+  if (input.envResolved)
+    dto.envResolved = input.envResolved
+  if (input.dependencyCandidates?.length)
+    dto.dependencyCandidates = input.dependencyCandidates
   if (input.wakeBlocked)
     dto.wakeBlocked = input.wakeBlocked
   const registration = registrationFor(entry)
@@ -240,6 +271,8 @@ export function buildSiteStatus(input: BuildSiteStatusInput): SiteStatusDto {
     dto.command = entry.command
   if (entry.cwd)
     dto.cwd = entry.cwd
+  if (entry.cwdKey !== undefined)
+    dto.cwdKey = entry.cwdKey
   if (entry.env)
     dto.env = entry.env
   dto.createdAt = entry.createdAt
@@ -312,12 +345,13 @@ function hasOnlyKeys(value: Record<string, unknown>, keys: readonly string[]): b
 const SITE_KEYS = [
   'uid', 'id', 'host', 'kind', 'persistence', 'state', 'pid', 'uptimeMs', 'idleMs',
   'idleTimeoutMs', 'error', 'upstream', 'upstreamPort', 'ports', 'pathRewrites',
-  'command', 'cwd', 'env', 'createdAt', 'generation', 'listener', 'registration', 'publicUrl', 'dashboardUrl', 'relationships',
+  'command', 'cwd', 'cwdKey', 'env', 'createdAt', 'generation', 'listener', 'registration', 'publicUrl', 'dashboardUrl', 'relationships',
+  'envResolved', 'dependencyCandidates',
   'wakeBlocked', 'activity', 'capabilities',
 ]
 
 const DASHBOARD_STATES: readonly DashboardServiceState[] = ['sleeping', 'starting', 'running', 'failed', 'active']
-const RELATIONSHIP_TARGET_KEYS = ['uid', 'id', 'host', 'state', 'siteUrl', 'dashboardUrl', 'alias']
+const RELATIONSHIP_TARGET_KEYS = ['uid', 'id', 'host', 'state', 'siteUrl', 'dashboardUrl', 'alias', 'cwd', 'cwdKey']
 const UNRESOLVED_DEPENDENCY_KEYS = ['selector', 'alias', 'state']
 const RELATIONSHIPS_KEYS = ['dependencies', 'usedBy', 'unresolvedDependencies']
 
@@ -351,6 +385,30 @@ function isRelationshipTarget(value: unknown): value is DashboardRelationshipTar
     && isOptionalString(value.siteUrl)
     && isOptionalString(value.dashboardUrl)
     && isOptionalString(value.alias)
+    && isOptionalString(value.cwd)
+    && (value.cwdKey === undefined || value.cwdKey === null || typeof value.cwdKey === 'string')
+}
+
+function isEnvResolution(value: unknown): value is DashboardEnvResolution {
+  if (!isPlainObject(value) || !hasOnlyKeys(value, ['injected', 'empty', 'unset', 'error']))
+    return false
+  if (!isPlainObject(value.injected) || !Object.values(value.injected).every(item => typeof item === 'string'))
+    return false
+  if (!Array.isArray(value.empty) || !value.empty.every(item => typeof item === 'string'))
+    return false
+  if (!Array.isArray(value.unset) || !value.unset.every(item => typeof item === 'string'))
+    return false
+  return isOptionalString(value.error)
+}
+
+function isDependencyCandidate(value: unknown): value is DashboardDependencyCandidate {
+  return isPlainObject(value)
+    && hasOnlyKeys(value, ['uid', 'label', 'selector', 'cwd', 'state'])
+    && typeof value.uid === 'string' && value.uid.length > 0
+    && typeof value.label === 'string' && value.label.length > 0
+    && typeof value.selector === 'string' && value.selector.length > 0
+    && isOptionalString(value.cwd)
+    && typeof value.state === 'string' && DASHBOARD_STATES.includes(value.state as DashboardServiceState)
 }
 
 function isAutoStartGate(value: unknown): value is AutoStartGate {
@@ -389,6 +447,9 @@ export function isSiteStatusDto(value: unknown): value is SiteStatusDto {
     && (value.registration === undefined || isRegistration(value.registration))
     && isOptionalString(value.dashboardUrl)
     && (value.relationships === undefined || isRelationshipsDto(value.relationships))
+    && (value.envResolved === undefined || isEnvResolution(value.envResolved))
+    && (value.dependencyCandidates === undefined
+      || (Array.isArray(value.dependencyCandidates) && value.dependencyCandidates.every(isDependencyCandidate)))
     && (value.wakeBlocked === undefined || isAutoStartGate(value.wakeBlocked))
     && isPlainObject(value.activity)
     && isPlainObject(value.capabilities)
