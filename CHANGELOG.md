@@ -1,5 +1,15 @@
 # Changelog
 
+[Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.12.2...v0.12.3)
+
+## ✨ Features
+
+- **config**: runtime dependency bindings and dashboard editing ([82d3691](https://github.com/yinhangfeng/rpx/commit/82d3691)) _(by yinhangfeng)_
+
+## Contributors
+
+- _yinhangfeng_
+
 [Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.12.1...v0.12.2)
 
 ## 🐛 Bug Fixes
