@@ -12,7 +12,7 @@ if (packageDirectory)
 import { CLI } from '@stacksjs/clapp'
 import type { ManagedServiceInput } from '../src/managed-site'
 import { loadConfigManagedSites, normalizeManagedServiceInput } from '../src/managed-site'
-import { planConfigBatch, validateConfigBatchSelectorAssumptions } from '../src/config-batch'
+import { expandConfigRefs, planConfigBatch, validateConfigBatchSelectorAssumptions } from '../src/config-batch'
 import { buildConfigResolveReport } from '../src/config-resolve'
 import { selectConfigSites } from '../src/config-select'
 import { assertProjectCwd, assertScopedDefinitions, assertScopedPlan, canonicalProjectRoot } from '../src/project-view-scope'
@@ -39,7 +39,9 @@ import {
   tryRestartLinuxUserDaemon,
 } from '../src/linux-user-daemon-lifecycle'
 import { getRegistryDir, isPidAlive, readAll, removePersistentService } from '../src/registry'
-import type { ListenerTarget } from '../src/registry'
+import type { ListenerTarget, RegistryEntry } from '../src/registry'
+import type { DashboardEnvResolution } from '../src/dashboard-status'
+import { projectDependencyEnv } from '../src/dependency-env'
 import { maybeUpgradeIdleDaemon, type DaemonUpgradeResult } from '../src/daemon-upgrade'
 import type { DefinitionCommand, DefinitionCommandResult, ServiceCommandDeps } from '../src/service-commands'
 import { commitManagedConfigBatch, executeDefinitionCommand } from '../src/service-commands'
@@ -599,7 +601,8 @@ async function define(verb: 'start' | 'register', token: string | undefined, opt
   if (opts.from && (rawValues('env').length || opts.idleTimeout !== undefined || opts.upstreamPort !== undefined || opts.serviceType !== undefined || checkCwdChoice() !== undefined)) throw new Error('managed process options are not valid for static registration')
   if (opts.config && separator >= 0) throw new Error('--config and a command after -- are mutually exclusive')
   if (rawValues('ref').length > 0 && !opts.config) throw new Error('--ref requires --config')
-  if (opts.config && (token || opts.uid || opts.id || opts.to || opts.cwd || cwdKey() !== undefined || opts.from || rawValues('env').length || rawValues('depends-on').length || opts.listenPort !== undefined || opts.listenPortStart !== undefined || opts.listenProtocol !== undefined || opts.listenAddress !== undefined || opts.listen === false || opts.idleTimeout !== undefined || opts.upstreamPort !== undefined || opts.serviceType !== undefined || checkCwdChoice() !== undefined)) throw new Error('--config accepts only --force; register may additionally use --skip-spawn')
+  if (opts.config && rawValues('depends-on').length > 0 && rawValues('ref').length === 0) throw new Error('--depends-on with --config requires an explicit --ref')
+  if (opts.config && (token || opts.uid || opts.id || opts.to || opts.cwd || cwdKey() !== undefined || opts.from || opts.listenPort !== undefined || opts.listenPortStart !== undefined || opts.listenProtocol !== undefined || opts.listenAddress !== undefined || opts.listen === false || opts.idleTimeout !== undefined || opts.upstreamPort !== undefined || opts.serviceType !== undefined || checkCwdChoice() !== undefined)) throw new Error('--config accepts only --force; register may additionally use --skip-spawn')
   if (verb === 'start' && opts.config && opts.skipSpawn) throw new Error('start --config does not accept --skip-spawn')
   if (verb === 'start' && !opts.config && separator < 0 && !opts.from) return manage('start', token, opts)
   if (opts.from && (verb !== 'register' || separator >= 0 || !opts.to)) throw new Error('static registration requires --from and --to without command argv')
@@ -676,7 +679,20 @@ async function define(verb: 'start' | 'register', token: string | undefined, opt
   }
   if (opts.config) {
     const configPath = resolve(originalCwd, opts.config)
-    const sites = selectConfigSites(await loadConfigManagedSites(configPath), refValues())
+    // A runtime --depends-on / --env applies to the selected refs only: the
+    // checkout it names belongs to this start, not to the config file.
+    const cliDependencies = rawValues('depends-on').map((value) => {
+      if (typeof value !== 'string' || value === '') throw new Error('--depends-on requires a non-empty selector')
+      return value
+    })
+    const cliEnv = parseEnv()
+    const selected = selectConfigSites(await loadConfigManagedSites(configPath), refValues())
+    const withCliOverrides = selected.map((site) => {
+      const dependsOn = cliDependencies.length > 0 ? [...site.dependsOn, ...cliDependencies] : site.dependsOn
+      const input = cliEnv ? { ...site.input, env: { ...site.input.env, ...cliEnv } } : site.input
+      return { ...site, dependsOn, input }
+    })
+    const sites = await expandConfigRefs(withCliOverrides, { configPath })
     const records = await registryRecords(registryDir)
     const scope = opts.scopeRoot ? await canonicalProjectRoot(opts.scopeRoot) : undefined
     if (scope) await assertScopedDefinitions(scope, sites.map(site => site.input), records)
@@ -828,12 +844,30 @@ function serviceRows(view: Snapshot) {
       const { resolvedAddress: _address, resolvedPort: _port, ...requested } = listen
       listen = requested
     }
+    // Resolve each dependency edge against the same snapshot so a caller sees
+    // which checkout an alias points at and whether that target still exists.
+    const dependencies = (service.dependsOn ?? []).map((edge) => {
+      const target = view.services.find(item => item.uid === edge.uid)
+      const targetLive = target ? view.runtime?.services?.find(item => item.uid === target.uid) : undefined
+      // The daemon's internal `ready` is the public `running`.
+      const targetState = targetLive?.state as string | undefined
+      return {
+        alias: edge.alias ?? null,
+        uid: edge.uid,
+        state: target ? (targetState === 'ready' ? 'running' : targetState ?? null) : 'pending',
+        cwd: target?.cwd ?? null,
+        cwdKey: target?.cwdKey ?? null,
+      }
+    })
     return {
       uid: service.uid, id: service.id ?? null, cwdKey: service.cwdKey ?? null,
       kind: service.kind, persistence: service.persistence, state: state === 'ready' ? 'running' : state ?? null,
       cwd: service.cwd ?? null, to: service.to ?? null, listen,
-      dependsOn: service.dependsOn ?? null,
+      // Keep `null` for "no edges" so the row schema does not change shape for
+      // every service that has none.
+      dependsOn: dependencies.length ? dependencies : null,
       dependsOnSelector: service.dependsOnSelector ?? null,
+      envResolved: envResolution(service, view),
       upstream: live ? service.from ?? null : null, publicUrl: live ? publicUrl(service) ?? null : null,
       pid: live ? site?.pid ?? service.pid ?? null : null, idleTimeoutMs: service.idleTimeoutMs ?? null,
       activeConnections: live ? site?.activeConnections ?? 0 : null,
@@ -841,19 +875,37 @@ function serviceRows(view: Snapshot) {
   })
 }
 
+/** How a service's env templates resolve right now, or null when it has none. */
+function envResolution(service: RegistryEntry, view: Snapshot): DashboardEnvResolution | null {
+  // One projection shared with the Dashboard: only templated keys are reported,
+  // because a literal value may be a secret.
+  return projectDependencyEnv(service, view.services, service.env) ?? null
+}
+
 type ServiceRow = ReturnType<typeof serviceRows>[number]
 
 function formatDependencyRow(row: ServiceRow): string {
-  const resolved = row.dependsOn?.map(edge => edge.alias ?? edge.uid.slice(0, 8)) ?? []
+  // `alias→target(state /checkout)` keeps the two facts a per-task binding
+  // needs: which service, and which checkout it is. An edge whose target left
+  // the registry reads `pending` instead of disappearing.
+  const resolved = (row.dependsOn ?? []).map((edge) => {
+    const name = edge.alias ?? edge.uid.slice(0, 8)
+    const label = edge.cwdKey ?? edge.uid.slice(0, 8)
+    const where = edge.cwd ? ` ${edge.cwd}` : ''
+    return `${name}\u2192${label}(${edge.state ?? 'unknown'}${where})`
+  })
   const dangling = row.dependsOnSelector?.map(entry => entry.alias ? `${entry.alias}=${entry.selector}` : entry.selector) ?? []
-  if (resolved.length === 0 && dangling.length === 0)
-    return 'depends=-'
+  const unresolvedEnv = row.envResolved
+    ? [...(row.envResolved.unset ?? []), ...(row.envResolved.empty ?? [])]
+    : []
   const parts: string[] = []
   if (resolved.length)
-    parts.push(`depends=${resolved.join(',')}`)
+    parts.push(`deps=${resolved.join(',')}`)
   if (dangling.length)
     parts.push(`pending=${dangling.join(',')}`)
-  return parts.join('  ')
+  if (unresolvedEnv.length)
+    parts.push(`unbound=${unresolvedEnv.join(',')}`)
+  return parts.length ? parts.join('  ') : 'deps=-'
 }
 
 function printServiceRow(row: ServiceRow, view: Snapshot, long?: boolean) {

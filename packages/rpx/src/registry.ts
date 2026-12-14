@@ -32,6 +32,8 @@ export interface RegistryEntry {
   command?: string[]
   serviceType?: ServiceType
   cwd?: string
+  /** Canonical-cwd identity marker, persisted with the record. */
+  cwdKey?: string | null
   env?: Record<string, string>
   routes?: SiteRouteTemplate[]
   selfRegisters?: boolean
@@ -52,6 +54,14 @@ export interface RegistryEntry {
   dependsOnSelector?: SelectorDependency[]
   /** @deprecated Compatibility-only marker. Persistent records never store source. */
   source?: 'registry' | 'config'
+}
+
+/**
+ * A definition the daemon supervises and persists: only these can carry
+ * dependencies, and only these are offered as a dependency target.
+ */
+export function isPersistentManagedEntry(entry: Pick<RegistryEntry, 'kind' | 'persistence'>): boolean {
+  return entry.kind === 'managed' && entry.persistence === 'persistent'
 }
 
 export interface ManagedRegistryEntry extends RegistryEntry {
@@ -780,6 +790,19 @@ async function readPersistentRecords(dir: string = getRegistryDir(), verbose?: b
 
 function findRecordById(records: readonly PersistentServiceRecord[], id: string): PersistentServiceRecord | undefined {
   return records.find(record => record.id === id)
+}
+
+/**
+ * Run `fn` in a fresh registry-transaction context.
+ *
+ * `Bun.serve` handlers can inherit the async context that existed when the
+ * server was created, and a dedicated listener is created while a registry
+ * transaction is open — so every request it later serves would look like it is
+ * already inside a transaction and any write would be rejected as nested. A
+ * request boundary is not a transaction, so it starts clean here.
+ */
+export function runOutsideRegistryTransaction<T>(fn: () => Promise<T>): Promise<T> {
+  return activeRegistryTransactions.run(new Set(), fn)
 }
 
 export async function withRegistryTransaction<T>(

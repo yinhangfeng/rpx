@@ -20,7 +20,7 @@ export const ACTION_HEADER = 'x-rpx-action'
 export const ACTION_VERBS = ['start', 'restart', 'stop'] as const
 export type ActionVerb = (typeof ACTION_VERBS)[number]
 
-export type ActionResult = { ok: true } | { status: number; error: string }
+export type ActionResult = { ok: true, changed?: boolean } | { status: number; error: string }
 
 const NO_STORE_JSON = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }
 
@@ -53,6 +53,52 @@ function hostOf(req: Request): string {
   catch {
     return ''
   }
+}
+
+/**
+ * One dashboard dependency edit. An empty `selector` clears the alias; anything
+ * else is stored as a registry selector (`cwd:`/`id:`/`host:`/uid).
+ */
+export interface DependencyBindingInput {
+  alias?: string
+  selector?: string
+}
+
+async function readDependencyInput(req: Request): Promise<DependencyBindingInput> {
+  try {
+    const body: unknown = await req.json()
+    if (!body || typeof body !== 'object')
+      return {}
+    const { alias, selector } = body as Record<string, unknown>
+    return {
+      ...(typeof alias === 'string' ? { alias } : {}),
+      ...(typeof selector === 'string' ? { selector } : {}),
+    }
+  }
+  catch {
+    return {}
+  }
+}
+
+/**
+ * Handle `POST …/deps` for either listener: the console addresses one service
+ * under `/api/sites/<uid>`, a site panel is already scoped to its own service.
+ */
+async function handleDependencyPost(
+  req: Request,
+  uid: ServiceUid,
+  setDependency: DashboardSiteDeps['setDependency'],
+): Promise<Response> {
+  if (!setDependency)
+    return json({ error: 'dependency editing unavailable in this mode' }, 405)
+  if (req.method !== 'POST')
+    return json({ error: 'POST required' }, 405)
+  if (req.headers.get(ACTION_HEADER) !== '1')
+    return json({ error: `missing ${ACTION_HEADER} header` }, 403)
+  const result = await setDependency(uid, await readDependencyInput(req))
+  if (!('ok' in result))
+    return json({ error: result.error }, result.status)
+  return json({ ok: true, ...(result.changed === undefined ? {} : { changed: result.changed }) })
 }
 
 function isActionVerb(value: string): value is ActionVerb {
@@ -154,6 +200,8 @@ export interface DashboardSiteDeps {
   logPathFor?: (uid: ServiceUid) => string | undefined
   /** Run a mutating action (daemon mode only). */
   action?: (uid: ServiceUid, verb: ActionVerb) => Promise<ActionResult>
+  /** Rebind or clear one dependency alias (daemon mode only). */
+  setDependency?: (uid: ServiceUid, input: DependencyBindingInput) => Promise<ActionResult>
 }
 
 /**
@@ -231,6 +279,15 @@ export function createDashboardSiteMiddleware(deps: DashboardSiteDeps): (req: Re
       }
     }
 
+    if (rest === '/deps') {
+      if (deps.mode !== 'daemon')
+        return json({ error: 'dependency editing unavailable in this mode' }, 405)
+      const status = await deps.resolveSite(hostOf(req))
+      if (!status)
+        return notFound('no service for this host')
+      return handleDependencyPost(req, status.uid as ServiceUid, deps.setDependency)
+    }
+
     const logMatch = /^\/log$/.exec(rest)
     if (logMatch && req.method === 'GET') {
       if (deps.mode !== 'daemon' || !deps.logPathFor)
@@ -284,6 +341,8 @@ export interface ManagementListenerDeps {
   siteResources: (uid: ServiceUid) => Promise<ProcessTreeResourceDto>
   logPathFor: (uid: ServiceUid) => string | undefined
   action: (uid: ServiceUid, verb: ActionVerb) => Promise<ActionResult>
+  /** Absent on embedders that do not offer dependency editing; the route 405s. */
+  setDependency?: (uid: ServiceUid, input: DependencyBindingInput) => Promise<ActionResult>
   caCertPem: string
   /** 可选的受限项目视图，只在独立管理监听器下提供，不进入代理唤醒路径。 */
   projectView?: (request: Request) => Promise<Response | null>
@@ -405,6 +464,10 @@ export async function startManagementListener(deps: ManagementListenerDeps): Pro
         return json({ error: result.error }, result.status)
       return json({ ok: true })
     }
+
+    const depsMatch = /^\/api\/sites\/([^/]+)\/deps$/.exec(pathname)
+    if (depsMatch)
+      return handleDependencyPost(req, decodeURIComponent(depsMatch[1]!) as ServiceUid, deps.setDependency)
 
     if (pathname === '/ca.crt' && req.method === 'GET') {
       return new Response(deps.caCertPem, {

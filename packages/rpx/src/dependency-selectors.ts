@@ -4,7 +4,7 @@ import { realpath as defaultRealpath } from 'node:fs/promises'
 import { isAbsolute, resolve } from 'node:path'
 import { isServiceUid, normalizeServiceHostname } from './service-identity'
 
-export type DependencySelectorKind = 'uid' | 'id' | 'port' | 'host' | 'cwd' | 'ref'
+export type DependencySelectorKind = 'uid' | 'id' | 'port' | 'host' | 'cwd' | 'ref' | 'config'
 
 export interface ParseDependencySelectorOptions {
   allowConfigRef?: boolean
@@ -14,10 +14,23 @@ export interface ParsedDependencySelector {
   kind: DependencySelectorKind
   value: string
   cwdKey?: string
+  /** `config:` selectors carry the ref of the site to import from `value`. */
+  ref?: string
 }
 
 const ALIAS_RE = /^[a-zA-Z0-9._-]{1,128}$/
 const ID_RE = /^[a-zA-Z0-9._-]{1,128}$/
+/** `${env:NAME}` placeholders let a CLI selector name a checkout at start time. */
+const ENV_PLACEHOLDER_RE = /\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}/g
+
+function expandEnvPlaceholders(value: string): string {
+  return value.replace(ENV_PLACEHOLDER_RE, (_match, name: string) => {
+    const resolved = process.env[name]
+    if (!resolved)
+      throw new Error(`config dependency selector references unset environment variable ${name}`)
+    return resolved
+  })
+}
 /** Selector kinds that may be stored while they resolve to zero services. */
 export const DANGLING_SELECTOR_KINDS: ReadonlySet<DependencySelectorKind> = new Set(['id', 'host', 'cwd'])
 
@@ -74,6 +87,17 @@ export function parseDependencySelector(
     if (cwdKey !== undefined && !ID_RE.test(cwdKey))
       throw new Error(`invalid dependency cwd-key in selector: ${JSON.stringify(selector)}`)
     return { kind: 'cwd', value: pathValue, cwdKey }
+  }
+  if (scheme === 'config') {
+    const expanded = expandEnvPlaceholders(rest)
+    const hash = expanded.lastIndexOf('#')
+    if (hash <= 0 || hash === expanded.length - 1)
+      throw new Error(`invalid config dependency selector: ${JSON.stringify(selector)} (expected config:<path>#<ref>)`)
+    const path = expanded.slice(0, hash)
+    const ref = expanded.slice(hash + 1)
+    if (!ALIAS_RE.test(ref))
+      throw new Error(`invalid config ref in dependency selector: ${JSON.stringify(selector)}`)
+    return { kind: 'config', value: path, ref }
   }
   if (scheme === 'ref' && options.allowConfigRef) {
     if (!ALIAS_RE.test(rest))
@@ -161,6 +185,9 @@ export function matchesSelector(record: DependencyRecordView, parsed: ParsedDepe
     return parsed.cwdKey === undefined || record.cwdKey === parsed.cwdKey
     case 'ref':
     return false
+    case 'config':
+    // Config refs are imported by the batch planner, never matched here.
+    return false
     default:
     return false
   }
@@ -230,6 +257,8 @@ export function serializeSelector(parsed: ParsedDependencySelector): string {
     return `cwd:${parsed.value}${parsed.cwdKey !== undefined ? `#${parsed.cwdKey}` : ''}`
   if (parsed.kind === 'ref')
     return `ref:${parsed.value}`
+  if (parsed.kind === 'config')
+    return `config:${parsed.value}#${parsed.ref ?? ''}`
   return `${parsed.kind}:${parsed.value}`
 }
 

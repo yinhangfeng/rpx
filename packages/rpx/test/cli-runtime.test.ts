@@ -403,7 +403,14 @@ describe('uid lifecycle CLI against real daemon', () => {
     const entries = sites()
     const api = entries.find((entry: any) => entry.id === 'api')
     const web = entries.find((entry: any) => entry.id === 'web')
-    expect(web?.dependsOn).toEqual([{ uid: api?.uid, alias: 'api' }])
+    // `sites --json` projects each edge with its target's checkout and state.
+    expect(web?.dependsOn).toEqual([{
+      uid: api?.uid,
+      alias: 'api',
+      state: 'running',
+      cwd: rpxDir,
+      cwdKey: null,
+    }])
     await waitForState(api.uid, 'running')
     await waitForState(web.uid, 'running')
   }, scaledTimeout(20_000))
