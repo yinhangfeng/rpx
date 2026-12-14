@@ -1,7 +1,7 @@
 {
   "name": "@vuact/rpx",
   "type": "module",
-  "version": "0.12.3",
+  "version": "0.12.4",
   "private": true,
   "description": "A modern and smart reverse proxy.",
   "author": "Chris Breuer <chris@stacksjs.org>",

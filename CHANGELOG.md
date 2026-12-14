@@ -1,5 +1,15 @@
 # Changelog
 
+[Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.12.3...v0.12.4)
+
+## 📝 Documentation
+
+- **skill**: clarify rpx workflows and runtime dependencies ([d9b4f8e](https://github.com/yinhangfeng/rpx/commit/d9b4f8e)) _(by yinhangfeng)_
+
+## Contributors
+
+- _yinhangfeng_
+
 [Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.12.2...v0.12.3)
 
 ## ✨ Features
