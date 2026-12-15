@@ -275,9 +275,10 @@ Tables normally show eight-character uids, extending them on collision.
 `pid`, `idleTimeoutMs`, and `activeConnections`, plus `dependsOn` (each edge's
 alias, target uid, target `cwd`/`cwdKey` and state, or `pending` when the target
 left the registry) and `envResolved` (which env templates injected a value, which
-rendered empty, and which keys were dropped because no alias was bound). The text
-form prints the same facts as `deps=ibn→dev(running /work/api)` and
-`unbound=VITE_IBN_BASE_API`. `sites --running` includes only
+rendered empty, which keys were dropped because no alias was bound, and
+`unboundAliases`: the template aliases that resolve to nothing yet). The text
+form prints `deps=ibn→dev(running /work/api)` and `unbound=VITE_IBN_BASE_API` —
+env keys only, never alias names; read `unboundAliases` from the JSON. `sites --running` includes only
 starting/running managed services and active static routes. When the daemon is
 unavailable, persistent definitions still list, runtime fields are unavailable
 (null in JSON), and a warning explains that ephemeral services are omitted.

@@ -303,8 +303,57 @@ export interface DependencyEnvProjection {
   empty: string[]
   /** Template keys dropped because an optional alias has no usable binding. */
   unset: string[]
+  /**
+   * Template aliases with no dependency edge yet — exactly the names a caller
+   * still has to supply through `--depends-on` or the Dashboard. Reported even
+   * when rendering failed, so the panel can still offer a starting point.
+   */
+  unboundAliases?: string[]
   /** Set when rendering itself failed, e.g. a declared dependency has no address. */
   error?: string
+}
+
+/**
+ * Names a template references that resolve to nothing yet — exactly what a
+ * caller still has to bind. Both the success and the failure path of the
+ * projection read the same raw env, so there is one scan, not two.
+ *
+ * Resolution goes through {@link findNamedTarget} rather than a local edge map:
+ * rendering accepts an alias, a dangling selector's text, a uid and a uid
+ * prefix, and a second implementation would drift — a uid reference renders
+ * fine yet would be reported as unbound, and the panel would keep offering a
+ * name that is already satisfied. `dep` is excluded: it is a helper for "the
+ * only dependency", not a bindable name. Names only, never values.
+ */
+function unboundAliasesOfEnv(
+  env: Record<string, string>,
+  owner: DependencyRecordView,
+  records: readonly DependencyRecordView[],
+): string[] {
+  const names: string[] = []
+  for (const value of Object.values(env)) {
+    for (const match of value.matchAll(TEMPLATE_RE)) {
+      let name: string
+      try {
+        name = parseTemplate(match[1] as string).name
+      }
+      catch {
+        // A malformed template is what made rendering fail; nothing to offer.
+        continue
+      }
+      if (name !== 'dep' && !names.includes(name))
+        names.push(name)
+    }
+  }
+  return names.filter((name) => {
+    try {
+      findNamedTarget(name, owner, records)
+      return false
+    }
+    catch {
+      return true
+    }
+  })
 }
 
 /**
@@ -331,11 +380,20 @@ export function projectDependencyEnv(
       Object.entries(rendered.env)
         .filter(([key]) => rendered.templated.includes(key) && !skipped.has(key)),
     )
+    const unboundAliases = unboundAliasesOfEnv(env, owner, records)
     return Object.keys(injected).length || rendered.empty.length || rendered.unset.length
-      ? { injected, empty: rendered.empty, unset: rendered.unset }
+      ? { injected, empty: rendered.empty, unset: rendered.unset, unboundAliases }
       : undefined
   }
   catch (error) {
-    return { injected: {}, empty: [], unset: [], error: error instanceof Error ? error.message : String(error) }
+    // Rendering failed, but the alias a caller could bind is still known: report
+    // it so the panel can prefill instead of leaving an empty input.
+    return {
+      injected: {},
+      empty: [],
+      unset: [],
+      unboundAliases: unboundAliasesOfEnv(env, owner, records),
+      error: error instanceof Error ? error.message : String(error),
+    }
   }
 }

@@ -167,7 +167,7 @@ rpx register --config <file> [--ref <ref>…] [--depends-on …] [--env …] [--
 }
 ```
 
-`dependsOn[].state`：`running` / `starting` / `sleeping` / `failed` / `active` / `pending`（目标 uid 不在 registry）/ `null`（daemon 离线，运行时未知）；`cwd` 让「这次绑的是哪个 worktree」一眼可见。没有依赖或没有模板时两个字段为 `null`，不改变行形状。`envResolved` 只列**模板键**，字面量值（可能是密钥）不回显；渲染失败时带 `error`。
+`dependsOn[].state`：`running` / `starting` / `sleeping` / `failed` / `active` / `pending`（目标 uid 不在 registry）/ `null`（daemon 离线，运行时未知）；`cwd` 让「这次绑的是哪个 worktree」一眼可见。没有依赖或没有模板时两个字段为 `null`，不改变行形状。`envResolved` 只列**模板键**与 `unboundAliases`（模板引用但还没有依赖边的 alias 名），字面量值（可能是密钥）不回显；渲染失败时带 `error`，`unboundAliases` 仍从原始模板推出，面板据此预填 alias。
 
 ### 7.2 文本输出
 

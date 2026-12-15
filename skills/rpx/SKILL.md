@@ -197,7 +197,8 @@ uid/port 须立即唯一命中，多匹配直接失败。
   配 selector。`publicUrl` 是 rpx 对外入口，不能用 dev server 上游地址替代。
 - `dependsOn` 投影 `{alias, uid, state, cwd, cwdKey}`；目标消失为 `pending`，
   daemon 离线时运行态为 `null`。`envResolved` 区分 `injected`、`empty`、`unset`、
-  `error`，只回显模板键；没有依赖/模板时对应字段为 `null`。
+  `unboundAliases`、`error`，只回显模板键与 alias 名；`unboundAliases` 是模板引用
+  但还没有依赖边的 alias，正是还要绑的名字。没有依赖/模板时对应字段为 `null`。
 - 公开状态为 `sleeping`、`starting`、`running`、`failed`，静态路由为 `active`；
   内部 `ready` 归一化为 running。专用 listener 已绑定不代表开发进程在运行。
 - `logs` 是目标进程输出；daemon 的启动/控制错误读 `daemon:status` 回报的
@@ -230,9 +231,11 @@ rpx dashboard --json
 前缀可配置，打开面板本身不唤醒 sleeping 服务；管理入口与业务公开地址分开使用。
 
 Dependencies 默认展示列表和 `+ Add dependency`；每点一次追加独立编辑行，可用
-已注册服务下拉或输入 registry selector，alias 填模板需要的名字，Bind/Unbind 管理边。
+已注册服务下拉或输入 registry selector。alias 由 `unboundAliases` 给出：只有一个
+未绑 alias 时自动预填，多个时作为候选列表；Bind/Unbind 管理边。
 `config:` 导入仍走 CLI。POST `/deps`（站点）或 `/api/sites/<uid>/deps`（管理控制台）
-都需 `X-RPX-Action: 1`。重绑后回读目标与 envResolved；同值重绑返回 `changed: false`。
+都需 `X-RPX-Action: 1`。Bind/Unbind 成功后列表先乐观显示 `applying…` 行，直到下一次轮询
+拿到 daemon 的 DTO；判定仍以 `sites --json` 回读为准。同值重绑返回 `changed: false`。
 
 定义变化时，running/starting 服务会重启并先拉起新依赖；sleeping/failed 服务仅更新
 定义，下次访问或手动 Start 才启动。编辑成功不等于已 ready，也不等于业务已连通。

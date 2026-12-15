@@ -62,7 +62,27 @@ describe('projectDependencyEnv', () => {
       injected: { VITE_IBN_BASE_API: 'http://localhost:8301' },
       empty: [],
       unset: [],
+      unboundAliases: [],
     })
+  })
+
+  it('reports only the aliases a caller still has to bind', () => {
+    // A resolved reference is never offered again, whatever form it took:
+    // rendering accepts alias, uid and uid prefix, so the projection must too.
+    for (const reference of ['ibn', b, b.slice(0, 8), 'dep']) {
+      const projected = projectDependencyEnv(owner, [owner, target], { A: `\${${reference}.url}` })
+      expect(projected?.unboundAliases).toEqual([])
+    }
+
+    // Two templates, one name: the suggestion list stays deduplicated.
+    expect(projectDependencyEnv(owner, [owner], { A: '${other.url?}', B: '${other.host?}' })?.unboundAliases)
+      .toEqual(['other'])
+  })
+
+  it('still names the alias to bind when rendering itself failed', () => {
+    const projected = projectDependencyEnv(owner, [owner], { A: '${ibn.url}', C: '${unknown.url}' })
+    expect(projected?.error).toContain('unresolved')
+    expect(projected?.unboundAliases).toEqual(['unknown'])
   })
 
   it('returns undefined when nothing is templated', () => {
@@ -83,6 +103,6 @@ describe('projectDependencyEnv', () => {
       C: '${unknown.url}',
       D: '${unknown.url?}',
     })
-    expect(soft).toEqual({ injected: {}, empty: ['C'], unset: ['D'] })
+    expect(soft).toEqual({ injected: {}, empty: ['C'], unset: ['D'], unboundAliases: ['unknown'] })
   })
 })

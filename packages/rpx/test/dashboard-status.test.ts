@@ -52,11 +52,22 @@ describe('buildSiteStatus', () => {
     expect(isSiteStatusDto(dto)).toBe(true)
   })
 
+  it('accepts a projection from a daemon that predates unboundAliases', () => {
+    const dto = buildSiteStatus({
+      entry: entry({ cwdKey: 'dev-single' }),
+      capabilities: caps,
+      // No unboundAliases: an older daemon still produces a valid DTO.
+      envResolved: { injected: {}, empty: [], unset: ['VITE_OTN_BASE_API'] },
+    })
+    expect(dto.envResolved?.unboundAliases).toBeUndefined()
+    expect(isSiteStatusDto(dto)).toBe(true)
+  })
+
   it('validates the dependency projection fields it now builds', () => {
     const dto = buildSiteStatus({
       entry: entry({ cwdKey: 'dev-single' }),
       capabilities: caps,
-      envResolved: { injected: { VITE_IBN_BASE_API: 'http://127.0.0.1:8301' }, empty: [], unset: ['VITE_OTN_BASE_API'] },
+      envResolved: { injected: { VITE_IBN_BASE_API: 'http://127.0.0.1:8301' }, empty: [], unset: ['VITE_OTN_BASE_API'], unboundAliases: ['otn'] },
       dependencyCandidates: [{ uid: 'c'.repeat(32), label: 'api', selector: 'cwd:/work/api#api', cwd: '/work/api', state: 'sleeping' }],
       relationships: {
         dependencies: [{ uid: 'c'.repeat(32), host: 'api.localhost', state: 'sleeping', alias: 'ibn', cwd: '/work/api', cwdKey: 'api' }],

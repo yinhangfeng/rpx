@@ -315,6 +315,76 @@ describe('renderDashboardHtml', () => {
     expect(unresolvedHtml).not.toContain('class=\"dot ')
   })
 
+  it('prefills the dependency alias from the only unbound env alias', async () => {
+    const html = await htmlOf(renderDashboardHtml({ scope: 'site', bootstrap: siteBootstrap, sitePath: '/__rpx__' }))
+
+    expect(html).toContain('var latestUnboundAliases = []')
+    expect(html).toContain('latestUnboundAliases = unboundAliasesOf(s)')
+    expect(html).toContain('var hints = latestUnboundAliases || []')
+    // One unbound alias is prefillable; several become a datalist of choices.
+    expect(html).toContain('var aliasValue = hints.length === 1 ? esc(hints[0]) : \'\'')
+    // Per-row ids: a fixed id would repeat and every input would bind to the
+    // first row's (possibly stale) candidates.
+    expect(html).toContain("var listId = 'dep-alias-options-' + (++aliasListSeq)")
+    expect(html).toContain(`'<datalist id="' + listId + '">'`)
+    expect(html).not.toContain('<datalist id="dep-alias-options">')
+    expect(html).toContain('Prefilled with the only unbound env alias')
+  })
+
+  it('decides what to do with edits the server has not confirmed yet', async () => {
+    const html = await htmlOf(renderDashboardHtml({ scope: 'site', bootstrap: siteBootstrap, sitePath: '/__rpx__' }))
+    // The reconcile decision is pure and marked, so it can be driven here
+    // instead of pinning the shape of the client script.
+    const start = html.indexOf('// #region reconcile')
+    const end = html.indexOf('// #endregion reconcile')
+    expect(start).toBeGreaterThan(-1)
+    expect(end).toBeGreaterThan(start)
+    const plan = new Function(`${html.slice(start, end)}\nreturn reconcilePlan`)() as (
+      server: Record<string, boolean>,
+      edits: Record<string, { selector: string | null, until: number }>,
+      now: number,
+    ) => Array<{ alias: string, op: string, selector?: string }>
+
+    const bound = (alias: string, selector: string | null, until: number) => ({ [alias]: { selector, until } })
+
+    // Unconfirmed bind renders the placeholder; a confirmed one is dropped from
+    // local state; an expired one stops being our problem.
+    expect(plan({}, bound('x', 'cwd:/a#b', 100), 50)).toEqual([{ alias: 'x', op: 'render', selector: 'cwd:/a#b' }])
+    expect(plan({ x: true }, bound('x', 'cwd:/a#b', 100), 50)).toEqual([{ alias: 'x', op: 'confirm' }])
+    expect(plan({}, bound('x', 'cwd:/a#b', 100), 200)).toEqual([{ alias: 'x', op: 'drop' }])
+
+    // A pending unbind hides the row while the server still lists it, and hands
+    // the alias back once the server agrees or the wait expires.
+    expect(plan({ x: true }, bound('x', null, 100), 50)).toEqual([{ alias: 'x', op: 'hide' }])
+    expect(plan({}, bound('x', null, 100), 50)).toEqual([{ alias: 'x', op: 'restore' }])
+    expect(plan({ x: true }, bound('x', null, 100), 200)).toEqual([{ alias: 'x', op: 'restore' }])
+
+    // The last intent wins: rebinding after an unbind leaves one entry, so the
+    // two can never cancel each other out.
+    const rebind = { x: { selector: 'cwd:/a#b', until: 100 } }
+    expect(plan({}, rebind, 50)).toEqual([{ alias: 'x', op: 'render', selector: 'cwd:/a#b' }])
+  })
+
+  it('reads the server view from the DTO, not from the rendered rows', async () => {
+    const html = await htmlOf(renderDashboardHtml({ scope: 'site', bootstrap: siteBootstrap, sitePath: '/__rpx__' }))
+    // An unresolved selector renders for the same alias, so scanning the DOM
+    // would look like a confirmation and drop the pending entry immediately.
+    expect(html).toContain("var bound = ((s && s.relationships) || {}).dependencies || []")
+    expect(html).toContain('var serverAliases = Object.create(null)')
+    expect(html).toContain('var pendingEdits = Object.create(null)')
+    // Aliases are user text and may be any letter run, including constructor.
+    expect(html).toContain('data-dep-unresolved')
+    expect(html).toContain('depResultTimer = setTimeout(function () { node.textContent = \'\'; depResultTimer = 0 }, 2000)')
+    // A service that stopped being editable has no list to annotate.
+    expect(html).toContain('if (!next) return')
+  })
+
+  it('aligns the row caption with the code chips', async () => {
+    const html = await htmlOf(renderDashboardHtml({ scope: 'site', bootstrap: siteBootstrap, sitePath: '/__rpx__' }))
+    // `.meta` carries a block caption margin; inside a row it must not offset.
+    expect(html).toContain('.relationship-row > .meta { margin-top: 0 }')
+  })
+
   it('does not put relationships into a status bootstrap when they are absent', async () => {
     const html = await htmlOf(renderDashboardHtml({
       scope: 'site',

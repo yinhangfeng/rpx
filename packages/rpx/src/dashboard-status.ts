@@ -390,13 +390,17 @@ function isRelationshipTarget(value: unknown): value is DashboardRelationshipTar
 }
 
 function isEnvResolution(value: unknown): value is DashboardEnvResolution {
-  if (!isPlainObject(value) || !hasOnlyKeys(value, ['injected', 'empty', 'unset', 'error']))
+  if (!isPlainObject(value) || !hasOnlyKeys(value, ['injected', 'empty', 'unset', 'unboundAliases', 'error']))
     return false
   if (!isPlainObject(value.injected) || !Object.values(value.injected).every(item => typeof item === 'string'))
     return false
   if (!Array.isArray(value.empty) || !value.empty.every(item => typeof item === 'string'))
     return false
   if (!Array.isArray(value.unset) || !value.unset.every(item => typeof item === 'string'))
+    return false
+  // Optional like every other added field: an older daemon omits it.
+  if (value.unboundAliases !== undefined
+    && (!Array.isArray(value.unboundAliases) || !value.unboundAliases.every(item => typeof item === 'string')))
     return false
   return isOptionalString(value.error)
 }

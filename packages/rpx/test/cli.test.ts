@@ -456,7 +456,8 @@ describe('offline selectors and normalized output', () => {
 
     const [row] = JSON.parse(run(['sites', '--json']).stdout)
     expect(row.dependsOn).toEqual([{ alias: 'ibn', uid: missingUid, state: 'pending', cwd: null, cwdKey: null }])
-    expect(row.envResolved).toEqual({ injected: {}, empty: ['VITE_OTN_BASE_API'], unset: ['VITE_IBN_BASE_API'] })
+    // `otn` has no edge at all, so it is the alias a caller still has to bind.
+    expect(row.envResolved).toEqual({ injected: {}, empty: ['VITE_OTN_BASE_API'], unset: ['VITE_IBN_BASE_API'], unboundAliases: ['otn'] })
 
     const text = run(['sites']).stdout
     expect(text).toContain(`deps=ibn\u2192${missingUid.slice(0, 8)}(pending)`)
