@@ -1,5 +1,15 @@
 # Changelog
 
+[Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.12.4...v0.12.5)
+
+## ✨ Features
+
+- **dashboard**: prefill the dependency alias and apply edits at once ([cd37d94](https://github.com/yinhangfeng/rpx/commit/cd37d94)) _(by yinhangfeng)_
+
+## Contributors
+
+- _yinhangfeng_
+
 [Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.12.3...v0.12.4)
 
 ## 📝 Documentation
