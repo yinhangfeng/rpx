@@ -1,5 +1,16 @@
 # Changelog
 
+[Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.12.5...v0.13.0)
+
+## ✨ Features
+
+- **listen**: serve localhost on the same port as a LAN listener (#10) ([44bdb3b](https://github.com/yinhangfeng/rpx/commit/44bdb3b)) _(by yinhf)_ ([#10](https://github.com/yinhangfeng/rpx/issues/10))
+
+## Contributors
+
+- _yinhangfeng_
+- _yinhf_
+
 [Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.12.4...v0.12.5)
 
 ## ✨ Features
