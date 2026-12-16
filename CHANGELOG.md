@@ -1,5 +1,95 @@
 # Changelog
 
+[Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.12.5...v0.13.0)
+
+## ✨ Features
+
+- **listen**: serve localhost on the same port as a LAN listener (#10) ([44bdb3b](https://github.com/yinhangfeng/rpx/commit/44bdb3b)) _(by yinhf)_ ([#10](https://github.com/yinhangfeng/rpx/issues/10))
+
+## Contributors
+
+- _yinhangfeng_
+- _yinhf_
+
+[Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.12.4...v0.12.5)
+
+## ✨ Features
+
+- **dashboard**: prefill the dependency alias and apply edits at once ([cd37d94](https://github.com/yinhangfeng/rpx/commit/cd37d94)) _(by yinhangfeng)_
+
+## Contributors
+
+- _yinhangfeng_
+
+[Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.12.3...v0.12.4)
+
+## 📝 Documentation
+
+- **skill**: clarify rpx workflows and runtime dependencies ([d9b4f8e](https://github.com/yinhangfeng/rpx/commit/d9b4f8e)) _(by yinhangfeng)_
+
+## Contributors
+
+- _yinhangfeng_
+
+[Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.12.2...v0.12.3)
+
+## ✨ Features
+
+- **config**: runtime dependency bindings and dashboard editing ([82d3691](https://github.com/yinhangfeng/rpx/commit/82d3691)) _(by yinhangfeng)_
+
+## Contributors
+
+- _yinhangfeng_
+
+[Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.12.1...v0.12.2)
+
+## 🐛 Bug Fixes
+
+- **config**: resolve project services against current registry ([97f4011](https://github.com/yinhangfeng/rpx/commit/97f4011)) _(by yinhangfeng)_
+
+## 💚 Continuous Integration
+
+- **release**: retry the prerelease push and resume an interrupted run ([44fa498](https://github.com/yinhangfeng/rpx/commit/44fa498)) _(by yinhangfeng)_
+- **release**: continue the prerelease sequence from the tags ([30d8669](https://github.com/yinhangfeng/rpx/commit/30d8669)) _(by yinhangfeng)_
+- **release**: keep prerelease version bumps off main ([72b0b46](https://github.com/yinhangfeng/rpx/commit/72b0b46)) _(by yinhangfeng)_
+
+## Contributors
+
+- _yinhangfeng_
+
+[Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.12.1-alpha.0...v0.12.1)
+
+## 🐛 Bug Fixes
+
+- **config**: 未启动服务也给出预览与服务面板入口 ([90c6421](https://github.com/yinhangfeng/rpx/commit/90c6421)) _(by yinhangfeng)_
+
+## ✅ Tests
+
+- stop the reaper before asserting its exact call list ([58c225d](https://github.com/yinhangfeng/rpx/commit/58c225d)) _(by yinhangfeng)_
+
+## 💚 Continuous Integration
+
+- make the arm64 job deterministic under QEMU ([2406aa6](https://github.com/yinhangfeng/rpx/commit/2406aa6)) _(by yinhangfeng)_
+- **release**: tag alphas as alpha and make release creation idempotent ([21ba1dc](https://github.com/yinhangfeng/rpx/commit/21ba1dc)) _(by yinhangfeng)_
+
+## Contributors
+
+- _yinhangfeng_
+
+[Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.12.0...v0.12.1-alpha.0)
+
+## 🐛 Bug Fixes
+
+- **config**: 未启动服务也给出预览与服务面板入口 ([2baf216](https://github.com/yinhangfeng/rpx/commit/2baf216)) _(by yinhangfeng)_
+
+## 💚 Continuous Integration
+
+- **release**: publish -alpha.N prereleases under the alpha dist-tag ([cf68999](https://github.com/yinhangfeng/rpx/commit/cf68999)) _(by yinhangfeng)_
+
+## Contributors
+
+- _yinhangfeng_
+
 [Compare changes](https://github.com/stacksjs/rpx/compare/v0.11.52...v0.11.53)
 
 ## 🐛 Bug Fixes
