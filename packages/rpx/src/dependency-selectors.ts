@@ -152,6 +152,8 @@ export interface DependencyRecordView {
     port?: number | 'auto' | 'upstream'
     resolvedAddress?: string
     resolvedPort?: number
+    /** Loopback address the listener actually bound, when it bound one. */
+    localAddress?: string
   }
   dependsOn?: ResolvedDependency[]
   dependsOnSelector?: SelectorDependency[]

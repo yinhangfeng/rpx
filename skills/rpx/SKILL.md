@@ -97,8 +97,16 @@ rpx logs --uid <uid> --lines 50
 
 所有受管服务都需要 hostname 或专用 listener。省略 `to` 时用专用监听器，默认
 loopback HTTPS、自动端口；hostname 与 `listen` 互斥。需要局域网分享时显式选
-listener 地址并回读结果。旧的 `--replace`、`--unique-by` 与 process-only
-`--no-listen` 不可用，按当前 `--help` 选择受支持的参数。
+listener 地址并回读结果：绑定到具体 LAN 地址的 listener 会在同一端口上额外
+用明文 HTTP 应答同族 loopback 地址（IPv4 即 `http://localhost:<port>`，不需要
+证书；自动端口会同时避开两个地址，固定/持久端口若 loopback 已被别的进程占用
+则只告警并继续用自身地址，此时**不发布** localhost URL；`port: 'upstream'` 由
+子进程占用 loopback，不做别名）。别名真正绑定成功时，`${dep.url}`、
+`sites`/`inspect` 的 `localUrl` 与 Dashboard 才给出这个 localhost URL；
+要对外地址用 `${dep.publicUrl}`/`${dep.publicHost}`。管理台（`:7777` 的
+`/config` 项目页、`/open` 跳转、站点面板 Home）同样跟随打开它用的地址：
+loopback 打开就走 `http://localhost:<port>`，局域网 IP 打开就走发布地址。旧的 `--replace`、
+`--unique-by` 与 process-only `--no-listen` 不可用，按当前 `--help` 选择受支持的参数。
 
 ## 配置与依赖
 
@@ -127,8 +135,11 @@ export default {
 }
 ```
 
-后端可独立登记和启动；用于 `${alias.url}` 的目标应声明公开 listener，
-模板取该 listener 地址而非裸上游端口。以下示例不用 hostname：
+后端可独立登记和启动；用于 `${alias.url}` 的目标应声明 listener，模板取该
+listener 地址而非裸上游端口。`url`/`host` 是本机 loopback 端点（LAN listener
+为明文 HTTP 别名，无需信任证书）；要让消费方拿到对外发布地址（远端客户端、
+手机、需要展示给用户的链接）用 `${alias.publicUrl}`/`${alias.publicHost}`。
+以下示例不用 hostname：
 
 ```ts
 // 后端 rpx.config.ts

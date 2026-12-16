@@ -5,6 +5,7 @@ process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0'
 import * as fsp from 'node:fs/promises'
 import { join } from 'node:path'
 import { defaultDashboardOptions } from '../src/dashboard-config'
+import { selectLanIPv4 } from '../src/dedicated-listeners'
 import { ensureLocalCa } from '../src/local-ca'
 import type { GlobalStatusDto, SiteStatusDto } from '../src/dashboard-status'
 import { ProcessResourceError } from '../src/process-resources'
@@ -12,6 +13,7 @@ import {
   ACTION_HEADER,
   createDashboardSiteMiddleware,
   createLogStreamResponse,
+  isConsoleHostname,
   startManagementListener,
 } from '../src/dashboard-server'
 
@@ -96,6 +98,18 @@ describe('dashboard dependency editing', () => {
   })
 })
 
+describe('isConsoleHostname', () => {
+  it('accepts loopback and wildcard spellings a local browser can send', () => {
+    for (const host of ['localhost', 'LOCALHOST', 'localhost.', 'app.localhost', '127.0.0.1', '127.0.0.2', '::1', '[::1]', '0.0.0.0', '[::]'])
+      expect(isConsoleHostname(host)).toBe(true)
+  })
+
+  it('refuses a foreign name, which is what DNS rebinding would use', () => {
+    for (const host of ['evil.example', 'rpx.example.com', '', 'attacker.localhost.evil.example'])
+      expect(isConsoleHostname(host)).toBe(false)
+  })
+})
+
 describe('createDashboardSiteMiddleware', () => {
   const config = defaultDashboardOptions()
 
@@ -106,6 +120,19 @@ describe('createDashboardSiteMiddleware', () => {
     })
     expect(await mw(req('GET', 'https://demo.localhost/app.js'))).toBeNull()
     expect(await mw(req('GET', 'https://demo.localhost/__rpx_other/x'))).toBeNull()
+  })
+
+  it('refuses a foreign Host on the reserved prefix and never touches the proxy path', async () => {
+    const mw = createDashboardSiteMiddleware({
+      config, mode: 'daemon',
+      resolveSite: () => site,
+      allowHost: isConsoleHostname,
+    })
+    expect((await mw(req('GET', 'https://evil.example/__rpx__/')))?.status).toBe(403)
+    expect((await mw(req('GET', 'https://evil.example/__rpx__/status.json')))?.status).toBe(403)
+    // Proxied requests are the app's business, not the panel's.
+    expect(await mw(req('GET', 'https://evil.example/app.js'))).toBeNull()
+    expect((await mw(req('GET', 'http://localhost:8200/__rpx__/')))?.status).toBe(200)
   })
 
   it('serves the HTML app at the prefix root without waking anything', async () => {
@@ -304,6 +331,52 @@ describe('startManagementListener', () => {
     }
   }
 
+  // A wildcard bind owns the loopback address too, so the plain-HTTP alias only
+  // exists when the console binds one concrete (non-loopback) address.
+  const lanAddress = (() => {
+    try {
+      return selectLanIPv4()
+    }
+    catch {
+      return undefined
+    }
+  })()
+  it.skipIf(lanAddress === undefined)('serves the console over plain HTTP on loopback next to the TLS listener', async () => {
+    const dir = await tempDir()
+    const caMaterial = await ensureLocalCa({ dir: join(dir, 'ca'), hosts: ['localhost'], ips: ['127.0.0.1'] })
+    const probe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('x') })
+    const port = probe.port!
+    probe.stop(true)
+    const handle = await startManagementListener({
+      config: { ...defaultDashboardOptions(), management: { enabled: true, host: lanAddress!, port } },
+      tls: { cert: caMaterial.cert, key: caMaterial.key },
+      globalStatus: async () => globalStatus([]),
+      siteStatus: async () => null,
+      globalResources: async () => resource,
+      siteResources: async () => resource,
+      logPathFor: () => undefined,
+      action: async () => ({ ok: true }),
+      caCertPem: '-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n',
+    })
+    try {
+      const local = `http://localhost:${handle.actualPort}`
+      // The LAN address keeps TLS; loopback is a secure context without it, so a
+      // browser on this machine needs no dev CA.
+      expect(handle.urls).toContain(local)
+      expect(handle.urls.some(url => url.startsWith('https://'))).toBe(true)
+      const status = await fetch(`${local}/status.json`)
+      expect(status.status).toBe(200)
+      expect((await status.json() as { services: unknown[] }).services).toHaveLength(2)
+      // A page on another origin whose name resolves here must not read the console.
+      const rebound = await fetch(`${local}/status.json`, { headers: { host: 'evil.example:7777' } })
+      expect(rebound.status).toBe(403)
+      expect(await rebound.text()).toBe('Forbidden host')
+    }
+    finally {
+      handle.stop()
+    }
+  })
+
   it('serves global status, per-site routes, CA and trust pages; falls forward on busy port', async () => {
     const dir = await tempDir()
     // Occupy the preferred port to exercise fallback.
@@ -322,10 +395,10 @@ describe('startManagementListener', () => {
       caCertPem: '-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n',
     })
     expect(handle.actualPort).toBeGreaterThanOrEqual(blockedPort + 1)
-    const base = `https://127.0.0.1:${handle.actualPort}`
+    // A loopback-bound console is plain HTTP: no certificate, no dev CA.
+    const base = `http://localhost:${handle.actualPort}`
     // Loopback-only listeners must not advertise unreachable LAN addresses.
     expect(handle.urls).toEqual([base])
-    // NODE_TLS_REJECT_UNAUTHORIZED is disabled for this file above.
     const tls: RequestInit = {}
 
     const root = await fetch(`${base}/`, tls)

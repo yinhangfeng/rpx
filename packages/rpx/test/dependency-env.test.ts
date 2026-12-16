@@ -50,14 +50,90 @@ describe('dependency environment rendering', () => {
     expect(unset).toEqual([])
   })
 
-  it('renders https and non-loopback listeners', () => {
+  it('renders the plain-HTTP loopback alias of a LAN listener', () => {
+    const secure = record({
+      uid: apiUid,
+      listen: { protocol: 'https', resolvedAddress: '192.168.1.10', resolvedPort: 443, localAddress: '127.0.0.1' },
+    })
+    const owner = record({ uid: webUid, dependsOn: [{ uid: apiUid }] })
+    expect(renderDependencyEnv({ owner, records: [secure, owner], env: { X: '${dep.url}' } }).env.X)
+      .toBe('http://localhost:443')
+  })
+
+  it('falls back to the configured address when the alias never bound', () => {
+    const squatted = record({
+      uid: apiUid,
+      listen: { protocol: 'https', resolvedAddress: '192.168.1.10', resolvedPort: 443 },
+    })
+    const owner = record({ uid: webUid, dependsOn: [{ uid: apiUid }] })
+    expect(renderDependencyEnv({ owner, records: [squatted, owner], env: { X: '${dep.url}' } }).env.X)
+      .toBe('https://192.168.1.10:443')
+  })
+
+  it('keeps the configured protocol for a listener that already binds loopback', () => {
+    const secure = record({
+      uid: apiUid,
+      listen: { protocol: 'https', resolvedAddress: '127.0.0.1', resolvedPort: 8443 },
+    })
+    const owner = record({ uid: webUid, dependsOn: [{ uid: apiUid }] })
+    expect(renderDependencyEnv({ owner, records: [secure, owner], env: { X: '${dep.url}' } }).env.X)
+      .toBe('https://localhost:8443')
+  })
+
+  it('keeps the configured address for same-number listeners', () => {
+    const sameNumber = record({
+      uid: apiUid,
+      upstreamPort: 8443,
+      listen: { protocol: 'https', address: 'auto', port: 'upstream', resolvedAddress: '10.0.0.2', resolvedPort: 8443 },
+    })
+    const owner = record({ uid: webUid, dependsOn: [{ uid: apiUid }] })
+    expect(renderDependencyEnv({ owner, records: [sameNumber, owner], env: { X: '${dep.url}' } }).env.X)
+      .toBe('https://10.0.0.2:8443')
+  })
+
+  it('publishes the LAN address instead of a wildcard bind', () => {
+    const wildcard = record({
+      uid: apiUid,
+      listen: { protocol: 'https', resolvedAddress: '0.0.0.0', resolvedPort: 8443 },
+    })
+    const owner = record({ uid: webUid, dependsOn: [{ uid: apiUid }] })
+    const { env } = renderDependencyEnv({
+      owner,
+      records: [wildcard, owner],
+      env: { API_PUBLIC: '${dep.publicUrl}', API_PUBLIC_HOST: '${dep.publicHost}' },
+    })
+    // Ambiguous machines fall back to localhost; never the unbindable wildcard.
+    expect(env.API_PUBLIC).not.toContain('0.0.0.0')
+    expect(env.API_PUBLIC_HOST).not.toBe('0.0.0.0')
+    expect(env.API_PUBLIC).toBe(`https://${env.API_PUBLIC_HOST}:8443`)
+  })
+
+  it('renders the listener public URL and host through publicUrl/publicHost', () => {
     const secure = record({
       uid: apiUid,
       listen: { protocol: 'https', resolvedAddress: '192.168.1.10', resolvedPort: 443 },
     })
     const owner = record({ uid: webUid, dependsOn: [{ uid: apiUid }] })
-    expect(renderDependencyEnv({ owner, records: [secure, owner], env: { X: '${dep.url}' } }).env.X)
-      .toBe('https://192.168.1.10:443')
+    const { env } = renderDependencyEnv({
+      owner,
+      records: [secure, owner],
+      env: { API_PUBLIC: '${dep.publicUrl}', API_PUBLIC_HOST: '${dep.publicHost}' },
+    })
+    expect(env).toEqual({ API_PUBLIC: 'https://192.168.1.10:443', API_PUBLIC_HOST: '192.168.1.10' })
+  })
+
+  it('brackets an IPv6 public host in the public URL but not in the host helper', () => {
+    const v6 = record({
+      uid: apiUid,
+      listen: { protocol: 'https', resolvedAddress: 'fd00::2', resolvedPort: 8443 },
+    })
+    const owner = record({ uid: webUid, dependsOn: [{ uid: apiUid }] })
+    const { env } = renderDependencyEnv({
+      owner,
+      records: [v6, owner],
+      env: { API_PUBLIC: '${dep.publicUrl}', API_PUBLIC_HOST: '${dep.publicHost}' },
+    })
+    expect(env).toEqual({ API_PUBLIC: 'https://[fd00::2]:8443', API_PUBLIC_HOST: 'fd00::2' })
   })
 
   it('renders the sole dependency through dep, with or without alias', () => {

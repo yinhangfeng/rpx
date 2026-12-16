@@ -4,6 +4,7 @@ import type { DependencyRecordView, ParsedDependencySelector } from './dependenc
 import type { ProjectViewAction, ProjectViewActionResult, ProjectViewDescriptor, ProjectViewErrorCode, ProjectViewModel, ProjectViewModelDeps, ProjectViewOperation, ProjectViewRow, ProjectViewState } from './project-view-types'
 import { dirname, isAbsolute, normalize, relative, resolve, sep } from 'node:path'
 import { resolveConfigDefinitions } from './config-resolve'
+import { DEFAULT_DASHBOARD_SITE_PATH } from './dashboard-config'
 import { isValidDependencyAlias, matchesSelector, parseDependencyValue, resolveSelector } from './dependency-selectors'
 import { PROJECT_VIEW_SCHEMA_VERSION } from './project-view-types'
 import { isListenerTarget } from './registry'
@@ -13,6 +14,8 @@ import { definitionLocator, isServiceUid, normalizeServiceHostname } from './ser
 const projectOperations = new Set<string>()
 const unsafeText = /[\u0000-\u001F\u007F-\u009F\\]/
 const liveStates = new Set(['sleeping', 'starting', 'running', 'failed', 'active'])
+/** Site-panel path the daemon uses when its status omits one. */
+const DEFAULT_SITE_PATH = DEFAULT_DASHBOARD_SITE_PATH
 
 class ProjectModelError extends Error {
   constructor(readonly reason: ProjectViewErrorCode) {
@@ -89,6 +92,23 @@ function safeUrl(value: unknown): string | null {
   try {
     const url = new URL(value)
     return (url.protocol === 'http:' || url.protocol === 'https:') && url.hostname && !url.username && !url.password ? url.href : null
+  }
+  catch {
+    return null
+  }
+}
+
+/** The site panel on the loopback origin, mirroring how `dashboardUrl` is built. */
+function sitePanelUrl(localUrl: unknown, sitePath: string): string | null {
+  const safe = safeUrl(localUrl)
+  if (!safe)
+    return null
+  try {
+    const url = new URL(safe)
+    url.pathname = `${sitePath.replace(/\/$/, '')}/`
+    url.search = ''
+    url.hash = ''
+    return url.toString()
   }
   catch {
     return null
@@ -329,8 +349,11 @@ export function createProjectViewModel(descriptor: ProjectViewDescriptor, deps: 
     }
     let live: SiteStatusDto[] = []
     let liveError: ProjectViewErrorCode | undefined
+    let sitePath = DEFAULT_SITE_PATH
     try {
       const status = await cancellable(deps.live(), signal)
+      if (object(status) && object(status.dashboard) && typeof status.dashboard.sitePath === 'string' && status.dashboard.sitePath.startsWith('/'))
+        sitePath = status.dashboard.sitePath
       if (!object(status) || !Array.isArray(status.services))
         throw new ProjectModelError('unavailable')
       const counts = new Map<string, number>()
@@ -355,7 +378,9 @@ export function createProjectViewModel(descriptor: ProjectViewDescriptor, deps: 
         key: site.ref ?? `config:${site.index}`, ref: site.ref, uid, name: site.ref ?? site.id ?? site.to ?? `Service ${site.index + 1}`,
         directory: relative(descriptor.root, site.cwd) || '.', source: 'config', kind: service?.kind ?? 'managed', persistence: site.persistence,
         registered: site.registered || uid !== null, state: service && liveStates.has(service.state) ? service.state : uid === null ? 'unregistered' : 'unknown',
-        publicUrl: safeUrl(service?.publicUrl), dashboardUrl: safeUrl(service?.dashboardUrl), actions: [], ...(!scoped ? { outsideProject: true as const } : {}),
+        publicUrl: safeUrl(service?.publicUrl), dashboardUrl: safeUrl(service?.dashboardUrl),
+        localUrl: safeUrl(service?.localUrl), localDashboardUrl: sitePanelUrl(service?.localUrl, sitePath), actions: [],
+        ...(!scoped ? { outsideProject: true as const } : {}),
       }
       if (scoped && row.kind === 'managed') {
         if ((site.ref !== null || service) && (!service || service.capabilities?.canStart === true)
@@ -383,7 +408,8 @@ export function createProjectViewModel(descriptor: ProjectViewDescriptor, deps: 
       rows.push({
         key: `uid:${service.uid}`, ref: null, uid: service.uid, name: safeLabel(service.id, service.uid), directory: relative(descriptor.root, service.cwd) || '.',
         source: 'registry', kind: service.kind, persistence: service.persistence, registered: true,
-        state: liveStates.has(service.state) ? service.state : 'unknown', publicUrl: safeUrl(service.publicUrl), dashboardUrl: safeUrl(service.dashboardUrl), actions,
+        state: liveStates.has(service.state) ? service.state : 'unknown', publicUrl: safeUrl(service.publicUrl), dashboardUrl: safeUrl(service.dashboardUrl),
+        localUrl: safeUrl(service.localUrl), localDashboardUrl: sitePanelUrl(service.localUrl, sitePath), actions,
       })
     }
     checkAbort(signal)

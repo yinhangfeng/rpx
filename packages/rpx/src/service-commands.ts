@@ -129,7 +129,7 @@ function staticRecord(uid: ServiceUid, input: NormalizedStaticServiceInput, crea
 function definitionValue(field: typeof CHANGED_FIELDS[number], value: PersistentServiceRecord): unknown {
   if (field === 'from' && value.kind === 'managed') return undefined
   if (field !== 'listen' || value.listen === undefined || value.listen === false) return value[field]
-  const { resolvedAddress: _resolvedAddress, resolvedPort: _resolvedPort, ...requested } = value.listen
+  const { resolvedAddress: _resolvedAddress, resolvedPort: _resolvedPort, localAddress: _localAddress, ...requested } = value.listen
   return requested
 }
 

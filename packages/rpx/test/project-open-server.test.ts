@@ -57,18 +57,23 @@ function executor(options: {
   return { executor: stub, registrations, loads: () => loads }
 }
 
-function handlerFor(options: Parameters<typeof executor>[0]) {
+function registeredSite(overrides: Partial<ResolvedConfigSite> = {}): ResolvedConfigSite {
+  return site({ uid: 'a'.repeat(32), registered: true, ...overrides })
+}
+
+function handlerFor(options: Parameters<typeof executor>[0] & { localUrl?: string }) {
   const stub = executor(options)
   const handler = createProjectOpenHandler({
     executor: stub.executor,
     registryDir: join(workDir, 'registry'),
     publicUrlFor: async () => options.publicUrl,
+    localUrlFor: async () => options.localUrl,
   })
   return { handler, ...stub }
 }
 
-function open(query: string, init?: RequestInit): Request {
-  return new Request(`https://127.0.0.1:7777${PROJECT_OPEN_PATH}?${query}`, init)
+function open(query: string, init?: RequestInit, host = '127.0.0.1:7777'): Request {
+  return new Request(`https://${host}${PROJECT_OPEN_PATH}?${query}`, init)
 }
 
 function query(target?: string): string {
@@ -124,6 +129,42 @@ describe('project open entry', () => {
     const { handler } = handlerFor({ sites: () => [site()] })
     expect((await handler(open('ref=web')))?.status).toBe(400)
     expect((await handler(open(`path=${encodeURIComponent(configPath)}`)))?.status).toBe(400)
+  })
+
+  it('keeps a loopback console on the loopback listener', async () => {
+    const { handler } = handlerFor({ sites: () => [registeredSite()], publicUrl: 'https://10.0.0.2:8200', localUrl: 'http://localhost:8200' })
+    const response = await handler(open(query('/orders'), undefined, 'localhost:7777'))
+    expect(response?.status).toBe(302)
+    expect(response?.headers.get('location')).toBe('http://localhost:8200/orders')
+  })
+
+  it('keeps a LAN console on the published listener', async () => {
+    const { handler } = handlerFor({ sites: () => [registeredSite()], publicUrl: 'https://10.0.0.2:8200', localUrl: 'http://localhost:8200' })
+    const response = await handler(open(query('/orders'), undefined, '10.0.0.2:7777'))
+    expect(response?.status).toBe(302)
+    // From another device `localhost` would name that device, not this machine.
+    expect(response?.headers.get('location')).toBe('https://10.0.0.2:8200/orders')
+  })
+
+  it('lets the page state its own origin, because a proxy may rewrite Host', async () => {
+    const { handler } = handlerFor({ sites: () => [registeredSite()], publicUrl: 'https://10.0.0.2:8200', localUrl: 'http://localhost:8200' })
+    // A loopback page behind a proxy whose Host is the LAN address.
+    const local = await handler(open(`${query()}&local=1`, undefined, '10.0.0.2:7777'))
+    expect(local?.headers.get('location')).toBe('http://localhost:8200/')
+    // A remote page behind a proxy that rewrote Host to loopback.
+    const remote = await handler(open(`${query()}&local=0`, undefined, 'localhost:7777'))
+    expect(remote?.headers.get('location')).toBe('https://10.0.0.2:8200/')
+  })
+
+  it('rejects a local flag that is not 0 or 1', async () => {
+    const { handler } = handlerFor({ sites: () => [registeredSite()], publicUrl: 'https://10.0.0.2:8200' })
+    expect((await handler(open(`${query()}&local=2`)))?.status).toBe(400)
+  })
+
+  it('falls back to the published listener when no loopback alias exists', async () => {
+    const { handler } = handlerFor({ sites: () => [registeredSite()], publicUrl: 'https://10.0.0.2:8200' })
+    const response = await handler(open(query(), undefined, 'localhost:7777'))
+    expect(response?.headers.get('location')).toBe('https://10.0.0.2:8200/')
   })
 
   it('refuses an absolute redirect target instead of becoming an open redirector', async () => {

@@ -94,7 +94,7 @@ async function spawnStatusResponder(instanceId: string): Promise<{ pid: number, 
 
 const row = (uid: string, fields: Partial<InspectRow> = {}): InspectRow => ({
   uid, id: null, cwdKey: null, kind: 'managed', persistence: 'persistent', state: 'running',
-  cwd: '/tmp/project', to: null, publicUrl: null, pid: 4242, idleTimeoutMs: 900_000, activeConnections: 0, ...fields,
+  cwd: '/tmp/project', to: null, publicUrl: null, localUrl: null, pid: 4242, idleTimeoutMs: 900_000, activeConnections: 0, ...fields,
 })
 const dto = (uid: string, fields: Partial<InspectRow> = {}) => inspectServiceRow(row(uid, fields))
 
@@ -251,11 +251,11 @@ describe('inspect report contract', () => {
     expect(INSPECT_SCHEMA_VERSION).toBe(1)
     expect(Object.keys(report)).toEqual(['schemaVersion', 'daemon', 'services'])
     expect(Object.keys(report.services[0]!)).toEqual([
-      'uid', 'id', 'cwd', 'cwdKey', 'kind', 'persistence', 'state', 'to', 'publicUrl', 'pid', 'idleTimeoutMs', 'activeConnections',
+      'uid', 'id', 'cwd', 'cwdKey', 'kind', 'persistence', 'state', 'to', 'publicUrl', 'localUrl', 'pid', 'idleTimeoutMs', 'activeConnections',
     ])
     expect(report.services[0]).toEqual({
       uid: a, id: null, cwd: '/tmp/project', cwdKey: null, kind: 'managed', persistence: 'persistent', state: 'running',
-      to: null, publicUrl: null, pid: 4242, idleTimeoutMs: 900_000, activeConnections: 0,
+      to: null, publicUrl: null, localUrl: null, pid: 4242, idleTimeoutMs: 900_000, activeConnections: 0,
     })
   })
 

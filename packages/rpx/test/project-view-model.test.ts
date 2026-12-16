@@ -26,6 +26,7 @@ function service(overrides: Partial<SiteStatusDto> = {}): SiteStatusDto {
   return {
     uid: UID, id: 'web-registry', host: 'web.test', cwd: `${ROOT}/apps/web`, kind: 'managed', persistence: 'persistent', state: 'running', pid: 123,
     publicUrl: 'https://web.test/', dashboardUrl: 'https://web.test/__rpx/',
+    localUrl: 'http://localhost:8443',
     activity: { activeHttp: 0, activeWebSockets: 0, lastAccess: 0 }, capabilities: { canStart: true, canStop: true, canRestart: true, canTailLogs: true }, ...overrides,
   }
 }
@@ -68,6 +69,8 @@ describe('project view state', () => {
     const state = await f.model.state()
     expect(state.services).toHaveLength(1)
     expect(state.services[0]).toMatchObject({ key: 'web', ref: 'web', name: 'web', uid: UID, registered: true, source: 'config', state: 'running', directory: 'apps/web', publicUrl: 'https://web.test/', dashboardUrl: 'https://web.test/__rpx/' })
+    // The panel URL on the loopback origin is derived from the local URL.
+    expect(state.services[0]).toMatchObject({ localUrl: 'http://localhost:8443/', localDashboardUrl: 'http://localhost:8443/__rpx/' })
     const json = JSON.stringify(state)
     expect(json).not.toContain(ROOT)
     expect(json).not.toContain('SECRET')

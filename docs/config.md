@@ -86,13 +86,28 @@ batch planner.
 
 ### Env templates
 
-`env` values may reference a dependency's public listener:
+`env` values may reference a dependency's listener:
 
 | Template | Resolved | Unresolved |
 | --- | --- | --- |
-| `${alias.url}` | `http://127.0.0.1:8301` | `''` when the alias is not declared by this service |
-| `${alias.host}` / `${alias.port}` | host / port | same |
+| `${alias.url}` | the listener's loopback address: `http://localhost:8301` for a LAN bind whose alias bound, otherwise the configured protocol (e.g. `https://localhost:8443`) | `''` when the alias is not declared by this service |
+| `${alias.host}` / `${alias.port}` | loopback host / port | same |
+| `${alias.publicUrl}` | `https://192.168.1.20:8301` — the listener's own address | same |
+| `${alias.publicHost}` | the listener's own address, unbracketed | same |
 | `${alias.url?}` | the URL | the variable is **not defined** at all |
+
+`url`/`host`/`port` describe the loopback endpoint a process on this machine
+dials: for a listener bound to a LAN address that is the plain-HTTP alias, so no
+dev certificate has to be trusted. Use `publicUrl`/`publicHost` when the
+consumer must reach the listener exactly as published — a remote client, a phone
+on the same LAN, or an app that has to print the URL a user will open.
+
+> Upgrading from a release before the loopback alias: `${alias.url}` for a
+> listener bound to a LAN address used to render `https://<lan-ip>:<port>`. It
+> now renders `http://localhost:<port>`, and falls back to the configured
+> address when that alias is not bound. Switch to `${alias.publicUrl}` if a
+> consumer whitelists the LAN origin, registers an OAuth callback on the LAN IP,
+> or pins a TLS-only client.
 
 An alias that only appears in a template is a soft binding — a runtime
 `--depends-on` may bind it, and when it does not, the whole-value template
@@ -129,9 +144,20 @@ A string `command` runs through `sh -c`; use an array for the same literal argv
 as CLI `--`. Without `to`, the default dedicated listener is HTTPS on
 `127.0.0.1:auto`. Hostname and listener settings are mutually exclusive.
 `listenPortStart` applies only to `port: 'auto'`; a fixed listener port and
-start port cannot be combined. Process-only `listen: false` and `--no-listen`
-are not supported. This collection contains managed command items; static routes
-use `register --from ... --to ...` or the library proxy configuration.
+start port cannot be combined. A listener bound to a concrete LAN address
+(`address: 'auto'` or an explicit IP) also answers on the loopback address of
+the same family (`127.0.0.1`, `::1` for an IPv6 bind) in plain HTTP, so
+`https://<lan-ip>:<port>` and `http://localhost:<port>` reach the same site on
+one port — `localhost` needs no certificate and no TLS. The loopback bind is
+skipped for `port: 'upstream'`, where the child process owns the loopback port,
+and an automatic port is picked free on both addresses. A persisted or fixed
+port keeps its number, so if another process already owns the loopback side rpx
+warns and keeps serving its own address; the localhost URL (`sites`/`inspect`
+`localUrl`, the Dashboard, `${dep.url}`) is published only when that bind
+actually succeeded. Process-only `listen: false` and `--no-listen` are not
+supported. This collection contains
+managed command items; static routes use `register --from ... --to ...` or the
+library proxy configuration.
 
 An explicit id, hostname, fixed listener port or cwd key makes an item
 persistent. Plain cwd and an automatic listener do not. A site that declares a
@@ -588,7 +614,7 @@ Controls the built-in web dashboard. Omit the whole key for defaults
 {
   "dashboard": {
     "sitePath": "/__rpx__",
-    "management": { "enabled": true, "host": "0.0.0.0", "port": 7777 },
+    "management": { "enabled": true, "host": "auto", "port": 7777 },
     "tailLines": 200
   }
 }
@@ -599,8 +625,9 @@ Controls the built-in web dashboard. Omit the whole key for defaults
 | `dashboard` | enabled | `false` disables the site prefix, management listener, and publication |
 | `sitePath` | `/__rpx__` | Reserved prefix on every proxied host; `/`-prefixed, no trailing slash |
 | `management.enabled` | `true` | Bind the separate global console |
-| `management.host` | `0.0.0.0` | Bind address for the console |
+| `management.host` | `auto` | Bind address for the console. `auto` binds this machine's LAN address over TLS and adds a plain-HTTP loopback alias on the same port (`http://localhost:<port>`); an explicit loopback address binds plain HTTP only; an explicit wildcard keeps TLS on every interface and gets no loopback alias |
 | `management.port` | `7777` | First port tried; a busy port falls forward to the next free one |
+| `management.allowHosts` | none | Extra host names the console answers on (mDNS name, SSH tunnel alias). Any other foreign `Host` is refused with `403`, which is what stops DNS rebinding from reaching the plain-HTTP loopback console |
 | `tailLines` | `200` | Initial log lines sent before SSE follow events (0–10000) |
 
 Notes:

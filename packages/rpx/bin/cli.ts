@@ -41,6 +41,7 @@ import {
 import { getRegistryDir, isPidAlive, readAll, removePersistentService } from '../src/registry'
 import type { ListenerTarget, RegistryEntry } from '../src/registry'
 import type { DashboardEnvResolution } from '../src/dashboard-status'
+import { localUrlForEntry } from '../src/dashboard-status'
 import { projectDependencyEnv } from '../src/dependency-env'
 import { maybeUpgradeIdleDaemon, type DaemonUpgradeResult } from '../src/daemon-upgrade'
 import type { DefinitionCommand, DefinitionCommandResult, ServiceCommandDeps } from '../src/service-commands'
@@ -455,6 +456,10 @@ async function managementSelector(token: string | undefined, opts: ServiceOption
   return services.find(service => service.uid === select(candidates, selector).uid)!
 }
 
+function localUrl(service: ServiceView): string | undefined {
+  return localUrlForEntry(service)
+}
+
 function publicUrl(service: ServiceView): string | undefined {
   if (service.publicUrl) return service.publicUrl
   if (service.to) return `https://${service.to}`
@@ -471,6 +476,7 @@ interface CommandJson {
   uid?: string | null
   id?: string | null
   publicUrl?: string | null
+  localUrl?: string | null
   state?: string | null
   pid?: number | null
   skipSpawn?: boolean
@@ -568,7 +574,7 @@ async function manage(verb: 'start' | 'stop' | 'restart' | 'logs' | 'unregister'
       verb,
       action: { start: 'started', stop: 'stopped', restart: 'restarted', unregister: 'unregistered' }[verb],
       uid: service.uid, id: service.id ?? null,
-      publicUrl: publicUrl(service) ?? null, state: service.state ?? null, pid: service.pid ?? null,
+      publicUrl: publicUrl(service) ?? null, localUrl: localUrl(service) ?? null, state: service.state ?? null, pid: service.pid ?? null,
     } satisfies CommandJson)
     return
   }
@@ -630,7 +636,8 @@ async function define(verb: 'start' | 'register', token: string | undefined, opt
     verb,
     action: verb === 'start' ? result.action === 'unchanged' ? 'already running' : result.ok ? 'started' : undefined : result.ok ? 'registered' : undefined,
     uid: (result.uid ?? lastService?.uid) ?? null, id: id ?? lastService?.id ?? null,
-    publicUrl: resolvedPublicUrl ?? null, state: lastService?.state ?? null, pid: lastService?.pid ?? null,
+    publicUrl: resolvedPublicUrl ?? null, localUrl: lastService ? localUrl(lastService) ?? null : null,
+    state: lastService?.state ?? null, pid: lastService?.pid ?? null,
     skipSpawn: opts.skipSpawn || undefined,
     restarted: result.restarted || undefined, changedFields: result.changedFields ?? null,
     code: result.code ?? null, message: result.message,
@@ -869,6 +876,7 @@ function serviceRows(view: Snapshot) {
       dependsOnSelector: service.dependsOnSelector ?? null,
       envResolved: envResolution(service, view),
       upstream: live ? service.from ?? null : null, publicUrl: live ? publicUrl(service) ?? null : null,
+      localUrl: live ? localUrl(service) ?? null : null,
       pid: live ? site?.pid ?? service.pid ?? null : null, idleTimeoutMs: service.idleTimeoutMs ?? null,
       activeConnections: live ? site?.activeConnections ?? 0 : null,
     }
@@ -910,7 +918,7 @@ function formatDependencyRow(row: ServiceRow): string {
 
 function printServiceRow(row: ServiceRow, view: Snapshot, long?: boolean) {
   console.log(`${long ? row.uid : shortUid(row.uid, view.services)}  id=${row.id ?? '-'}  cwd-key=${row.cwdKey ?? '-'}  ${row.kind}/${row.persistence}  ${row.state ?? 'unavailable'}`)
-  console.log(`  cwd=${row.cwd ?? '-'}  url=${row.publicUrl ?? '-'}  pid=${row.pid ?? '-'}  upstream=${row.upstream ?? '-'}  idle=${row.idleTimeoutMs === 0 ? 'off' : row.idleTimeoutMs ?? '-'}  active=${row.activeConnections ?? '-'}`)
+  console.log(`  cwd=${row.cwd ?? '-'}  url=${row.publicUrl ?? '-'}  local=${row.localUrl ?? '-'}  pid=${row.pid ?? '-'}  upstream=${row.upstream ?? '-'}  idle=${row.idleTimeoutMs === 0 ? 'off' : row.idleTimeoutMs ?? '-'}  active=${row.activeConnections ?? '-'}`)
   console.log(`  ${formatDependencyRow(row)}`)
 }
 
@@ -1413,8 +1421,10 @@ cli.command('dashboard', 'Print dashboard console URLs and a QR code')
       console.log(`CA download: ${urls[0]}/ca.crt · trust help: ${urls[0]}/trust`)
     }
 
+    // A terminal on this machine should open the loopback URL: it needs no dev
+    // CA. The QR code above stays on urls[0], which is the one a phone scans.
     if (opts.open)
-      openInBrowser(urls[0]!)
+      openInBrowser(urls.find(url => url.startsWith('http://localhost:')) ?? urls[0]!)
   })
 cli.command('skill', 'Print instructions for AI coding agents to use rpx')
   .action(() => {
@@ -1428,7 +1438,7 @@ cli.run().catch((error: unknown) => {
   const message = error instanceof Error ? error.message : String(error)
   if (rawArgs.includes('--json')) {
     const verb = ['start', 'register', 'stop', 'restart', 'unregister'].includes(rawArgs[0] ?? '') ? rawArgs[0] as CommandJson['verb'] : undefined
-    console.log(JSON.stringify({ ok: false, ...(verb ? { verb, publicUrl: null } : {}), code: (error as { code?: string })?.code ?? null, message }, null, 2))
+    console.log(JSON.stringify({ ok: false, ...(verb ? { verb, publicUrl: null, localUrl: null } : {}), code: (error as { code?: string })?.code ?? null, message }, null, 2))
     process.exit(1)
   }
   console.error(message)

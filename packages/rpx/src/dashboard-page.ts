@@ -68,12 +68,20 @@ const STYLE = `
   tr.service-row a { display: block; color: inherit; text-decoration: none }
   tr.service-row:hover { background: #12151b }
   .row-actions { display: flex; align-items: center; gap: .3rem }
+  /* Four controls (Start/Restart/Stop + Open + Local) do not fit on one line in
+    a fixed-width column; wrapping keeps the last one clickable. */
+  td.actions-cell { white-space: normal }
+  td.actions-cell .open-service-button { margin-left: .3rem }
   .row-action { padding: .15rem .45rem; font-size: 11px; white-space: nowrap; border-radius: 5px }
   .open-service-button {
     display: inline-flex !important; align-items: center; padding: .2rem .55rem;
     border: 1px solid #323846; border-radius: 6px; color: #8ab4f8 !important;
   }
   .open-service-button:hover { border-color: #4a5264 }
+  .open-service-button.local-link { color: #9aa1ad !important }
+  .url-line { display: block }
+  .url-line.local-url { color: #9aa1ad; font-size: .92em }
+  .meta-local { margin-left: .5rem; color: #9aa1ad }
   /* Row-action feedback is a fixed overlay so it can never reflow the table. */
   .toast {
     position: fixed; right: 1.25rem; bottom: 1.25rem; z-index: 10;
@@ -313,19 +321,40 @@ const APP_SCRIPT = `
   // --- global services table: keyed reconciliation, rows are never rebuilt ---
   function globalCell(s, value) {
     var text = String(value == null ? '' : value)
+    return globalCellHtml(s, esc(text))
+  }
+  function globalCellHtml(s, html) {
     return s.dashboardUrl
-      ? '<a class="service-row-link" href="' + esc(s.dashboardUrl) + '">' + esc(text) + '</a>'
-      : esc(text)
+      ? '<a class="service-row-link" href="' + esc(s.dashboardUrl) + '">' + html + '</a>'
+      : html
+  }
+  // The public URL stays the first line; a dedicated listener also answers on
+  // loopback (plain HTTP), so the local URL rides underneath it.
+  function addressCellHtml(s) {
+    var publicUrl = safePublicUrl(s.publicUrl)
+    var localUrl = safePublicUrl(s.localUrl)
+    return '<span class="url-line" data-url="public">' + esc(publicUrl || '—') + '</span>'
+      + (localUrl ? '<span class="local-url url-line" data-url="local">' + esc(localUrl) + '</span>' : '')
   }
 
   // Lifecycle controls live on each row so a service can be started, restarted
   // or stopped without opening its panel. Only the verbs the DTO reports as
   // available are rendered: a sleeping service shows Start, a running one shows
   // Restart/Stop, and a static route (no managed process) shows none.
+  // The loopback URL only makes sense for a browser on this machine: a phone on
+  // the LAN would open its own localhost. Match the panel's own origin.
+  function prefersLocalHost() {
+    var host = String(location.hostname || '').toLowerCase().replace(/\.$/, '')
+    return host === 'localhost' || host.slice(-10) === '.localhost' || host === '0.0.0.0'
+      || host === '::1' || host === '[::1]' || host.indexOf('127.') === 0
+  }
+  function localUrlFor(s) {
+    return prefersLocalHost() ? safePublicUrl(s.localUrl) : ''
+  }
   function rowActionSig(s) {
     var c = s.capabilities || {}
     return (c.canStart ? '1' : '0') + (c.canRestart ? '1' : '0') + (c.canStop ? '1' : '0')
-      + '|' + (safePublicUrl(s.publicUrl) || '')
+      + '|' + (safePublicUrl(s.publicUrl) || '') + '|' + localUrlFor(s)
   }
   function rowActionsHtml(s) {
     var c = s.capabilities || {}
@@ -337,8 +366,12 @@ const APP_SCRIPT = `
     var open = publicUrl
       ? '<a class="open-service-button" href="' + esc(publicUrl) + '" target="_blank" rel="noopener noreferrer">Open &#8599;</a>'
       : ''
-    if (!buttons && !open) return '—'
-    return (buttons ? '<span class="row-actions">' + buttons + '</span>' : '') + open
+    var localUrl = localUrlFor(s)
+    var local = localUrl
+      ? '<a class="local-link open-service-button" href="' + esc(localUrl) + '" target="_blank" rel="noopener noreferrer">Local &#8599;</a>'
+      : ''
+    if (!buttons && !open && !local) return '—'
+    return (buttons ? '<span class="row-actions">' + buttons + '</span>' : '') + open + local
   }
   function renderRowActions(cell, s) {
     if (!cell || !s) return
@@ -402,13 +435,12 @@ const APP_SCRIPT = `
     var linkedDot = s.dashboardUrl
       ? '<a class="service-row-link" href="' + esc(s.dashboardUrl) + '">' + dot + '</a>'
       : dot
-    var publicUrl = safePublicUrl(s.publicUrl)
     var cwd = s.cwd || ''
     return '<tr class="service-row" data-uid="' + esc(s.uid) + '"' + dashboardAttr + '>'
       + '<td>' + linkedDot + '</td>'
       + '<td>' + (s.dashboardUrl ? '<a class="service-row-link" href="' + esc(s.dashboardUrl) + '"><code>' + esc(displayId(s)) + '</code></a>' : '<code>' + esc(displayId(s)) + '</code>') + '</td>'
       + '<td>' + globalCell(s, s.host) + '</td>'
-      + '<td>' + globalCell(s, publicUrl || '—') + '</td>'
+      + '<td>' + globalCellHtml(s, addressCellHtml(s)) + '</td>'
       + '<td>' + (s.dashboardUrl ? '<a class="service-row-link" href="' + esc(s.dashboardUrl) + '"><code class="cwd-path" title="' + esc(cwd) + '">' + esc(compactPath(cwd) || '—') + '</code></a>' : '<code class="cwd-path" title="' + esc(cwd) + '">' + esc(compactPath(cwd) || '—') + '</code>') + '</td>'
       + '<td>' + globalCell(s, s.kind) + '</td>'
       + '<td>' + globalCell(s, s.upstream || (s.listener && s.listener.resolvedPort) || '-') + '</td>'
@@ -453,7 +485,21 @@ const APP_SCRIPT = `
     setText(idCell || cells[1], displayId(s))
     setText(globalCellNode(cells[2]), s.host)
     var safeUrl = safePublicUrl(s.publicUrl)
-    setText(globalCellNode(cells[3]), safeUrl || '—')
+    var publicNode = cells[3] && cells[3].querySelector('[data-url="public"]')
+    setText(publicNode || globalCellNode(cells[3]), safeUrl || '—')
+    var safeLocal = safePublicUrl(s.localUrl)
+    var localNode = cells[3] && cells[3].querySelector('[data-url="local"]')
+    if (safeLocal) {
+      if (!localNode && cells[3]) {
+        localNode = document.createElement('span')
+        localNode.className = 'local-url url-line'
+        localNode.setAttribute('data-url', 'local')
+        globalCellNode(cells[3]).appendChild(localNode)
+      }
+      if (localNode) setText(localNode, safeLocal)
+    } else if (localNode) {
+      localNode.remove()
+    }
     var cwd = cells[4] && cells[4].querySelector('.cwd-path')
     if (cwd) {
       setText(cwd, compactPath(s.cwd) || '—')
@@ -888,7 +934,9 @@ const APP_SCRIPT = `
       + '<h1 data-field="title">' + esc(displayId(s) || s.host) + '</h1>'
       + '<p class="meta">'
       + '<a class="open-link" data-field="open-link" target="_blank" rel="noopener noreferrer">Open service &#8599;</a>'
-      + '<span data-field="public-url"></span></p>'
+      + '<a class="hidden open-link" data-field="local-link" target="_blank" rel="noopener noreferrer">Open localhost &#8599;</a>'
+      + '<span data-field="public-url"></span>'
+      + '<span class="meta-local" data-field="local-url"></span></p>'
       + '<dl class="kv">'
       + '<dt>State</dt><dd data-field="state"><span class="dot ' + esc(s.state) + '"></span> '
       +   '<span data-field="state-text">' + esc(s.state) + '</span>'
@@ -925,6 +973,13 @@ const APP_SCRIPT = `
       else { link.classList.add('hidden'); link.removeAttribute('href') }
     }
     setText(field(detail, 'public-url'), url)
+    var localUrl = safePublicUrl(s.localUrl)
+    var localLink = field(detail, 'local-link')
+    if (localLink) {
+      if (localUrl) { localLink.setAttribute('href', localUrl); localLink.classList.remove('hidden') }
+      else { localLink.classList.add('hidden'); localLink.removeAttribute('href') }
+    }
+    setText(field(detail, 'local-url'), localUrl)
   }
   function patchRelationships(detail, relationships) {
     var region = detail.querySelector('[data-region="relationships"]')
@@ -1207,7 +1262,7 @@ export function renderDashboardHtml(options: RenderDashboardOptions): Response {
           <col style="width: 2.5rem">
           <col style="width: 11rem">
           <col style="width: 10rem">
-          <col style="width: 15rem">
+          <col style="width: 16rem">
           <col style="width: 20rem">
           <col style="width: 5.5rem">
           <col style="width: 9rem">
@@ -1216,7 +1271,7 @@ export function renderDashboardHtml(options: RenderDashboardOptions): Response {
           <col style="width: 7.5rem">
           <col style="width: 5rem">
           <col style="width: 12rem">
-          <col style="width: 14rem">
+          <col style="width: 16rem">
         </colgroup>
         <thead><tr><th></th><th>ID</th><th>Host</th><th>Public URL</th><th>CWD</th><th>Kind</th><th>Upstream / port</th><th>PID</th><th>Uptime</th><th>Idle</th><th>HTTP/WS</th><th>Registered</th><th>Actions</th></tr></thead>
         <tbody id="services-body"></tbody>

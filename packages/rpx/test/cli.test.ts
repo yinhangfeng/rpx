@@ -422,7 +422,7 @@ describe('offline selectors and normalized output', () => {
     expect(result.stderr).toContain('runtime unavailable')
     expect(JSON.parse(result.stdout)).toEqual([{
       uid: a, id: 'web', cwdKey: null, kind: 'managed', persistence: 'persistent', state: null,
-      cwd: rpxDir, to: 'web.localhost', listen: null, upstream: null, publicUrl: null, pid: null,
+      cwd: rpxDir, to: 'web.localhost', listen: null, upstream: null, publicUrl: null, localUrl: null, pid: null,
       idleTimeoutMs: null, activeConnections: null, dependsOn: null, dependsOnSelector: null,
       // Reported only for templated keys; a literal value is never echoed.
       envResolved: null,
