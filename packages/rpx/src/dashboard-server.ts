@@ -388,6 +388,14 @@ function lanUrls(port: number): string[] {
   return [...new Set(urls)]
 }
 
+/** URL host for a bound address: canonical loopback reads `localhost`, IPv6 is bracketed. */
+function urlHost(host: string): string {
+  const bare = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host
+  if (bare === '127.0.0.1' || bare === '::1' || bare.toLowerCase() === 'localhost')
+    return 'localhost'
+  return bare.includes(':') ? `[${bare}]` : bare
+}
+
 /**
  * Where the console binds and whether that socket carries TLS.
  *
@@ -539,10 +547,10 @@ export async function startManagementListener(deps: ManagementListenerDeps): Pro
         }
       }
       const urls = !target.tls
-        ? [`http://localhost:${actualPort}`]
+        ? [`http://${urlHost(target.hostname)}:${actualPort}`]
         : isWildcardBindAddress(target.hostname)
           ? lanUrls(actualPort)
-          : [`https://${target.hostname.includes(':') ? `[${target.hostname}]` : target.hostname}:${actualPort}`]
+          : [`https://${urlHost(target.hostname)}:${actualPort}`]
       if (target.tls && loopback)
         urls.push(`http://localhost:${actualPort}`)
       return {

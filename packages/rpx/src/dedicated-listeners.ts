@@ -89,18 +89,6 @@ export function listenerBindAddresses(target: Pick<ListenerTarget, 'resolvedAddr
   return [target.resolvedAddress, ...loopbackAliasesFor(target.resolvedAddress, target.port)]
 }
 
-/**
- * Host to put in a published loopback URL: `localhost` for the IPv4 alias,
- * `[::1]` for the IPv6 one (already bracketed, so it can be interpolated into a
- * URL). Undefined when the listener has no loopback alias of its own.
- */
-export function loopbackUrlHost(address: string | undefined, port?: ListenerTarget['port']): string | undefined {
-  const alias = loopbackAliasesFor(address, port)[0]
-  if (!alias)
-    return undefined
-  return alias === '::1' ? '[::1]' : 'localhost'
-}
-
 export async function normalizeListenerTarget(
   entry: Pick<RegistryEntry, 'listen' | 'upstreamPort' | 'listenPortStart'>,
   deps: ListenerTargetDeps = {},
