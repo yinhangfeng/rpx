@@ -407,6 +407,33 @@ describe('DedicatedListenerRegistry replacement', () => {
   })
 })
 
+describe('DedicatedListenerRegistry port reuse', () => {
+  it('closes the outgoing listener before rebinding the same port on a new address', async () => {
+    const registry = new DedicatedListenerRegistry()
+    const bound = new Set<string>()
+    const bind = async (target: ListenerTarget) => {
+      // A listener owns its own address and the loopback alias of its port, so
+      // rebinding the port elsewhere only works once the old handle is closed.
+      const keys = [`${target.resolvedAddress}:${target.resolvedPort}`, `127.0.0.1:${target.resolvedPort}`]
+      for (const key of keys) {
+        if (bound.has(key))
+          throw Object.assign(new Error('occupied'), { code: 'EADDRINUSE' })
+      }
+      for (const key of keys) bound.add(key)
+      return { target, close: () => { for (const key of keys) bound.delete(key) } }
+    }
+
+    const first = await registry.prepare('svc', { listen: { protocol: 'https', address: '10.0.0.2', port: 8443 } }, bind)
+    first.commit()
+    const second = await registry.prepare('svc', { listen: { protocol: 'https', address: '10.0.0.3', port: 8443 } }, bind)
+    second.commit()
+
+    expect(registry.get('svc')?.target.resolvedAddress).toBe('10.0.0.3')
+    expect([...bound].sort()).toEqual(['10.0.0.3:8443', '127.0.0.1:8443'])
+    registry.closeAll()
+  })
+})
+
 describe('DedicatedListenerRegistry', () => {
   it('returns a service-keyed snapshot of listeners that are currently bound', () => {
     const registry = new DedicatedListenerRegistry()

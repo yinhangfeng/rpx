@@ -68,6 +68,10 @@ const STYLE = `
   tr.service-row a { display: block; color: inherit; text-decoration: none }
   tr.service-row:hover { background: #12151b }
   .row-actions { display: flex; align-items: center; gap: .3rem }
+  /* Four controls (Start/Restart/Stop + Open + Local) do not fit on one line in
+    a fixed-width column; wrapping keeps the last one clickable. */
+  td.actions-cell { white-space: normal }
+  td.actions-cell .open-service-button { margin-left: .3rem }
   .row-action { padding: .15rem .45rem; font-size: 11px; white-space: nowrap; border-radius: 5px }
   .open-service-button {
     display: inline-flex !important; align-items: center; padding: .2rem .55rem;
@@ -1248,7 +1252,7 @@ export function renderDashboardHtml(options: RenderDashboardOptions): Response {
           <col style="width: 2.5rem">
           <col style="width: 11rem">
           <col style="width: 10rem">
-          <col style="width: 15rem">
+          <col style="width: 16rem">
           <col style="width: 20rem">
           <col style="width: 5.5rem">
           <col style="width: 9rem">
@@ -1257,7 +1261,7 @@ export function renderDashboardHtml(options: RenderDashboardOptions): Response {
           <col style="width: 7.5rem">
           <col style="width: 5rem">
           <col style="width: 12rem">
-          <col style="width: 14rem">
+          <col style="width: 16rem">
         </colgroup>
         <thead><tr><th></th><th>ID</th><th>Host</th><th>Public URL</th><th>CWD</th><th>Kind</th><th>Upstream / port</th><th>PID</th><th>Uptime</th><th>Idle</th><th>HTTP/WS</th><th>Registered</th><th>Actions</th></tr></thead>
         <tbody id="services-body"></tbody>

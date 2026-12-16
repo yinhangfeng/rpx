@@ -10,7 +10,7 @@ import type { DependencyEnvProjection } from './dependency-env'
 import type { RegistryEntry } from './registry'
 import type { SiteActivitySnapshot } from './site-activity'
 import type { AutoStartGate } from './site-supervisor'
-import { loopbackAliasesFor } from './dedicated-listeners'
+import { isLoopbackBindAddress, isWildcardBindAddress } from './dedicated-listeners'
 
 export type DashboardServiceState = 'sleeping' | 'starting' | 'running' | 'failed' | 'active'
 
@@ -193,14 +193,19 @@ export function publicUrlForEntry(entry: Pick<RegistryEntry, 'to' | 'listen'>): 
 
 /**
  * Loopback URL a browser on *this* machine should open. A dedicated listener
- * bound to a concrete LAN address also answers on `127.0.0.1:<port>` in plain
+ * bound to a concrete LAN address also answers on the loopback address in plain
  * HTTP — `localhost` needs no certificate and no TLS — so the local URL is
- * `http://localhost:<port>` and keeps working when the LAN address changes.
+ * `http://localhost:<port>` (`http://[::1]:<port>` for an IPv6 bind).
  *
- * Loopback and wildcard binds keep their configured protocol: the listener
- * itself already answers there, and its leaf names `localhost`.
- * Same-number listeners (`port: 'upstream'`) return undefined: that port is the
- * child process's own address, not something rpx can promise a URL for.
+ * A listener that already binds loopback *is* its own local URL, so there is
+ * nothing to publish twice; a wildcard bind keeps its configured protocol,
+ * which is still an improvement over `https://0.0.0.0:<port>`. Same-number
+ * listeners (`port: 'upstream'`) return undefined: that port is the child
+ * process's own address, not something rpx can promise a URL for.
+ *
+ * The URL is derived from `listen.localAddress`, i.e. from what actually
+ * bound. A listener whose alias bind lost to another process publishes nothing
+ * rather than a link that points at that other process.
  */
 export function localUrlForEntry(entry: Pick<RegistryEntry, 'to' | 'listen'>): string | undefined {
   if (entry.to)
@@ -211,9 +216,14 @@ export function localUrlForEntry(entry: Pick<RegistryEntry, 'to' | 'listen'>): s
   const { resolvedAddress, resolvedPort } = listener
   if (!resolvedAddress || resolvedPort === undefined)
     return undefined
-  if (loopbackAliasesFor(resolvedAddress, listener.port).length > 0)
-    return `http://localhost:${resolvedPort}`
-  return `${listener.protocol ?? 'https'}://localhost:${resolvedPort}`
+  if (isLoopbackBindAddress(resolvedAddress))
+    return undefined
+  const localAddress = listener.localAddress
+  if (localAddress)
+    return `http://${localAddress === '::1' ? '[::1]' : 'localhost'}:${resolvedPort}`
+  if (isWildcardBindAddress(resolvedAddress))
+    return `${listener.protocol ?? 'https'}://localhost:${resolvedPort}`
+  return undefined
 }
 
 function hostOf(entry: RegistryEntry, publicUrl?: string): string {
@@ -414,6 +424,8 @@ function isRelationshipTarget(value: unknown): value is DashboardRelationshipTar
     && typeof value.state === 'string' && DASHBOARD_STATES.includes(value.state as DashboardServiceState)
     && isOptionalString(value.id)
     && isOptionalString(value.siteUrl)
+    && isOptionalString(value.publicUrl)
+    && isOptionalString(value.localUrl)
     && isOptionalString(value.dashboardUrl)
     && isOptionalString(value.alias)
     && isOptionalString(value.cwd)
@@ -480,6 +492,8 @@ export function isSiteStatusDto(value: unknown): value is SiteStatusDto {
     && typeof value.state === 'string' && DASHBOARD_STATES.includes(value.state as DashboardServiceState)
     && (value.pid === null || typeof value.pid === 'number')
     && (value.registration === undefined || isRegistration(value.registration))
+    && isOptionalString(value.publicUrl)
+    && isOptionalString(value.localUrl)
     && isOptionalString(value.dashboardUrl)
     && (value.relationships === undefined || isRelationshipsDto(value.relationships))
     && (value.envResolved === undefined || isEnvResolution(value.envResolved))

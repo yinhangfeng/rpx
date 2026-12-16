@@ -33,13 +33,32 @@ const caps = { start: true, restart: true, stop: true, logs: true }
 describe('localUrlForEntry', () => {
   it('uses the plain-HTTP loopback alias of a LAN listener', () => {
     expect(localUrlForEntry({
-      listen: { protocol: 'https', address: 'auto', port: 'auto', resolvedAddress: '10.0.0.2', resolvedPort: 8443 },
+      listen: { protocol: 'https', address: 'auto', port: 'auto', resolvedAddress: '10.0.0.2', resolvedPort: 8443, localAddress: '127.0.0.1' },
     })).toBe('http://localhost:8443')
   })
 
-  it('keeps the configured protocol when the listener already binds loopback', () => {
+  it('publishes the IPv6 loopback alias for an IPv6 bind', () => {
+    expect(localUrlForEntry({
+      listen: { protocol: 'https', address: 'auto', port: 'auto', resolvedAddress: 'fd00::2', resolvedPort: 8443, localAddress: '::1' },
+    })).toBe('http://[::1]:8443')
+  })
+
+  it('publishes nothing when the alias never bound', () => {
+    // Another process owns 127.0.0.1:8443, so there is no local URL to promise.
+    expect(localUrlForEntry({
+      listen: { protocol: 'https', address: 'auto', port: 'auto', resolvedAddress: '10.0.0.2', resolvedPort: 8443 },
+    })).toBeUndefined()
+  })
+
+  it('has nothing to add for a listener that already binds loopback', () => {
     expect(localUrlForEntry({
       listen: { protocol: 'https', address: '127.0.0.1', port: 'auto', resolvedAddress: '127.0.0.1', resolvedPort: 8443 },
+    })).toBeUndefined()
+  })
+
+  it('keeps the configured protocol for a wildcard bind', () => {
+    expect(localUrlForEntry({
+      listen: { protocol: 'https', address: '0.0.0.0', port: 8443, resolvedAddress: '0.0.0.0', resolvedPort: 8443 },
     })).toBe('https://localhost:8443')
   })
 

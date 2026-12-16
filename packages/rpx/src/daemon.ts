@@ -1429,11 +1429,10 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       material = { cert: local.cert, key: local.key }
       dedicatedTls.set(address, material)
     }
+    // `localhost` needs no SNI entry of its own: the alias speaks plain HTTP and
+    // the default context already serves this leaf for any unmatched name.
     return buildListenerTls({
-      sni: [
-        { serverName: 'rpx.localhost', cert: material.cert, key: material.key } satisfies SniTlsEntry,
-        { serverName: 'localhost', cert: material.cert, key: material.key } satisfies SniTlsEntry,
-      ],
+      sni: [{ serverName: 'rpx.localhost', cert: material.cert, key: material.key } satisfies SniTlsEntry],
       defaultTls: material,
     })
   }
@@ -1661,14 +1660,30 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     // loopback port (a dev server on 127.0.0.1:5173 is the common case), and
     // that must not take the listener's own address down.
     const servers: Array<ReturnType<typeof Bun.serve>> = [Bun.serve({ ...options, tls, hostname: target.resolvedAddress })]
+    let localAddress: string | undefined
     for (const hostname of loopbackAliasesFor(target.resolvedAddress, target.port)) {
       try {
         servers.push(Bun.serve({ ...options, hostname }))
+        localAddress = hostname
       }
       catch (error) {
-        log.warn(`warning: ${hostname}:${target.resolvedPort} is taken (${(error as Error)?.message ?? error}); ${entryForUid(uid)?.id ?? uid} serves ${target.resolvedAddress}:${target.resolvedPort} only`)
+        const code = (error as NodeJS.ErrnoException)?.code
+        // Only an occupied (or unassignable) loopback address is survivable;
+        // anything else is a real resource problem and must surface.
+        if (code !== 'EADDRINUSE' && code !== 'EADDRNOTAVAIL') {
+          for (const server of servers) server.stop(false)
+          throw error
+        }
+        log.warn(`warning: ${hostname}:${target.resolvedPort} is unavailable (${code}); ${entryForUid(uid)?.id ?? uid} serves ${target.resolvedAddress}:${target.resolvedPort} only`)
       }
     }
+    // Record what actually bound: the published localhost URL is derived from
+    // this, so a squatter on the loopback port cannot make rpx advertise a
+    // link that points at some other process.
+    if (localAddress)
+      target.localAddress = localAddress
+    else
+      delete target.localAddress
     return { target, close: () => { for (const server of servers) server.stop(false) } }
   }
 
@@ -2312,7 +2327,7 @@ const controlInterval = onDemandEnabled ? setInterval(() => {
           startingServices.add(uid)
           acknowledgeReady = async () => {
             const site = await supervisor!.waitUntilRunning(uid)
-            const service = { ...entry, state: site.state, publicUrl: publicUrlForEntry(entry), localUrl: localUrlForEntry(entry) } as ServiceView
+            const service = { ...entry, state: site.state, publicUrl: publicUrlForEntry(entry) } as ServiceView
             await applyControlRequest({ controlDir, request, daemonInstanceId, service })
           }
           return

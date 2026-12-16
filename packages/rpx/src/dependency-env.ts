@@ -2,7 +2,7 @@ import type { DependencyRecordView } from './dependency-selectors'
 import type { ListenerTarget } from './registry'
 import type { ServiceUid } from './service-identity'
 import type { ResolvedDependency, SelectorDependency } from './types'
-import { isLoopbackBindAddress, isWildcardBindAddress, loopbackAliasesFor } from './dedicated-listeners'
+import { isLoopbackBindAddress, isWildcardBindAddress, selectLanIPv4 } from './dedicated-listeners'
 import { effectiveDependencyUids, resolveRawSelector } from './dependency-selectors'
 
 export type { DependencyRecordView } from './dependency-selectors'
@@ -88,12 +88,28 @@ interface NamedTarget {
  * and it survives a LAN address change. Loopback and wildcard binds already
  * answer locally and keep their configured protocol.
  */
-function localEndpoint(address: string, protocol: string, port: ListenerTarget['port']): { protocol: string, host: string } {
-  if (loopbackAliasesFor(address, port).length > 0)
-    return { protocol: 'http', host: 'localhost' }
+function localEndpoint(address: string, protocol: string, port: ListenerTarget['port'], localAddress?: string): { protocol: string, host: string } {
+  // Same-number listeners are the child process's own loopback port: rpx binds
+  // the configured address only, so there is no alias to point a URL at.
+  if (port === 'upstream')
+    return { protocol, host: address }
+  // The alias is used only when it actually bound, so a dependent service is
+  // never pointed at whatever process happens to own the loopback port.
+  if (localAddress)
+    return { protocol: 'http', host: localAddress === '::1' ? '[::1]' : 'localhost' }
   if (isLoopbackBindAddress(address) || isWildcardBindAddress(address))
     return { protocol, host: 'localhost' }
   return { protocol, host: address }
+}
+
+/** A wildcard bind has no address of its own; publish the LAN address instead. */
+function wildcardPublicHost(): string {
+  try {
+    return selectLanIPv4()
+  }
+  catch {
+    return 'localhost'
+  }
 }
 
 interface ResolvedTarget {
@@ -121,16 +137,17 @@ function resolveTarget(
   ?? (typeof listen.port === 'number' ? listen.port : undefined)
   if (!resolvedAddress || resolvedPort === undefined)
     return undefined
-  const endpoint = localEndpoint(resolvedAddress, listen.protocol ?? 'https', listen.port)
+  const endpoint = localEndpoint(resolvedAddress, listen.protocol ?? 'https', listen.port, listen.localAddress)
   const publicProtocol = listen.protocol ?? 'https'
-  const urlHost = resolvedAddress.includes(':') ? `[${resolvedAddress}]` : resolvedAddress
+  const publicHost = isWildcardBindAddress(resolvedAddress) ? wildcardPublicHost() : resolvedAddress
+  const urlHost = publicHost.includes(':') ? `[${publicHost}]` : publicHost
   return {
     uid: record.uid,
     protocol: endpoint.protocol,
     host: endpoint.host,
     port: resolvedPort,
     publicUrl: `${publicProtocol}://${urlHost}:${resolvedPort}`,
-    publicHost: resolvedAddress,
+    publicHost,
   }
 }
 

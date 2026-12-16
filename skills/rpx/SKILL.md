@@ -98,11 +98,13 @@ rpx logs --uid <uid> --lines 50
 所有受管服务都需要 hostname 或专用 listener。省略 `to` 时用专用监听器，默认
 loopback HTTPS、自动端口；hostname 与 `listen` 互斥。需要局域网分享时显式选
 listener 地址并回读结果：绑定到具体 LAN 地址的 listener 会在同一端口上额外
-用明文 HTTP 应答 `localhost`/`127.0.0.1`（即 `http://localhost:<port>`，不需要
-证书；loopback 端口被占用时只保留 LAN 地址并告警；`port: 'upstream'` 由子进程
-占用 loopback，不做别名）。`${dep.url}`、`sites`/`inspect` 与 Dashboard 都会
-给出这个 localhost URL。旧的 `--replace`、`--unique-by` 与 process-only
-`--no-listen` 不可用，按当前 `--help` 选择受支持的参数。
+用明文 HTTP 应答同族 loopback 地址（IPv4 即 `http://localhost:<port>`，不需要
+证书；自动端口会同时避开两个地址，固定/持久端口若 loopback 已被别的进程占用
+则只告警并继续用自身地址，此时**不发布** localhost URL；`port: 'upstream'` 由
+子进程占用 loopback，不做别名）。别名真正绑定成功时，`${dep.url}`、
+`sites`/`inspect` 的 `localUrl` 与 Dashboard 才给出这个 localhost URL；
+要对外地址用 `${dep.publicUrl}`/`${dep.publicHost}`。旧的 `--replace`、
+`--unique-by` 与 process-only `--no-listen` 不可用，按当前 `--help` 选择受支持的参数。
 
 ## 配置与依赖
 

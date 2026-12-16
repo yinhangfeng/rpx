@@ -272,7 +272,7 @@ managed/static conversion preserves uid.
 Tables normally show eight-character uids, extending them on collision.
 `sites --long` and `sites --json` show full uids; JSON includes `id`, `cwdKey`,
 `kind`, `persistence`, `state`, `cwd`, `to`, `listen`, `upstream`, `publicUrl`,
-`pid`, `idleTimeoutMs`, and `activeConnections`, plus `dependsOn` (each edge's
+`localUrl`, `pid`, `idleTimeoutMs`, and `activeConnections`, plus `dependsOn` (each edge's
 alias, target uid, target `cwd`/`cwdKey` and state, or `pending` when the target
 left the registry) and `envResolved` (which env templates injected a value, which
 rendered empty, which keys were dropped because no alias was bound, and
@@ -284,9 +284,12 @@ unavailable, persistent definitions still list, runtime fields are unavailable
 (null in JSON), and a warning explains that ephemeral services are omitted.
 
 Lifecycle commands `register`, `start`, `stop`, `restart`, and `unregister`
-use `publicUrl` for the client-facing rpx address in `--json` output. Config
-batch rows use the same field. `publicUrl` is `null` when no public address is
-known. The former command-result field `url` has been removed; this does not
+use `publicUrl` for the client-facing rpx address in `--json` output, and
+`localUrl` for the loopback URL a browser on this machine should open. Config
+batch rows use the same fields. Both are `null` when the address is not known:
+`publicUrl` before a listener resolved, `localUrl` when the listener has no
+loopback alias (a loopback or same-number listener, or a loopback port another
+process already owns). The former command-result field `url` has been removed; this does not
 change `sites --json.publicUrl`, dependency templates such as `${api.url}`, or
 upstream target objects.
 

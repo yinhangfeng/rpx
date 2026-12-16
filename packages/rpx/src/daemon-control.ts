@@ -225,11 +225,12 @@ function isNonNegativeFiniteNumber(value: unknown): value is number {
 }
 
 function isListenerTarget(value: unknown): boolean {
-  if (!isPlainObject(value) || !hasOnlyKeys(value, ['protocol', 'address', 'port', 'resolvedAddress', 'resolvedPort'])) return false
+  if (!isPlainObject(value) || !hasOnlyKeys(value, ['protocol', 'address', 'port', 'resolvedAddress', 'resolvedPort', 'localAddress'])) return false
   return (value.protocol === undefined || value.protocol === 'http' || value.protocol === 'https')
     && (value.address === undefined || value.address === 'auto' || (typeof value.address === 'string' && value.address.length > 0))
     && (value.port === undefined || value.port === 'auto' || value.port === 'upstream' || isPort(value.port))
     && (value.resolvedAddress === undefined || (typeof value.resolvedAddress === 'string' && value.resolvedAddress.length > 0))
+    && (value.localAddress === undefined || (typeof value.localAddress === 'string' && value.localAddress.length > 0))
     && (value.resolvedPort === undefined || isPort(value.resolvedPort))
 }
 
@@ -306,14 +307,13 @@ function isLoadBalancer(value: unknown): boolean {
     && (value.healthCheck === undefined || isHealthCheck(value.healthCheck))
 }
 
-const SERVICE_VIEW_KEYS = ['uid', 'kind', 'persistence', 'id', 'to', 'cwd', 'cwdKey', 'from', 'path', 'pathRewrites', 'cleanUrls', 'changeOrigin', 'imgx', 'static', 'auth', 'loadBalancer', 'command', 'serviceType', 'env', 'idleTimeoutMs', 'checkCwdOnIdle', 'upstreamPort', 'routes', 'selfRegisters', 'listen', 'listenPortStart', 'dependsOn', 'dependsOnSelector', 'pid', 'sleepingSinceAt', 'generation', 'createdAt', 'state', 'publicUrl', 'localUrl'] as const
+const SERVICE_VIEW_KEYS = ['uid', 'kind', 'persistence', 'id', 'to', 'cwd', 'cwdKey', 'from', 'path', 'pathRewrites', 'cleanUrls', 'changeOrigin', 'imgx', 'static', 'auth', 'loadBalancer', 'command', 'serviceType', 'env', 'idleTimeoutMs', 'checkCwdOnIdle', 'upstreamPort', 'routes', 'selfRegisters', 'listen', 'listenPortStart', 'dependsOn', 'dependsOnSelector', 'pid', 'sleepingSinceAt', 'generation', 'createdAt', 'state', 'publicUrl'] as const
 
 function isServiceView(value: unknown): value is ServiceView {
   if (!isPlainObject(value) || !hasOnlyKeys(value, SERVICE_VIEW_KEYS))
     return false
   const common = isUid(value.uid)
     && (value.publicUrl === undefined || (typeof value.publicUrl === 'string' && /^https?:\/\/[^\s]+$/.test(value.publicUrl)))
-    && (value.localUrl === undefined || (typeof value.localUrl === 'string' && /^https?:\/\/[^\s]+$/.test(value.localUrl)))
     && (value.kind === 'managed' || value.kind === 'static')
     && (value.persistence === 'persistent' || value.persistence === 'ephemeral')
     && typeof value.generation === 'number' && Number.isInteger(value.generation) && value.generation > 0

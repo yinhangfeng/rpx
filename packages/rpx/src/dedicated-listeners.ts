@@ -3,6 +3,7 @@ import type { ListenerTarget, RegistryEntry } from './registry'
 import * as fsp from 'node:fs/promises'
 import { isIP } from 'node:net'
 import { networkInterfaces } from 'node:os'
+import { canonicalIp } from './cert-inspect'
 import { findAvailablePort, isPortInUse } from './port-manager'
 import { descendantPids } from './proc-tree'
 
@@ -25,14 +26,38 @@ export function selectLanIPv4(interfaces: NodeJS.Dict<NetworkInterfaceInfo[]> = 
   return candidates[0]!
 }
 
+/**
+ * Bind addresses arrive the way an operator types them: `[fd00::5]`,
+ * `LOCALHOST.`, `0:0:0:0:0:0:0:0`. Normalize before classifying so none of
+ * those spellings turns into a spurious alias bind (and a spurious warning).
+ */
+function normalizeBindAddress(address: string): string {
+  let value = address.trim().toLowerCase()
+  if (value.startsWith('[') && value.endsWith(']'))
+    value = value.slice(1, -1)
+  if (value.endsWith('.'))
+    value = value.slice(0, -1)
+  return value
+}
+
 /** A wildcard bind already answers on every local address, loopback included. */
 export function isWildcardBindAddress(address: string): boolean {
-  return address === '' || address === '0.0.0.0' || address === '::' || address === '[::]'
+  const value = normalizeBindAddress(address)
+  if (value === '' || value === '0.0.0.0')
+    return true
+  return isIP(value) === 6 && canonicalIp(value) === canonicalIp('::')
 }
 
 /** A loopback bind already answers on `localhost`; there is nothing to alias. */
 export function isLoopbackBindAddress(address: string): boolean {
-  return address === 'localhost' || address === '::1' || address === '[::1]' || /^127\./.test(address)
+  const value = normalizeBindAddress(address)
+  if (value === 'localhost' || /^127\./.test(value))
+    return true
+  if (isIP(value) !== 6)
+    return false
+  const canonical = canonicalIp(value)
+  // `::1`, and the IPv4-mapped `::ffff:127.0.0.1` spelling of the same address.
+  return canonical === canonicalIp('::1') || canonical.startsWith('0:0:0:0:0:ffff:7f')
 }
 
 /**
@@ -54,7 +79,7 @@ export function loopbackAliasesFor(address: string | undefined, port?: ListenerT
     return []
   if (isWildcardBindAddress(address) || isLoopbackBindAddress(address))
     return []
-  return isIP(address) === 6 ? ['::1'] : ['127.0.0.1']
+  return isIP(normalizeBindAddress(address)) === 6 ? ['::1'] : ['127.0.0.1']
 }
 
 /** Every local address one listener occupies for its port, bind address first. */
@@ -62,6 +87,18 @@ export function listenerBindAddresses(target: Pick<ListenerTarget, 'resolvedAddr
   if (!target.resolvedAddress)
     return []
   return [target.resolvedAddress, ...loopbackAliasesFor(target.resolvedAddress, target.port)]
+}
+
+/**
+ * Host to put in a published loopback URL: `localhost` for the IPv4 alias,
+ * `[::1]` for the IPv6 one (already bracketed, so it can be interpolated into a
+ * URL). Undefined when the listener has no loopback alias of its own.
+ */
+export function loopbackUrlHost(address: string | undefined, port?: ListenerTarget['port']): string | undefined {
+  const alias = loopbackAliasesFor(address, port)[0]
+  if (!alias)
+    return undefined
+  return alias === '::1' ? '[::1]' : 'localhost'
 }
 
 export async function normalizeListenerTarget(
@@ -151,13 +188,17 @@ export function assertNoDedicatedListenerConflicts(entries: RegistryEntry[]): vo
     const address = entry.listen.resolvedAddress ?? entry.listen.address ?? 'auto'
     const port = entry.listen.resolvedPort ?? entry.listen.port
     if (typeof port !== 'number') continue
-    const key = `${address}:${port}`
-    const owner = claimed.get(key)
     const uid = entry.uid ?? entry.id
-    if (!uid) throw new Error(`dedicated listener ${key} requires uid or id`)
-    if (owner && owner !== uid)
-      throw new Error(`dedicated listener conflict on ${key}: ${owner}, ${uid}`)
-    claimed.set(key, uid)
+    if (!uid) throw new Error(`dedicated listener ${address}:${port} requires uid or id`)
+    // Every address the listener occupies counts, loopback alias included:
+    // two listeners on different LAN addresses still collide on 127.0.0.1.
+    for (const host of listenerBindAddresses({ resolvedAddress: address, port: entry.listen.port })) {
+      const key = `${host}:${port}`
+      const owner = claimed.get(key)
+      if (owner && owner !== uid)
+        throw new Error(`dedicated listener conflict on ${key}: ${owner}, ${uid}`)
+      claimed.set(key, uid)
+    }
   }
 }
 
@@ -221,10 +262,18 @@ export class DedicatedListenerRegistry {
     }
     const unchanged = old && target && old.target.protocol === target.protocol
       && old.target.resolvedAddress === target.resolvedAddress && old.target.resolvedPort === target.resolvedPort
-    if (unchanged) return { target, commit: () => { old.target = target! }, rollback: async () => {} }
-    const sameSocket = old && target && old.target.resolvedAddress === target.resolvedAddress && old.target.resolvedPort === target.resolvedPort
+    if (unchanged) {
+      // Same socket, same alias: the normalized target is rebuilt from the
+      // request, so carry the bound-alias fact over instead of dropping it.
+      target!.localAddress = old.target.localAddress
+      return { target, commit: () => { old.target = target! }, rollback: async () => {} }
+    }
+    // Reusing the port means the outgoing handle still holds the loopback alias
+    // of that port, so the replacement cannot bind until it is closed — an
+    // address change keeps the port and would otherwise lose the alias forever.
+    const reusesPort = old && target && old.target.resolvedPort === target.resolvedPort
     let candidate: DedicatedListenerHandle | undefined
-    if (sameSocket) old.close()
+    if (reusesPort) old.close()
     try {
       if (target) candidate = await bind(target)
     }
@@ -243,7 +292,16 @@ export class DedicatedListenerRegistry {
         target = fallback
       }
       else {
-        if (sameSocket) this.listeners.set(uid, await bind(old.target))
+        if (reusesPort) {
+          try {
+            this.listeners.set(uid, await bind(old.target))
+          }
+          catch {
+            // The old socket is gone and the restore failed: leave no handle
+            // behind, or the reconciler would treat the dead listener as bound.
+            this.listeners.delete(uid)
+          }
+        }
         throw error
       }
     }
@@ -255,13 +313,13 @@ export class DedicatedListenerRegistry {
         finished = true
         if (candidate) this.listeners.set(uid, candidate)
         else this.listeners.delete(uid)
-        if (old && !sameSocket) old.close()
+        if (old && !reusesPort) old.close()
       },
       rollback: async () => {
         if (finished) return
         finished = true
         candidate?.close()
-        if (sameSocket) this.listeners.set(uid, await bind(old.target))
+        if (reusesPort) this.listeners.set(uid, await bind(old.target))
       },
     }
   }

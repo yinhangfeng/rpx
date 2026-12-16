@@ -102,6 +102,13 @@ dev certificate has to be trusted. Use `publicUrl`/`publicHost` when the
 consumer must reach the listener exactly as published — a remote client, a phone
 on the same LAN, or an app that has to print the URL a user will open.
 
+> Upgrading from a release before the loopback alias: `${alias.url}` for a
+> listener bound to a LAN address used to render `https://<lan-ip>:<port>`. It
+> now renders `http://localhost:<port>`, and falls back to the configured
+> address when that alias is not bound. Switch to `${alias.publicUrl}` if a
+> consumer whitelists the LAN origin, registers an OAuth callback on the LAN IP,
+> or pins a TLS-only client.
+
 An alias that only appears in a template is a soft binding — a runtime
 `--depends-on` may bind it, and when it does not, the whole-value template
 renders `''` so the dev server falls back to its own default. The `?` form
@@ -138,13 +145,17 @@ as CLI `--`. Without `to`, the default dedicated listener is HTTPS on
 `127.0.0.1:auto`. Hostname and listener settings are mutually exclusive.
 `listenPortStart` applies only to `port: 'auto'`; a fixed listener port and
 start port cannot be combined. A listener bound to a concrete LAN address
-(`address: 'auto'` or an explicit IP) also answers on `127.0.0.1:<port>` in
-plain HTTP, so `https://<lan-ip>:<port>` and `http://localhost:<port>` reach the
-same site on one port — `localhost` needs no certificate and no TLS. The
-loopback bind is best-effort and skipped for `port: 'upstream'`, where the child
-process owns the loopback port; `${dep.url}`, `sites`/`inspect` output and the
-Dashboard all publish that localhost URL next to the public one. Process-only
-`listen: false` and `--no-listen` are not supported. This collection contains
+(`address: 'auto'` or an explicit IP) also answers on the loopback address of
+the same family (`127.0.0.1`, `::1` for an IPv6 bind) in plain HTTP, so
+`https://<lan-ip>:<port>` and `http://localhost:<port>` reach the same site on
+one port — `localhost` needs no certificate and no TLS. The loopback bind is
+skipped for `port: 'upstream'`, where the child process owns the loopback port,
+and an automatic port is picked free on both addresses. A persisted or fixed
+port keeps its number, so if another process already owns the loopback side rpx
+warns and keeps serving its own address; the localhost URL (`sites`/`inspect`
+`localUrl`, the Dashboard, `${dep.url}`) is published only when that bind
+actually succeeded. Process-only `listen: false` and `--no-listen` are not
+supported. This collection contains
 managed command items; static routes use `register --from ... --to ...` or the
 library proxy configuration.
 

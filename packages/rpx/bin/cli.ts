@@ -457,7 +457,6 @@ async function managementSelector(token: string | undefined, opts: ServiceOption
 }
 
 function localUrl(service: ServiceView): string | undefined {
-  if (service.localUrl) return service.localUrl
   return localUrlForEntry(service)
 }
 
@@ -1437,7 +1436,7 @@ cli.run().catch((error: unknown) => {
   const message = error instanceof Error ? error.message : String(error)
   if (rawArgs.includes('--json')) {
     const verb = ['start', 'register', 'stop', 'restart', 'unregister'].includes(rawArgs[0] ?? '') ? rawArgs[0] as CommandJson['verb'] : undefined
-    console.log(JSON.stringify({ ok: false, ...(verb ? { verb, publicUrl: null } : {}), code: (error as { code?: string })?.code ?? null, message }, null, 2))
+    console.log(JSON.stringify({ ok: false, ...(verb ? { verb, publicUrl: null, localUrl: null } : {}), code: (error as { code?: string })?.code ?? null, message }, null, 2))
     process.exit(1)
   }
   console.error(message)
