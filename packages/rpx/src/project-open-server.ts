@@ -96,7 +96,7 @@ export function createProjectOpenHandler(options: {
     if (request.method !== 'GET')
       return new Response(null, { status: 405, headers: { ...COMMON_HEADERS, allow: 'GET' } })
     for (const key of url.searchParams.keys()) {
-      if (!['path', 'ref', 'root', 'target'].includes(key) || url.searchParams.getAll(key).length > 1)
+      if (!['path', 'ref', 'root', 'target', 'local'].includes(key) || url.searchParams.getAll(key).length > 1)
         return json({ ok: false, reason: 'invalid-request' }, 400)
     }
     const config = url.searchParams.get('path')
@@ -135,8 +135,14 @@ export function createProjectOpenHandler(options: {
         return json({ ok: false, reason: 'failed', message: 'the config site has no persistent identity to register' }, 502)
       // Follow the origin the console was opened with: a loopback page keeps the
       // browser on loopback (no dev CA), a LAN page keeps the LAN address (from
-      // a phone, `localhost` would name the phone).
-      const base = (isLoopbackBindAddress(url.hostname) ? await localUrlFor(site.uid) : undefined) ?? await publicUrlFor(site.uid)
+      // a phone, `localhost` would name the phone). The page knows its own origin
+      // and says so with `local`; `Host` is only the fallback, because a reverse
+      // proxy in front of the console may have rewritten it.
+      const requestedLocal = url.searchParams.get('local')
+      if (requestedLocal !== null && requestedLocal !== '0' && requestedLocal !== '1')
+        return json({ ok: false, reason: 'invalid-request', message: 'local must be 0 or 1.' }, 400)
+      const preferLocal = requestedLocal === null ? isLoopbackBindAddress(url.hostname) : requestedLocal === '1'
+      const base = (preferLocal ? await localUrlFor(site.uid) : undefined) ?? await publicUrlFor(site.uid)
       if (!base)
         return json({ ok: false, reason: 'failed', message: 'the registered service has no public URL yet' }, 502)
       const location = target === undefined ? `${base}/` : `${base}${target}`

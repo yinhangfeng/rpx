@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test'
-import { prefersLocalOrigin, projectRowLinks } from '../src/project-view-client'
+import { prefersLocalOrigin, projectOpenLink, projectRowLinks } from '../src/project-view-client'
 
 const row = {
   ref: 'web',
@@ -56,5 +56,19 @@ describe('projectRowLinks', () => {
     )
     expect(links.preview).toContain('/open?')
     expect(links.preview).toContain('ref=web')
+    // The page states its own origin so a proxy-rewritten Host cannot flip it.
+    expect(links.preview).toContain('local=1')
+  })
+
+  it('marks the /open entry as remote when the page is not on loopback', () => {
+    const links = projectRowLinks(
+      { ref: 'web', publicUrl: null, dashboardUrl: null, localUrl: null, localDashboardUrl: null },
+      { config: '/work/rpx.config.ts' },
+      '/open',
+      '/__rpx__/',
+      false,
+    )
+    expect(links.preview).not.toContain('local=1')
+    expect(projectOpenLink('/open', '/work/rpx.config.ts', 'web', '/__rpx__/', true)).toContain('local=1')
   })
 })

@@ -146,6 +146,21 @@ describe('project open entry', () => {
     expect(response?.headers.get('location')).toBe('https://10.0.0.2:8200/orders')
   })
 
+  it('lets the page state its own origin, because a proxy may rewrite Host', async () => {
+    const { handler } = handlerFor({ sites: () => [registeredSite()], publicUrl: 'https://10.0.0.2:8200', localUrl: 'http://localhost:8200' })
+    // A loopback page behind a proxy whose Host is the LAN address.
+    const local = await handler(open(`${query()}&local=1`, undefined, '10.0.0.2:7777'))
+    expect(local?.headers.get('location')).toBe('http://localhost:8200/')
+    // A remote page behind a proxy that rewrote Host to loopback.
+    const remote = await handler(open(`${query()}&local=0`, undefined, 'localhost:7777'))
+    expect(remote?.headers.get('location')).toBe('https://10.0.0.2:8200/')
+  })
+
+  it('rejects a local flag that is not 0 or 1', async () => {
+    const { handler } = handlerFor({ sites: () => [registeredSite()], publicUrl: 'https://10.0.0.2:8200' })
+    expect((await handler(open(`${query()}&local=2`)))?.status).toBe(400)
+  })
+
   it('falls back to the published listener when no loopback alias exists', async () => {
     const { handler } = handlerFor({ sites: () => [registeredSite()], publicUrl: 'https://10.0.0.2:8200' })
     const response = await handler(open(query(), undefined, 'localhost:7777'))

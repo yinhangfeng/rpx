@@ -111,7 +111,7 @@ export function projectRowIdentity(row: ProjectViewRow): string {
  * 甚至未登记时也成立。只接受同源路径和合法的 ref，避免把页面变成跳板。
  * `target` 是落地后的站点内路径（例如服务面板），校验规则与服务端入口一致。
  */
-export function projectOpenLink(openPath: string, configPath: string, ref: string, target?: string): string | null {
+export function projectOpenLink(openPath: string, configPath: string, ref: string, target?: string, preferLocal = false): string | null {
   if (!openPath.startsWith('/') || openPath.startsWith('//') || /[\u0000-\u0020\\#?]/.test(openPath))
     return null
   if (!configPath.startsWith('/') || configPath.startsWith('//') || !ref || /[\u0000-\u0020\\#?]/.test(ref))
@@ -123,6 +123,10 @@ export function projectOpenLink(openPath: string, configPath: string, ref: strin
   url.searchParams.set('ref', ref)
   if (target !== undefined)
     url.searchParams.set('target', target)
+  // State the page's own origin: `Host` can be rewritten by a proxy in front of
+  // the console, and then the server would pick the wrong address family.
+  if (preferLocal)
+    url.searchParams.set('local', '1')
   return `${url.pathname}${url.search}`
 }
 
@@ -192,8 +196,8 @@ export function projectRowLinks(
   panelPath: string = DEFAULT_PANEL_PATH,
   preferLocal = false,
 ): ProjectRowLinks {
-  const open = row.ref !== null && project !== null ? projectOpenLink(openPath, project.config, row.ref) : null
-  const panelEntry = row.ref !== null && project !== null ? projectOpenLink(openPath, project.config, row.ref, panelPath) : null
+  const open = row.ref !== null && project !== null ? projectOpenLink(openPath, project.config, row.ref, undefined, preferLocal) : null
+  const panelEntry = row.ref !== null && project !== null ? projectOpenLink(openPath, project.config, row.ref, panelPath, preferLocal) : null
   const site = preferLocal ? safeProjectLink(row.localUrl) ?? safeProjectLink(row.publicUrl) : safeProjectLink(row.publicUrl)
   const panel = preferLocal ? safeProjectLink(row.localDashboardUrl) ?? safeProjectLink(row.dashboardUrl) : safeProjectLink(row.dashboardUrl)
   return { preview: site ?? open, panel: panel ?? panelEntry, open }
