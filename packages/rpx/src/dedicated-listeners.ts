@@ -1,8 +1,9 @@
 import type { NetworkInterfaceInfo } from 'node:os'
 import type { ListenerTarget, RegistryEntry } from './registry'
 import * as fsp from 'node:fs/promises'
+import { isIP } from 'node:net'
 import { networkInterfaces } from 'node:os'
-import { findAvailablePort } from './port-manager'
+import { findAvailablePort, isPortInUse } from './port-manager'
 import { descendantPids } from './proc-tree'
 
 // `feth` is macOS "fake ethernet" (virtualization/network-extension plumbing);
@@ -24,6 +25,45 @@ export function selectLanIPv4(interfaces: NodeJS.Dict<NetworkInterfaceInfo[]> = 
   return candidates[0]!
 }
 
+/** A wildcard bind already answers on every local address, loopback included. */
+export function isWildcardBindAddress(address: string): boolean {
+  return address === '' || address === '0.0.0.0' || address === '::' || address === '[::]'
+}
+
+/** A loopback bind already answers on `localhost`; there is nothing to alias. */
+export function isLoopbackBindAddress(address: string): boolean {
+  return address === 'localhost' || address === '::1' || address === '[::1]' || /^127\./.test(address)
+}
+
+/**
+ * Loopback address a listener has to answer on *in addition to* its own bind
+ * address, so `https://localhost:<port>` reaches the same service on the same
+ * port as `https://<lan-ip>:<port>`.
+ *
+ * The shared gateway binds a wildcard and the Dashboard binds `0.0.0.0`, so
+ * both already answer on loopback. A dedicated listener binds exactly one
+ * address, which used to leave `localhost` — the host a browser tab or an OAuth
+ * redirect URI hardcodes far more often than a LAN IP — refusing connections.
+ *
+ * Returns `[]` for loopback and wildcard binds, and for same-number listeners
+ * (`port: 'upstream'`): there the child process owns the loopback port itself,
+ * so rpx must not bind it (see {@link assertSameNumberUpstreamIsLoopback}).
+ */
+export function loopbackAliasesFor(address: string | undefined, port?: ListenerTarget['port']): string[] {
+  if (!address || port === 'upstream')
+    return []
+  if (isWildcardBindAddress(address) || isLoopbackBindAddress(address))
+    return []
+  return isIP(address) === 6 ? ['::1'] : ['127.0.0.1']
+}
+
+/** Every local address one listener occupies for its port, bind address first. */
+export function listenerBindAddresses(target: Pick<ListenerTarget, 'resolvedAddress' | 'port'>): string[] {
+  if (!target.resolvedAddress)
+    return []
+  return [target.resolvedAddress, ...loopbackAliasesFor(target.resolvedAddress, target.port)]
+}
+
 export async function normalizeListenerTarget(
   entry: Pick<RegistryEntry, 'listen' | 'upstreamPort' | 'listenPortStart'>,
   deps: ListenerTargetDeps = {},
@@ -39,7 +79,7 @@ export async function normalizeListenerTarget(
     ? port
     : port === 'upstream'
     ? entry.upstreamPort!
-    : await (deps.pickPort ?? findAvailablePort)(entry.listenPortStart ?? deps.listenPortStart ?? 8443, resolvedAddress))
+    : await pickPortFreeOnLoopback(entry.listenPortStart ?? deps.listenPortStart ?? 8443, resolvedAddress, port, deps))
   return { protocol, address, port, resolvedAddress, resolvedPort }
 }
 
@@ -56,7 +96,42 @@ export interface DedicatedListenerSnapshot {
 export interface ListenerTargetDeps {
   selectAddress?: () => string
   pickPort?: (preferred: number, host?: string) => Promise<number>
+  /** Probe used to keep an automatic port free on the loopback alias too. */
+  isPortBusy?: (port: number, host: string) => Promise<boolean>
   listenPortStart?: number
+}
+
+/**
+ * Pick the automatic port so it is free on the loopback alias as well, not just
+ * on the LAN address. Otherwise a dev server already squatting on
+ * `127.0.0.1:<port>` would make the alias bind fail while the LAN address looks
+ * perfectly available.
+ *
+ * Best-effort by design: an injected picker that cannot advance past a busy
+ * port returns the last candidate, and the bind path then warns instead of
+ * failing the listener.
+ */
+async function pickPortFreeOnLoopback(
+  startPort: number,
+  address: string,
+  port: ListenerTarget['port'],
+  deps: ListenerTargetDeps,
+): Promise<number> {
+  const pick = deps.pickPort ?? findAvailablePort
+  const alias = loopbackAliasesFor(address, port)[0]
+  let chosen = await pick(startPort, address)
+  if (!alias)
+    return chosen
+  const busy = deps.isPortBusy ?? ((candidate: number, host: string) => isPortInUse(candidate, host))
+  for (let attempt = 0; attempt < 10 && chosen < 65535; attempt++) {
+    if (!(await busy(chosen, alias)))
+      return chosen
+    const next = await pick(chosen + 1, address)
+    if (next <= chosen)
+      break
+    chosen = next
+  }
+  return chosen
 }
 
 export interface PreparedListener {

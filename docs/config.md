@@ -129,7 +129,12 @@ A string `command` runs through `sh -c`; use an array for the same literal argv
 as CLI `--`. Without `to`, the default dedicated listener is HTTPS on
 `127.0.0.1:auto`. Hostname and listener settings are mutually exclusive.
 `listenPortStart` applies only to `port: 'auto'`; a fixed listener port and
-start port cannot be combined. Process-only `listen: false` and `--no-listen`
+start port cannot be combined. A listener bound to a concrete LAN address
+(`address: 'auto'` or an explicit IP) also answers on the matching loopback
+address on the same port, so `https://localhost:<port>` and
+`https://<lan-ip>:<port>` reach the same site; the loopback bind is best-effort
+and skipped for `port: 'upstream'`, where the child process owns the loopback
+port. Process-only `listen: false` and `--no-listen`
 are not supported. This collection contains managed command items; static routes
 use `register --from ... --to ...` or the library proxy configuration.
 

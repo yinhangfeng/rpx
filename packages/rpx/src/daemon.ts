@@ -50,7 +50,7 @@ import { buildGlobalStatus, buildSiteStatus, normalizeState, publicUrlForEntry }
 import { projectDependencyEnv } from './dependency-env'
 import { isValidDependencyAlias, parseDependencyValue, serializeSelector } from './dependency-selectors'
 import { resolveDependencyRefs, sameDependencyEdges } from './dependencies'
-import { DedicatedListenerRegistry } from './dedicated-listeners'
+import { DedicatedListenerRegistry, listenerBindAddresses } from './dedicated-listeners'
 import { promoteDependencySelectors } from './dependencies'
 import { effectiveDependencyUids, parseDependencySelector, resolveRawSelector, resolveSelector } from './dependency-selectors'
 import { reconcileStaleDevelopmentDns, syncDevelopmentDnsFromRegistry, tearDownDevelopmentDns } from './dns'
@@ -58,7 +58,7 @@ import { chownToInvokingUser } from './file-owner'
 import { matchesWildcard, reactiveIssuanceAllowed } from './host-match'
 import { buildHostRoutes, matchHostList, matchHostRoute, normalizePathPrefix } from './host-routes'
 import { removeStaleRpxHosts } from './hosts'
-import { buildRegistryTlsProxyOptions, canonicalRpxCaDir, certIncludesSanHostnames, certIncludesSanIps, checkExistingCertificates, clearSslConfigCache, devSslToSniEntries, generateCertificate, SHARED_DEV_HOST_CERT_PATH } from './https'
+import { buildRegistryTlsProxyOptions, canonicalRpxCaDir, certIncludesSanHostnames, certIncludesSanIps, checkExistingCertificates, clearSslConfigCache, devSslToSniEntries, generateCertificate, localMachineIps, SHARED_DEV_HOST_CERT_PATH } from './https'
 import { resolveImgx } from './imgx'
 import { createUpstreamPool, primaryUpstreamUrl, resolveUpstreamUrls, startHealthChecks, stopHealthChecks } from './load-balancer'
 import { ensureLocalCa, resolveLocalCaConfig } from './local-ca'
@@ -1415,12 +1415,23 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     if (!material) {
       dedicatedTlsIps.add(address)
       const dir = path.join(rpxDir, 'dedicated-ca')
-      const local = await ensureLocalCa({ dir, rootCaDir, hosts: ['rpx.localhost'], ips: [...dedicatedTlsIps] }, { verbose })
+      // A listener answers on its own address *and* on the loopback alias, and
+      // an IP-literal URL sends no SNI, so the default context has to match both
+      // the `localhost` name and every loopback/LAN address of this box.
+      const local = await ensureLocalCa({
+        dir,
+        rootCaDir,
+        hosts: ['rpx.localhost', 'localhost'],
+        ips: [...dedicatedTlsIps, ...localMachineIps()],
+      }, { verbose })
       material = { cert: local.cert, key: local.key }
       dedicatedTls.set(address, material)
     }
     return buildListenerTls({
-      sni: [{ serverName: 'rpx.localhost', cert: material.cert, key: material.key } satisfies SniTlsEntry],
+      sni: [
+        { serverName: 'rpx.localhost', cert: material.cert, key: material.key } satisfies SniTlsEntry,
+        { serverName: 'localhost', cert: material.cert, key: material.key } satisfies SniTlsEntry,
+      ],
       defaultTls: material,
     })
   }
@@ -1633,14 +1644,31 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     }
     if (opts.listenerFactory) return opts.listenerFactory(uid, target, fetchHandler)
     const tls = target.protocol === 'https' ? await tlsForDedicated(target) : undefined
-    const server = Bun.serve({
-      hostname: target.resolvedAddress, port: target.resolvedPort!, tls,
+    const options = {
+      port: target.resolvedPort!,
+      tls,
       maxRequestBodySize,
       idleTimeout: proxyIdleTimeout(),
       fetch: (req: Request, bunServer: unknown) => fetchHandler(req, bunServer),
       websocket: createProxyWebSocketHandler(verbose),
-    })
-    return { target, close: () => { server.stop(false) } }
+    }
+    // The configured address is the contract; the loopback alias is the
+    // convenience that makes `https://localhost:<port>` reach the same service
+    // on the same port. Bind the alias second and best-effort: another process
+    // may already own the loopback port (a dev server on 127.0.0.1:5173 is the
+    // common case), and that must not take the listener's own address down.
+    const servers: Array<ReturnType<typeof Bun.serve>> = []
+    for (const hostname of listenerBindAddresses(target)) {
+      try {
+        servers.push(Bun.serve({ ...options, hostname }))
+      }
+      catch (error) {
+        if (servers.length === 0)
+          throw error
+        log.warn(`warning: ${hostname}:${target.resolvedPort} is taken (${(error as Error)?.message ?? error}); ${entryForUid(uid)?.id ?? uid} serves ${target.resolvedAddress}:${target.resolvedPort} only`)
+      }
+    }
+    return { target, close: () => { for (const server of servers) server.stop(false) } }
   }
 
   async function installDefinition(entry: RegistryEntry, restartRunning = true): Promise<void> {

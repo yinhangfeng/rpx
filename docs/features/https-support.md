@@ -139,6 +139,8 @@ When you reach a service by an IP literal (`https://127.0.0.1:8443`, `https://19
 
 2. **An IP-literal request sends no SNI.** With no server name, the TLS listener falls back to its default context; rpx serves a certificate that covers the IP, so the handshake still validates.
 
+A dedicated listener answers on **two** local addresses: the one it is configured with, and the matching loopback address on the same port. A site bound to `192.168.1.20:8443` is therefore also reachable at `https://localhost:8443` and `https://127.0.0.1:8443`, and its leaf names `localhost` alongside every loopback and LAN IP of this machine. The loopback bind is best-effort: when another process already owns that loopback port, rpx logs a warning and keeps serving the configured address. Same-number listeners (`port: 'upstream'`) are the exception — the child process owns the loopback port itself, so rpx binds the configured address only.
+
 For a dedicated, long-lived deployment (a Raspberry Pi, a LAN box that answers a fixed private IP and/or a `.local` name), use [`localCa`](/advanced/lan-gateway) to pin exactly the hosts and IPs you want on the leaf and optionally install trust automatically with `--install-trust`.
 
 ## Remote clients: trust one daemon CA

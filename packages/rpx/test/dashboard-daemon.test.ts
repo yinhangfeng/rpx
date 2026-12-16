@@ -952,6 +952,10 @@ describe('daemon unified Root CA', () => {
       expect(dedicated.verify(ca.publicKey)).toBe(true)
       expect(dashboard.verify(ca.publicKey)).toBe(true)
       expect(dedicated.subjectAltName).toContain('DNS:rpx.localhost')
+      // The listener answers on loopback too, and an IP-literal URL sends no
+      // SNI, so the leaf has to name both `localhost` and the loopback address.
+      expect(dedicated.subjectAltName).toContain('DNS:localhost')
+      expect(dedicated.subjectAltName).toContain('IP Address:127.0.0.1')
       expect(dashboard.subjectAltName).toContain('DNS:rpx-dashboard.localhost')
       const downloaded = await fetch('https://127.0.0.1:' + dashboardPort + '/ca.crt')
       expect(await downloaded.text()).toBe(canonical)

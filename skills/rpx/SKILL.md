@@ -97,8 +97,10 @@ rpx logs --uid <uid> --lines 50
 
 所有受管服务都需要 hostname 或专用 listener。省略 `to` 时用专用监听器，默认
 loopback HTTPS、自动端口；hostname 与 `listen` 互斥。需要局域网分享时显式选
-listener 地址并回读结果。旧的 `--replace`、`--unique-by` 与 process-only
-`--no-listen` 不可用，按当前 `--help` 选择受支持的参数。
+listener 地址并回读结果：绑定到具体 LAN 地址的 listener 会在同一端口上同时
+应答 `localhost`/`127.0.0.1`（loopback 端口被占用时只保留 LAN 地址并告警；
+`port: 'upstream'` 由子进程占用 loopback，不做别名）。旧的 `--replace`、
+`--unique-by` 与 process-only `--no-listen` 不可用，按当前 `--help` 选择受支持的参数。
 
 ## 配置与依赖
 

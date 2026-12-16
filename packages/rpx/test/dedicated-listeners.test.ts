@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from 'bun:test'
 import * as fsp from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { assertNoDedicatedListenerConflicts, assertSameNumberUpstreamIsLoopback, DedicatedListenerRegistry, normalizeListenerTarget, selectLanIPv4 } from '../src/dedicated-listeners'
+import { assertNoDedicatedListenerConflicts, assertSameNumberUpstreamIsLoopback, DedicatedListenerRegistry, listenerBindAddresses, loopbackAliasesFor, normalizeListenerTarget, selectLanIPv4 } from '../src/dedicated-listeners'
 
 const roots: string[] = []
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => fsp.rm(root, { recursive: true, force: true }))) })
@@ -33,8 +33,30 @@ const entry = (overrides: Partial<RegistryEntry> = {}): RegistryEntry => ({
 describe('normalizeListenerTarget', () => {
   it('honors an explicit auto-address HTTPS listener with a stable free port', async () => {
     expect(await normalizeListenerTarget(entry({ listen: { address: 'auto' } }), {
-      selectAddress: () => '10.0.0.2', pickPort: async () => 8443,
+      selectAddress: () => '10.0.0.2', pickPort: async () => 8443, isPortBusy: async () => false,
     })).toEqual({ protocol: 'https', address: 'auto', port: 'auto', resolvedAddress: '10.0.0.2', resolvedPort: 8443 })
+  })
+
+  it('skips an automatic port the loopback alias already holds', async () => {
+    const probed: string[] = []
+    expect(await normalizeListenerTarget(entry({ listen: { address: 'auto' } }), {
+      selectAddress: () => '10.0.0.2',
+      pickPort: async preferred => preferred,
+      isPortBusy: async (port, host) => {
+        probed.push(`${host}:${port}`)
+        return host === '127.0.0.1' && port === 8443
+      },
+    })).toMatchObject({ resolvedAddress: '10.0.0.2', resolvedPort: 8444 })
+    expect(probed).toEqual(['127.0.0.1:8443', '127.0.0.1:8444'])
+  })
+
+  it('never probes loopback for a listener that already binds it', async () => {
+    let probed = 0
+    await normalizeListenerTarget(entry({ listen: { address: '127.0.0.1' } }), {
+      pickPort: async () => 8443,
+      isPortBusy: async () => { probed++; return true },
+    })
+    expect(probed).toBe(0)
   })
 
   it('uses the service listener start port before the daemon default', async () => {
@@ -101,6 +123,33 @@ describe('selectLanIPv4', () => {
     // A single physical NIC plus a `feth` virtual interface must resolve to the
     // physical one, not throw "ambiguous LAN address".
     expect(selectLanIPv4({ en0: [candidate('100.82.115.89')], feth4999: [candidate('172.22.48.83')] })).toBe('100.82.115.89')
+  })
+})
+
+describe('loopbackAliasesFor', () => {
+  it('aliases loopback for a concrete LAN address', () => {
+    expect(loopbackAliasesFor('10.0.0.2')).toEqual(['127.0.0.1'])
+    expect(loopbackAliasesFor('fd00::2')).toEqual(['::1'])
+  })
+
+  it('leaves binds that already answer on loopback alone', () => {
+    expect(loopbackAliasesFor('127.0.0.1')).toEqual([])
+    expect(loopbackAliasesFor('127.0.0.2')).toEqual([])
+    expect(loopbackAliasesFor('::1')).toEqual([])
+    expect(loopbackAliasesFor('localhost')).toEqual([])
+    expect(loopbackAliasesFor('0.0.0.0')).toEqual([])
+    expect(loopbackAliasesFor('::')).toEqual([])
+    expect(loopbackAliasesFor(undefined)).toEqual([])
+  })
+
+  it('leaves same-number listeners alone; the child owns the loopback port', () => {
+    expect(loopbackAliasesFor('10.0.0.2', 'upstream')).toEqual([])
+  })
+
+  it('lists the bind addresses with the configured address first', () => {
+    expect(listenerBindAddresses({ resolvedAddress: '10.0.0.2', port: 'auto' })).toEqual(['10.0.0.2', '127.0.0.1'])
+    expect(listenerBindAddresses({ resolvedAddress: '10.0.0.2', port: 'upstream' })).toEqual(['10.0.0.2'])
+    expect(listenerBindAddresses({ resolvedAddress: '127.0.0.1', port: 8443 })).toEqual(['127.0.0.1'])
   })
 })
 
