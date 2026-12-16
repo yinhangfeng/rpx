@@ -273,10 +273,12 @@ comes from the pid file — so it is safe to call in a tight loop. It always emi
 the same envelope:
 
 ```json
-{"schemaVersion":1,"daemon":{"running":true,"pid":4242},"services":[{"uid":"…","id":"web","cwd":"/repo/apps/web","cwdKey":null,"kind":"managed","persistence":"persistent","state":"running","to":"web.localhost","publicUrl":"https://web.localhost","pid":5150,"idleTimeoutMs":900000,"activeConnections":0}]}
+{"schemaVersion":1,"daemon":{"running":true,"pid":4242},"services":[{"uid":"…","id":"web","cwd":"/repo/apps/web","cwdKey":null,"kind":"managed","persistence":"persistent","state":"running","to":"web.localhost","publicUrl":"https://web.localhost","localUrl":null,"pid":5150,"idleTimeoutMs":900000,"activeConnections":0}]}
 ```
 
 `state` uses the `sites --json` semantics (`ready` normalizes to `running`; no
 live projection means `null`), and `services` stays an array with exactly one
-entry when a selector is given. When the daemon cannot be queried the command
+entry when a selector is given. Fields are additive only: a new field may
+appear without a `schemaVersion` bump, so consumers must tolerate unknown keys
+and must not pin the object shape. When the daemon cannot be queried the command
 still exits 0 and adds `unavailable` with the snapshot's own reason.

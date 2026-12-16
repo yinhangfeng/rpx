@@ -13,8 +13,37 @@ import type { ServiceUid } from './service-identity'
 import * as os from 'node:os'
 import { renderDashboardHtml, renderTrustPage } from './dashboard-page'
 import { isGlobalStatusDto, isSiteStatusDto } from './dashboard-status'
+import { localMachineIps } from './https'
+import { isLoopbackBindAddress, isWildcardBindAddress, selectLanIPv4 } from './dedicated-listeners'
 import { createLogTail } from './log-tail'
 import { isProcessTreeResourceDto, ProcessResourceError } from './process-resources'
+
+/**
+ * Hosts the console answers on without a name from its own configuration:
+ * loopback in every spelling, plus this machine's own addresses. Anything else
+ * is a DNS-rebinding attempt — a page on `evil.example` whose name resolves to
+ * 127.0.0.1 would otherwise read `/status.json` (env and registration JSON
+ * included) or fire actions, because plain HTTP on loopback has no certificate
+ * to stop the handshake.
+ */
+export function isConsoleHostname(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/\.$/, '')
+  if (host === 'localhost' || host.endsWith('.localhost') || host === '::1' || host === '[::1]' || host.startsWith('127.'))
+    return true
+  // A browser told to open a wildcard address sends it as the Host.
+  if (host === '0.0.0.0' || host === '::' || host === '[::]')
+    return true
+  return localHostSet().has(host)
+}
+
+let cachedLocalHosts: { at: number, hosts: Set<string> } | null = null
+/** Interface addresses change rarely; a short cache keeps this off the hot path. */
+function localHostSet(): Set<string> {
+  const now = Date.now()
+  if (!cachedLocalHosts || now - cachedLocalHosts.at > 30_000)
+    cachedLocalHosts = { at: now, hosts: new Set(localMachineIps().map(ip => ip.toLowerCase())) }
+  return cachedLocalHosts.hosts
+}
 
 export const ACTION_HEADER = 'x-rpx-action'
 export const ACTION_VERBS = ['start', 'restart', 'stop'] as const
@@ -192,6 +221,10 @@ export interface DashboardSiteDeps {
   resolveSite: (host: string) => Promise<SiteStatusDto | null> | SiteStatusDto | null
   /** Resolve the active global Dashboard URL at request time. */
   managementUrl?: () => string | undefined
+  /** The same console over plain HTTP on loopback, when the daemon bound one. */
+  managementLocalUrl?: () => string | undefined
+  /** Reject a reserved-prefix request whose Host is not a name this console answers on. */
+  allowHost?: (hostname: string) => boolean
   /** Version of the daemon rendering this site Dashboard. */
   daemonVersion?: () => string | undefined
   /** Collect process-tree resources for a live managed service. */
@@ -239,13 +272,20 @@ export function createDashboardSiteMiddleware(deps: DashboardSiteDeps): (req: Re
     }
     if (pathname !== prefix && !pathname.startsWith(`${prefix}/`))
       return null
+    // The panel carries env, registration JSON, logs and lifecycle actions, and
+    // it is reachable over plain HTTP on loopback: a foreign Host is a
+    // DNS-rebinding attempt, not a request from this machine.
+    if (deps.allowHost && !deps.allowHost(url.hostname.toLowerCase()))
+      return new Response('Forbidden host', { status: 403, headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' } })
 
     const rest = pathname === prefix ? '/' : pathname.slice(prefix.length)
 
     // GET / or '' -> dashboard HTML
     if ((rest === '/' || rest === '') && req.method === 'GET') {
       const status = (await deps.resolveSite(hostOf(req))) ?? null
-      const managementUrl = deps.managementUrl?.()
+      // A panel opened on loopback links Home back to loopback, so the browser
+      // stays off the dev CA; a panel opened on the LAN address keeps it.
+      const managementUrl = (isLoopbackBindAddress(url.hostname) ? deps.managementLocalUrl?.() : undefined) ?? deps.managementUrl?.()
       const daemonVersion = deps.daemonVersion?.()
       return renderDashboardHtml({
         scope: 'site',
@@ -355,6 +395,8 @@ export interface ManagementListenerDeps {
 export interface ManagementListenerHandle {
   server: ReturnType<typeof Bun.serve>
   actualPort: number
+  /** Address the TLS socket bound (the loopback alias is separate). */
+  hostname: string
   /** Best-effort LAN + loopback URLs. */
   urls: string[]
   stop: () => void
@@ -381,10 +423,41 @@ function lanUrls(port: number): string[] {
   return [...new Set(urls)]
 }
 
+/** URL host for a bound address: canonical loopback reads `localhost`, IPv6 is bracketed. */
+function urlHost(host: string): string {
+  const bare = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host
+  if (bare === '127.0.0.1' || bare === '::1' || bare.toLowerCase() === 'localhost')
+    return 'localhost'
+  return bare.includes(':') ? `[${bare}]` : bare
+}
+
+/**
+ * Where the console binds and whether that socket carries TLS.
+ *
+ * `auto` publishes on the machine's LAN address — TLS for remote clients — and
+ * keeps `localhost` on plain HTTP, which needs no certificate. An explicit
+ * loopback address needs none at all; an explicit wildcard keeps the old
+ * TLS-everywhere behaviour, because one wildcard socket owns loopback too.
+ */
+export function resolveManagementBind(host: string): { hostname: string, tls: boolean } {
+  if (host === 'auto') {
+    try {
+      return { hostname: selectLanIPv4(), tls: true }
+    }
+    catch {
+      return { hostname: '0.0.0.0', tls: true }
+    }
+  }
+  return { hostname: host, tls: !isLoopbackBindAddress(host) }
+}
+
 export async function startManagementListener(deps: ManagementListenerDeps): Promise<ManagementListenerHandle> {
   const management = deps.config.management
   if (!management || management.enabled === false)
     throw new Error('management listener disabled by config')
+
+  const target = resolveManagementBind(management.host)
+  const extraHosts = new Set([target.hostname.toLowerCase(), ...(management.allowHosts ?? []).map(host => host.trim().toLowerCase())])
 
   async function handle(req: Request): Promise<Response> {
     let url: URL
@@ -395,6 +468,10 @@ export async function startManagementListener(deps: ManagementListenerDeps): Pro
       return new Response('Bad Request', { status: 400 })
     }
     const { pathname } = url
+    // A foreign Host is a DNS-rebinding attempt: the console answers plain HTTP
+    // on loopback, so the name — not the certificate — is what has to be checked.
+    if (!isConsoleHostname(url.hostname) && !extraHosts.has(url.hostname.toLowerCase()))
+      return new Response('Forbidden host', { status: 403, headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' } })
     const project = await deps.projectView?.(req)
     if (project) return project
     const open = await deps.projectOpen?.(req)
@@ -488,22 +565,41 @@ export async function startManagementListener(deps: ManagementListenerDeps): Pro
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const port = management.port + attempt
     try {
-      const server = Bun.serve({
-        hostname: management.host,
-        port,
-        tls: deps.tls,
-        fetch: req => handle(req).catch((error: Error) => json({ error: error.message }, 500)),
-      })
+      const fetch = (req: Request) => handle(req).catch((error: Error) => json({ error: error.message }, 500))
+      const server = Bun.serve({ hostname: target.hostname, port, ...(target.tls ? { tls: deps.tls } : {}), fetch })
       const actualPort = server.port
       if (typeof actualPort !== 'number')
         throw new Error('management listener bound without a concrete port')
+      // `localhost` is a secure context without TLS and needs no dev CA, so the
+      // console answers there in plain HTTP next to the TLS listener. A wildcard
+      // bind already owns the loopback address, so it gets no alias. Best-effort:
+      // another process may already own that loopback port.
+      let loopback: ReturnType<typeof Bun.serve> | undefined
+      if (target.tls && !isWildcardBindAddress(target.hostname)) {
+        try {
+          loopback = Bun.serve({ hostname: '127.0.0.1', port: actualPort, fetch })
+        }
+        catch (error) {
+          const code = (error as NodeJS.ErrnoException)?.code
+          if (code !== 'EADDRINUSE' && code !== 'EADDRNOTAVAIL') {
+            server.stop(false)
+            throw error
+          }
+        }
+      }
+      const urls = !target.tls
+        ? [`http://${urlHost(target.hostname)}:${actualPort}`]
+        : isWildcardBindAddress(target.hostname)
+          ? lanUrls(actualPort)
+          : [`https://${urlHost(target.hostname)}:${actualPort}`]
+      if (target.tls && loopback)
+        urls.push(`http://localhost:${actualPort}`)
       return {
         server,
         actualPort,
-        urls: management.host === '0.0.0.0' || management.host === '::'
-          ? lanUrls(actualPort)
-          : [`https://${management.host.includes(':') ? `[${management.host}]` : management.host}:${actualPort}`],
-        stop: () => server.stop(false),
+        hostname: target.hostname,
+        urls,
+        stop: () => { server.stop(false); loopback?.stop(false) },
       }
     }
     catch (error) {

@@ -444,9 +444,10 @@ The daemon serves a built-in dashboard — no extra process:
   active HTTP/WS connections, current persistent registration JSON, aggregated
   process-tree CPU/RSS, and a live log. Start/restart/stop buttons act on managed
   services. Visiting the panel never wakes a sleeping site.
-- **Global console**: a separate HTTPS management listener, default
-  `https://<this-machine>:7777`, shows every service, dedicated listener and
-  shared port in a dense table. Its resource summary samples the daemon and all
+- **Global console**: a separate management listener, default
+  `https://<this-machine>:7777` for remote clients and `http://localhost:7777`
+  on the machine itself (no certificate needed on loopback), shows every
+  service, dedicated listener and shared port in a dense table. Its resource summary samples the daemon and all
   descendants directly rather than summing per-service values. It also serves
   `/ca.crt` and `/trust` for trusting rpx's local CA on a phone or another laptop.
 

@@ -7,6 +7,7 @@ import * as process from 'node:process'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
+import { listenerBindAddresses } from './dedicated-listeners'
 import { DANGLING_SELECTOR_KINDS, hasDependentReferences, parseDependencySelector, resolveSelector } from './dependency-selectors'
 import { chownToInvokingUser } from './file-owner'
 import { claimsForService, generateServiceUid, isServiceUid } from './service-identity'
@@ -76,6 +77,12 @@ export interface ListenerTarget {
   port?: number | 'auto' | 'upstream'
   resolvedAddress?: string
   resolvedPort?: number
+  /**
+   * Loopback address this listener actually bound next to its own address, so
+   * consumers publish a localhost URL only when one exists. Runtime state, like
+   * the two `resolved*` fields.
+   */
+  localAddress?: string
 }
 
 export interface ServiceRuntimeFields {
@@ -280,8 +287,10 @@ export function isListenerTarget(value: unknown): value is ListenerTarget {
     || (typeof value.resolvedAddress === 'string' && value.resolvedAddress.length > 0)
   const resolvedPortOk = value.resolvedPort === undefined
     || (typeof value.resolvedPort === 'number' && Number.isInteger(value.resolvedPort) && value.resolvedPort > 0 && value.resolvedPort <= 65535)
+  const localAddressOk = value.localAddress === undefined
+    || (typeof value.localAddress === 'string' && value.localAddress.length > 0)
 
-  return protocolOk && addressOk && portOk && resolvedAddressOk && resolvedPortOk
+  return protocolOk && addressOk && portOk && resolvedAddressOk && resolvedPortOk && localAddressOk
 }
 
 function hasActiveListenerRoute(listen: RegistryEntry['listen'] | PersistentServiceRecord['listen']): boolean {
@@ -594,6 +603,7 @@ function clearResolvedListener(listen: PersistentServiceRecord['listen']): Persi
     ...listen,
     resolvedAddress: undefined,
     resolvedPort: undefined,
+    localAddress: undefined,
   }
 }
 
@@ -653,8 +663,14 @@ function claimsForRecord(record: PersistentServiceRecord): ServiceClaim[] {
     ?? (typeof record.listen.address === 'string' && record.listen.address !== 'auto' ? record.listen.address : undefined)
     const port = record.listen.resolvedPort
     ?? (typeof record.listen.port === 'number' ? record.listen.port : undefined)
-    if (address && port !== undefined && !claims.some(claim => claim.kind === 'listener' && claim.protocol === protocol && claim.address === address && claim.port === port)) {
-      claims.push({ kind: 'listener', protocol, address, port })
+    // The listener also occupies its loopback alias, so claim every address it
+    // binds: two LAN listeners on different addresses still collide on
+    // 127.0.0.1:<port>.
+    if (address && port !== undefined) {
+      for (const host of listenerBindAddresses({ resolvedAddress: address, port: record.listen.port })) {
+        if (!claims.some(claim => claim.kind === 'listener' && claim.protocol === protocol && claim.address === host && claim.port === port))
+          claims.push({ kind: 'listener', protocol, address: host, port })
+      }
     }
   }
   return claims

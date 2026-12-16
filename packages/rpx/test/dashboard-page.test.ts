@@ -225,7 +225,7 @@ describe('renderDashboardHtml', () => {
     expect(html).toContain('<button type="button" class="row-action" data-action="restart">Restart</button>')
     expect(html).toContain('<button type="button" class="row-action" data-action="stop">Stop</button>')
     // A row with no capability and no public URL falls back to a placeholder.
-    expect(html).toContain("if (!buttons && !open) return '—'")
+    expect(html).toContain("if (!buttons && !open && !local) return '—'")
     // Clicking is delegated once, because rows are reconciled in place.
     expect(html).toContain("actionsBody.addEventListener('click', onRowActionClick)")
     expect(html).toContain("button.closest('td.actions-cell')")

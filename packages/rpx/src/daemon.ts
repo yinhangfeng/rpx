@@ -45,12 +45,12 @@ import { applyControlRequest, claimControlRequestExecution, completeControlReque
 import { daemonLogPath, installDaemonFileLogger, readDaemonLogTail } from './daemon-log'
 import { loadDashboardConfig } from './dashboard-config'
 import { renderDashboardHtml } from './dashboard-page'
-import { createDashboardSiteMiddleware, startManagementListener } from './dashboard-server'
-import { buildGlobalStatus, buildSiteStatus, normalizeState, publicUrlForEntry } from './dashboard-status'
+import { createDashboardSiteMiddleware, isConsoleHostname, startManagementListener } from './dashboard-server'
+import { buildGlobalStatus, buildSiteStatus, localUrlForEntry, normalizeState, publicUrlForEntry } from './dashboard-status'
 import { projectDependencyEnv } from './dependency-env'
 import { isValidDependencyAlias, parseDependencyValue, serializeSelector } from './dependency-selectors'
 import { resolveDependencyRefs, sameDependencyEdges } from './dependencies'
-import { DedicatedListenerRegistry } from './dedicated-listeners'
+import { DedicatedListenerRegistry, loopbackAliasesFor } from './dedicated-listeners'
 import { promoteDependencySelectors } from './dependencies'
 import { effectiveDependencyUids, parseDependencySelector, resolveRawSelector, resolveSelector } from './dependency-selectors'
 import { reconcileStaleDevelopmentDns, syncDevelopmentDnsFromRegistry, tearDownDevelopmentDns } from './dns'
@@ -1029,6 +1029,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     const state = site?.state ?? (managed ? 'sleeping' : 'active')
     const running = state === 'running' || state === 'starting'
     const publicUrl = publicUrlForEntry(entry)
+    const localUrl = localUrlForEntry(entry)
     // A sleeping service under the auto-start cap: surface why the page did not
     // boot it, so the panel can ask for a manual Start instead.
     const wakeBlocked = state === 'sleeping' ? supervisor?.autoStartGate() : undefined
@@ -1039,6 +1040,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
         : undefined,
       activity,
       publicUrl,
+      localUrl,
       ...(publicUrl ? { dashboardUrl: dashboardUrlForSite(publicUrl) } : {}),
       ...(wakeBlocked ? { wakeBlocked } : {}),
       capabilities: {
@@ -1385,7 +1387,11 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     config: dashOpts,
     mode: 'daemon',
     resolveSite: (host) => siteDtoForHost(host),
+    // Hostname routes are the only names this gateway answers a panel on; a
+    // foreign Host would be a DNS-rebinding attempt.
+    allowHost: host => isConsoleHostname(host) || entriesForStatus().some(entry => entry.to?.toLowerCase().replace(/\.$/, '') === host.replace(/\.$/, '')),
     managementUrl: () => managementListener?.urls[0],
+    managementLocalUrl: () => managementListener?.urls.find(url => url.startsWith('http://localhost:')),
     daemonVersion: () => version,
     resources: siteResources,
     logPathFor: siteLogPath,
@@ -1415,10 +1421,20 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     if (!material) {
       dedicatedTlsIps.add(address)
       const dir = path.join(rpxDir, 'dedicated-ca')
-      const local = await ensureLocalCa({ dir, rootCaDir, hosts: ['rpx.localhost'], ips: [...dedicatedTlsIps] }, { verbose })
+      // A listener answers on its own address *and* on the loopback alias, and
+      // an IP-literal URL sends no SNI, so the default context has to match both
+      // the `localhost` name and every loopback/LAN address of this box.
+      const local = await ensureLocalCa({
+        dir,
+        rootCaDir,
+        hosts: ['rpx.localhost', 'localhost'],
+        ips: [...dedicatedTlsIps],
+      }, { verbose })
       material = { cert: local.cert, key: local.key }
       dedicatedTls.set(address, material)
     }
+    // `localhost` needs no SNI entry of its own: the alias speaks plain HTTP and
+    // the default context already serves this leaf for any unmatched name.
     return buildListenerTls({
       sni: [{ serverName: 'rpx.localhost', cert: material.cert, key: material.key } satisfies SniTlsEntry],
       defaultTls: material,
@@ -1610,7 +1626,12 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       config: dashOpts,
       mode: 'daemon',
       resolveSite: () => siteDtoForUid(uid),
+      // This listener answers on its own address and the loopback alias only.
+      allowHost: host => isConsoleHostname(host)
+        || host === target.resolvedAddress?.toLowerCase()
+        || host === target.localAddress?.toLowerCase(),
       managementUrl: () => managementListener?.urls[0],
+      managementLocalUrl: () => managementListener?.urls.find(url => url.startsWith('http://localhost:')),
       daemonVersion: () => version,
       resources: siteResources,
       logPathFor: siteLogPath,
@@ -1633,14 +1654,46 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     }
     if (opts.listenerFactory) return opts.listenerFactory(uid, target, fetchHandler)
     const tls = target.protocol === 'https' ? await tlsForDedicated(target) : undefined
-    const server = Bun.serve({
-      hostname: target.resolvedAddress, port: target.resolvedPort!, tls,
+    const options = {
+      port: target.resolvedPort!,
       maxRequestBodySize,
       idleTimeout: proxyIdleTimeout(),
       fetch: (req: Request, bunServer: unknown) => fetchHandler(req, bunServer),
       websocket: createProxyWebSocketHandler(verbose),
-    })
-    return { target, close: () => { server.stop(false) } }
+    }
+    // The configured address is the contract; the loopback alias is the
+    // convenience that makes `http://localhost:<port>` reach the same service on
+    // the same port. The alias speaks plain HTTP on purpose: `localhost` needs
+    // no certificate and no TLS, and OAuth redirect URIs insist on `http` there.
+    // Bind it second and best-effort — another process may already own the
+    // loopback port (a dev server on 127.0.0.1:5173 is the common case), and
+    // that must not take the listener's own address down.
+    const servers: Array<ReturnType<typeof Bun.serve>> = [Bun.serve({ ...options, tls, hostname: target.resolvedAddress })]
+    let localAddress: string | undefined
+    for (const hostname of loopbackAliasesFor(target.resolvedAddress, target.port)) {
+      try {
+        servers.push(Bun.serve({ ...options, hostname }))
+        localAddress = hostname
+      }
+      catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code
+        // Only an occupied (or unassignable) loopback address is survivable;
+        // anything else is a real resource problem and must surface.
+        if (code !== 'EADDRINUSE' && code !== 'EADDRNOTAVAIL') {
+          for (const server of servers) server.stop(false)
+          throw error
+        }
+        log.warn(`warning: ${hostname}:${target.resolvedPort} is unavailable (${code}); ${entryForUid(uid)?.id ?? uid} serves ${target.resolvedAddress}:${target.resolvedPort} only`)
+      }
+    }
+    // Record what actually bound: the published localhost URL is derived from
+    // this, so a squatter on the loopback port cannot make rpx advertise a
+    // link that points at some other process.
+    if (localAddress)
+      target.localAddress = localAddress
+    else
+      delete target.localAddress
+    return { target, close: () => { for (const server of servers) server.stop(false) } }
   }
 
   async function installDefinition(entry: RegistryEntry, restartRunning = true): Promise<void> {
@@ -2091,8 +2144,9 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       ...(projectView ? { projectViews: { schemaVersion: 2, path: projectPath } } : {}),
       ...(projectOpen ? { projectOpen: { schemaVersion: 1, path: PROJECT_OPEN_PATH } } : {}),
       management: {
-        protocol: 'https',
-        host: dashOpts.management.host,
+        // Mixed by design: the published address keeps TLS, loopback is plain HTTP.
+        protocol: managementListener.urls[0]?.startsWith('http://') ? 'http' as const : 'https' as const,
+        host: managementListener.hostname,
         port: managementListener.actualPort,
         urls: managementListener.urls,
       },

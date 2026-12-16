@@ -225,11 +225,12 @@ function isNonNegativeFiniteNumber(value: unknown): value is number {
 }
 
 function isListenerTarget(value: unknown): boolean {
-  if (!isPlainObject(value) || !hasOnlyKeys(value, ['protocol', 'address', 'port', 'resolvedAddress', 'resolvedPort'])) return false
+  if (!isPlainObject(value) || !hasOnlyKeys(value, ['protocol', 'address', 'port', 'resolvedAddress', 'resolvedPort', 'localAddress'])) return false
   return (value.protocol === undefined || value.protocol === 'http' || value.protocol === 'https')
     && (value.address === undefined || value.address === 'auto' || (typeof value.address === 'string' && value.address.length > 0))
     && (value.port === undefined || value.port === 'auto' || value.port === 'upstream' || isPort(value.port))
     && (value.resolvedAddress === undefined || (typeof value.resolvedAddress === 'string' && value.resolvedAddress.length > 0))
+    && (value.localAddress === undefined || (typeof value.localAddress === 'string' && value.localAddress.length > 0))
     && (value.resolvedPort === undefined || isPort(value.resolvedPort))
 }
 

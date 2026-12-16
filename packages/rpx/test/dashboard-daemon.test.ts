@@ -894,14 +894,15 @@ describe('daemon management console publication', () => {
       }
       expect(publication).not.toBeNull()
       expect(publication!.management!.port).toBe(port)
-      expect(publication!.management!.urls!.some(u => u.includes('127.0.0.1'))).toBe(true)
+      expect(publication!.management!.urls!.some(u => u.includes('localhost'))).toBe(true)
 
-      const statusRes = await fetch(`https://127.0.0.1:${port}/status.json`)
+      // A loopback-bound console needs no certificate, so it speaks plain HTTP.
+      const statusRes = await fetch(`http://localhost:${port}/status.json`)
       expect(statusRes.status).toBe(200)
       const body = await statusRes.json() as { services: Array<{ host: string }> }
       expect(body.services.some((s: { host: string }) => s.host === 'dashdemo.localhost')).toBe(true)
 
-      const ca = await fetch(`https://127.0.0.1:${port}/ca.crt`)
+      const ca = await fetch(`http://localhost:${port}/ca.crt`)
       expect(ca.headers.get('content-type')).toBe('application/x-x509-ca-cert')
     }
     finally {
@@ -952,8 +953,12 @@ describe('daemon unified Root CA', () => {
       expect(dedicated.verify(ca.publicKey)).toBe(true)
       expect(dashboard.verify(ca.publicKey)).toBe(true)
       expect(dedicated.subjectAltName).toContain('DNS:rpx.localhost')
+      // The listener answers on loopback too, and an IP-literal URL sends no
+      // SNI, so the leaf has to name both `localhost` and the loopback address.
+      expect(dedicated.subjectAltName).toContain('DNS:localhost')
+      expect(dedicated.subjectAltName).toContain('IP Address:127.0.0.1')
       expect(dashboard.subjectAltName).toContain('DNS:rpx-dashboard.localhost')
-      const downloaded = await fetch('https://127.0.0.1:' + dashboardPort + '/ca.crt')
+      const downloaded = await fetch('http://localhost:' + dashboardPort + '/ca.crt')
       expect(await downloaded.text()).toBe(canonical)
     } finally {
       await daemon.stop()

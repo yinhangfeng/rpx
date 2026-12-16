@@ -139,6 +139,12 @@ When you reach a service by an IP literal (`https://127.0.0.1:8443`, `https://19
 
 2. **An IP-literal request sends no SNI.** With no server name, the TLS listener falls back to its default context; rpx serves a certificate that covers the IP, so the handshake still validates.
 
+The Dashboard console follows the same rule. Its default `management.host` is `auto`: the console binds this machine's LAN address over TLS for remote clients, plus `http://localhost:<port>` in plain HTTP for a browser on the machine itself — no dev CA to trust there. An explicit loopback address binds plain HTTP only; an explicit wildcard (`0.0.0.0`) keeps TLS on every interface and gets no loopback alias, because one wildcard socket already owns the loopback address.
+
+Because a plain-HTTP console has no certificate to stop the handshake, both the console and the per-site panel check the `Host` header instead: only loopback names, this machine's own addresses, the bound address and any `management.allowHosts` entry are accepted, and everything else gets `403`. Without that check a page on an attacker-controlled domain whose DNS resolves to `127.0.0.1` could read `/status.json` (env and registration JSON included) or fire lifecycle actions.
+
+A dedicated listener answers on **two** local addresses: the one it is configured with, and the loopback address of the same family (`127.0.0.1`, or `::1` for an IPv6 bind) on the same port. The loopback alias speaks **plain HTTP** — `localhost` needs no certificate and no TLS, and OAuth redirect URIs insist on `http` there — so a site bound to `192.168.1.20:8443` is reachable at both `https://192.168.1.20:8443` and `http://localhost:8443`. The loopback bind is best-effort: when another process already owns that loopback port, rpx logs a warning, keeps serving the configured address, and publishes no localhost URL rather than one that points elsewhere. Same-number listeners (`port: 'upstream'`) are the exception — the child process owns the loopback port itself, so rpx binds the configured address only. A listener that already binds loopback or a wildcard keeps its configured protocol, and its leaf names `localhost`.
+
 For a dedicated, long-lived deployment (a Raspberry Pi, a LAN box that answers a fixed private IP and/or a `.local` name), use [`localCa`](/advanced/lan-gateway) to pin exactly the hosts and IPs you want on the leaf and optionally install trust automatically with `--install-trust`.
 
 ## Remote clients: trust one daemon CA

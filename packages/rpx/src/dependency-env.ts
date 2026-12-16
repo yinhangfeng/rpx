@@ -1,6 +1,8 @@
 import type { DependencyRecordView } from './dependency-selectors'
+import type { ListenerTarget } from './registry'
 import type { ServiceUid } from './service-identity'
 import type { ResolvedDependency, SelectorDependency } from './types'
+import { isLoopbackBindAddress, isWildcardBindAddress, selectLanIPv4 } from './dedicated-listeners'
 import { effectiveDependencyUids, resolveRawSelector } from './dependency-selectors'
 
 export type { DependencyRecordView } from './dependency-selectors'
@@ -29,8 +31,8 @@ export class UnknownDependencyReferenceError extends Error {
   }
 }
 
-type Helper = 'url' | 'host' | 'port'
-const HELPERS: Helper[] = ['url', 'host', 'port']
+type Helper = 'url' | 'host' | 'port' | 'publicUrl' | 'publicHost'
+const HELPERS: Helper[] = ['url', 'host', 'port', 'publicUrl', 'publicHost']
 const TEMPLATE_RE = /\$\{([^}]+)\}/g
 
 interface ParsedTemplate {
@@ -77,17 +79,48 @@ interface NamedTarget {
   rawSelector?: string
 }
 
-function loopbackHost(address: string): string {
-  if (address === '127.0.0.1' || address === '::1')
+/**
+ * How a dependent service reaches this listener from the same machine.
+ *
+ * A listener bound to a concrete LAN address also answers on
+ * `127.0.0.1:<port>` in plain HTTP, so the dependency URL is
+ * `http://localhost:<port>`: no certificate to trust, no TLS on the loopback,
+ * and it survives a LAN address change. Loopback and wildcard binds already
+ * answer locally and keep their configured protocol.
+ */
+function localEndpoint(address: string, protocol: string, port: ListenerTarget['port'], localAddress?: string): { protocol: string, host: string } {
+  // Same-number listeners are the child process's own loopback port: rpx binds
+  // the configured address only, so there is no alias to point a URL at.
+  if (port === 'upstream')
+    return { protocol, host: address }
+  // The alias is used only when it actually bound, so a dependent service is
+  // never pointed at whatever process happens to own the loopback port.
+  if (localAddress)
+    return { protocol: 'http', host: localAddress === '::1' ? '::1' : 'localhost' }
+  if (isLoopbackBindAddress(address) || isWildcardBindAddress(address))
+    return { protocol, host: 'localhost' }
+  return { protocol, host: address }
+}
+
+/** A wildcard bind has no address of its own; publish the LAN address instead. */
+function wildcardPublicHost(): string {
+  try {
+    return selectLanIPv4()
+  }
+  catch {
     return 'localhost'
-  return address
+  }
 }
 
 interface ResolvedTarget {
   uid: ServiceUid
+  /** Loopback endpoint: what a local consumer should dial. */
   protocol: string
   host: string
   port: number
+  /** The listener's own address, for callers that must reach it as published. */
+  publicUrl: string
+  publicHost: string
 }
 
 function resolveTarget(
@@ -104,11 +137,17 @@ function resolveTarget(
   ?? (typeof listen.port === 'number' ? listen.port : undefined)
   if (!resolvedAddress || resolvedPort === undefined)
     return undefined
+  const endpoint = localEndpoint(resolvedAddress, listen.protocol ?? 'https', listen.port, listen.localAddress)
+  const publicProtocol = listen.protocol ?? 'https'
+  const publicHost = isWildcardBindAddress(resolvedAddress) ? wildcardPublicHost() : resolvedAddress
+  const urlHost = publicHost.includes(':') ? `[${publicHost}]` : publicHost
   return {
     uid: record.uid,
-    protocol: listen.protocol ?? 'https',
-    host: loopbackHost(resolvedAddress),
+    protocol: endpoint.protocol,
+    host: endpoint.host,
     port: resolvedPort,
+    publicUrl: `${publicProtocol}://${urlHost}:${resolvedPort}`,
+    publicHost,
   }
 }
 
@@ -183,12 +222,20 @@ function applyHelper(helper: Helper, resolved: ResolvedTarget): string {
     return resolved.host
   if (helper === 'port')
     return String(resolved.port)
-  return `${resolved.protocol}://${resolved.host}:${resolved.port}`
+  if (helper === 'publicUrl')
+    return resolved.publicUrl
+  if (helper === 'publicHost')
+    return resolved.publicHost
+  // `host` stays bare so callers can compose with it; only the URL brackets.
+  const host = resolved.host.includes(':') && !resolved.host.startsWith('[') ? `[${resolved.host}]` : resolved.host
+  return `${resolved.protocol}://${host}:${resolved.port}`
 }
 
 /**
  * Render environment values, replacing `${name.helper}` references with the
- * dependency's public listener address.
+ * dependency's listener address. `url`/`host`/`port` describe the loopback
+ * endpoint a local consumer should dial; `publicUrl`/`publicHost` describe the
+ * address the listener publishes for remote clients.
  *
  * Two binding kinds are distinguished:
  *

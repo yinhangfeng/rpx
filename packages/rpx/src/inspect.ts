@@ -26,6 +26,8 @@ export interface InspectServiceDto {
   state: string | null
   to: string | null
   publicUrl: string | null
+  /** Loopback URL a browser on this machine can open (plain HTTP for LAN listeners). */
+  localUrl: string | null
   pid: number | null
   idleTimeoutMs: number | null
   activeConnections: number | null
@@ -58,6 +60,8 @@ export interface InspectRow {
   cwd: string | null
   to: string | null
   publicUrl: string | null
+  /** Loopback URL a browser on this machine can open (plain HTTP for LAN listeners). */
+  localUrl: string | null
   pid: number | null
   idleTimeoutMs: number | null
   activeConnections: number | null
@@ -103,6 +107,7 @@ export function inspectServiceRow(row: InspectRow): InspectServiceDto {
     state: row.state,
     to: row.to,
     publicUrl: row.publicUrl,
+    localUrl: row.localUrl,
     pid: row.pid,
     idleTimeoutMs: row.idleTimeoutMs,
     activeConnections: row.activeConnections,
