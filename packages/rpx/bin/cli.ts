@@ -1421,8 +1421,10 @@ cli.command('dashboard', 'Print dashboard console URLs and a QR code')
       console.log(`CA download: ${urls[0]}/ca.crt · trust help: ${urls[0]}/trust`)
     }
 
+    // A terminal on this machine should open the loopback URL: it needs no dev
+    // CA. The QR code above stays on urls[0], which is the one a phone scans.
     if (opts.open)
-      openInBrowser(urls[0]!)
+      openInBrowser(urls.find(url => url.startsWith('http://localhost:')) ?? urls[0]!)
   })
 cli.command('skill', 'Print instructions for AI coding agents to use rpx')
   .action(() => {
