@@ -287,6 +287,8 @@ describe('uid lifecycle CLI against real daemon', () => {
     const registerRow = JSON.parse(registered.stdout)
     expect(registered.exitCode, registered.stderr).toBe(0)
     expect(registerRow.publicUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
+    // The localhost URL is published next to the public one, on the same port.
+    expect(registerRow.localUrl).toBe(registerRow.publicUrl.replace('127.0.0.1', 'localhost'))
 
     const started = run(['start', 'worker', '--json'])
     expect(await waitForState(registerRow.uid, 'running')).toMatchObject({ uid: registerRow.uid })
@@ -298,6 +300,7 @@ describe('uid lifecycle CLI against real daemon', () => {
       expect(result.exitCode, result.stderr).toBe(0)
       const row = JSON.parse(result.stdout)
       expect(row).toHaveProperty('publicUrl')
+      expect(row).toHaveProperty('localUrl')
       expect(row).not.toHaveProperty('url')
     }
     expect(JSON.parse(started.stdout).publicUrl).toBe(registerRow.publicUrl)

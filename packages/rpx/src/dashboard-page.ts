@@ -74,6 +74,10 @@ const STYLE = `
     border: 1px solid #323846; border-radius: 6px; color: #8ab4f8 !important;
   }
   .open-service-button:hover { border-color: #4a5264 }
+  .open-service-button.local-link { color: #9aa1ad !important }
+  .url-line { display: block }
+  .url-line.local-url { color: #9aa1ad; font-size: .92em }
+  .meta-local { margin-left: .5rem; color: #9aa1ad }
   /* Row-action feedback is a fixed overlay so it can never reflow the table. */
   .toast {
     position: fixed; right: 1.25rem; bottom: 1.25rem; z-index: 10;
@@ -313,9 +317,20 @@ const APP_SCRIPT = `
   // --- global services table: keyed reconciliation, rows are never rebuilt ---
   function globalCell(s, value) {
     var text = String(value == null ? '' : value)
+    return globalCellHtml(s, esc(text))
+  }
+  function globalCellHtml(s, html) {
     return s.dashboardUrl
-      ? '<a class="service-row-link" href="' + esc(s.dashboardUrl) + '">' + esc(text) + '</a>'
-      : esc(text)
+      ? '<a class="service-row-link" href="' + esc(s.dashboardUrl) + '">' + html + '</a>'
+      : html
+  }
+  // The public URL stays the first line; a dedicated listener also answers on
+  // loopback (plain HTTP), so the local URL rides underneath it.
+  function addressCellHtml(s) {
+    var publicUrl = safePublicUrl(s.publicUrl)
+    var localUrl = safePublicUrl(s.localUrl)
+    return '<span class="url-line" data-url="public">' + esc(publicUrl || '—') + '</span>'
+      + (localUrl ? '<span class="local-url url-line" data-url="local">' + esc(localUrl) + '</span>' : '')
   }
 
   // Lifecycle controls live on each row so a service can be started, restarted
@@ -325,7 +340,7 @@ const APP_SCRIPT = `
   function rowActionSig(s) {
     var c = s.capabilities || {}
     return (c.canStart ? '1' : '0') + (c.canRestart ? '1' : '0') + (c.canStop ? '1' : '0')
-      + '|' + (safePublicUrl(s.publicUrl) || '')
+      + '|' + (safePublicUrl(s.publicUrl) || '') + '|' + (safePublicUrl(s.localUrl) || '')
   }
   function rowActionsHtml(s) {
     var c = s.capabilities || {}
@@ -337,8 +352,12 @@ const APP_SCRIPT = `
     var open = publicUrl
       ? '<a class="open-service-button" href="' + esc(publicUrl) + '" target="_blank" rel="noopener noreferrer">Open &#8599;</a>'
       : ''
-    if (!buttons && !open) return '—'
-    return (buttons ? '<span class="row-actions">' + buttons + '</span>' : '') + open
+    var localUrl = safePublicUrl(s.localUrl)
+    var local = localUrl
+      ? '<a class="local-link open-service-button" href="' + esc(localUrl) + '" target="_blank" rel="noopener noreferrer">Local &#8599;</a>'
+      : ''
+    if (!buttons && !open && !local) return '—'
+    return (buttons ? '<span class="row-actions">' + buttons + '</span>' : '') + open + local
   }
   function renderRowActions(cell, s) {
     if (!cell || !s) return
@@ -402,13 +421,12 @@ const APP_SCRIPT = `
     var linkedDot = s.dashboardUrl
       ? '<a class="service-row-link" href="' + esc(s.dashboardUrl) + '">' + dot + '</a>'
       : dot
-    var publicUrl = safePublicUrl(s.publicUrl)
     var cwd = s.cwd || ''
     return '<tr class="service-row" data-uid="' + esc(s.uid) + '"' + dashboardAttr + '>'
       + '<td>' + linkedDot + '</td>'
       + '<td>' + (s.dashboardUrl ? '<a class="service-row-link" href="' + esc(s.dashboardUrl) + '"><code>' + esc(displayId(s)) + '</code></a>' : '<code>' + esc(displayId(s)) + '</code>') + '</td>'
       + '<td>' + globalCell(s, s.host) + '</td>'
-      + '<td>' + globalCell(s, publicUrl || '—') + '</td>'
+      + '<td>' + globalCellHtml(s, addressCellHtml(s)) + '</td>'
       + '<td>' + (s.dashboardUrl ? '<a class="service-row-link" href="' + esc(s.dashboardUrl) + '"><code class="cwd-path" title="' + esc(cwd) + '">' + esc(compactPath(cwd) || '—') + '</code></a>' : '<code class="cwd-path" title="' + esc(cwd) + '">' + esc(compactPath(cwd) || '—') + '</code>') + '</td>'
       + '<td>' + globalCell(s, s.kind) + '</td>'
       + '<td>' + globalCell(s, s.upstream || (s.listener && s.listener.resolvedPort) || '-') + '</td>'
@@ -453,7 +471,21 @@ const APP_SCRIPT = `
     setText(idCell || cells[1], displayId(s))
     setText(globalCellNode(cells[2]), s.host)
     var safeUrl = safePublicUrl(s.publicUrl)
-    setText(globalCellNode(cells[3]), safeUrl || '—')
+    var publicNode = cells[3] && cells[3].querySelector('[data-url="public"]')
+    setText(publicNode || globalCellNode(cells[3]), safeUrl || '—')
+    var safeLocal = safePublicUrl(s.localUrl)
+    var localNode = cells[3] && cells[3].querySelector('[data-url="local"]')
+    if (safeLocal) {
+      if (!localNode && cells[3]) {
+        localNode = document.createElement('span')
+        localNode.className = 'local-url url-line'
+        localNode.setAttribute('data-url', 'local')
+        globalCellNode(cells[3]).appendChild(localNode)
+      }
+      if (localNode) setText(localNode, safeLocal)
+    } else if (localNode) {
+      localNode.remove()
+    }
     var cwd = cells[4] && cells[4].querySelector('.cwd-path')
     if (cwd) {
       setText(cwd, compactPath(s.cwd) || '—')
@@ -888,7 +920,9 @@ const APP_SCRIPT = `
       + '<h1 data-field="title">' + esc(displayId(s) || s.host) + '</h1>'
       + '<p class="meta">'
       + '<a class="open-link" data-field="open-link" target="_blank" rel="noopener noreferrer">Open service &#8599;</a>'
-      + '<span data-field="public-url"></span></p>'
+      + '<a class="hidden open-link" data-field="local-link" target="_blank" rel="noopener noreferrer">Open localhost &#8599;</a>'
+      + '<span data-field="public-url"></span>'
+      + '<span class="meta-local" data-field="local-url"></span></p>'
       + '<dl class="kv">'
       + '<dt>State</dt><dd data-field="state"><span class="dot ' + esc(s.state) + '"></span> '
       +   '<span data-field="state-text">' + esc(s.state) + '</span>'
@@ -925,6 +959,13 @@ const APP_SCRIPT = `
       else { link.classList.add('hidden'); link.removeAttribute('href') }
     }
     setText(field(detail, 'public-url'), url)
+    var localUrl = safePublicUrl(s.localUrl)
+    var localLink = field(detail, 'local-link')
+    if (localLink) {
+      if (localUrl) { localLink.setAttribute('href', localUrl); localLink.classList.remove('hidden') }
+      else { localLink.classList.add('hidden'); localLink.removeAttribute('href') }
+    }
+    setText(field(detail, 'local-url'), localUrl)
   }
   function patchRelationships(detail, relationships) {
     var region = detail.querySelector('[data-region="relationships"]')

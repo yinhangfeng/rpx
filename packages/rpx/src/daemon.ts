@@ -46,11 +46,11 @@ import { daemonLogPath, installDaemonFileLogger, readDaemonLogTail } from './dae
 import { loadDashboardConfig } from './dashboard-config'
 import { renderDashboardHtml } from './dashboard-page'
 import { createDashboardSiteMiddleware, startManagementListener } from './dashboard-server'
-import { buildGlobalStatus, buildSiteStatus, normalizeState, publicUrlForEntry } from './dashboard-status'
+import { buildGlobalStatus, buildSiteStatus, localUrlForEntry, normalizeState, publicUrlForEntry } from './dashboard-status'
 import { projectDependencyEnv } from './dependency-env'
 import { isValidDependencyAlias, parseDependencyValue, serializeSelector } from './dependency-selectors'
 import { resolveDependencyRefs, sameDependencyEdges } from './dependencies'
-import { DedicatedListenerRegistry, listenerBindAddresses } from './dedicated-listeners'
+import { DedicatedListenerRegistry, loopbackAliasesFor } from './dedicated-listeners'
 import { promoteDependencySelectors } from './dependencies'
 import { effectiveDependencyUids, parseDependencySelector, resolveRawSelector, resolveSelector } from './dependency-selectors'
 import { reconcileStaleDevelopmentDns, syncDevelopmentDnsFromRegistry, tearDownDevelopmentDns } from './dns'
@@ -58,7 +58,7 @@ import { chownToInvokingUser } from './file-owner'
 import { matchesWildcard, reactiveIssuanceAllowed } from './host-match'
 import { buildHostRoutes, matchHostList, matchHostRoute, normalizePathPrefix } from './host-routes'
 import { removeStaleRpxHosts } from './hosts'
-import { buildRegistryTlsProxyOptions, canonicalRpxCaDir, certIncludesSanHostnames, certIncludesSanIps, checkExistingCertificates, clearSslConfigCache, devSslToSniEntries, generateCertificate, localMachineIps, SHARED_DEV_HOST_CERT_PATH } from './https'
+import { buildRegistryTlsProxyOptions, canonicalRpxCaDir, certIncludesSanHostnames, certIncludesSanIps, checkExistingCertificates, clearSslConfigCache, devSslToSniEntries, generateCertificate, SHARED_DEV_HOST_CERT_PATH } from './https'
 import { resolveImgx } from './imgx'
 import { createUpstreamPool, primaryUpstreamUrl, resolveUpstreamUrls, startHealthChecks, stopHealthChecks } from './load-balancer'
 import { ensureLocalCa, resolveLocalCaConfig } from './local-ca'
@@ -1029,6 +1029,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     const state = site?.state ?? (managed ? 'sleeping' : 'active')
     const running = state === 'running' || state === 'starting'
     const publicUrl = publicUrlForEntry(entry)
+    const localUrl = localUrlForEntry(entry)
     // A sleeping service under the auto-start cap: surface why the page did not
     // boot it, so the panel can ask for a manual Start instead.
     const wakeBlocked = state === 'sleeping' ? supervisor?.autoStartGate() : undefined
@@ -1039,6 +1040,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
         : undefined,
       activity,
       publicUrl,
+      localUrl,
       ...(publicUrl ? { dashboardUrl: dashboardUrlForSite(publicUrl) } : {}),
       ...(wakeBlocked ? { wakeBlocked } : {}),
       capabilities: {
@@ -1422,7 +1424,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
         dir,
         rootCaDir,
         hosts: ['rpx.localhost', 'localhost'],
-        ips: [...dedicatedTlsIps, ...localMachineIps()],
+        ips: [...dedicatedTlsIps],
       }, { verbose })
       material = { cert: local.cert, key: local.key }
       dedicatedTls.set(address, material)
@@ -1646,25 +1648,24 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     const tls = target.protocol === 'https' ? await tlsForDedicated(target) : undefined
     const options = {
       port: target.resolvedPort!,
-      tls,
       maxRequestBodySize,
       idleTimeout: proxyIdleTimeout(),
       fetch: (req: Request, bunServer: unknown) => fetchHandler(req, bunServer),
       websocket: createProxyWebSocketHandler(verbose),
     }
     // The configured address is the contract; the loopback alias is the
-    // convenience that makes `https://localhost:<port>` reach the same service
-    // on the same port. Bind the alias second and best-effort: another process
-    // may already own the loopback port (a dev server on 127.0.0.1:5173 is the
-    // common case), and that must not take the listener's own address down.
-    const servers: Array<ReturnType<typeof Bun.serve>> = []
-    for (const hostname of listenerBindAddresses(target)) {
+    // convenience that makes `http://localhost:<port>` reach the same service on
+    // the same port. The alias speaks plain HTTP on purpose: `localhost` needs
+    // no certificate and no TLS, and OAuth redirect URIs insist on `http` there.
+    // Bind it second and best-effort — another process may already own the
+    // loopback port (a dev server on 127.0.0.1:5173 is the common case), and
+    // that must not take the listener's own address down.
+    const servers: Array<ReturnType<typeof Bun.serve>> = [Bun.serve({ ...options, tls, hostname: target.resolvedAddress })]
+    for (const hostname of loopbackAliasesFor(target.resolvedAddress, target.port)) {
       try {
         servers.push(Bun.serve({ ...options, hostname }))
       }
       catch (error) {
-        if (servers.length === 0)
-          throw error
         log.warn(`warning: ${hostname}:${target.resolvedPort} is taken (${(error as Error)?.message ?? error}); ${entryForUid(uid)?.id ?? uid} serves ${target.resolvedAddress}:${target.resolvedPort} only`)
       }
     }
@@ -2311,7 +2312,7 @@ const controlInterval = onDemandEnabled ? setInterval(() => {
           startingServices.add(uid)
           acknowledgeReady = async () => {
             const site = await supervisor!.waitUntilRunning(uid)
-            const service = { ...entry, state: site.state, publicUrl: publicUrlForEntry(entry) } as ServiceView
+            const service = { ...entry, state: site.state, publicUrl: publicUrlForEntry(entry), localUrl: localUrlForEntry(entry) } as ServiceView
             await applyControlRequest({ controlDir, request, daemonInstanceId, service })
           }
           return

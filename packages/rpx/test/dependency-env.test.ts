@@ -50,14 +50,24 @@ describe('dependency environment rendering', () => {
     expect(unset).toEqual([])
   })
 
-  it('renders https and non-loopback listeners', () => {
+  it('renders the plain-HTTP loopback alias of a LAN listener', () => {
     const secure = record({
       uid: apiUid,
       listen: { protocol: 'https', resolvedAddress: '192.168.1.10', resolvedPort: 443 },
     })
     const owner = record({ uid: webUid, dependsOn: [{ uid: apiUid }] })
     expect(renderDependencyEnv({ owner, records: [secure, owner], env: { X: '${dep.url}' } }).env.X)
-      .toBe('https://192.168.1.10:443')
+      .toBe('http://localhost:443')
+  })
+
+  it('keeps the configured protocol for a listener that already binds loopback', () => {
+    const secure = record({
+      uid: apiUid,
+      listen: { protocol: 'https', resolvedAddress: '127.0.0.1', resolvedPort: 8443 },
+    })
+    const owner = record({ uid: webUid, dependsOn: [{ uid: apiUid }] })
+    expect(renderDependencyEnv({ owner, records: [secure, owner], env: { X: '${dep.url}' } }).env.X)
+      .toBe('https://localhost:8443')
   })
 
   it('renders the sole dependency through dep, with or without alias', () => {

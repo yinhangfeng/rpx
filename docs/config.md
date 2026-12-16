@@ -130,13 +130,15 @@ as CLI `--`. Without `to`, the default dedicated listener is HTTPS on
 `127.0.0.1:auto`. Hostname and listener settings are mutually exclusive.
 `listenPortStart` applies only to `port: 'auto'`; a fixed listener port and
 start port cannot be combined. A listener bound to a concrete LAN address
-(`address: 'auto'` or an explicit IP) also answers on the matching loopback
-address on the same port, so `https://localhost:<port>` and
-`https://<lan-ip>:<port>` reach the same site; the loopback bind is best-effort
-and skipped for `port: 'upstream'`, where the child process owns the loopback
-port. Process-only `listen: false` and `--no-listen`
-are not supported. This collection contains managed command items; static routes
-use `register --from ... --to ...` or the library proxy configuration.
+(`address: 'auto'` or an explicit IP) also answers on `127.0.0.1:<port>` in
+plain HTTP, so `https://<lan-ip>:<port>` and `http://localhost:<port>` reach the
+same site on one port — `localhost` needs no certificate and no TLS. The
+loopback bind is best-effort and skipped for `port: 'upstream'`, where the child
+process owns the loopback port; `${dep.url}`, `sites`/`inspect` output and the
+Dashboard all publish that localhost URL next to the public one. Process-only
+`listen: false` and `--no-listen` are not supported. This collection contains
+managed command items; static routes use `register --from ... --to ...` or the
+library proxy configuration.
 
 An explicit id, hostname, fixed listener port or cwd key makes an item
 persistent. Plain cwd and an automatic listener do not. A site that declares a

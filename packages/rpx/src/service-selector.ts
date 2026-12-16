@@ -5,6 +5,8 @@ import { isServiceUid, normalizeServiceHostname } from './service-identity'
 /** A persisted definition augmented with the daemon's current runtime projection. */
 export interface ServiceView extends PersistentServiceRecord {
   publicUrl?: string
+  /** Loopback URL a browser on this machine can open (plain HTTP for LAN listeners). */
+  localUrl?: string
   state?: ServiceLifecycleState
 }
 

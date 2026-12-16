@@ -1,6 +1,8 @@
 import type { DependencyRecordView } from './dependency-selectors'
+import type { ListenerTarget } from './registry'
 import type { ServiceUid } from './service-identity'
 import type { ResolvedDependency, SelectorDependency } from './types'
+import { isLoopbackBindAddress, isWildcardBindAddress, loopbackAliasesFor } from './dedicated-listeners'
 import { effectiveDependencyUids, resolveRawSelector } from './dependency-selectors'
 
 export type { DependencyRecordView } from './dependency-selectors'
@@ -77,10 +79,21 @@ interface NamedTarget {
   rawSelector?: string
 }
 
-function loopbackHost(address: string): string {
-  if (address === '127.0.0.1' || address === '::1')
-    return 'localhost'
-  return address
+/**
+ * How a dependent service reaches this listener from the same machine.
+ *
+ * A listener bound to a concrete LAN address also answers on
+ * `127.0.0.1:<port>` in plain HTTP, so the dependency URL is
+ * `http://localhost:<port>`: no certificate to trust, no TLS on the loopback,
+ * and it survives a LAN address change. Loopback and wildcard binds already
+ * answer locally and keep their configured protocol.
+ */
+function localEndpoint(address: string, protocol: string, port: ListenerTarget['port']): { protocol: string, host: string } {
+  if (loopbackAliasesFor(address, port).length > 0)
+    return { protocol: 'http', host: 'localhost' }
+  if (isLoopbackBindAddress(address) || isWildcardBindAddress(address))
+    return { protocol, host: 'localhost' }
+  return { protocol, host: address }
 }
 
 interface ResolvedTarget {
@@ -104,10 +117,11 @@ function resolveTarget(
   ?? (typeof listen.port === 'number' ? listen.port : undefined)
   if (!resolvedAddress || resolvedPort === undefined)
     return undefined
+  const endpoint = localEndpoint(resolvedAddress, listen.protocol ?? 'https', listen.port)
   return {
     uid: record.uid,
-    protocol: listen.protocol ?? 'https',
-    host: loopbackHost(resolvedAddress),
+    protocol: endpoint.protocol,
+    host: endpoint.host,
     port: resolvedPort,
   }
 }

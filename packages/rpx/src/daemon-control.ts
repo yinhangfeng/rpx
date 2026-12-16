@@ -306,13 +306,14 @@ function isLoadBalancer(value: unknown): boolean {
     && (value.healthCheck === undefined || isHealthCheck(value.healthCheck))
 }
 
-const SERVICE_VIEW_KEYS = ['uid', 'kind', 'persistence', 'id', 'to', 'cwd', 'cwdKey', 'from', 'path', 'pathRewrites', 'cleanUrls', 'changeOrigin', 'imgx', 'static', 'auth', 'loadBalancer', 'command', 'serviceType', 'env', 'idleTimeoutMs', 'checkCwdOnIdle', 'upstreamPort', 'routes', 'selfRegisters', 'listen', 'listenPortStart', 'dependsOn', 'dependsOnSelector', 'pid', 'sleepingSinceAt', 'generation', 'createdAt', 'state', 'publicUrl'] as const
+const SERVICE_VIEW_KEYS = ['uid', 'kind', 'persistence', 'id', 'to', 'cwd', 'cwdKey', 'from', 'path', 'pathRewrites', 'cleanUrls', 'changeOrigin', 'imgx', 'static', 'auth', 'loadBalancer', 'command', 'serviceType', 'env', 'idleTimeoutMs', 'checkCwdOnIdle', 'upstreamPort', 'routes', 'selfRegisters', 'listen', 'listenPortStart', 'dependsOn', 'dependsOnSelector', 'pid', 'sleepingSinceAt', 'generation', 'createdAt', 'state', 'publicUrl', 'localUrl'] as const
 
 function isServiceView(value: unknown): value is ServiceView {
   if (!isPlainObject(value) || !hasOnlyKeys(value, SERVICE_VIEW_KEYS))
     return false
   const common = isUid(value.uid)
     && (value.publicUrl === undefined || (typeof value.publicUrl === 'string' && /^https?:\/\/[^\s]+$/.test(value.publicUrl)))
+    && (value.localUrl === undefined || (typeof value.localUrl === 'string' && /^https?:\/\/[^\s]+$/.test(value.localUrl)))
     && (value.kind === 'managed' || value.kind === 'static')
     && (value.persistence === 'persistent' || value.persistence === 'ephemeral')
     && typeof value.generation === 'number' && Number.isInteger(value.generation) && value.generation > 0

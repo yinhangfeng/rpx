@@ -6,6 +6,7 @@ import {
   buildSiteStatus,
   isGlobalStatusDto,
   isSiteStatusDto,
+  localUrlForEntry,
   publicUrlForEntry,
 } from '../src/dashboard-status'
 
@@ -29,7 +30,39 @@ function entry(overrides: Partial<RegistryEntry> = {}): RegistryEntry {
 
 const caps = { start: true, restart: true, stop: true, logs: true }
 
+describe('localUrlForEntry', () => {
+  it('uses the plain-HTTP loopback alias of a LAN listener', () => {
+    expect(localUrlForEntry({
+      listen: { protocol: 'https', address: 'auto', port: 'auto', resolvedAddress: '10.0.0.2', resolvedPort: 8443 },
+    })).toBe('http://localhost:8443')
+  })
+
+  it('keeps the configured protocol when the listener already binds loopback', () => {
+    expect(localUrlForEntry({
+      listen: { protocol: 'https', address: '127.0.0.1', port: 'auto', resolvedAddress: '127.0.0.1', resolvedPort: 8443 },
+    })).toBe('https://localhost:8443')
+  })
+
+  it('has no local URL for hostname routes or same-number listeners', () => {
+    expect(localUrlForEntry({ to: 'demo.localhost' })).toBeUndefined()
+    expect(localUrlForEntry({
+      listen: { protocol: 'https', address: 'auto', port: 'upstream', resolvedAddress: '10.0.0.2', resolvedPort: 8443 },
+    })).toBeUndefined()
+  })
+})
+
 describe('buildSiteStatus', () => {
+  it('publishes the loopback URL next to the public one', () => {
+    const dto = buildSiteStatus({
+      entry: entry({ to: undefined, listen: { protocol: 'https', address: 'auto', port: 'auto', resolvedAddress: '10.0.0.2', resolvedPort: 8443 } }),
+      capabilities: caps,
+      publicUrl: 'https://10.0.0.2:8443',
+      localUrl: 'http://localhost:8443',
+    })
+    expect(dto.localUrl).toBe('http://localhost:8443')
+    expect(isSiteStatusDto(dto)).toBe(true)
+  })
+
   it('maps a running managed service with process fields and clear-text env', () => {
     const dto = buildSiteStatus({
       entry: entry(),

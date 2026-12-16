@@ -10,6 +10,7 @@ import type { DependencyEnvProjection } from './dependency-env'
 import type { RegistryEntry } from './registry'
 import type { SiteActivitySnapshot } from './site-activity'
 import type { AutoStartGate } from './site-supervisor'
+import { loopbackAliasesFor } from './dedicated-listeners'
 
 export type DashboardServiceState = 'sleeping' | 'starting' | 'running' | 'failed' | 'active'
 
@@ -93,6 +94,8 @@ export interface SiteStatusDto {
   /** Current persistent registry record, matching the on-disk registration JSON. */
   registration?: Omit<RegistryEntry, 'source'>
   publicUrl?: string
+  /** Loopback URL a browser on this machine can open (plain HTTP for LAN listeners). */
+  localUrl?: string
   /** Target-specific reserved-prefix Dashboard URL, when the service is publicly reachable. */
   dashboardUrl?: string
   relationships?: DashboardRelationshipsDto
@@ -150,6 +153,7 @@ export interface BuildSiteStatusInput {
     logs: boolean
   }
   publicUrl?: string
+  localUrl?: string
   dashboardUrl?: string
   relationships?: DashboardRelationshipsDto
   /** How this service's env templates resolve right now. */
@@ -185,6 +189,31 @@ export function publicUrlForEntry(entry: Pick<RegistryEntry, 'to' | 'listen'>): 
     return `${listener.protocol ?? 'https'}://${address}:${listener.resolvedPort}`
   }
   return undefined
+}
+
+/**
+ * Loopback URL a browser on *this* machine should open. A dedicated listener
+ * bound to a concrete LAN address also answers on `127.0.0.1:<port>` in plain
+ * HTTP — `localhost` needs no certificate and no TLS — so the local URL is
+ * `http://localhost:<port>` and keeps working when the LAN address changes.
+ *
+ * Loopback and wildcard binds keep their configured protocol: the listener
+ * itself already answers there, and its leaf names `localhost`.
+ * Same-number listeners (`port: 'upstream'`) return undefined: that port is the
+ * child process's own address, not something rpx can promise a URL for.
+ */
+export function localUrlForEntry(entry: Pick<RegistryEntry, 'to' | 'listen'>): string | undefined {
+  if (entry.to)
+    return undefined
+  const listener = entry.listen
+  if (!listener || typeof listener !== 'object' || listener.port === 'upstream')
+    return undefined
+  const { resolvedAddress, resolvedPort } = listener
+  if (!resolvedAddress || resolvedPort === undefined)
+    return undefined
+  if (loopbackAliasesFor(resolvedAddress, listener.port).length > 0)
+    return `http://localhost:${resolvedPort}`
+  return `${listener.protocol ?? 'https'}://localhost:${resolvedPort}`
 }
 
 function hostOf(entry: RegistryEntry, publicUrl?: string): string {
@@ -236,6 +265,8 @@ export function buildSiteStatus(input: BuildSiteStatusInput): SiteStatusDto {
     dto.id = entry.id
   if (input.publicUrl)
     dto.publicUrl = input.publicUrl
+  if (input.localUrl)
+    dto.localUrl = input.localUrl
   if (input.dashboardUrl)
     dto.dashboardUrl = input.dashboardUrl
   if (input.relationships)
@@ -345,7 +376,7 @@ function hasOnlyKeys(value: Record<string, unknown>, keys: readonly string[]): b
 const SITE_KEYS = [
   'uid', 'id', 'host', 'kind', 'persistence', 'state', 'pid', 'uptimeMs', 'idleMs',
   'idleTimeoutMs', 'error', 'upstream', 'upstreamPort', 'ports', 'pathRewrites',
-  'command', 'cwd', 'cwdKey', 'env', 'createdAt', 'generation', 'listener', 'registration', 'publicUrl', 'dashboardUrl', 'relationships',
+  'command', 'cwd', 'cwdKey', 'env', 'createdAt', 'generation', 'listener', 'registration', 'publicUrl', 'localUrl', 'dashboardUrl', 'relationships',
   'envResolved', 'dependencyCandidates',
   'wakeBlocked', 'activity', 'capabilities',
 ]
