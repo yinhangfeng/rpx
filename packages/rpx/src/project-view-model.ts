@@ -4,6 +4,7 @@ import type { DependencyRecordView, ParsedDependencySelector } from './dependenc
 import type { ProjectViewAction, ProjectViewActionResult, ProjectViewDescriptor, ProjectViewErrorCode, ProjectViewModel, ProjectViewModelDeps, ProjectViewOperation, ProjectViewRow, ProjectViewState } from './project-view-types'
 import { dirname, isAbsolute, normalize, relative, resolve, sep } from 'node:path'
 import { resolveConfigDefinitions } from './config-resolve'
+import { DEFAULT_DASHBOARD_SITE_PATH } from './dashboard-config'
 import { isValidDependencyAlias, matchesSelector, parseDependencyValue, resolveSelector } from './dependency-selectors'
 import { PROJECT_VIEW_SCHEMA_VERSION } from './project-view-types'
 import { isListenerTarget } from './registry'
@@ -14,7 +15,7 @@ const projectOperations = new Set<string>()
 const unsafeText = /[\u0000-\u001F\u007F-\u009F\\]/
 const liveStates = new Set(['sleeping', 'starting', 'running', 'failed', 'active'])
 /** Site-panel path the daemon uses when its status omits one. */
-const DEFAULT_SITE_PATH = '/__rpx__'
+const DEFAULT_SITE_PATH = DEFAULT_DASHBOARD_SITE_PATH
 
 class ProjectModelError extends Error {
   constructor(readonly reason: ProjectViewErrorCode) {

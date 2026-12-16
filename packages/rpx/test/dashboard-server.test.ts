@@ -13,6 +13,7 @@ import {
   ACTION_HEADER,
   createDashboardSiteMiddleware,
   createLogStreamResponse,
+  isConsoleHostname,
   startManagementListener,
 } from '../src/dashboard-server'
 
@@ -97,6 +98,18 @@ describe('dashboard dependency editing', () => {
   })
 })
 
+describe('isConsoleHostname', () => {
+  it('accepts loopback and wildcard spellings a local browser can send', () => {
+    for (const host of ['localhost', 'LOCALHOST', 'localhost.', 'app.localhost', '127.0.0.1', '127.0.0.2', '::1', '[::1]', '0.0.0.0', '[::]'])
+      expect(isConsoleHostname(host)).toBe(true)
+  })
+
+  it('refuses a foreign name, which is what DNS rebinding would use', () => {
+    for (const host of ['evil.example', 'rpx.example.com', '', 'attacker.localhost.evil.example'])
+      expect(isConsoleHostname(host)).toBe(false)
+  })
+})
+
 describe('createDashboardSiteMiddleware', () => {
   const config = defaultDashboardOptions()
 
@@ -107,6 +120,19 @@ describe('createDashboardSiteMiddleware', () => {
     })
     expect(await mw(req('GET', 'https://demo.localhost/app.js'))).toBeNull()
     expect(await mw(req('GET', 'https://demo.localhost/__rpx_other/x'))).toBeNull()
+  })
+
+  it('refuses a foreign Host on the reserved prefix and never touches the proxy path', async () => {
+    const mw = createDashboardSiteMiddleware({
+      config, mode: 'daemon',
+      resolveSite: () => site,
+      allowHost: isConsoleHostname,
+    })
+    expect((await mw(req('GET', 'https://evil.example/__rpx__/')))?.status).toBe(403)
+    expect((await mw(req('GET', 'https://evil.example/__rpx__/status.json')))?.status).toBe(403)
+    // Proxied requests are the app's business, not the panel's.
+    expect(await mw(req('GET', 'https://evil.example/app.js'))).toBeNull()
+    expect((await mw(req('GET', 'http://localhost:8200/__rpx__/')))?.status).toBe(200)
   })
 
   it('serves the HTML app at the prefix root without waking anything', async () => {
@@ -341,6 +367,10 @@ describe('startManagementListener', () => {
       const status = await fetch(`${local}/status.json`)
       expect(status.status).toBe(200)
       expect((await status.json() as { services: unknown[] }).services).toHaveLength(2)
+      // A page on another origin whose name resolves here must not read the console.
+      const rebound = await fetch(`${local}/status.json`, { headers: { host: 'evil.example:7777' } })
+      expect(rebound.status).toBe(403)
+      expect(await rebound.text()).toBe('Forbidden host')
     }
     finally {
       handle.stop()

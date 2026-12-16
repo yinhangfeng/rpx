@@ -19,7 +19,7 @@ import { colors } from './colors'
 import { config } from './config'
 import { runViaDaemon } from './daemon-runner'
 import { defaultDashboardOptions } from './dashboard-config'
-import { createDashboardSiteMiddleware } from './dashboard-server'
+import { createDashboardSiteMiddleware, isConsoleHostname } from './dashboard-server'
 import { buildSingleProxyStatus } from './dashboard-status'
 import { isWildcardPattern, reactiveIssuanceAllowed } from './host-match'
 import { buildHostRoutes, matchHostRoute, normalizePathPrefix } from './host-routes'
@@ -1551,6 +1551,7 @@ function createSingleProxyDashboardMiddleware(
   return createDashboardSiteMiddleware({
     config: resolved,
     mode: 'single',
+    allowHost: host => isConsoleHostname(host) || hostUpstreams.has(host),
     resolveSite: (host) => {
       const match = hostUpstreams.get(host.toLowerCase())
       if (match === undefined && !hostUpstreams.has(host.toLowerCase()))

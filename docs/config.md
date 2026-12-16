@@ -90,7 +90,7 @@ batch planner.
 
 | Template | Resolved | Unresolved |
 | --- | --- | --- |
-| `${alias.url}` | `http://localhost:8301` — the loopback alias | `''` when the alias is not declared by this service |
+| `${alias.url}` | the listener's loopback address: `http://localhost:8301` for a LAN bind whose alias bound, otherwise the configured protocol (e.g. `https://localhost:8443`) | `''` when the alias is not declared by this service |
 | `${alias.host}` / `${alias.port}` | loopback host / port | same |
 | `${alias.publicUrl}` | `https://192.168.1.20:8301` — the listener's own address | same |
 | `${alias.publicHost}` | the listener's own address, unbracketed | same |
@@ -627,6 +627,7 @@ Controls the built-in web dashboard. Omit the whole key for defaults
 | `management.enabled` | `true` | Bind the separate global console |
 | `management.host` | `auto` | Bind address for the console. `auto` binds this machine's LAN address over TLS and adds a plain-HTTP loopback alias on the same port (`http://localhost:<port>`); an explicit loopback address binds plain HTTP only; an explicit wildcard keeps TLS on every interface and gets no loopback alias |
 | `management.port` | `7777` | First port tried; a busy port falls forward to the next free one |
+| `management.allowHosts` | none | Extra host names the console answers on (mDNS name, SSH tunnel alias). Any other foreign `Host` is refused with `403`, which is what stops DNS rebinding from reaching the plain-HTTP loopback console |
 | `tailLines` | `200` | Initial log lines sent before SSE follow events (0–10000) |
 
 Notes:

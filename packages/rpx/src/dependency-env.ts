@@ -96,7 +96,7 @@ function localEndpoint(address: string, protocol: string, port: ListenerTarget['
   // The alias is used only when it actually bound, so a dependent service is
   // never pointed at whatever process happens to own the loopback port.
   if (localAddress)
-    return { protocol: 'http', host: localAddress === '::1' ? '[::1]' : 'localhost' }
+    return { protocol: 'http', host: localAddress === '::1' ? '::1' : 'localhost' }
   if (isLoopbackBindAddress(address) || isWildcardBindAddress(address))
     return { protocol, host: 'localhost' }
   return { protocol, host: address }
@@ -226,7 +226,9 @@ function applyHelper(helper: Helper, resolved: ResolvedTarget): string {
     return resolved.publicUrl
   if (helper === 'publicHost')
     return resolved.publicHost
-  return `${resolved.protocol}://${resolved.host}:${resolved.port}`
+  // `host` stays bare so callers can compose with it; only the URL brackets.
+  const host = resolved.host.includes(':') && !resolved.host.startsWith('[') ? `[${resolved.host}]` : resolved.host
+  return `${resolved.protocol}://${host}:${resolved.port}`
 }
 
 /**

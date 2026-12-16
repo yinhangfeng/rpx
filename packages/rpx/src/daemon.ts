@@ -45,7 +45,7 @@ import { applyControlRequest, claimControlRequestExecution, completeControlReque
 import { daemonLogPath, installDaemonFileLogger, readDaemonLogTail } from './daemon-log'
 import { loadDashboardConfig } from './dashboard-config'
 import { renderDashboardHtml } from './dashboard-page'
-import { createDashboardSiteMiddleware, startManagementListener } from './dashboard-server'
+import { createDashboardSiteMiddleware, isConsoleHostname, startManagementListener } from './dashboard-server'
 import { buildGlobalStatus, buildSiteStatus, localUrlForEntry, normalizeState, publicUrlForEntry } from './dashboard-status'
 import { projectDependencyEnv } from './dependency-env'
 import { isValidDependencyAlias, parseDependencyValue, serializeSelector } from './dependency-selectors'
@@ -1387,6 +1387,9 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     config: dashOpts,
     mode: 'daemon',
     resolveSite: (host) => siteDtoForHost(host),
+    // Hostname routes are the only names this gateway answers a panel on; a
+    // foreign Host would be a DNS-rebinding attempt.
+    allowHost: host => isConsoleHostname(host) || entriesForStatus().some(entry => entry.to?.toLowerCase().replace(/\.$/, '') === host.replace(/\.$/, '')),
     managementUrl: () => managementListener?.urls[0],
     managementLocalUrl: () => managementListener?.urls.find(url => url.startsWith('http://localhost:')),
     daemonVersion: () => version,
@@ -1623,6 +1626,10 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       config: dashOpts,
       mode: 'daemon',
       resolveSite: () => siteDtoForUid(uid),
+      // This listener answers on its own address and the loopback alias only.
+      allowHost: host => isConsoleHostname(host)
+        || host === target.resolvedAddress?.toLowerCase()
+        || host === target.localAddress?.toLowerCase(),
       managementUrl: () => managementListener?.urls[0],
       managementLocalUrl: () => managementListener?.urls.find(url => url.startsWith('http://localhost:')),
       daemonVersion: () => version,

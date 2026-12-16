@@ -341,10 +341,20 @@ const APP_SCRIPT = `
   // or stopped without opening its panel. Only the verbs the DTO reports as
   // available are rendered: a sleeping service shows Start, a running one shows
   // Restart/Stop, and a static route (no managed process) shows none.
+  // The loopback URL only makes sense for a browser on this machine: a phone on
+  // the LAN would open its own localhost. Match the panel's own origin.
+  function prefersLocalHost() {
+    var host = String(location.hostname || '').toLowerCase().replace(/\.$/, '')
+    return host === 'localhost' || host.slice(-10) === '.localhost' || host === '0.0.0.0'
+      || host === '::1' || host === '[::1]' || host.indexOf('127.') === 0
+  }
+  function localUrlFor(s) {
+    return prefersLocalHost() ? safePublicUrl(s.localUrl) : ''
+  }
   function rowActionSig(s) {
     var c = s.capabilities || {}
     return (c.canStart ? '1' : '0') + (c.canRestart ? '1' : '0') + (c.canStop ? '1' : '0')
-      + '|' + (safePublicUrl(s.publicUrl) || '') + '|' + (safePublicUrl(s.localUrl) || '')
+      + '|' + (safePublicUrl(s.publicUrl) || '') + '|' + localUrlFor(s)
   }
   function rowActionsHtml(s) {
     var c = s.capabilities || {}
@@ -356,7 +366,7 @@ const APP_SCRIPT = `
     var open = publicUrl
       ? '<a class="open-service-button" href="' + esc(publicUrl) + '" target="_blank" rel="noopener noreferrer">Open &#8599;</a>'
       : ''
-    var localUrl = safePublicUrl(s.localUrl)
+    var localUrl = localUrlFor(s)
     var local = localUrl
       ? '<a class="local-link open-service-button" href="' + esc(localUrl) + '" target="_blank" rel="noopener noreferrer">Local &#8599;</a>'
       : ''

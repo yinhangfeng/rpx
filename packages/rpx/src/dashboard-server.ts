@@ -13,9 +13,37 @@ import type { ServiceUid } from './service-identity'
 import * as os from 'node:os'
 import { renderDashboardHtml, renderTrustPage } from './dashboard-page'
 import { isGlobalStatusDto, isSiteStatusDto } from './dashboard-status'
+import { localMachineIps } from './https'
 import { isLoopbackBindAddress, isWildcardBindAddress, selectLanIPv4 } from './dedicated-listeners'
 import { createLogTail } from './log-tail'
 import { isProcessTreeResourceDto, ProcessResourceError } from './process-resources'
+
+/**
+ * Hosts the console answers on without a name from its own configuration:
+ * loopback in every spelling, plus this machine's own addresses. Anything else
+ * is a DNS-rebinding attempt — a page on `evil.example` whose name resolves to
+ * 127.0.0.1 would otherwise read `/status.json` (env and registration JSON
+ * included) or fire actions, because plain HTTP on loopback has no certificate
+ * to stop the handshake.
+ */
+export function isConsoleHostname(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/\.$/, '')
+  if (host === 'localhost' || host.endsWith('.localhost') || host === '::1' || host === '[::1]' || host.startsWith('127.'))
+    return true
+  // A browser told to open a wildcard address sends it as the Host.
+  if (host === '0.0.0.0' || host === '::' || host === '[::]')
+    return true
+  return localHostSet().has(host)
+}
+
+let cachedLocalHosts: { at: number, hosts: Set<string> } | null = null
+/** Interface addresses change rarely; a short cache keeps this off the hot path. */
+function localHostSet(): Set<string> {
+  const now = Date.now()
+  if (!cachedLocalHosts || now - cachedLocalHosts.at > 30_000)
+    cachedLocalHosts = { at: now, hosts: new Set(localMachineIps().map(ip => ip.toLowerCase())) }
+  return cachedLocalHosts.hosts
+}
 
 export const ACTION_HEADER = 'x-rpx-action'
 export const ACTION_VERBS = ['start', 'restart', 'stop'] as const
@@ -195,6 +223,8 @@ export interface DashboardSiteDeps {
   managementUrl?: () => string | undefined
   /** The same console over plain HTTP on loopback, when the daemon bound one. */
   managementLocalUrl?: () => string | undefined
+  /** Reject a reserved-prefix request whose Host is not a name this console answers on. */
+  allowHost?: (hostname: string) => boolean
   /** Version of the daemon rendering this site Dashboard. */
   daemonVersion?: () => string | undefined
   /** Collect process-tree resources for a live managed service. */
@@ -242,6 +272,11 @@ export function createDashboardSiteMiddleware(deps: DashboardSiteDeps): (req: Re
     }
     if (pathname !== prefix && !pathname.startsWith(`${prefix}/`))
       return null
+    // The panel carries env, registration JSON, logs and lifecycle actions, and
+    // it is reachable over plain HTTP on loopback: a foreign Host is a
+    // DNS-rebinding attempt, not a request from this machine.
+    if (deps.allowHost && !deps.allowHost(url.hostname.toLowerCase()))
+      return new Response('Forbidden host', { status: 403, headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' } })
 
     const rest = pathname === prefix ? '/' : pathname.slice(prefix.length)
 
@@ -421,6 +456,9 @@ export async function startManagementListener(deps: ManagementListenerDeps): Pro
   if (!management || management.enabled === false)
     throw new Error('management listener disabled by config')
 
+  const target = resolveManagementBind(management.host)
+  const extraHosts = new Set([target.hostname.toLowerCase(), ...(management.allowHosts ?? []).map(host => host.trim().toLowerCase())])
+
   async function handle(req: Request): Promise<Response> {
     let url: URL
     try {
@@ -430,6 +468,10 @@ export async function startManagementListener(deps: ManagementListenerDeps): Pro
       return new Response('Bad Request', { status: 400 })
     }
     const { pathname } = url
+    // A foreign Host is a DNS-rebinding attempt: the console answers plain HTTP
+    // on loopback, so the name — not the certificate — is what has to be checked.
+    if (!isConsoleHostname(url.hostname) && !extraHosts.has(url.hostname.toLowerCase()))
+      return new Response('Forbidden host', { status: 403, headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' } })
     const project = await deps.projectView?.(req)
     if (project) return project
     const open = await deps.projectOpen?.(req)
@@ -518,7 +560,6 @@ export async function startManagementListener(deps: ManagementListenerDeps): Pro
     return notFound()
   }
 
-  const target = resolveManagementBind(management.host)
   const maxAttempts = deps.maxPortAttempts ?? 100
   let lastError: unknown
   for (let attempt = 0; attempt < maxAttempts; attempt++) {

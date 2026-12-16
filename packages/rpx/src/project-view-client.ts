@@ -50,6 +50,8 @@ interface ProjectDocument {
   createElement: <K extends keyof ProjectTagMap>(tag: K) => ProjectTagMap[K]
 }
 declare const document: ProjectDocument
+/** Only the page origin is read, so the structural surface stays minimal. */
+declare const location: { hostname: string }
 // Browser numeric ids, Bun Timer, and Node's merged setTimeout declaration differ.
 type ProjectTimer = number | Timer | ReturnType<typeof setTimeout>
 
@@ -124,7 +126,7 @@ export function projectOpenLink(openPath: string, configPath: string, ref: strin
   return `${url.pathname}${url.search}`
 }
 
-export function safeProjectLink(value: string | null): string | null {
+export function safeProjectLink(value: string | null | undefined): string | null {
   if (!value || /[\u0000-\u0020\\]/.test(value))
     return null
   try {
@@ -166,19 +168,22 @@ export function projectEntryConfig(apiBase: string): string | null {
 }
 
 /**
- * 一行的三个入口。预览和服务面板优先用 daemon 给出的实时地址；服务未登记、未启动时
- * 还没有监听地址（端口在启动时才分配），就回落到同源 /open——它只登记并 302 到真实
- * 地址，启动交给落地后的隐式唤醒，所以链接不需要猜端口，也不会指向不存在的服务。
- */
-/**
  * A page opened on loopback keeps its links on loopback: the LAN address would
  * ask for the dev CA, and from a phone `localhost` would name the phone itself.
  * `preferLocal` is decided by the page's own origin, not by the listener.
  */
 export function prefersLocalOrigin(hostname: string): boolean {
   const host = hostname.trim().toLowerCase().replace(/\.$/, '')
-  return host === 'localhost' || host.endsWith('.localhost') || host === '::1' || host === '[::1]' || host.startsWith('127.')
+  return host === 'localhost' || host.endsWith('.localhost') || host === '::1' || host === '[::1]'
+    || host === '0.0.0.0' || host === '::' || host === '[::]'
+    || host.startsWith('127.')
 }
+
+/**
+ * 一行的三个入口。预览和服务面板优先用 daemon 给出的实时地址；服务未登记、未启动时
+ * 还没有监听地址（端口在启动时才分配），就回落到同源 /open——它只登记并 302 到真实
+ * 地址，启动交给落地后的隐式唤醒，所以链接不需要猜端口，也不会指向不存在的服务。
+ */
 
 export function projectRowLinks(
   row: Pick<ProjectViewRow, 'ref' | 'publicUrl' | 'dashboardUrl' | 'localUrl' | 'localDashboardUrl'>,

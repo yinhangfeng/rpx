@@ -33,6 +33,13 @@ export interface ManagementConfig {
   enabled: boolean
   host: string
   port: number
+  /**
+   * Extra Host names the console answers on, for setups that reach it through a
+   * name rpx cannot infer (mDNS, an SSH tunnel alias). Requests carrying any
+   * other foreign Host are refused, which is what stops DNS rebinding from
+   * reaching the plain-HTTP loopback console.
+   */
+  allowHosts?: string[]
 }
 
 export interface DashboardOptions {
@@ -86,6 +93,16 @@ function asSitePath(value: unknown): string {
   return value
 }
 
+function asHostList(value: unknown, label: string): string[] {
+  if (!Array.isArray(value) || value.length > 32)
+    throw new Error(`dashboard config: ${label} must be an array of at most 32 host names`)
+  return value.map((entry) => {
+    if (typeof entry !== 'string' || entry.trim().length === 0 || /[\s/:]/.test(entry.trim()))
+      throw new Error(`dashboard config: ${label} entries must be host names without a scheme or port`)
+    return entry.trim().toLowerCase()
+  })
+}
+
 function asHost(value: unknown): string {
   if (typeof value !== 'string' || value.trim().length === 0)
     throw new Error('dashboard config: management.host must be a non-empty bind address')
@@ -112,11 +129,12 @@ function resolveManagement(value: unknown): false | ManagementConfig {
   if (!isPlainObject(value))
     throw new Error('dashboard config: management must be false or an object')
 
-  onlyKeys(value, ['enabled', 'host', 'port'], 'management')
+  onlyKeys(value, ['enabled', 'host', 'port', 'allowHosts'], 'management')
   return {
     enabled: value.enabled === undefined ? true : asBoolean(value.enabled, 'management.enabled'),
     host: value.host === undefined ? DEFAULT_MANAGEMENT_HOST : asHost(value.host),
     port: value.port === undefined ? DEFAULT_MANAGEMENT_PORT : asPort(value.port),
+    ...(value.allowHosts === undefined ? {} : { allowHosts: asHostList(value.allowHosts, 'management.allowHosts') }),
   }
 }
 
