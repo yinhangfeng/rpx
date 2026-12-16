@@ -86,13 +86,21 @@ batch planner.
 
 ### Env templates
 
-`env` values may reference a dependency's public listener:
+`env` values may reference a dependency's listener:
 
 | Template | Resolved | Unresolved |
 | --- | --- | --- |
-| `${alias.url}` | `http://127.0.0.1:8301` | `''` when the alias is not declared by this service |
-| `${alias.host}` / `${alias.port}` | host / port | same |
+| `${alias.url}` | `http://localhost:8301` — the loopback alias | `''` when the alias is not declared by this service |
+| `${alias.host}` / `${alias.port}` | loopback host / port | same |
+| `${alias.publicUrl}` | `https://192.168.1.20:8301` — the listener's own address | same |
+| `${alias.publicHost}` | the listener's own address, unbracketed | same |
 | `${alias.url?}` | the URL | the variable is **not defined** at all |
+
+`url`/`host`/`port` describe the loopback endpoint a process on this machine
+dials: for a listener bound to a LAN address that is the plain-HTTP alias, so no
+dev certificate has to be trusted. Use `publicUrl`/`publicHost` when the
+consumer must reach the listener exactly as published — a remote client, a phone
+on the same LAN, or an app that has to print the URL a user will open.
 
 An alias that only appears in a template is a soft binding — a runtime
 `--depends-on` may bind it, and when it does not, the whole-value template

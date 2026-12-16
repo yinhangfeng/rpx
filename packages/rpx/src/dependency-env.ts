@@ -31,8 +31,8 @@ export class UnknownDependencyReferenceError extends Error {
   }
 }
 
-type Helper = 'url' | 'host' | 'port'
-const HELPERS: Helper[] = ['url', 'host', 'port']
+type Helper = 'url' | 'host' | 'port' | 'publicUrl' | 'publicHost'
+const HELPERS: Helper[] = ['url', 'host', 'port', 'publicUrl', 'publicHost']
 const TEMPLATE_RE = /\$\{([^}]+)\}/g
 
 interface ParsedTemplate {
@@ -98,9 +98,13 @@ function localEndpoint(address: string, protocol: string, port: ListenerTarget['
 
 interface ResolvedTarget {
   uid: ServiceUid
+  /** Loopback endpoint: what a local consumer should dial. */
   protocol: string
   host: string
   port: number
+  /** The listener's own address, for callers that must reach it as published. */
+  publicUrl: string
+  publicHost: string
 }
 
 function resolveTarget(
@@ -118,11 +122,15 @@ function resolveTarget(
   if (!resolvedAddress || resolvedPort === undefined)
     return undefined
   const endpoint = localEndpoint(resolvedAddress, listen.protocol ?? 'https', listen.port)
+  const publicProtocol = listen.protocol ?? 'https'
+  const urlHost = resolvedAddress.includes(':') ? `[${resolvedAddress}]` : resolvedAddress
   return {
     uid: record.uid,
     protocol: endpoint.protocol,
     host: endpoint.host,
     port: resolvedPort,
+    publicUrl: `${publicProtocol}://${urlHost}:${resolvedPort}`,
+    publicHost: resolvedAddress,
   }
 }
 
@@ -197,12 +205,18 @@ function applyHelper(helper: Helper, resolved: ResolvedTarget): string {
     return resolved.host
   if (helper === 'port')
     return String(resolved.port)
+  if (helper === 'publicUrl')
+    return resolved.publicUrl
+  if (helper === 'publicHost')
+    return resolved.publicHost
   return `${resolved.protocol}://${resolved.host}:${resolved.port}`
 }
 
 /**
  * Render environment values, replacing `${name.helper}` references with the
- * dependency's public listener address.
+ * dependency's listener address. `url`/`host`/`port` describe the loopback
+ * endpoint a local consumer should dial; `publicUrl`/`publicHost` describe the
+ * address the listener publishes for remote clients.
  *
  * Two binding kinds are distinguished:
  *

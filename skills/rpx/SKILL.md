@@ -131,8 +131,11 @@ export default {
 }
 ```
 
-后端可独立登记和启动；用于 `${alias.url}` 的目标应声明公开 listener，
-模板取该 listener 地址而非裸上游端口。以下示例不用 hostname：
+后端可独立登记和启动；用于 `${alias.url}` 的目标应声明 listener，模板取该
+listener 地址而非裸上游端口。`url`/`host` 是本机 loopback 端点（LAN listener
+为明文 HTTP 别名，无需信任证书）；要让消费方拿到对外发布地址（远端客户端、
+手机、需要展示给用户的链接）用 `${alias.publicUrl}`/`${alias.publicHost}`。
+以下示例不用 hostname：
 
 ```ts
 // 后端 rpx.config.ts

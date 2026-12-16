@@ -70,6 +70,34 @@ describe('dependency environment rendering', () => {
       .toBe('https://localhost:8443')
   })
 
+  it('renders the listener public URL and host through publicUrl/publicHost', () => {
+    const secure = record({
+      uid: apiUid,
+      listen: { protocol: 'https', resolvedAddress: '192.168.1.10', resolvedPort: 443 },
+    })
+    const owner = record({ uid: webUid, dependsOn: [{ uid: apiUid }] })
+    const { env } = renderDependencyEnv({
+      owner,
+      records: [secure, owner],
+      env: { API_PUBLIC: '${dep.publicUrl}', API_PUBLIC_HOST: '${dep.publicHost}' },
+    })
+    expect(env).toEqual({ API_PUBLIC: 'https://192.168.1.10:443', API_PUBLIC_HOST: '192.168.1.10' })
+  })
+
+  it('brackets an IPv6 public host in the public URL but not in the host helper', () => {
+    const v6 = record({
+      uid: apiUid,
+      listen: { protocol: 'https', resolvedAddress: 'fd00::2', resolvedPort: 8443 },
+    })
+    const owner = record({ uid: webUid, dependsOn: [{ uid: apiUid }] })
+    const { env } = renderDependencyEnv({
+      owner,
+      records: [v6, owner],
+      env: { API_PUBLIC: '${dep.publicUrl}', API_PUBLIC_HOST: '${dep.publicHost}' },
+    })
+    expect(env).toEqual({ API_PUBLIC: 'https://[fd00::2]:8443', API_PUBLIC_HOST: 'fd00::2' })
+  })
+
   it('renders the sole dependency through dep, with or without alias', () => {
     const noAlias = record({ uid: webUid, dependsOn: [{ uid: apiUid }] })
     expect(renderDependencyEnv({ owner: noAlias, records: [api, noAlias], env: { X: '${dep.url}' } }).env.X)
