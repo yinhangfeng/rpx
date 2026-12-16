@@ -614,7 +614,7 @@ Controls the built-in web dashboard. Omit the whole key for defaults
 {
   "dashboard": {
     "sitePath": "/__rpx__",
-    "management": { "enabled": true, "host": "0.0.0.0", "port": 7777 },
+    "management": { "enabled": true, "host": "auto", "port": 7777 },
     "tailLines": 200
   }
 }
@@ -625,7 +625,7 @@ Controls the built-in web dashboard. Omit the whole key for defaults
 | `dashboard` | enabled | `false` disables the site prefix, management listener, and publication |
 | `sitePath` | `/__rpx__` | Reserved prefix on every proxied host; `/`-prefixed, no trailing slash |
 | `management.enabled` | `true` | Bind the separate global console |
-| `management.host` | `0.0.0.0` | Bind address for the console |
+| `management.host` | `auto` | Bind address for the console. `auto` binds this machine's LAN address over TLS and adds a plain-HTTP loopback alias on the same port (`http://localhost:<port>`); an explicit loopback address binds plain HTTP only; an explicit wildcard keeps TLS on every interface and gets no loopback alias |
 | `management.port` | `7777` | First port tried; a busy port falls forward to the next free one |
 | `tailLines` | `200` | Initial log lines sent before SSE follow events (0–10000) |
 

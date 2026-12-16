@@ -13,7 +13,7 @@ import type { ServiceUid } from './service-identity'
 import * as os from 'node:os'
 import { renderDashboardHtml, renderTrustPage } from './dashboard-page'
 import { isGlobalStatusDto, isSiteStatusDto } from './dashboard-status'
-import { isLoopbackBindAddress } from './dedicated-listeners'
+import { isLoopbackBindAddress, isWildcardBindAddress, selectLanIPv4 } from './dedicated-listeners'
 import { createLogTail } from './log-tail'
 import { isProcessTreeResourceDto, ProcessResourceError } from './process-resources'
 
@@ -360,6 +360,8 @@ export interface ManagementListenerDeps {
 export interface ManagementListenerHandle {
   server: ReturnType<typeof Bun.serve>
   actualPort: number
+  /** Address the TLS socket bound (the loopback alias is separate). */
+  hostname: string
   /** Best-effort LAN + loopback URLs. */
   urls: string[]
   stop: () => void
@@ -384,6 +386,26 @@ function lanUrls(port: number): string[] {
   }
   urls.push(`https://127.0.0.1:${port}`)
   return [...new Set(urls)]
+}
+
+/**
+ * Where the console binds and whether that socket carries TLS.
+ *
+ * `auto` publishes on the machine's LAN address — TLS for remote clients — and
+ * keeps `localhost` on plain HTTP, which needs no certificate. An explicit
+ * loopback address needs none at all; an explicit wildcard keeps the old
+ * TLS-everywhere behaviour, because one wildcard socket owns loopback too.
+ */
+export function resolveManagementBind(host: string): { hostname: string, tls: boolean } {
+  if (host === 'auto') {
+    try {
+      return { hostname: selectLanIPv4(), tls: true }
+    }
+    catch {
+      return { hostname: '0.0.0.0', tls: true }
+    }
+  }
+  return { hostname: host, tls: !isLoopbackBindAddress(host) }
 }
 
 export async function startManagementListener(deps: ManagementListenerDeps): Promise<ManagementListenerHandle> {
@@ -488,22 +510,23 @@ export async function startManagementListener(deps: ManagementListenerDeps): Pro
     return notFound()
   }
 
+  const target = resolveManagementBind(management.host)
   const maxAttempts = deps.maxPortAttempts ?? 100
   let lastError: unknown
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const port = management.port + attempt
     try {
       const fetch = (req: Request) => handle(req).catch((error: Error) => json({ error: error.message }, 500))
-      const server = Bun.serve({ hostname: management.host, port, tls: deps.tls, fetch })
+      const server = Bun.serve({ hostname: target.hostname, port, ...(target.tls ? { tls: deps.tls } : {}), fetch })
       const actualPort = server.port
       if (typeof actualPort !== 'number')
         throw new Error('management listener bound without a concrete port')
-      // The console is a local dev tool and `localhost` is a secure context
-      // without TLS, so a browser on this machine needs no dev CA. Bind the
-      // loopback alias in plain HTTP next to the TLS listener. Best-effort:
+      // `localhost` is a secure context without TLS and needs no dev CA, so the
+      // console answers there in plain HTTP next to the TLS listener. A wildcard
+      // bind already owns the loopback address, so it gets no alias. Best-effort:
       // another process may already own that loopback port.
       let loopback: ReturnType<typeof Bun.serve> | undefined
-      if (!isLoopbackBindAddress(management.host)) {
+      if (target.tls && !isWildcardBindAddress(target.hostname)) {
         try {
           loopback = Bun.serve({ hostname: '127.0.0.1', port: actualPort, fetch })
         }
@@ -515,13 +538,18 @@ export async function startManagementListener(deps: ManagementListenerDeps): Pro
           }
         }
       }
-      const urls = management.host === '0.0.0.0' || management.host === '::'
-        ? lanUrls(actualPort)
-        : [`https://${management.host.includes(':') ? `[${management.host}]` : management.host}:${actualPort}`]
+      const urls = !target.tls
+        ? [`http://localhost:${actualPort}`]
+        : isWildcardBindAddress(target.hostname)
+          ? lanUrls(actualPort)
+          : [`https://${target.hostname.includes(':') ? `[${target.hostname}]` : target.hostname}:${actualPort}`]
+      if (target.tls && loopback)
+        urls.push(`http://localhost:${actualPort}`)
       return {
         server,
         actualPort,
-        urls: loopback ? [...urls, `http://localhost:${actualPort}`] : urls,
+        hostname: target.hostname,
+        urls,
         stop: () => { server.stop(false); loopback?.stop(false) },
       }
     }

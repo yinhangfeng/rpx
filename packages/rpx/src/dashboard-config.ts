@@ -12,7 +12,12 @@ import * as fsp from 'node:fs/promises'
 import * as path from 'node:path'
 
 export const DEFAULT_DASHBOARD_SITE_PATH = '/__rpx__'
-export const DEFAULT_MANAGEMENT_HOST = '0.0.0.0'
+/**
+ * `auto` binds the machine's LAN address with TLS and adds a plain-HTTP
+ * loopback alias on the same port: `localhost` needs no certificate, while a
+ * remote client still gets a verified TLS endpoint.
+ */
+export const DEFAULT_MANAGEMENT_HOST = 'auto'
 export const DEFAULT_MANAGEMENT_PORT = 7777
 export const DEFAULT_TAIL_LINES = 200
 

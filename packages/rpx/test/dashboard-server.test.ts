@@ -365,10 +365,10 @@ describe('startManagementListener', () => {
       caCertPem: '-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n',
     })
     expect(handle.actualPort).toBeGreaterThanOrEqual(blockedPort + 1)
-    const base = `https://127.0.0.1:${handle.actualPort}`
+    // A loopback-bound console is plain HTTP: no certificate, no dev CA.
+    const base = `http://localhost:${handle.actualPort}`
     // Loopback-only listeners must not advertise unreachable LAN addresses.
     expect(handle.urls).toEqual([base])
-    // NODE_TLS_REJECT_UNAUTHORIZED is disabled for this file above.
     const tls: RequestInit = {}
 
     const root = await fetch(`${base}/`, tls)

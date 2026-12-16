@@ -2137,8 +2137,9 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       ...(projectView ? { projectViews: { schemaVersion: 2, path: projectPath } } : {}),
       ...(projectOpen ? { projectOpen: { schemaVersion: 1, path: PROJECT_OPEN_PATH } } : {}),
       management: {
-        protocol: 'https',
-        host: dashOpts.management.host,
+        // Mixed by design: the published address keeps TLS, loopback is plain HTTP.
+        protocol: managementListener.urls[0]?.startsWith('http://') ? 'http' as const : 'https' as const,
+        host: managementListener.hostname,
         port: managementListener.actualPort,
         urls: managementListener.urls,
       },

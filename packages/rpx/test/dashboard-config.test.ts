@@ -28,12 +28,13 @@ afterEach(async () => {
 describe('dashboard config defaults', () => {
   it('exposes the documented defaults', () => {
     expect(DEFAULT_DASHBOARD_SITE_PATH).toBe('/__rpx__')
-    expect(DEFAULT_MANAGEMENT_HOST).toBe('0.0.0.0')
+    // `auto` = LAN address over TLS + plain-HTTP loopback on the same port.
+    expect(DEFAULT_MANAGEMENT_HOST).toBe('auto')
     expect(DEFAULT_MANAGEMENT_PORT).toBe(7777)
     expect(DEFAULT_TAIL_LINES).toBe(200)
     expect(defaultDashboardOptions()).toEqual({
       sitePath: '/__rpx__',
-      management: { enabled: true, host: '0.0.0.0', port: 7777 },
+      management: { enabled: true, host: 'auto', port: 7777 },
       tailLines: 200,
     })
   })
