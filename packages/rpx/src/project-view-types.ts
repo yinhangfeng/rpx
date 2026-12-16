@@ -32,6 +32,10 @@ export interface ProjectViewRow {
   state: ProjectViewStateName
   publicUrl: string | null
   dashboardUrl: string | null
+  /** Loopback URL a browser on this machine should open; null when the listener has none. */
+  localUrl: string | null
+  /** Same loopback origin, at the site panel path. */
+  localDashboardUrl: string | null
   actions: ProjectViewAction[]
   /** 配置外目录/身份冲突不能借项目页面去操作。 */
   outsideProject?: true

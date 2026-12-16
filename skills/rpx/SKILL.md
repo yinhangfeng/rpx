@@ -103,7 +103,9 @@ listener 地址并回读结果：绑定到具体 LAN 地址的 listener 会在�
 则只告警并继续用自身地址，此时**不发布** localhost URL；`port: 'upstream'` 由
 子进程占用 loopback，不做别名）。别名真正绑定成功时，`${dep.url}`、
 `sites`/`inspect` 的 `localUrl` 与 Dashboard 才给出这个 localhost URL；
-要对外地址用 `${dep.publicUrl}`/`${dep.publicHost}`。旧的 `--replace`、
+要对外地址用 `${dep.publicUrl}`/`${dep.publicHost}`。管理台（`:7777` 的
+`/config` 项目页、`/open` 跳转、站点面板 Home）同样跟随打开它用的地址：
+loopback 打开就走 `http://localhost:<port>`，局域网 IP 打开就走发布地址。旧的 `--replace`、
 `--unique-by` 与 process-only `--no-listen` 不可用，按当前 `--help` 选择受支持的参数。
 
 ## 配置与依赖

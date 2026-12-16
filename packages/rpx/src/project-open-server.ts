@@ -1,7 +1,8 @@
 import type { ConfigResolveReport, ResolvedConfigSite } from './config-resolve'
 import type { ProjectExecutor } from './project-view-exec'
 import type { ProjectViewErrorCode } from './project-view-types'
-import { publicUrlForEntry } from './dashboard-status'
+import { localUrlForEntry, publicUrlForEntry } from './dashboard-status'
+import { isLoopbackBindAddress } from './dedicated-listeners'
 import { describeProjectConfig, ProjectConfigError, resolveProjectConfigPath } from './project-view-config'
 import { ProjectExecutionError } from './project-view-exec'
 import { readEntry } from './registry'
@@ -69,11 +70,17 @@ export function createProjectOpenHandler(options: {
   path?: string
   /** 解析已登记服务的公开地址；默认读 registry，测试或宿主可注入。 */
   publicUrlFor?: (uid: string) => Promise<string | undefined>
+  /** 解析同一服务的 loopback 地址；为空表示这个 listener 没有别名。 */
+  localUrlFor?: (uid: string) => Promise<string | undefined>
 }): (request: Request) => Promise<Response | null> {
   const prefix = options.path ?? PROJECT_OPEN_PATH
   const publicUrlFor = options.publicUrlFor ?? (async (uid: string) => {
     const entry = await readEntry(uid, options.registryDir)
     return entry ? publicUrlForEntry(entry) : undefined
+  })
+  const localUrlFor = options.localUrlFor ?? (async (uid: string) => {
+    const entry = await readEntry(uid, options.registryDir)
+    return entry ? localUrlForEntry(entry) : undefined
   })
 
   return async (request) => {
@@ -126,10 +133,13 @@ export function createProjectOpenHandler(options: {
       }
       if (!site.uid)
         return json({ ok: false, reason: 'failed', message: 'the config site has no persistent identity to register' }, 502)
-      const publicUrl = await publicUrlFor(site.uid)
-      if (!publicUrl)
+      // Follow the origin the console was opened with: a loopback page keeps the
+      // browser on loopback (no dev CA), a LAN page keeps the LAN address (from
+      // a phone, `localhost` would name the phone).
+      const base = (isLoopbackBindAddress(url.hostname) ? await localUrlFor(site.uid) : undefined) ?? await publicUrlFor(site.uid)
+      if (!base)
         return json({ ok: false, reason: 'failed', message: 'the registered service has no public URL yet' }, 502)
-      const location = target === undefined ? `${publicUrl}/` : `${publicUrl}${target}`
+      const location = target === undefined ? `${base}/` : `${base}${target}`
       return new Response(null, { status: 302, headers: { ...COMMON_HEADERS, location } })
     }
     catch (error) {

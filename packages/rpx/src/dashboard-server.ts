@@ -13,6 +13,7 @@ import type { ServiceUid } from './service-identity'
 import * as os from 'node:os'
 import { renderDashboardHtml, renderTrustPage } from './dashboard-page'
 import { isGlobalStatusDto, isSiteStatusDto } from './dashboard-status'
+import { isLoopbackBindAddress } from './dedicated-listeners'
 import { createLogTail } from './log-tail'
 import { isProcessTreeResourceDto, ProcessResourceError } from './process-resources'
 
@@ -192,6 +193,8 @@ export interface DashboardSiteDeps {
   resolveSite: (host: string) => Promise<SiteStatusDto | null> | SiteStatusDto | null
   /** Resolve the active global Dashboard URL at request time. */
   managementUrl?: () => string | undefined
+  /** The same console over plain HTTP on loopback, when the daemon bound one. */
+  managementLocalUrl?: () => string | undefined
   /** Version of the daemon rendering this site Dashboard. */
   daemonVersion?: () => string | undefined
   /** Collect process-tree resources for a live managed service. */
@@ -245,7 +248,9 @@ export function createDashboardSiteMiddleware(deps: DashboardSiteDeps): (req: Re
     // GET / or '' -> dashboard HTML
     if ((rest === '/' || rest === '') && req.method === 'GET') {
       const status = (await deps.resolveSite(hostOf(req))) ?? null
-      const managementUrl = deps.managementUrl?.()
+      // A panel opened on loopback links Home back to loopback, so the browser
+      // stays off the dev CA; a panel opened on the LAN address keeps it.
+      const managementUrl = (isLoopbackBindAddress(url.hostname) ? deps.managementLocalUrl?.() : undefined) ?? deps.managementUrl?.()
       const daemonVersion = deps.daemonVersion?.()
       return renderDashboardHtml({
         scope: 'site',
@@ -488,22 +493,36 @@ export async function startManagementListener(deps: ManagementListenerDeps): Pro
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const port = management.port + attempt
     try {
-      const server = Bun.serve({
-        hostname: management.host,
-        port,
-        tls: deps.tls,
-        fetch: req => handle(req).catch((error: Error) => json({ error: error.message }, 500)),
-      })
+      const fetch = (req: Request) => handle(req).catch((error: Error) => json({ error: error.message }, 500))
+      const server = Bun.serve({ hostname: management.host, port, tls: deps.tls, fetch })
       const actualPort = server.port
       if (typeof actualPort !== 'number')
         throw new Error('management listener bound without a concrete port')
+      // The console is a local dev tool and `localhost` is a secure context
+      // without TLS, so a browser on this machine needs no dev CA. Bind the
+      // loopback alias in plain HTTP next to the TLS listener. Best-effort:
+      // another process may already own that loopback port.
+      let loopback: ReturnType<typeof Bun.serve> | undefined
+      if (!isLoopbackBindAddress(management.host)) {
+        try {
+          loopback = Bun.serve({ hostname: '127.0.0.1', port: actualPort, fetch })
+        }
+        catch (error) {
+          const code = (error as NodeJS.ErrnoException)?.code
+          if (code !== 'EADDRINUSE' && code !== 'EADDRNOTAVAIL') {
+            server.stop(false)
+            throw error
+          }
+        }
+      }
+      const urls = management.host === '0.0.0.0' || management.host === '::'
+        ? lanUrls(actualPort)
+        : [`https://${management.host.includes(':') ? `[${management.host}]` : management.host}:${actualPort}`]
       return {
         server,
         actualPort,
-        urls: management.host === '0.0.0.0' || management.host === '::'
-          ? lanUrls(actualPort)
-          : [`https://${management.host.includes(':') ? `[${management.host}]` : management.host}:${actualPort}`],
-        stop: () => server.stop(false),
+        urls: loopback ? [...urls, `http://localhost:${actualPort}`] : urls,
+        stop: () => { server.stop(false); loopback?.stop(false) },
       }
     }
     catch (error) {

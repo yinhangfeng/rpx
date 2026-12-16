@@ -170,15 +170,28 @@ export function projectEntryConfig(apiBase: string): string | null {
  * 还没有监听地址（端口在启动时才分配），就回落到同源 /open——它只登记并 302 到真实
  * 地址，启动交给落地后的隐式唤醒，所以链接不需要猜端口，也不会指向不存在的服务。
  */
+/**
+ * A page opened on loopback keeps its links on loopback: the LAN address would
+ * ask for the dev CA, and from a phone `localhost` would name the phone itself.
+ * `preferLocal` is decided by the page's own origin, not by the listener.
+ */
+export function prefersLocalOrigin(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/\.$/, '')
+  return host === 'localhost' || host.endsWith('.localhost') || host === '::1' || host === '[::1]' || host.startsWith('127.')
+}
+
 export function projectRowLinks(
-  row: Pick<ProjectViewRow, 'ref' | 'publicUrl' | 'dashboardUrl'>,
+  row: Pick<ProjectViewRow, 'ref' | 'publicUrl' | 'dashboardUrl' | 'localUrl' | 'localDashboardUrl'>,
   project: { config: string } | null,
   openPath: string,
   panelPath: string = DEFAULT_PANEL_PATH,
+  preferLocal = false,
 ): ProjectRowLinks {
   const open = row.ref !== null && project !== null ? projectOpenLink(openPath, project.config, row.ref) : null
   const panelEntry = row.ref !== null && project !== null ? projectOpenLink(openPath, project.config, row.ref, panelPath) : null
-  return { preview: safeProjectLink(row.publicUrl) ?? open, panel: safeProjectLink(row.dashboardUrl) ?? panelEntry, open }
+  const site = preferLocal ? safeProjectLink(row.localUrl) ?? safeProjectLink(row.publicUrl) : safeProjectLink(row.publicUrl)
+  const panel = preferLocal ? safeProjectLink(row.localDashboardUrl) ?? safeProjectLink(row.dashboardUrl) : safeProjectLink(row.dashboardUrl)
+  return { preview: site ?? open, panel: panel ?? panelEntry, open }
 }
 
 function validState(value: unknown): value is ProjectViewState {
@@ -190,6 +203,9 @@ function validState(value: unknown): value is ProjectViewState {
     && (row.ref === null || typeof row.ref === 'string') && (row.uid === null || typeof row.uid === 'string')
     && ['unregistered', 'unknown', 'sleeping', 'starting', 'running', 'failed', 'active', 'stopped'].includes(row.state)
     && (row.publicUrl === null || typeof row.publicUrl === 'string') && (row.dashboardUrl === null || typeof row.dashboardUrl === 'string')
+    // Additive fields: a payload without them is still trustworthy.
+    && (row.localUrl === undefined || row.localUrl === null || typeof row.localUrl === 'string')
+    && (row.localDashboardUrl === undefined || row.localDashboardUrl === null || typeof row.localDashboardUrl === 'string')
     && Array.isArray(row.actions) && row.actions.every(action => ['start', 'stop', 'restart'].includes(action)))) return false
   return new Set(state.services.map(projectRowIdentity)).size === state.services.length
 }
@@ -556,7 +572,7 @@ export function mountProjectView(root: ProjectElement, bootstrap: ProjectPageBoo
       const links = query('.service-links')
       // 预览/面板优先用实时地址；未登记、未启动的行回落到固定链接的同源入口，
       // 由 /open 登记后跳到真实地址，启动交给落地后的隐式唤醒。
-      const hrefs = projectRowLinks(row, entryConfig === null ? null : { config: entryConfig }, bootstrap.openPath ?? '/open', bootstrap.panelPath ?? DEFAULT_PANEL_PATH)
+      const hrefs = projectRowLinks(row, entryConfig === null ? null : { config: entryConfig }, bootstrap.openPath ?? '/open', bootstrap.panelPath ?? DEFAULT_PANEL_PATH, prefersLocalOrigin(location.hostname))
       for (const [kind, href, label, icon] of [
         ['preview', hrefs.preview, text.preview, previewIcon],
         ['panel', hrefs.panel, text.panel, panelIcon],

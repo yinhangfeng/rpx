@@ -5,6 +5,7 @@ process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0'
 import * as fsp from 'node:fs/promises'
 import { join } from 'node:path'
 import { defaultDashboardOptions } from '../src/dashboard-config'
+import { selectLanIPv4 } from '../src/dedicated-listeners'
 import { ensureLocalCa } from '../src/local-ca'
 import type { GlobalStatusDto, SiteStatusDto } from '../src/dashboard-status'
 import { ProcessResourceError } from '../src/process-resources'
@@ -303,6 +304,48 @@ describe('startManagementListener', () => {
       dashboard: { sitePath: '/__rpx__', management: { urls }, ca: { url: '/ca.crt' }, tailLines: 200 },
     }
   }
+
+  // A wildcard bind owns the loopback address too, so the plain-HTTP alias only
+  // exists when the console binds one concrete (non-loopback) address.
+  const lanAddress = (() => {
+    try {
+      return selectLanIPv4()
+    }
+    catch {
+      return undefined
+    }
+  })()
+  it.skipIf(lanAddress === undefined)('serves the console over plain HTTP on loopback next to the TLS listener', async () => {
+    const dir = await tempDir()
+    const caMaterial = await ensureLocalCa({ dir: join(dir, 'ca'), hosts: ['localhost'], ips: ['127.0.0.1'] })
+    const probe = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('x') })
+    const port = probe.port!
+    probe.stop(true)
+    const handle = await startManagementListener({
+      config: { ...defaultDashboardOptions(), management: { enabled: true, host: lanAddress!, port } },
+      tls: { cert: caMaterial.cert, key: caMaterial.key },
+      globalStatus: async () => globalStatus([]),
+      siteStatus: async () => null,
+      globalResources: async () => resource,
+      siteResources: async () => resource,
+      logPathFor: () => undefined,
+      action: async () => ({ ok: true }),
+      caCertPem: '-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n',
+    })
+    try {
+      const local = `http://localhost:${handle.actualPort}`
+      // The LAN address keeps TLS; loopback is a secure context without it, so a
+      // browser on this machine needs no dev CA.
+      expect(handle.urls).toContain(local)
+      expect(handle.urls.some(url => url.startsWith('https://'))).toBe(true)
+      const status = await fetch(`${local}/status.json`)
+      expect(status.status).toBe(200)
+      expect((await status.json() as { services: unknown[] }).services).toHaveLength(2)
+    }
+    finally {
+      handle.stop()
+    }
+  })
 
   it('serves global status, per-site routes, CA and trust pages; falls forward on busy port', async () => {
     const dir = await tempDir()
