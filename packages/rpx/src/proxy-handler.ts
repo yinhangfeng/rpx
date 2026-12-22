@@ -18,6 +18,7 @@ import type { ResolvedAuth } from './auth'
 import type { ResolvedImgxOptions } from './imgx'
 import type { UpstreamPool, UpstreamState } from './load-balancer'
 import type { ResolvedRedirect } from './redirect'
+import type { ResolvedScanOptions } from './scan'
 import type { RouteActivity } from './site-activity'
 import type { ResolvedStaticRoute } from './static-files'
 import type { PathRewrite } from './types'
@@ -26,6 +27,7 @@ import { applyImgxTransform } from './imgx'
 import { markFailure, markSuccess, selectUpstream } from './load-balancer'
 import { FALLBACK, POOL_BUSY, proxyViaPool, TIMEOUT } from './proxy-pool'
 import { buildRedirectLocation } from './redirect'
+import { scanRequestBody } from './scan'
 import { serveStaticFile } from './static-files'
 import { debugLog, resolvePathRewrite } from './utils'
 
@@ -56,6 +58,8 @@ export interface ProxyRoute {
    * Applies to proxied and static responses alike.
    */
   imgx?: ResolvedImgxOptions
+  /** Request body malware scanning options. */
+  scan?: ResolvedScanOptions
   /** When set, serve files from a local directory instead of proxying. */
   static?: ResolvedStaticRoute
   /** When set, answer with an HTTP redirect (Location) instead of proxying/serving. */
@@ -317,7 +321,9 @@ export function compressResponseForClient(request: Request, response: Response):
   headers.delete('content-md5')
   headers.delete('content-digest')
   headers.delete('accept-ranges')
-  headers.delete('etag')
+  const etag = headers.get('etag')?.trim()
+  if (etag && !etag.startsWith('W/'))
+    headers.set('etag', `W/${etag}`)
 
   return new Response(response.body.pipeThrough(new CompressionStream('gzip')), {
     status: response.status,
@@ -528,14 +534,14 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
     const { targetHost, targetPath } = resolveTarget(pathname, route, upstream, verbose)
     const originOverride = route.changeOrigin ? `http://${targetHost}` : undefined
 
-    // Forward through the pooled raw-socket transport: a reused keepalive pool
-    // per upstream (like nginx's `keepalive`) that stays flat under load, where
-    // fetch()'s connection churn exhausts ephemeral ports and collapses (~15x).
-    // Forwarded headers (host, x-forwarded-*, origin) are serialized inline with
-    // the passthrough headers — no intermediate Headers copy on the hot path. The
-    // pool declines what it doesn't handle (streaming uploads, Expect, upgrades)
-    // via FALLBACK, and bodyless requests can retry through fetch() as a backstop.
     const hasBody = req.body != null && req.method !== 'GET' && req.method !== 'HEAD'
+    let forwardBody: ReadableStream<Uint8Array> | null = hasBody ? req.body : null
+    if (route.scan && hasBody) {
+      const outcome = await scanRequestBody(req, route.scan, verbose)
+      if (outcome.action === 'reject')
+        return outcome.response
+      forwardBody = outcome.action === 'pass' ? outcome.body : null
+    }
     const pool = route.upstreamPool
     if (pool)
       upstream.activeConnections++
@@ -548,7 +554,7 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
         forwardedHost: hostname,
         clientIp,
         originOverride,
-        body: req.body,
+        body: forwardBody,
         signal: req.signal,
       })
       if (pool)
@@ -586,7 +592,7 @@ export function createProxyFetchHandler(getRoute: GetRoute, verbose?: boolean, o
           const res = await fetch(`http://${targetHost}${targetPath}${search}`, {
             method: req.method,
             headers,
-            body: req.body,
+            body: forwardBody,
             redirect: 'manual',
             // Forward the encoded wire body with its Content-Encoding header.
             // Bun otherwise decodes it here and the client tries to decode it again.

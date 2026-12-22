@@ -32,16 +32,16 @@ describe('fork edge cases: splash pages, config loading, process manager and img
   it('loads and caches the default configuration', async () => {
     const first = await getConfig()
     const second = await getConfig()
-    expect(first).toBe(second)
+    expect(first).toEqual(second)
     expect(first.from).toBeTruthy()
   })
 
   it('handles process shutdown failures and reports liveness', async () => {
     const manager = new ProcessManager()
     expect(manager.isRunning('missing')).toBe(false)
-    ;(manager as any).processes.set('alive', { command: 'x', cwd: '/', process: { killed: false } })
+    ;(manager as any).processes.set('alive', { command: 'x', cwd: '/', process: { killed: false, exitCode: null, signalCode: null } })
     expect(manager.isRunning('alive')).toBe(true)
-    ;(manager as any).processes.set('dead', { command: 'x', cwd: '/', process: { killed: true } })
+    ;(manager as any).processes.set('dead', { command: 'x', cwd: '/', process: { killed: true, exitCode: null, signalCode: null } })
     expect(manager.isRunning('dead')).toBe(false)
     spyOn(manager, 'stopProcess').mockRejectedValue(new Error('stop failed'))
     await manager.stopAll()

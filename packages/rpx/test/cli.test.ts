@@ -660,6 +660,7 @@ describe('rpx skill command', () => {
       format: 'esm',
       target: 'node',
       minify: true,
+      external: ['@zig-utils/anti-virus'],
       define: {
         'process.env.NODE_ENV': '"production"',
       },
@@ -677,7 +678,7 @@ describe('rpx skill command', () => {
     expect(bundled.stdout).toBe(expected)
 
     const binary = path.join(rpxDir, 'rpx')
-    const compile = spawnSync(process.execPath, ['build', '--production', CLI, '--compile', '--outfile', binary], {
+    const compile = spawnSync(process.execPath, ['build', '--production', CLI, '--compile', '--external', '@zig-utils/anti-virus', '--outfile', binary], {
       encoding: 'utf8',
       timeout: 30_000,
     })

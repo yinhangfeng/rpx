@@ -1,9 +1,9 @@
 /* eslint-disable no-console */
-import type { CleanupOptions, ProxyOptions } from '@stacksjs/rpx'
+import type { CleanupOptions, ProxyOptions } from '@vuact/rpx'
 import type { AddressInfo } from 'node:net'
 import type { Plugin, ViteDevServer } from 'vite'
 import type { VitePluginRpxOptions } from './types'
-import { cleanup as defaultCleanup, colors, startProxies as defaultStartProxies } from '@stacksjs/rpx'
+import { cleanup as defaultCleanup, colors, startProxies as defaultStartProxies } from '@vuact/rpx'
 import { buildConfig } from './utils'
 
 export interface SimplifiedPluginDeps {

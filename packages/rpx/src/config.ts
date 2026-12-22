@@ -1,6 +1,7 @@
 import type { ProjectSitesConfig, ProxyConfig } from './types'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
+import * as process from 'node:process'
 import { loadConfig } from 'bunfig'
 import { loadConfigManagedSites, materializeManagedSiteConfigs } from './managed-site'
 
@@ -28,24 +29,49 @@ export const defaultConfig: ProxyConfig = {
   regenerateUntrustedCerts: true,
 }
 
-// Lazy-loaded config to avoid top-level await (enables bun --compile)
-let _config: ProxyConfig | null = null
+// Lazy-loaded config cached per working directory (avoids top-level await for `bun --compile`).
+const _configCache = new Map<string, ProxyConfig>()
 
-export async function getConfig(): Promise<ProxyConfig> {
-  if (!_config) {
-    _config = await loadConfig({
-      name: 'rpx',
-      cwd: resolve(__dirname, '..'),
-      defaultConfig,
-    })
+function cloneConfig(cfg: ProxyConfig): ProxyConfig {
+  try {
+    return structuredClone(cfg)
   }
-  return _config
+  catch {
+    return {
+      ...cfg,
+      https: typeof cfg.https === 'object' && cfg.https ? { ...cfg.https } : cfg.https,
+      cleanup: typeof cfg.cleanup === 'object' && cfg.cleanup ? { ...cfg.cleanup } : cfg.cleanup,
+    }
+  }
 }
+
+export function clearConfigCache(cwd?: string): void {
+  if (cwd === undefined) {
+    _configCache.clear()
+    return
+  }
+  _configCache.delete(resolve(cwd))
+}
+
+export async function getConfig(cwd: string = process.cwd()): Promise<ProxyConfig> {
+  const resolvedCwd = resolve(cwd)
+  const cached = _configCache.get(resolvedCwd)
+  if (cached)
+    return cloneConfig(cached)
+
+  const loaded = await loadConfig({
+    name: 'rpx',
+    cwd: resolvedCwd,
+    defaultConfig,
+  })
+  _configCache.set(resolvedCwd, loaded)
+  return cloneConfig(loaded)
+}
+
+// For backwards compatibility - synchronous access with default fallback
+export const config: ProxyConfig = defaultConfig
 
 export async function loadConfigFile(path: string): Promise<ProjectSitesConfig> {
   const sites = (await loadConfigManagedSites(path)).map(site => site.input)
   return { sites: materializeManagedSiteConfigs(sites) as ProjectSitesConfig['sites'] }
 }
-
-// For backwards compatibility - synchronous access with default fallback
-export const config: ProxyConfig = defaultConfig

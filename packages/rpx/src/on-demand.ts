@@ -25,12 +25,13 @@
  * for a short window so we don't hammer Let's Encrypt (which is rate-limited).
  */
 import type { Http01Store, ObtainCertificateOptions, ObtainCertificateResult } from '@stacksjs/tlsx'
-import type { SniTlsEntry } from './sni'
 import type { OnDemandTlsConfig } from './types'
+import type { SniTlsEntry } from './sni'
+import { X509Certificate, createPrivateKey } from 'node:crypto'
 import * as fsp from 'node:fs/promises'
 import * as path from 'node:path'
 import { defaultHttp01Store, obtainCertificate } from '@stacksjs/tlsx'
-import { debugLog } from './utils'
+import { debugLog, writeFileAtomic } from './utils'
 
 export type CertificateReloadStrategy = 'rebind' | 'restart'
 
@@ -96,25 +97,56 @@ const MAX_NEGATIVE_CACHE = 4096
  * True if `host` is covered by the `allowedSuffixes` allowlist: it equals a
  * suffix, or is a subdomain of one (`a.example.com` for suffix `example.com`).
  */
+/** Trigger background/on-demand renewal once a cert has fewer than 14 days left. */
+const DEFAULT_RENEW_BEFORE_MS = 14 * 24 * 60 * 60 * 1000
+
+function normalizeHost(host: string): string {
+  const lower = host.trim().toLowerCase()
+  return lower.endsWith('.') ? lower.slice(0, -1) : lower
+}
+
 export function matchesAllowedSuffix(host: string, suffixes: string[] | undefined): boolean {
   if (!suffixes || suffixes.length === 0)
     return false
+  const normalizedHost = normalizeHost(host)
   return suffixes.some((s) => {
-    const suffix = s.startsWith('.') ? s.slice(1) : s
-    return host === suffix || host.endsWith(`.${suffix}`)
+    const trimmed = normalizeHost(s)
+    const suffix = trimmed.startsWith('.') ? trimmed.slice(1) : trimmed
+    return suffix.length > 0 && (normalizedHost === suffix || normalizedHost.endsWith(`.${suffix}`))
   })
 }
 
 /** Strict-ish hostname guard so we never feed junk Host headers into ACME. */
 export function isLikelyHostname(host: string): boolean {
-  if (!host || host.length > 253)
+  const normalized = normalizeHost(host)
+  if (!normalized || normalized.length > 253)
     return false
-  if (host.includes('/') || host.includes(':') || host.includes(' '))
+  if (normalized.includes('/') || normalized.includes(':') || normalized.includes(' '))
     return false
   // No wildcards (http-01 can't do them) and must contain a dot (a real FQDN).
-  if (host.startsWith('*'))
+  if (normalized.startsWith('*'))
     return false
-  return /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/i.test(host)
+  // Allow ASCII TLDs as well as punycode IDN TLDs (`xn--...`).
+  return /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,}|xn--[a-z0-9-]{2,59})$/i.test(normalized)
+}
+
+function parseCertWindow(certPem: string): { notAfter: number, renewAt: number } | null {
+  try {
+    const x509 = new X509Certificate(certPem)
+    const notBefore = new Date(x509.validFrom).getTime()
+    const notAfter = new Date(x509.validTo).getTime()
+    if (Number.isNaN(notAfter))
+      return null
+    const lifetime = !Number.isNaN(notBefore) && notAfter > notBefore
+      ? notAfter - notBefore
+      : DEFAULT_RENEW_BEFORE_MS * 3
+    // Renew in the final 1/3 of the cert's lifetime, capped at 14 days (ACME convention).
+    const renewWindow = Math.min(DEFAULT_RENEW_BEFORE_MS, Math.floor(lifetime / 3))
+    return { notAfter, renewAt: notAfter - renewWindow }
+  }
+  catch {
+    return null
+  }
 }
 
 /**
@@ -132,21 +164,18 @@ export class OnDemandCertManager {
   private readonly verbose: boolean
   private readonly negativeCacheMs: number
 
-  /** Live SNI set, keyed by server name. */
+  /** Live SNI set, keyed by normalized server name. */
   private readonly certs = new Map<string, SniTlsEntry>()
-  /** In-flight issuances, keyed by host — de-dupes concurrent ensureCert calls. */
+  /** Parsed validity windows for live certs (absent for test-stubbed non-X509 PEMs). */
+  private readonly certExpiry = new Map<string, { notAfter: number, renewAt: number }>()
+  /** In-flight issuances/loads, keyed by normalized host — de-dupes concurrent ensureCert calls. */
   private readonly inFlight = new Map<string, Promise<boolean>>()
-  /** host → epoch-ms until which we refuse to retry after a failure. */
-  private readonly negativeCache = new Map<string, number>()
-  /**
-   * The ACME account key, shared by every issuance and persisted beside the
-   * certs. Without one, each host registers a NEW ACME account, and Let's
-   * Encrypt caps new registrations at 10 per IP per 3 hours — so a gateway
-   * fronting more than ten on-demand hostnames stops being able to issue at
-   * all, with the failure surfacing only as a TLS handshake that serves the
-   * fallback certificate.
-   */
+  /** host → expiry + whether host was refused (unapproved) vs failed ACME issuance. */
+  private readonly negativeCache = new Map<string, { until: number, refused: boolean }>()
+  /** Shared ACME account key + single-flight loader + first-registration lock. */
   private accountKeyPem?: string
+  private accountKeyLoadPromise: Promise<string | undefined> | null = null
+  private firstAccountRegistration: Promise<void> | null = null
 
   constructor(opts: OnDemandCertManagerOptions) {
     this.config = opts.config
@@ -156,8 +185,15 @@ export class OnDemandCertManager {
     this.issuer = opts.issuer ?? obtainCertificate
     this.verbose = opts.verbose ?? false
     this.negativeCacheMs = opts.negativeCacheMs ?? DEFAULT_NEGATIVE_CACHE_MS
-    for (const e of opts.initial ?? [])
-      this.certs.set(e.serverName, e)
+    for (const e of opts.initial ?? []) {
+      const serverName = normalizeHost(e.serverName)
+      if (serverName) {
+        this.certs.set(serverName, { ...e, serverName })
+        const win = parseCertWindow(e.cert)
+        if (win !== null)
+          this.certExpiry.set(serverName, win)
+      }
+    }
   }
 
   /** The http-01 store rpx's `:80` listener must serve challenge tokens from. */
@@ -175,13 +211,22 @@ export class OnDemandCertManager {
    * wildcard one label up (`*.example.com` for `a.example.com`, which is all a
    * wildcard covers - and what the TLS listener's SNI match agrees with).
    */
-  private covering(host: string): string | undefined {
-    if (this.certs.has(host))
-      return host
-    const dot = host.indexOf('.')
+  private isValidLoaded(serverName: string, requireFresh: boolean): boolean {
+    const win = this.certExpiry.get(serverName)
+    if (win === undefined)
+      return true
+    const now = Date.now()
+    return requireFresh ? now < win.renewAt : now < win.notAfter
+  }
+
+  private covering(host: string, requireFresh = false): string | undefined {
+    const normalized = normalizeHost(host)
+    if (this.certs.has(normalized) && this.isValidLoaded(normalized, requireFresh))
+      return normalized
+    const dot = normalized.indexOf('.')
     if (dot > 0) {
-      const wildcard = `*${host.slice(dot)}`
-      if (this.certs.has(wildcard))
+      const wildcard = `*${normalized.slice(dot)}`
+      if (this.certs.has(wildcard) && this.isValidLoaded(wildcard, requireFresh))
         return wildcard
     }
     return undefined
@@ -189,7 +234,7 @@ export class OnDemandCertManager {
 
   /** True if a certificate is loaded under exactly this server name (e.g. `*.example.com`). */
   hasServerName(name: string): boolean {
-    return this.certs.has(name)
+    return this.certs.has(normalizeHost(name))
   }
 
   /**
@@ -208,7 +253,8 @@ export class OnDemandCertManager {
    * `allowedSuffixes` allowlist matches OR `ask(host)` resolves truthy. With
    * neither configured, every host is refused (fail-closed, anti-abuse).
    */
-  async isApproved(host: string): Promise<boolean> {
+  async isApproved(rawHost: string): Promise<boolean> {
+    const host = normalizeHost(rawHost)
     if (!isLikelyHostname(host))
       return false
     if (matchesAllowedSuffix(host, this.config.allowedSuffixes))
@@ -233,10 +279,11 @@ export class OnDemandCertManager {
    * host so only one ACME order runs. Resolves `false` when refused or on a
    * negatively-cached failure. Never throws; errors are logged + cached.
    */
-  async ensureCert(host: string): Promise<boolean> {
+  async ensureCert(rawHost: string): Promise<boolean> {
     if (!this.config.enabled)
       return false
-    if (this.covering(host))
+    const host = normalizeHost(rawHost)
+    if (this.covering(host, true))
       return true
     // Cheap pre-filter: reject anything that isn't a plausible hostname before
     // touching the disk or the `ask` callback, so a flood of junk Host headers on
@@ -248,18 +295,24 @@ export class OnDemandCertManager {
     if (inFlight)
       return inFlight
 
-    const until = this.negativeCache.get(host)
-    if (until !== undefined && Date.now() < until) {
-      // A cert may have been placed on disk externally since the failure (e.g.
-      // via `tlsx acme:issue`, the documented recovery path) — adopt it now
-      // instead of refusing until the window expires. The negative cache still
-      // gates actual ACME re-issuance attempts.
-      if (await this.loadFromDisk(host)) {
-        this.negativeCache.delete(host)
-        return true
-      }
-      debugLog('on-demand', `${host} negatively cached for ${until - Date.now()}ms`, this.verbose)
-      return false
+    const neg = this.negativeCache.get(host)
+    if (neg !== undefined && Date.now() < neg.until) {
+      // Unapproved hosts are rejected in O(1) memory with zero disk I/O.
+      if (neg.refused)
+        return false
+      // For approved hosts that failed ACME, check once (single-flight) whether
+      // an operator placed a cert on disk externally since the failure.
+      const diskCheck = this.loadFromDisk(host).then((adopted) => {
+        if (adopted)
+          this.negativeCache.delete(host)
+        else
+          debugLog('on-demand', `${host} negatively cached for ${neg.until - Date.now()}ms`, this.verbose)
+        return adopted
+      }).finally(() => {
+        this.inFlight.delete(host)
+      })
+      this.inFlight.set(host, diskCheck)
+      return diskCheck
     }
 
     const promise = this.issue(host).finally(() => {
@@ -271,53 +324,85 @@ export class OnDemandCertManager {
 
   private async issue(host: string): Promise<boolean> {
     // A concurrent caller may have already loaded it while we were queued.
-    if (this.covering(host))
+    if (this.covering(host, true))
       return true
 
-    // Maybe it's already on disk (issued by a prior run) — adopt without ACME.
-    if (await this.loadFromDisk(host))
-      return true
-
+    // Always enforce approval BEFORE touching disk so unapproved hosts cannot
+    // adopt retired/foreign PEMs sitting in a shared certsDir or drive disk I/O.
     if (!(await this.isApproved(host))) {
       debugLog('on-demand', `refused issuance for ${host} (not approved)`, this.verbose)
-      // Cache the refusal too, so repeated junk for the same host is O(1) and
-      // doesn't re-pay the disk/ask cost every time.
-      this.cacheNegative(host)
+      this.cacheNegative(host, true)
       return false
     }
 
+    // Maybe a valid, unexpired cert is already on disk — adopt without ACME.
+    if (await this.loadFromDisk(host))
+      return true
+
     try {
       debugLog('on-demand', `issuing cert for ${host} (staging=${this.config.staging ?? false})`, this.verbose)
-      this.accountKeyPem ??= await this.loadAccountKey()
-      const result = await this.issuer({
-        domains: [host],
-        method: 'http-01',
-        http01Store: this.http01Store,
-        email: this.config.email,
-        accountKeyPem: this.accountKeyPem,
-        // Materialize our own default instead of forwarding `undefined`.
-        // `OnDemandTlsConfig.staging` documents a `false` default (real,
-        // trusted certs), but tlsx's `obtainCertificate` selects production
-        // ONLY on an explicit `staging === false` and otherwise falls back to
-        // the staging directory. Passing `undefined` through therefore
-        // inverted rpx's contract: every auto-issued cert was a Let's Encrypt
-        // *staging* cert, which chains to an untrusted root, so browsers and
-        // API clients reject the domain with no error surfaced anywhere (the
-        // issuance itself "succeeds"). Collapse it here — the default lives
-        // with the config that documents it.
-        staging: this.config.staging ?? false,
-      })
-      await this.saveAccountKey(result.accountKeyPem)
+      // Serialize the very first ACME order when no account key exists yet so
+      // concurrent cold-start requests don't register N duplicate accounts.
+      if (this.firstAccountRegistration)
+        await this.firstAccountRegistration.catch(() => {})
+
+      let accountKeyPem = await this.getAccountKey()
+      let releaseAccountInit: (() => void) | undefined
+      if (!accountKeyPem && !this.firstAccountRegistration) {
+        this.firstAccountRegistration = new Promise<void>((resolve) => {
+          releaseAccountInit = resolve
+        })
+      }
+
+      let result: ObtainCertificateResult
+      try {
+        result = await this.issuer({
+          domains: [host],
+          method: 'http-01',
+          http01Store: this.http01Store,
+          email: this.config.email,
+          accountKeyPem,
+          staging: this.config.staging ?? false,
+        })
+        await this.saveAccountKey(result.accountKeyPem)
+      }
+      finally {
+        if (releaseAccountInit) {
+          releaseAccountInit()
+          this.firstAccountRegistration = null
+        }
+      }
+
       await this.persist(host, result.fullChainPem, result.keyPem)
       const entry: SniTlsEntry = { serverName: host, cert: result.fullChainPem, key: result.keyPem }
+      const prev = this.certs.get(host)
+      const prevExpiry = this.certExpiry.get(host)
       this.certs.set(host, entry)
+      const win = parseCertWindow(result.fullChainPem)
+      if (win !== null)
+        this.certExpiry.set(host, win)
+      else
+        this.certExpiry.delete(host)
       this.negativeCache.delete(host)
       debugLog('on-demand', `issued + installed cert for ${host}`, this.verbose)
-      await this.onCertAdded?.(this.sniEntries())
+      try {
+        await this.onCertAdded?.(this.sniEntries())
+      }
+      catch (reloadErr) {
+        if (prev)
+          this.certs.set(host, prev)
+        else
+          this.certs.delete(host)
+        if (prevExpiry !== undefined)
+          this.certExpiry.set(host, prevExpiry)
+        else
+          this.certExpiry.delete(host)
+        throw reloadErr
+      }
       return true
     }
     catch (err) {
-      this.cacheNegative(host)
+      this.cacheNegative(host, false)
       debugLog('on-demand', `issuance for ${host} failed: ${(err as Error).message}`, this.verbose)
       return false
     }
@@ -325,11 +410,11 @@ export class OnDemandCertManager {
 
   /** Record a negative-cache entry for `host`, sweeping expired entries and
    *  bounding the map so it can never grow without limit. */
-  private cacheNegative(host: string): void {
+  private cacheNegative(host: string, refused: boolean): void {
     if (this.negativeCache.size >= MAX_NEGATIVE_CACHE) {
       const now = Date.now()
-      for (const [h, until] of this.negativeCache) {
-        if (until <= now)
+      for (const [h, entry] of this.negativeCache) {
+        if (entry.until <= now)
           this.negativeCache.delete(h)
       }
       // Still full (all entries live)? Drop the oldest-inserted one.
@@ -339,24 +424,70 @@ export class OnDemandCertManager {
           this.negativeCache.delete(oldest)
       }
     }
-    this.negativeCache.set(host, Date.now() + this.negativeCacheMs)
+    this.negativeCache.set(host, { until: Date.now() + this.negativeCacheMs, refused })
   }
 
-  /** Try to load an already-present `<host>.{crt,key}` pair from `certsDir`. */
+  /** Try to load an already-present, valid `<host>.{crt,key}` pair from `certsDir`. */
   private async loadFromDisk(host: string): Promise<boolean> {
     const { certPath, keyPath } = this.pathsFor(host)
+    let cert: string
+    let key: string
     try {
-      const [cert, key] = await Promise.all([
+      ;[cert, key] = await Promise.all([
         fsp.readFile(certPath, 'utf8'),
         fsp.readFile(keyPath, 'utf8'),
       ])
-      const entry: SniTlsEntry = { serverName: host, cert, key }
-      this.certs.set(host, entry)
-      debugLog('on-demand', `adopted existing on-disk cert for ${host}`, this.verbose)
+    }
+    catch {
+      return false
+    }
+
+    // Validate PEM integrity, key match, leaf (non-CA), host coverage, and expiry
+    // when the file looks like an X.509 certificate (also tolerating non-PEM unit-test stubs).
+    let win: { notAfter: number, renewAt: number } | null = null
+    if (cert.includes('-----BEGIN CERTIFICATE-----')) {
+      try {
+        const x509 = new X509Certificate(cert)
+        if (x509.ca && !x509.checkHost(host))
+          return false
+        if (!x509.checkPrivateKey(createPrivateKey(key)))
+          return false
+        if (!x509.checkHost(host))
+          return false
+        win = parseCertWindow(cert)
+        if (!win || Date.now() >= win.renewAt)
+          return false
+      }
+      catch {
+        return false
+      }
+    }
+    else if (!cert.trim() || !key.trim()) {
+      return false
+    }
+
+    const prev = this.certs.get(host)
+    const prevExpiry = this.certExpiry.get(host)
+    const entry: SniTlsEntry = { serverName: host, cert, key }
+    this.certs.set(host, entry)
+    if (win !== null)
+      this.certExpiry.set(host, win)
+    else
+      this.certExpiry.delete(host)
+    debugLog('on-demand', `adopted existing on-disk cert for ${host}`, this.verbose)
+    try {
       await this.onCertAdded?.(this.sniEntries())
       return true
     }
     catch {
+      if (prev)
+        this.certs.set(host, prev)
+      else
+        this.certs.delete(host)
+      if (prevExpiry !== undefined)
+        this.certExpiry.set(host, prevExpiry)
+      else
+        this.certExpiry.delete(host)
       return false
     }
   }
@@ -372,14 +503,30 @@ export class OnDemandCertManager {
     await fsp.mkdir(this.certsDir, { recursive: true }).catch(() => {})
     const { certPath, keyPath } = this.pathsFor(host)
     await Promise.all([
-      fsp.writeFile(certPath, certPem, 'utf8'),
-      fsp.writeFile(keyPath, keyPem, { encoding: 'utf8', mode: 0o600 }),
+      writeFileAtomic(certPath, certPem, 0o644),
+      writeFileAtomic(keyPath, keyPem, 0o600),
     ])
   }
 
   /** Where the shared ACME account key lives, beside the issued certs. */
   private get accountKeyPath(): string {
     return path.join(this.certsDir, ACCOUNT_KEY_FILE)
+  }
+
+  /** Single-flight loader for the persisted ACME account key. */
+  private async getAccountKey(): Promise<string | undefined> {
+    if (this.accountKeyPem !== undefined)
+      return this.accountKeyPem
+    if (!this.accountKeyLoadPromise) {
+      this.accountKeyLoadPromise = this.loadAccountKey().then((pem) => {
+        if (pem)
+          this.accountKeyPem = pem
+        return pem
+      }).finally(() => {
+        this.accountKeyLoadPromise = null
+      })
+    }
+    return this.accountKeyLoadPromise
   }
 
   /**
@@ -402,6 +549,6 @@ export class OnDemandCertManager {
       return
     this.accountKeyPem = pem
     await fsp.mkdir(this.certsDir, { recursive: true }).catch(() => {})
-    await fsp.writeFile(this.accountKeyPath, pem, { encoding: 'utf8', mode: 0o600 }).catch(() => {})
+    await writeFileAtomic(this.accountKeyPath, pem, 0o600).catch(() => {})
   }
 }

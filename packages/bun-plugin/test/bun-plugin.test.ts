@@ -1,4 +1,4 @@
-import type { CleanupOptions, ProxyOptions } from '@stacksjs/rpx'
+import type { CleanupOptions, ProxyOptions } from '@vuact/rpx'
 import { beforeEach, describe, expect, it, mock } from 'bun:test'
 import DefaultPlugin, { resolvePluginHttps, RpxBunPlugin, sanitizeDomainLabel, serveWithRpx } from '../src/index'
 
@@ -22,7 +22,7 @@ describe('bun-plugin-rpx', () => {
   })
 
   it('sanitizes scoped and invalid npm package names into valid DNS labels', () => {
-    expect(sanitizeDomainLabel('@stacksjs/rpx')).toBe('stacksjs-rpx')
+    expect(sanitizeDomainLabel('@vuact/rpx')).toBe('vuact-rpx')
     expect(sanitizeDomainLabel('@my-org/Web_App.v2')).toBe('my-org-web-app-v2')
     expect(sanitizeDomainLabel('   ')).toBe('app')
     expect(sanitizeDomainLabel('a'.repeat(100)).length).toBeLessThanOrEqual(63)
