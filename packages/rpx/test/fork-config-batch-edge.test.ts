@@ -47,7 +47,7 @@ describe('fork edge cases: config batch planning validations', () => {
       site(0, { ref: 'api' }),
       site(1, { ref: 'web', dependsOn: ['ref:api', 'alias2=ref:api'] }),
     ], [], options())
-    expect(plan.persistentRecords.find(item => item.ref === undefined && item.id === 'site-1')?.dependsOn).toEqual([{ uid: apiUid, alias: 'api' }])
+    expect(plan.persistentRecords.find((item: any) => item.ref === undefined && item.id === 'site-1')?.dependsOn).toEqual([{ uid: apiUid, alias: 'api' }])
   })
 
   it('rejects selectors that resolve to identity-free config sites', async () => {

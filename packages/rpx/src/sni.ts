@@ -225,7 +225,7 @@ async function readPair(serverName: string, certPath: string, keyPath: string, v
     // explicitly issued for this exact FQDN serverName.
     if (x509.ca) {
       const matchesServer = serverName.includes('.')
-        && Boolean(x509.checkHost(serverName)) || x509.subject.toLowerCase().replace(/\s+/g, '').includes(`cn=${serverName.toLowerCase()}`)
+        && (Boolean(x509.checkHost(serverName)) || x509.subject.toLowerCase().replace(/\s+/g, '').includes(`cn=${serverName.toLowerCase()}`))
       if (!matchesServer) {
         log.warn(`rpx: skipping ${serverName} — certificate is a CA cert (CA:TRUE), not a leaf server cert`)
         return null

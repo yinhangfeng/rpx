@@ -60,6 +60,8 @@ import { buildHostRoutes, matchHostList, matchHostRoute, normalizePathPrefix } f
 import { removeStaleRpxHosts } from './hosts'
 import { buildRegistryTlsProxyOptions, canonicalRpxCaDir, certIncludesSanHostnames, certIncludesSanIps, checkExistingCertificates, clearSslConfigCache, devSslToSniEntries, generateCertificate, SHARED_DEV_HOST_CERT_PATH } from './https'
 import { resolveImgx } from './imgx'
+import { resolveScan } from './scan'
+import { resolveRedirect } from './redirect'
 import { createUpstreamPool, primaryUpstreamUrl, resolveUpstreamUrls, startHealthChecks, stopHealthChecks } from './load-balancer'
 import { ensureLocalCa, resolveLocalCaConfig } from './local-ca'
 import { log } from './logger'
@@ -319,11 +321,15 @@ export function entryToRoute(entry: RegistryEntry, activity?: ProxyRoute['activi
   const cleanUrls = entry.cleanUrls ?? false
   const basePath = normalizePathPrefix(entry.path)
   const auth = resolveAuth(entry.auth)
+  if (entry.redirect) {
+    return { redirect: resolveRedirect(entry.redirect), basePath, auth, activity }
+  }
   if (entry.static) {
     return {
       static: resolveStaticRoute(entry.static, cleanUrls),
       cleanUrls,
       imgx: resolveImgx(entry.imgx),
+      scan: resolveScan(entry.scan),
       basePath,
       auth,
       activity,
@@ -357,6 +363,7 @@ export function entryToRoute(entry: RegistryEntry, activity?: ProxyRoute['activi
     cleanUrls,
     changeOrigin: entry.changeOrigin ?? false,
     imgx: resolveImgx(entry.imgx),
+    scan: resolveScan(entry.scan),
     pathRewrites: entry.pathRewrites,
     basePath,
     auth,
@@ -919,7 +926,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
           ? bootPanel(req, host, () => renderStartingPage({ host, sinceMs: 0, logTail: '' }))
           : renderStartingPage({ host, sinceMs: 0, logTail: '' })
       }
-      const status = await serialize(() => supervisor!.onRequest(host))
+      const status = await serialize(() => supervisor!.onRequest(host, req))
       // Auto-start paused: the machine already runs the configured maximum of
       // services. Serve the panel (with its Start button) instead of booting.
       if (status.kind === 'sleeping') {

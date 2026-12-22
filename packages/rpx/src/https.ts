@@ -1,18 +1,19 @@
 import type { CAOptions, TlsOption } from '@stacksjs/tlsx'
 import type { ProxyConfigs, ProxyOption, ProxyOptions, SingleProxyConfig, SSLConfig, TlsConfig } from './types'
 import fs from 'node:fs/promises'
+import * as fsSync from 'node:fs'
 import * as os from 'node:os'
 import { homedir } from 'node:os'
 import * as path from 'node:path'
 import { join } from 'node:path'
 import * as process from 'node:process'
-import { execSync } from 'node:child_process'
-import { X509Certificate } from 'node:crypto'
+import { execFileSync, execSync } from 'node:child_process'
+import { createPrivateKey, X509Certificate } from 'node:crypto'
 import { addCertToSystemTrustStoreAndSaveCert, createRootCA, generateCertificate as generateCert } from '@stacksjs/tlsx'
 import { config } from './config'
 import { log } from './logger'
-import { getMacosLoginKeychainPath, isRootCaFingerprintInKeychains, isRootCaTrustedForSsl, MACOS_CA_TRUST_FLAGS, MACOS_SYSTEM_KEYCHAIN, pruneStaleRootCas, trustRootCaForBrowsers } from './macos-trust'
-import { debugLog, execSudoSync, getPrimaryDomain, isMultiProxyConfig, isMultiProxyOptions, isSingleProxyOptions, isValidRootCA, safeDeleteFile } from './utils'
+import { getMacosLoginKeychainPath, isRootCaFingerprintInKeychains, isRootCaTrustedForSsl, MACOS_CA_TRUST_ARGS, MACOS_CA_TRUST_FLAGS, MACOS_SYSTEM_KEYCHAIN, MACOS_USER_CA_TRUST_ARGS, pruneStaleRootCas, trustRootCaForBrowsers } from './macos-trust'
+import { debugLog, execSudoFileSync, execSudoSync, getPrimaryDomain, isMultiProxyConfig, isMultiProxyOptions, isSingleProxyOptions, isValidRootCA, safeDeleteFile } from './utils'
 
 export {
   MACOS_CA_TRUST_FLAGS,
@@ -38,6 +39,10 @@ export {
 } from './cert-inspect'
 // Local bindings for use below (cert inspection via tlsx — never openssl).
 import { readCertCommonName, readCertSha256Fingerprint } from './cert-inspect'
+
+function shellSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`
+}
 
 let cachedSSLConfig: { key: string, cert: string, ca?: string } | null = null
 let cachedSSLConfigKey: string | null = null
@@ -403,6 +408,37 @@ export function getAllDomains(options: ProxyOption | ProxyOptions): Set<string> 
   return domains
 }
 
+
+function requiredDomainsForOptions(options: ProxyOption | ProxyOptions): string[] {
+  if (isMultiProxyOptions(options))
+    return options.proxies.map(p => p.to).filter(Boolean)
+  if (isSingleProxyOptions(options) && options.to)
+    return [options.to]
+  return []
+}
+
+function validateCertMaterial(cert: string, key: string, requiredDomains: string[], ca?: string): string | null {
+  try {
+    const x509 = new X509Certificate(cert)
+    const now = Date.now()
+    const notBefore = new Date(x509.validFrom).getTime()
+    if (Number.isNaN(notBefore) || notBefore > now) return 'certificate not yet valid'
+    const notAfter = new Date(x509.validTo).getTime()
+    if (Number.isNaN(notAfter) || notAfter <= now) return 'certificate expired'
+    if (!x509.checkPrivateKey(createPrivateKey(key))) return 'private key does not match certificate'
+    if (ca) {
+      const caX509 = new X509Certificate(ca)
+      if (!x509.verify(caX509.publicKey)) return 'certificate not signed by CA'
+    }
+    const missing = requiredDomains.filter(d => !x509.checkHost(d, { wildcards: !d.endsWith('.localhost') }))
+    if (missing.length > 0) return `certificate missing SANs for: ${missing.join(', ')}`
+    return null
+  }
+  catch (err) {
+    return `unparseable certificate/key: ${(err as Error).message}`
+  }
+}
+
 /**
  * Load SSL certificates from files or use provided strings
  */
@@ -437,9 +473,16 @@ export async function loadSSLConfig(options: ProxyOption): Promise<SSLConfig | n
       debugLog('ssl', 'Reading SSL certificate files', options.verbose)
       const key = await fs.readFile(options.https?.keyPath, 'utf8')
       const cert = await fs.readFile(options.https?.certPath, 'utf8')
+      const caCertPath = typeof options.https === 'object' ? options.https.caCertPath : undefined
+      const ca = caCertPath ? await fs.readFile(caCertPath, 'utf8').catch(() => undefined) : undefined
+      const invalidReason = validateCertMaterial(cert, key, requiredDomainsForOptions(mergedOptions), ca)
+      if (invalidReason) {
+        debugLog('ssl', `Rejected SSL certificate material: ${invalidReason}`, options.verbose)
+        return null
+      }
 
       debugLog('ssl', 'SSL configuration loaded successfully', options.verbose)
-      return { key, cert }
+      return { key, cert, ...(ca ? { ca } : {}) }
     }
     catch (error) {
       debugLog('ssl', `Failed to read certificates: ${error}`, options.verbose)
@@ -463,32 +506,37 @@ export async function forceTrustCertificate(
     return forceTrustCertificateMacOS(certPath, options)
 
   if (process.platform === 'linux') {
-    try {
-      const { exec } = await import('node:child_process')
-      return await new Promise((resolve) => {
-        // Try Ubuntu/Debian way
-        exec(
-          `sudo cp "${certPath}" /usr/local/share/ca-certificates/ && sudo update-ca-certificates`,
-          (error) => {
-            if (!error) {
-              resolve(true)
-            }
-            else {
-              // Try Fedora/RHEL way
-              exec(
-                `sudo cp "${certPath}" /etc/pki/ca-trust/source/anchors/ && sudo update-ca-trust extract`,
-                (err2) => {
-                  resolve(!err2)
-                },
-              )
-            }
-          },
-        )
-      })
+    const targetName = path.basename(certPath).endsWith('.crt')
+      ? path.basename(certPath)
+      : `${path.basename(certPath, path.extname(certPath))}.crt`
+    const hasDebianUpdater = fsSync.existsSync('/usr/sbin/update-ca-certificates') || fsSync.existsSync('/usr/bin/update-ca-certificates')
+    if (hasDebianUpdater) {
+      const dest = path.join('/usr/local/share/ca-certificates/rpx', targetName)
+      try {
+        execSudoFileSync('mkdir', ['-p', '/usr/local/share/ca-certificates/rpx'])
+        execSudoFileSync('cp', ['--', certPath, dest])
+        execSudoFileSync('update-ca-certificates', [])
+        return true
+      }
+      catch {
+        try { execSudoFileSync('rm', ['-f', '--', dest]) }
+        catch {}
+      }
     }
-    catch {
-      return false
+    const hasRhelUpdater = fsSync.existsSync('/usr/bin/update-ca-trust') || fsSync.existsSync('/usr/sbin/update-ca-trust')
+    if (hasRhelUpdater) {
+      const dest = path.join('/etc/pki/ca-trust/source/anchors', targetName)
+      try {
+        execSudoFileSync('cp', ['--', certPath, dest])
+        execSudoFileSync('update-ca-trust', ['extract'])
+        return true
+      }
+      catch {
+        try { execSudoFileSync('rm', ['-f', '--', dest]) }
+        catch {}
+      }
     }
+    return false
   }
 
   return false
@@ -571,7 +619,8 @@ export async function generateCertificate(options: ProxyOptions): Promise<void> 
     ])
     await Promise.all([
       fs.writeFile(hostConfig.certPath, hostCert.certificate),
-      fs.writeFile(hostConfig.keyPath, hostCert.privateKey),
+      fs.writeFile(hostConfig.keyPath, hostCert.privateKey, { mode: 0o600 }),
+      fs.chmod(hostConfig.keyPath, 0o600).catch(() => {}),
       fs.writeFile(hostConfig.caCertPath, caCert.certificate),
     ])
 
@@ -615,54 +664,30 @@ export async function generateCertificate(options: ProxyOptions): Promise<void> 
 
   // We install only the Root CA — host certs derive their trust from it.
   if (process.platform === 'darwin') {
+    const quotedCaPath = shellSingleQuote(rootCAPaths.caCertPath)
+    const scriptPath = join(sslDir, 'trust-rpx-cert.sh')
+    const scriptContent = `#!/bin/bash
+echo "Trusting RPX Root CA"
+if [ -n "$SUDO_PASSWORD" ]
+then
+  printf '%s\\n' "$SUDO_PASSWORD" | sudo -S -p '' security add-trusted-cert ${MACOS_CA_TRUST_FLAGS} -k ${MACOS_SYSTEM_KEYCHAIN} ${quotedCaPath}
+else
+  sudo security add-trusted-cert ${MACOS_CA_TRUST_FLAGS} -k ${MACOS_SYSTEM_KEYCHAIN} ${quotedCaPath}
+fi
+echo "Root CA trusted! Please restart your browser."
+`
     try {
       pruneStaleRootCas({ caPath: rootCAPaths.caCertPath, verbose: options.verbose })
       const loginKeychain = getMacosLoginKeychainPath()
-      try {
-        execSync(`security add-trusted-cert ${MACOS_CA_TRUST_FLAGS} -k "${loginKeychain}" "${rootCAPaths.caCertPath}"`, { stdio: 'ignore' })
-      }
-      catch { /* login keychain optional */ }
-      execSudoSync(`security add-trusted-cert ${MACOS_CA_TRUST_FLAGS} -k ${MACOS_SYSTEM_KEYCHAIN} "${rootCAPaths.caCertPath}"`)
-      if (options.verbose)
-        log.success('Successfully added Root CA to system trust store')
-
+      try { execFileSync('security', ['add-trusted-cert', ...MACOS_USER_CA_TRUST_ARGS, '-k', loginKeychain, rootCAPaths.caCertPath], { stdio: 'ignore' }) }
+      catch {}
+      execSudoFileSync('security', ['add-trusted-cert', ...MACOS_CA_TRUST_ARGS, '-k', MACOS_SYSTEM_KEYCHAIN, rootCAPaths.caCertPath])
+      if (options.verbose) log.success('Successfully added Root CA to system trust store')
       isTrusted = true
-
-      // Helper script for manual re-trust if the user ever wipes their keychain.
-      const scriptPath = join(sslDir, 'trust-rpx-cert.sh')
-      const scriptContent = `#!/bin/bash
-echo "Trusting RPX Root CA"
-# SUDO_PASSWORD (e.g. from a Stacks app's .env) makes the trust step
-# non-interactive. Without it, fall back to a normal sudo prompt.
-if [ -n "$SUDO_PASSWORD" ]
-then
-  printf '%s\n' "$SUDO_PASSWORD" | sudo -S -p '' security add-trusted-cert ${MACOS_CA_TRUST_FLAGS} -k ${MACOS_SYSTEM_KEYCHAIN} "${rootCAPaths.caCertPath}"
-else
-  sudo security add-trusted-cert ${MACOS_CA_TRUST_FLAGS} -k ${MACOS_SYSTEM_KEYCHAIN} "${rootCAPaths.caCertPath}"
-fi
-echo "Root CA trusted! Please restart your browser."
-echo "If you still see certificate warnings, type 'thisisunsafe' on the warning page in Chrome/Arc browsers."
-`
-      await fs.writeFile(scriptPath, scriptContent, { mode: 0o755 }) // Make it executable
+      await fs.writeFile(scriptPath, scriptContent, { mode: 0o755 })
     }
     catch (err) {
-      if (options.verbose)
-        log.warn(`Could not add Root CA to trust store automatically: ${err}`)
-
-      const scriptPath = join(sslDir, 'trust-rpx-cert.sh')
-      const scriptContent = `#!/bin/bash
-echo "Trusting RPX Root CA"
-# SUDO_PASSWORD (e.g. from a Stacks app's .env) makes the trust step
-# non-interactive. Without it, fall back to a normal sudo prompt.
-if [ -n "$SUDO_PASSWORD" ]
-then
-  printf '%s\n' "$SUDO_PASSWORD" | sudo -S -p '' security add-trusted-cert ${MACOS_CA_TRUST_FLAGS} -k ${MACOS_SYSTEM_KEYCHAIN} "${rootCAPaths.caCertPath}"
-else
-  sudo security add-trusted-cert ${MACOS_CA_TRUST_FLAGS} -k ${MACOS_SYSTEM_KEYCHAIN} "${rootCAPaths.caCertPath}"
-fi
-echo "Root CA trusted! Please restart your browser."
-echo "If you still see certificate warnings, type 'thisisunsafe' on the warning page in Chrome/Arc browsers."
-`
+      if (options.verbose) log.warn(`Could not add Root CA to trust store automatically: ${err}`)
       await fs.writeFile(scriptPath, scriptContent, { mode: 0o755 })
       if (options.verbose) {
         log.info(`Created a trust helper script at: ${scriptPath}`)
@@ -671,83 +696,29 @@ echo "If you still see certificate warnings, type 'thisisunsafe' on the warning 
     }
   }
   else if (process.platform === 'linux') {
-    try {
-      // On Linux, we need to copy to the trusted certificates directory
-      const { exec } = await import('node:child_process')
-      const certDir = '/usr/local/share/ca-certificates/rpx'
-
-      // Create a more reliable trust script
-      const trustScript = `
-mkdir -p "${certDir}" 2>/dev/null || true
-cp "${rootCAPaths.caCertPath}" "${certDir}/"
-update-ca-certificates
-echo "RPX Root CA installed. Please restart your browser."
-`
-      // Use a temp file for the script
-      const tmpScript = join(os.tmpdir(), `rpx-trust-${Date.now()}.sh`)
-      await fs.writeFile(tmpScript, trustScript, { mode: 0o755 })
-
-      // Run with one sudo prompt
-      await new Promise((resolve) => {
-        exec(`sudo bash "${tmpScript}"`, (error) => {
-          if (error) {
-            if (options.verbose)
-              log.warn(`Could not trust certificates: ${error}`)
-            resolve(false)
-          }
-          else {
-            if (options.verbose)
-              log.success('Successfully added certificates to system trust store')
-            resolve(true)
-          }
-        })
-      })
-
-      // Clean up
-      await fs.unlink(tmpScript).catch(() => {})
-
-      isTrusted = true
-    }
-    catch (error) {
-      if (options.verbose)
-        log.warn(`Failed to trust certificates: ${error}`)
+    isTrusted = await forceTrustCertificate(rootCAPaths.caCertPath, { verbose: options.verbose })
+    if (options.verbose) {
+      if (isTrusted) log.success('Successfully added certificates to system trust store')
+      else log.warn('Could not trust certificates automatically on Linux')
     }
   }
   else if (process.platform === 'win32') {
-    // Windows certificate trust
     try {
-      // Windows is different - use a PowerShell approach
-      const winScript = `
-$cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2("${rootCAPaths.caCertPath.replace(/\//g, '\\')}")
-$store = New-Object System.Security.Cryptography.X509Certificates.X509Store("ROOT", "LocalMachine")
-$store.Open("ReadWrite")
-$store.Add($cert)
-$store.Close()
-Write-Host "Root CA trusted successfully!"
-`
-      const psPath = join(os.tmpdir(), 'rpx-trust.ps1')
-      await fs.writeFile(psPath, winScript)
-
-      execSync(`powershell -ExecutionPolicy Bypass -File "${psPath}"`)
-      if (options.verbose)
-        log.success('Successfully added certificate to Windows trust store')
+      execFileSync('certutil', ['-addstore', '-f', 'ROOT', rootCAPaths.caCertPath], { stdio: 'ignore' })
+      if (options.verbose) log.success('Successfully added certificate to Windows trust store')
       isTrusted = true
     }
     catch (error) {
-      if (options.verbose)
-        log.warn(`Could not trust certificate: ${error}`)
+      if (options.verbose) log.warn(`Could not trust certificate: ${error}`)
     }
   }
   else {
-    // Use the built-in trust mechanism for other platforms
     try {
       await addCertToSystemTrustStoreAndSaveCert(hostCert, caCert.certificate, hostConfig)
-      // Assume this worked for now
       isTrusted = true
     }
     catch (err) {
-      if (options.verbose)
-        log.warn(`Could not add certificate to trust store: ${err}`)
+      if (options.verbose) log.warn(`Could not add certificate to trust store: ${err}`)
     }
   }
 
@@ -980,27 +951,16 @@ export async function isCertTrusted(
       return isRootCaFingerprintInKeychains(certPath, { verbose: options?.verbose })
     }
     else if (process.platform === 'win32') {
-      // On Windows, use PowerShell to check the certificate store
       try {
-        // Certificate CN via tlsx (X509Certificate), not openssl.
-        const subjectName = readCertCommonName(certPath) || ''
-
-        if (!subjectName) {
-          debugLog('ssl', 'Could not extract certificate subject', options?.verbose)
-          return false
-        }
-
-        // Check if the certificate exists in the trusted root store
-        const powershellCmd = `powershell -Command "Get-ChildItem -Path Cert:\\LocalMachine\\Root | Where-Object { $_.Subject -like '*${subjectName}*' } | Select-Object Subject"`
-        const storeOutput = execSync(powershellCmd).toString()
-
-        if (storeOutput.includes(subjectName)) {
-          debugLog('ssl', 'Certificate found in trusted root store', options?.verbose)
-          return true
-        }
-
-        debugLog('ssl', 'Certificate not found in trusted root store', options?.verbose)
-        return false
+        const x509 = new X509Certificate(await fs.readFile(certPath))
+        const sha1Thumbprint = x509.fingerprint.replace(/:/g, '').toUpperCase()
+        if (!/^[A-F0-9]{40}$/.test(sha1Thumbprint)) return false
+        const storeOutput = execFileSync(
+          'powershell',
+          ['-NoProfile', '-Command', 'Get-ChildItem -Path Cert:\\LocalMachine\\Root | Where-Object { $_.Thumbprint -eq $env:RPX_CERT_THUMBPRINT } | Select-Object -ExpandProperty Thumbprint'],
+          { encoding: 'utf8', env: { ...process.env, RPX_CERT_THUMBPRINT: sha1Thumbprint }, stdio: ['ignore', 'pipe', 'ignore'] },
+        )
+        return storeOutput.toUpperCase().includes(sha1Thumbprint)
       }
       catch (error) {
         debugLog('ssl', `Error checking certificate trust on Windows: ${error}`, options?.verbose)

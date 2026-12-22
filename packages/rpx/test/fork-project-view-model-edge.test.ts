@@ -12,8 +12,8 @@ const OTHER = 'b'.repeat(32)
 const descriptor: ProjectViewDescriptor = {
   version: 1, root: ROOT, configPath: `${ROOT}/rpx.config.ts`, name: 'Example', branch: 'main', expiresAt: 9999999999999, frameOrigin: null,
 }
-function site(overrides: Partial<ConfigSiteDefinition> = {}): ConfigSiteDefinition {
-  return { index: 0, ref: 'web', cwd: `${ROOT}/apps/web`, cwdKey: 'dev', dependsOn: [], ...overrides }
+function site(overrides: Partial<ConfigSiteDefinition> & Record<string, unknown> = {}): ConfigSiteDefinition {
+  return { index: 0, ref: 'web', cwd: `${ROOT}/apps/web`, cwdKey: 'dev', dependsOn: [], ...overrides } as ConfigSiteDefinition
 }
 function record(overrides: Partial<PersistentServiceRecord> = {}): PersistentServiceRecord {
   return { uid: UID, kind: 'managed', persistence: 'persistent', cwd: `${ROOT}/apps/web`, cwdKey: 'dev', generation: 1, createdAt: '2026-01-01', ...overrides }

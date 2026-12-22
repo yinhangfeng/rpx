@@ -2,7 +2,43 @@ import { startProxies as startProxiesFunc } from './start'
 
 export { colors } from './colors'
 
-export { config, config as defaultConfig, getConfig } from './config'
+export { config, config as defaultConfig, getConfig, loadConfigFile } from './config'
+
+export {
+  DEFAULT_DASHBOARD_SITE_PATH,
+  DEFAULT_MANAGEMENT_HOST,
+  DEFAULT_MANAGEMENT_PORT,
+  DEFAULT_TAIL_LINES,
+  defaultDashboardOptions,
+  loadDashboardConfig,
+  resolveDashboardConfig,
+} from './dashboard-config'
+export type { DashboardConfig, DashboardOptions, ManagementConfig } from './dashboard-config'
+
+export {
+  DAEMON_HTTP_PORT_DISABLED,
+  DAEMON_HTTPS_PORT_DISABLED,
+  DEFAULT_DAEMON_STARTUP_TIMEOUT_MS,
+  DEFAULT_DISCOVERY_IDLE_TIMEOUT_MS,
+  DEFAULT_DISCOVERY_TLDS,
+  defaultDaemonMachineConfig,
+  defaultMachineConfig,
+  loadMachineConfig,
+  resolveDaemonMachineConfig,
+} from './machine-config'
+export type { DaemonMachineConfig, DaemonOnDemandConfig, MachineConfig } from './machine-config'
+
+export { buildGlobalStatus, buildSiteStatus, isGlobalStatusDto, isSiteStatusDto } from './dashboard-status'
+export type {
+  BuildGlobalStatusInput,
+  BuildSiteStatusInput,
+  DashboardDaemonMeta,
+  DashboardServiceState,
+  GlobalStatusDto,
+  SiteActivityDto,
+  SiteCapabilities,
+  SiteStatusDto,
+} from './dashboard-status'
 
 export {
   addHosts,
@@ -34,6 +70,7 @@ export {
   httpsConfig,
   isCertTrusted,
   loadSSLConfig,
+  localMachineIps,
 } from './https'
 
 export {
@@ -51,6 +88,7 @@ export {
 
 export {
   certIncludesSanHostnames,
+  certIncludesSanIps,
   normalizeSha256Fingerprint,
   parseSha256HashesFromSecurityListing,
   readCertCommonName,
@@ -61,18 +99,34 @@ export {
 export { DefaultPortManager, findAvailablePort, isPortClaimable, isPortInUse, portManager } from './port-manager'
 
 export {
+  createPersistentService,
   gcStaleEntries,
   getRegistryDir,
+  isManagedEntry,
   isPidAlive,
+  isRoutableEntry,
   isValidId,
   readAll,
   readEntry,
+  replaceWithManagedEntry,
+  replaceWithLegacyEntry,
+  restoreRegistryEntry,
+  removeManagedEntry,
   removeEntry,
+  removePersistentService,
+  replacePersistentService,
+  updateManagedRuntime,
+  updatePersistentRuntime,
+  upsertManagedEntry,
   watchRegistry,
   writeEntry,
+  withRegistryTransaction,
 } from './registry'
 
-export type { RegistryEntry, WatchHandle, WatchOptions } from './registry'
+export type { ListenerTarget, RegistryEntry, RegistryTransaction, RegistryTransactionOptions, ServiceRuntimeFields, WatchHandle, WatchOptions } from './registry'
+export type { PersistentServiceRecord, ServiceLifecycleState, ServicePersistence, ServiceUid } from './service-identity'
+export { mergeServiceViews, resolveServiceSelector } from './service-selector'
+export type { DaemonServiceRuntime, DaemonStatusCompatibility, SelectorResolution, ServiceSelector, ServiceView } from './service-selector'
 
 export {
   DNS_PORT,
@@ -105,6 +159,7 @@ export {
 export {
   acquireDaemonLock,
   defaultDaemonSpawnCommand,
+  defaultOnDemandDaemonSpawnCommand,
   ensureDaemonRunning,
   getDaemonPidPath,
   getDaemonRpxDir,
@@ -124,6 +179,16 @@ export type {
   StopDaemonOptions,
   StopDaemonResult,
 } from './daemon'
+
+export {
+  LINUX_USER_DAEMON_UNIT,
+  isLinuxUserDaemonManaged,
+  linuxUserDaemonUnitPath,
+  parseLinuxUserDaemonStatus,
+  renderLinuxUserDaemonUnit,
+} from './linux-user-systemd'
+
+export type { LinuxUserDaemonStatus } from './linux-user-systemd'
 
 export { applyImgxTransform, hasImgxParams, parseImgxParams, resolveImgx } from './imgx'
 export {
@@ -230,14 +295,17 @@ export type { CertIssuer, OnDemandCertManagerOptions } from './on-demand'
 
 export {
   createSiteResolver,
+  createManagedSiteResolver,
   detectProjectPreset,
   expandHome,
   listDiscoverableSites,
   projectNameFromHost,
   readSiteManifest,
+  resolvedSiteFromRegistry,
   siteIdForHost,
 } from './site-resolver'
 export type {
+  ManagedSiteResolver,
   ResolvedSite,
   ResolverProbes,
   SiteDetector,
@@ -249,6 +317,7 @@ export type {
 
 export { SiteSupervisor } from './site-supervisor'
 export type {
+  AutoStartGate,
   SiteLauncher,
   SiteProcessHandle,
   SiteRequestStatus,
@@ -256,10 +325,63 @@ export type {
   SiteSupervisorOptions,
 } from './site-supervisor'
 
-export { escapeHtml, renderFailedPage, renderStartingPage } from './site-splash'
+export { escapeHtml, renderAutoStartPausedPage, renderFailedPage, renderStartingPage } from './site-splash'
+export { SiteActivity } from './site-activity'
+export type { RouteActivity, SiteActivitySnapshot } from './site-activity'
+export { assertNoDedicatedListenerConflicts, assertSameNumberUpstreamIsLoopback, DedicatedListenerRegistry, normalizeListenerTarget, selectLanIPv4 } from './dedicated-listeners'
+export type { DedicatedListenerHandle, DedicatedListenerSnapshot } from './dedicated-listeners'
+export { discoverChildHttpPorts } from './socket-discovery'
+export { chownToInvokingUser, invokingUser } from './file-owner'
 
 export { runViaDaemon } from './daemon-runner'
-export type { DaemonRunnerOptions, DaemonRunnerProxy } from './daemon-runner'
+export type { DaemonRunnerOptions, DaemonRunnerProxy, DaemonRunnerService } from './daemon-runner'
+
+export {
+  ackControlRequest,
+  applyControlRequest,
+  claimControlRequestExecution,
+  completeControlRequestExecution,
+  daemonStatePath,
+  listControlRequests,
+  readDaemonState,
+  readControlRequest,
+  readControlResult,
+  readEphemeralClaims,
+  removeControlRequest,
+  recoverControlRequestsForOtherDaemonInstances,
+  removeControlRequestsForService,
+  removeControlRequestsForOtherDaemonInstances,
+  removeDaemonState,
+  removeEphemeralClaims,
+  waitForControlResult,
+  writeDaemonState,
+  writeControlRequest,
+  writeEphemeralClaims,
+  throwIfControlRequestRejected,
+} from './daemon-control'
+export type { ControlRequestExecution, DaemonControlRequest, DaemonControlRequestV2, DaemonControlResult, DaemonControlResultV2, DaemonRuntimeStatus, DaemonState, EphemeralClaimSnapshot } from './daemon-control'
+
+export {
+  expandConfigServiceInputs,
+  loadConfigManagedSites,
+  materializeManagedSiteConfigs,
+  normalizeManagedServiceInput,
+  validateManagedSiteConflicts,
+  validateAgainstRegistry,
+} from './managed-site'
+export type {
+  ExpandConfigServiceInputsDeps,
+  ManagedServiceInput,
+  ManagedServiceInputDeps,
+  NormalizedConfigManagedSite,
+  NormalizedManagedServiceInput,
+} from './managed-site'
+
+export { commitManagedConfigBatch, executeConfigBatch, executeDefinitionCommand } from './service-commands'
+export type { ConfigBatchResult, DefinitionCommand, DefinitionCommandResult, ManagedBatchCommitItem, ManagedBatchCommitOptions, NormalizedStaticServiceInput, ServiceCommandDeps, ServiceCommandSnapshot } from './service-commands'
+
+export { planConfigBatch, validateConfigBatchSelectorAssumptions } from './config-batch'
+export type { ConfigBatchPlan, ConfigBatchPlanItem, ConfigBatchSelectorAssumption, PlanConfigBatchOptions } from './config-batch'
 
 export { cleanup } from './start'
 
@@ -268,5 +390,7 @@ export { startProxies, startProxy, startServer } from './start'
 export * from './types'
 
 export * from './utils'
+
+export * from './service-identity'
 
 export default startProxiesFunc

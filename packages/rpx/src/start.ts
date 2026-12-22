@@ -5,6 +5,7 @@ import type { UpstreamPool } from './load-balancer'
 import type { ProxyRoute, ProxyServer as ProxyServerLike } from './proxy-handler'
 import type { DefaultTlsContext, SniTlsEntry } from './sni'
 import type { BaseProxyConfig, CleanupOptions, ImgxOptions, LoadBalancerConfig, ProxyFrom, ProxyOption, ProxyOptions, ProxySetupOptions, ResolvedProxyOptions, SingleProxyConfig, SSLConfig } from './types'
+import type { ScanOptions } from './scan'
 import * as http from 'node:http'
 import * as https from 'node:https'
 import * as net from 'node:net'
@@ -26,6 +27,7 @@ import { buildHostRoutes, matchHostRoute, normalizePathPrefix } from './host-rou
 import { addHosts, checkHosts, removeHosts } from './hosts'
 import { checkExistingCertificates, cleanupCertificates, generateCertificate, httpsConfig } from './https'
 import { resolveImgx } from './imgx'
+import { resolveScan } from './scan'
 import { createUpstreamPool, primaryUpstreamUrl, startHealthChecks, stopHealthChecks } from './load-balancer'
 import { ensureLocalCa, resolveLocalCaConfig } from './local-ca'
 import { log } from './logger'
@@ -204,35 +206,9 @@ return cleanupPromise
 }
 
 // Register cleanup handlers
-let isHandlingSignal = false
-
-function signalHandler(signal: string) {
-  if (isHandlingSignal) {
-    // Force exit if we get a second signal
-    debugLog('signal', `Received second ${signal} signal, forcing exit`, true)
-    process.exit(1)
-    return
-  }
-
-  isHandlingSignal = true
-  debugLog('signal', `Received ${signal} signal, initiating cleanup`, true)
-
-  cleanup()
-    .catch((err) => {
-    debugLog('signal', `Cleanup failed after ${signal}: ${err}`, true)
-    process.exit(1)
-  })
-    .finally(() => {
-    isHandlingSignal = false
-  })
-}
-
-// Use a unified approach to handle signals
-process.once('SIGINT', () => signalHandler('SIGINT'))
-process.once('SIGTERM', () => signalHandler('SIGTERM'))
 // A reverse proxy must outlive a single bad request: log uncaught errors /
 // rejections and keep serving rather than tearing every route down. Clean
-// shutdown still happens on SIGINT/SIGTERM above; only those exit the process.
+// shutdown handlers are registered per entrypoint below.
 process.on('uncaughtException', (err) => {
   log.error('Uncaught exception (continuing):', err)
 })
@@ -492,6 +468,7 @@ async function createProxyServer(
   originalFrom?: ProxyFrom,
   loadBalancer?: LoadBalancerConfig,
   imgx?: boolean | ImgxOptions,
+  scan?: boolean | ScanOptions,
   dashboard?: DashboardConfig,
 ): Promise<void> {
   debugLog('proxy', `Creating proxy server ${from} -> ${to} with cleanUrls: ${cleanUrls}`, verbose)
@@ -519,6 +496,7 @@ async function createProxyServer(
       cleanUrls: cleanUrls || false,
       changeOrigin: changeOrigin || false,
       imgx: resolveImgx(imgx),
+      scan: resolveScan(scan),
       basePath: '/',
       auth,
     } as ProxyRoute,
@@ -639,7 +617,7 @@ export async function setupProxy(options: ProxySetupOptions): Promise<void> {
       debugLog('setup', `Using standard ${targetPort === 443 ? 'HTTPS' : 'HTTP'} port ${targetPort} for ${to}`, verbose)
     }
 
-    await createProxyServer(from, to, finalPort, sourceUrl, ssl, vitePluginUsage, verbose, cleanUrls, changeOrigin, resolveAuth((options as { auth?: import('./types').BasicAuthConfig }).auth), originalFrom, options.loadBalancer, options.imgx, (options as { dashboard?: DashboardConfig }).dashboard)
+    await createProxyServer(from, to, finalPort, sourceUrl, ssl, vitePluginUsage, verbose, cleanUrls, changeOrigin, resolveAuth((options as { auth?: import('./types').BasicAuthConfig }).auth), originalFrom, options.loadBalancer, options.imgx, (options as { scan?: ScanOptions }).scan, (options as { dashboard?: DashboardConfig }).dashboard)
   }
   catch (err) {
     debugLog('setup', `Setup failed: ${err}`, verbose)
@@ -749,6 +727,7 @@ export function startProxy(options: ProxyOption): void {
         cleanUrls: mergedOptions.cleanUrls,
         changeOrigin: mergedOptions.changeOrigin,
         imgx: mergedOptions.imgx,
+        scan: mergedOptions.scan,
         pathRewrites: mergedOptions.pathRewrites,
       }],
       verbose: mergedOptions.verbose,
@@ -811,6 +790,7 @@ export function startProxy(options: ProxyOption): void {
     vitePluginUsage: mergedOptions.vitePluginUsage,
     changeOrigin: mergedOptions.changeOrigin,
     imgx: mergedOptions.imgx,
+    scan: mergedOptions.scan,
     verbose: mergedOptions.verbose,
     regenerateUntrustedCerts: mergedOptions.regenerateUntrustedCerts,
   }
@@ -906,7 +886,7 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
   if (mergedOptions.viaDaemon) {
     const isMulti = 'proxies' in mergedOptions && Array.isArray(mergedOptions.proxies)
     const proxies = isMulti
-      ? (mergedOptions.proxies as Array<BaseProxyConfig & { cleanUrls?: boolean, changeOrigin?: boolean, imgx?: boolean | ImgxOptions }>)
+      ? (mergedOptions.proxies as Array<BaseProxyConfig & { cleanUrls?: boolean, changeOrigin?: boolean, imgx?: boolean | ImgxOptions, scan?: boolean | ScanOptions }>)
       .map(p => ({
       id: p.id,
       from: p.from,
@@ -915,6 +895,7 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
       cleanUrls: p.cleanUrls ?? mergedOptions.cleanUrls,
       changeOrigin: p.changeOrigin ?? mergedOptions.changeOrigin,
       imgx: p.imgx ?? mergedOptions.imgx,
+      scan: p.scan ?? mergedOptions.scan,
       pathRewrites: p.pathRewrites,
     }))
       : [{
@@ -925,6 +906,7 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
       cleanUrls: mergedOptions.cleanUrls,
       changeOrigin: mergedOptions.changeOrigin,
       imgx: mergedOptions.imgx,
+      scan: mergedOptions.scan,
       pathRewrites: mergedOptions.pathRewrites,
     }]
     await runViaDaemon({ proxies, verbose })
@@ -1106,6 +1088,7 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
     vitePluginUsage: mergedOptions.vitePluginUsage,
     changeOrigin: proxy.changeOrigin ?? mergedOptions.changeOrigin,
     imgx: proxy.imgx ?? mergedOptions.imgx,
+    scan: proxy.scan ?? mergedOptions.scan,
     verbose,
     _cachedSSLConfig: mergedOptions._cachedSSLConfig,
   } as ProxyOption))
@@ -1119,6 +1102,7 @@ export async function startProxies(options?: ProxyOptions): Promise<void> {
     start: ('start' in mergedOptions) ? mergedOptions.start : undefined,
     changeOrigin: mergedOptions.changeOrigin,
     imgx: mergedOptions.imgx,
+    scan: mergedOptions.scan,
     auth: 'auth' in mergedOptions ? mergedOptions.auth : undefined,
     verbose,
     _cachedSSLConfig: mergedOptions._cachedSSLConfig,
@@ -1388,6 +1372,7 @@ else {
         _cachedSSLConfig: mergedOptions._cachedSSLConfig,
         changeOrigin: option.changeOrigin || false,
         imgx: option.imgx,
+        scan: option.scan,
         loadBalancer: option.loadBalancer,
         auth: option.auth,
         path: option.path,
@@ -1431,6 +1416,7 @@ export async function collectRouteEntries(
 
     const auth = resolveAuth(option.auth)
     const imgx = resolveImgx(option.imgx)
+    const scan = resolveScan(option.scan)
 
     // Redirect route: answer with a Location (e.g. an alternate domain → its
     // canonical host). Takes precedence over proxy/static — no upstream needed.
@@ -1470,6 +1456,7 @@ export async function collectRouteEntries(
           cleanUrls,
           changeOrigin: option.changeOrigin || false,
           imgx,
+          scan,
           pathRewrites: option.pathRewrites,
           basePath,
           auth,

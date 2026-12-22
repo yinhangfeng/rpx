@@ -1,3 +1,5 @@
+import type { RedirectRouteConfig } from './redirect'
+import type { ScanOptions } from './scan'
 import type { PersistentServiceRecord, ServiceClaim, ServiceUid } from './service-identity'
 import type { BasicAuthConfig, ImgxOptions, LoadBalancerConfig, PathRewrite, ProxyFrom, ResolvedDependency, SelectorDependency, ServiceType, SiteRouteTemplate, StaticRouteConfig } from './types'
 import * as fs from 'node:fs'
@@ -27,6 +29,8 @@ export interface RegistryEntry {
   cleanUrls?: boolean
   changeOrigin?: boolean
   imgx?: boolean | ImgxOptions
+  redirect?: string | RedirectRouteConfig
+  scan?: boolean | ScanOptions
   static?: string | StaticRouteConfig
   auth?: BasicAuthConfig
   loadBalancer?: LoadBalancerConfig
@@ -575,6 +579,8 @@ function compatToPersistentRecord(entry: RegistryEntry, uid: ServiceUid): Persis
     cleanUrls: entry.cleanUrls,
     changeOrigin: entry.changeOrigin,
     imgx: entry.imgx,
+    redirect: entry.redirect,
+    scan: entry.scan,
     static: entry.static,
     auth: entry.auth,
     loadBalancer: entry.loadBalancer,
@@ -1399,6 +1405,8 @@ export function watchRegistry(
       cleanUrls: entry.cleanUrls,
       changeOrigin: entry.changeOrigin,
       imgx: entry.imgx,
+      redirect: entry.redirect,
+      scan: entry.scan,
       static: entry.static,
       loadBalancer: entry.loadBalancer,
       command: entry.command,

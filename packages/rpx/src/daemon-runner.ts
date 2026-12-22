@@ -23,6 +23,7 @@ export interface DaemonRunnerProxy {
   cleanUrls?: boolean
   changeOrigin?: boolean
   imgx?: boolean | ImgxOptions
+  scan?: boolean | import('./scan').ScanOptions
   pathRewrites?: PathRewrite[]
   static?: string | StaticRouteConfig
   loadBalancer?: LoadBalancerConfig
@@ -118,7 +119,10 @@ export async function runViaDaemon(opts: DaemonRunnerOptions): Promise<DaemonRun
       })
     }
   }
+  let signalHandled = false
   const onSignal = (signal: NodeJS.Signals): void => {
+    if (signalHandled) return
+    signalHandled = true
     debugLog('runner', `received ${signal}, unregistering ${services.length} entries`, verbose)
     cleanup().finally(() => process.exit(0))
   }

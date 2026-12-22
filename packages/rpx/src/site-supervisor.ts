@@ -35,7 +35,8 @@ import * as fsp from 'node:fs/promises'
 import * as path from 'node:path'
 import * as process from 'node:process'
 import { spawn } from 'node:child_process'
-import { closeSync, openSync, readFileSync } from 'node:fs'
+import { Buffer } from 'node:buffer'
+import { closeSync, fchownSync, fstatSync, openSync, readFileSync, readSync, renameSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { assertSameNumberUpstreamIsLoopback } from './dedicated-listeners'
 import { applyRenderedEnv, renderDependencyEnv, UnresolvedDependencyError } from './dependency-env'
@@ -202,6 +203,7 @@ const DEFAULT_POLL_INTERVAL_MS = 200
 const DEFAULT_REAP_INTERVAL_MS = 30_000
 const DEFAULT_RESTART_DELAY_MS = 3_000
 const KILL_GRACE_MS = 4_000
+const MAX_SITE_LOG_BYTES = 5 * 1024 * 1024
 /** Default sleeping duration before a registry definition is deleted: 10 days. */
 const DEFAULT_REAP_IDLE_DEFINITIONS_AFTER_MS = 10 * 24 * 60 * 60_000
 
@@ -294,7 +296,15 @@ export class SiteSupervisor {
    * full boot — the splash polls). `{ kind: 'unknown' }` means "not an on-demand
    * host" (fall through to 404).
    */
-  async onRequest(host: string): Promise<SiteRequestStatus> {
+  touch(host: string): void {
+    const normalized = host.toLowerCase()
+    for (const state of this.sites.values()) {
+      if (state.site.host.toLowerCase() === normalized)
+        state.lastAccess = this.now()
+    }
+  }
+
+  async onRequest(host: string, request?: Request): Promise<SiteRequestStatus> {
     if (this.stopped)
       return { kind: 'unknown' }
 
@@ -314,6 +324,8 @@ export class SiteSupervisor {
     if (!state) {
       const site = resolved
       if (!site)
+        return { kind: 'unknown' }
+      if (request && isCrossSiteSubresource(request))
         return { kind: 'unknown' }
       const gate = this.autoStartGate()
       if (gate)
@@ -999,6 +1011,16 @@ export class SiteSupervisor {
       if (typeof v === 'string')
         env[k] = v
     }
+    if (process.env.SUDO_USER && typeof process.getuid === 'function' && process.getuid() === 0) {
+      env.USER = process.env.SUDO_USER
+      env.LOGNAME = process.env.SUDO_USER
+      const passwd = (() => { try { return readFileSync('/etc/passwd', 'utf8') } catch { return '' } })()
+      const line = passwd.split('\n').find(l => l.startsWith(`${process.env.SUDO_USER}:`))
+      if (line) {
+        const home = line.split(':')[5]
+        if (home) env.HOME = home
+      }
+    }
     Object.assign(env, site.env)
     for (const [name, port] of ports)
       env[name] = String(port)
@@ -1008,12 +1030,26 @@ export class SiteSupervisor {
   }
 
   private readLogTail(state: SiteState, lines = 40): string {
+    const MAX_TAIL_BYTES = 16 * 1024
+    let fd: number | null = null
     try {
-      const text = readFileSync(state.logPath, 'utf8')
+      fd = openSync(state.logPath, 'r')
+      const size = fstatSync(fd).size
+      if (size === 0)
+        return ''
+      const readLen = Math.min(size, MAX_TAIL_BYTES)
+      const buf = Buffer.allocUnsafe(readLen)
+      const bytesRead = readSync(fd, buf, 0, readLen, size - readLen)
+      const text = buf.toString('utf8', 0, bytesRead)
       return text.split('\n').slice(-lines).join('\n').trim()
     }
     catch {
       return ''
+    }
+    finally {
+      if (fd !== null) {
+        try { closeSync(fd) } catch { /* ignore */ }
+      }
     }
   }
 
@@ -1158,6 +1194,8 @@ export class SiteSupervisor {
   async stopAll(): Promise<void> {
     this.stopped = true
     clearInterval(this.reaper)
+    if (this.startFlights.size > 0)
+      await Promise.allSettled([...this.startFlights.values()])
     const states = [...this.sites.values()]
     const outcomes = await Promise.all(states.map(state => this.shutdownState(state)))
     this.sites.clear()
@@ -1273,11 +1311,14 @@ function withAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
  * first request compiles — before the handler is wired, which would publish the
  * route too early and bounce the first real request off a 502.
  */
-async function defaultReadinessProbe(port: number): Promise<boolean> {
+async function probeHttpOrigin(url: string): Promise<boolean> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), 2000)
+  if (typeof timer.unref === 'function')
+    timer.unref()
   try {
-    await fetch(`http://127.0.0.1:${port}/`, { signal: controller.signal, redirect: 'manual' })
+    const res = await fetch(url, { signal: controller.signal, redirect: 'manual' })
+    await res.body?.cancel().catch(() => {})
     return true
   }
   catch {
@@ -1286,6 +1327,28 @@ async function defaultReadinessProbe(port: number): Promise<boolean> {
   finally {
     clearTimeout(timer)
   }
+}
+
+async function defaultReadinessProbe(port: number): Promise<boolean> {
+  if (await probeHttpOrigin(`http://127.0.0.1:${port}/`))
+    return true
+  return probeHttpOrigin(`http://[::1]:${port}/`)
+}
+
+function rotateLogIfOversized(logPath: string): void {
+  try {
+    if (statSync(logPath).size >= MAX_SITE_LOG_BYTES)
+      renameSync(logPath, `${logPath}.1`)
+  }
+  catch { /* file missing or cannot rotate */ }
+}
+
+function isCrossSiteSubresource(request: Request): boolean {
+  const fetchSite = request.headers.get('sec-fetch-site')?.toLowerCase()
+  if (fetchSite !== 'cross-site')
+    return false
+  const fetchMode = request.headers.get('sec-fetch-mode')?.toLowerCase()
+  return fetchMode !== 'navigate'
 }
 
 /**
@@ -1297,7 +1360,14 @@ async function defaultReadinessProbe(port: number): Promise<boolean> {
 function makeDefaultLauncher(verbose: boolean): SiteLauncher {
   const drop = privilegeDrop()
   return async ({ command, cwd, env, logPath }) => {
-    const fd = openSync(logPath, 'a')
+    const isRoot = process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() === 0
+    if (isRoot && !drop && process.env.RPX_ALLOW_ROOT_SITES !== '1')
+      throw new Error('refusing to spawn on-demand site as root without SUDO_UID/SUDO_GID (set RPX_ALLOW_ROOT_SITES=1 to override)')
+    rotateLogIfOversized(logPath)
+    const fd = openSync(logPath, 'a', 0o640)
+    if (drop) {
+      try { fchownSync(fd, drop.uid, drop.gid) } catch { /* best-effort */ }
+    }
     let fdOpen = true
     const closeLog = () => {
       if (!fdOpen)

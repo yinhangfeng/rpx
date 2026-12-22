@@ -77,9 +77,9 @@ describe('fork edge cases: systemd lifecycle guard', () => {
     const deps = {
       daemonRunning: async () => false,
       readDaemonPid: async () => null,
-      readUnitStatus: async () => ({ name: 'rpx-daemon.service', installed: false, enabled: null, activeState: null, mainPid: null }),
-      ensureUnit: async () => ({ name: 'rpx-daemon.service', installed: true, enabled: true, activeState: 'failed' as const, mainPid: null }),
-      restartUnit: async () => ({ name: 'rpx-daemon.service', installed: true, enabled: true, activeState: 'active' as const, mainPid: 1 }),
+      readUnitStatus: async () => ({ name: 'rpx-daemon.service' as const, installed: false, enabled: null, activeState: null, mainPid: null }),
+      ensureUnit: async () => ({ name: 'rpx-daemon.service' as const, installed: true, enabled: true, activeState: 'failed' as const, mainPid: null }),
+      restartUnit: async () => ({ name: 'rpx-daemon.service' as const, installed: true, enabled: true, activeState: 'active' as const, mainPid: 1 }),
       stopDirect: async () => {},
       waitForState: async () => { throw new Error('must not wait') },
     }
@@ -194,7 +194,6 @@ describe('fork edge cases: socket discovery and listener addresses', () => {
 
   it('stops probing when an injected picker cannot advance', async () => {
     const target = await normalizeListenerTarget({
-      id: 'demo', command: ['true'], cwd: '/repo', generation: 1, createdAt: new Date().toISOString(),
       listen: { address: 'auto', port: 'auto' },
     }, {
       selectAddress: () => '10.0.0.2',

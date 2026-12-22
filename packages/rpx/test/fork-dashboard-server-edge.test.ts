@@ -138,7 +138,7 @@ describe('fork edge cases: management listener branches', () => {
       config: { ...config, management: false }, tls: { cert: 'x', key: 'x' },
       globalStatus: async () => globalStatus(), siteStatus: async () => null,
       globalResources: async () => [][0] as any, siteResources: async () => [][0] as any,
-      logPathFor: () => undefined, action: async () => ({ ok: true }), caCertPem: 'pem',
+      logPathFor: () => undefined, action: async () => ({ ok: true as const }), caCertPem: 'pem',
     })).rejects.toThrow(/disabled by config/)
   })
 
@@ -217,7 +217,7 @@ describe('fork edge cases: management listener branches', () => {
       globalResources: async () => [][0] as any,
       siteResources: async () => [][0] as any,
       logPathFor: () => undefined,
-      action: async () => ({ ok: true }),
+      action: async () => ({ ok: true as const }),
       caCertPem: 'pem',
     })
     try {
@@ -237,7 +237,7 @@ describe('fork edge cases: management listener branches', () => {
         tls: { cert: 'x', key: 'x' }, maxPortAttempts: 1,
         globalStatus: async () => globalStatus(), siteStatus: async () => site,
         globalResources: async () => [][0] as any, siteResources: async () => [][0] as any,
-        logPathFor: () => undefined, action: async () => ({ ok: true }), caCertPem: 'pem',
+        logPathFor: () => undefined, action: async () => ({ ok: true as const }), caCertPem: 'pem',
       })).rejects.toThrow(/could not bind management listener near port/)
     }
     finally {
@@ -251,7 +251,7 @@ describe('fork edge cases: management listener branches', () => {
         tls: { cert: 'x', key: 'x' },
         globalStatus: async () => globalStatus(), siteStatus: async () => site,
         globalResources: async () => [][0] as any, siteResources: async () => [][0] as any,
-        logPathFor: () => undefined, action: async () => ({ ok: true }), caCertPem: 'pem',
+        logPathFor: () => undefined, action: async () => ({ ok: true as const }), caCertPem: 'pem',
       })).rejects.toThrow(/permission denied/)
     }
     finally {
@@ -269,7 +269,7 @@ describe('fork edge cases: management listener branches', () => {
         tls: { cert: 'x', key: 'x' },
         globalStatus: async () => globalStatus(), siteStatus: async () => site,
         globalResources: async () => [][0] as any, siteResources: async () => [][0] as any,
-        logPathFor: () => undefined, action: async () => ({ ok: true }), caCertPem: 'pem',
+        logPathFor: () => undefined, action: async () => ({ ok: true as const }), caCertPem: 'pem',
       })).rejects.toThrow(/bound without a concrete port/)
     }
     finally {
@@ -289,7 +289,7 @@ describe('fork edge cases: management listener branches', () => {
       globalResources: async () => [][0] as any,
       siteResources: async () => [][0] as any,
       logPathFor: () => undefined,
-      action: async () => ({ ok: true }),
+      action: async () => ({ ok: true as const }),
       caCertPem: ca.cert,
     }
     const probe = Bun.serve({ hostname: lanAddress, port: 0, fetch: () => new Response('x') })

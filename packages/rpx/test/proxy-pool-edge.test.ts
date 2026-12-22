@@ -142,12 +142,14 @@ describe('pooled transport — response framing edge cases', () => {
     const o204 = origin(s => s.write('HTTP/1.1 204 No Content\r\n\r\n'))
     const r204 = await call(o204.hostPort)
     expect(r204.status).toBe(204)
+    expect(r204.headers.get('content-length')).toBeNull()
     expect(await r204.text()).toBe('')
 
-    const o304 = origin(s => s.write('HTTP/1.1 304 Not Modified\r\nETag: "abc"\r\n\r\n'))
+    const o304 = origin(s => s.write('HTTP/1.1 304 Not Modified\r\nETag: "abc"\r\nContent-Length: 1234\r\n\r\n'))
     const r304 = await call(o304.hostPort)
     expect(r304.status).toBe(304)
     expect(r304.headers.get('etag')).toBe('"abc"')
+    expect(r304.headers.get('content-length')).toBe('1234')
     expect(await r304.text()).toBe('')
   })
 
@@ -357,4 +359,34 @@ describe('pooled transport — RPX_UPSTREAM_TIMEOUT measures inactivity, not soc
       await expect(res.text()).rejects.toBeDefined()
     })
   }, 10_000)
+
+  it('does not leak pool slots on close-delimited (untilCloseStream) responses', async () => {
+    const o = origin((s) => {
+      s.end('HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\nhello-eof')
+    })
+    for (let i = 0; i < 4; i++) {
+      const res = await proxyViaPool({
+        hostPort: o.hostPort,
+        method: 'GET',
+        path: '/',
+        reqHeaders: new Headers(),
+        forwardedHost: 'site.test',
+        body: null,
+        maxPerHost: 1,
+      })
+      expect(res.status).toBe(200)
+      expect(await res.text()).toBe('hello-eof')
+    }
+  })
+
+  it('preserves Content-Length on fixed-length responses and rejects CR/LF in request path', async () => {
+    const o = origin((s) => {
+      s.write('HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\r\nhello world')
+    })
+    const res = await call(o.hostPort)
+    expect(res.headers.get('content-length')).toBe('11')
+    expect(await res.text()).toBe('hello world')
+
+    await expect(call(o.hostPort, 'GET', '/ok\r\nX-Injected: 1')).rejects.toThrow()
+  })
 })

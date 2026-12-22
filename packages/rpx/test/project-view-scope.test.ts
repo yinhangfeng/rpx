@@ -51,7 +51,7 @@ describe('command-level project boundary', () => {
     const state = join(f.base, 'state'); await mkdir(state)
     const config = join(f.root, 'rpx.config.ts')
     await writeFile(config, 'export default '+JSON.stringify({ sites: [{ ref: 'outside', id: 'outside', cwd: f.outside, command: ['true'] }] })+';')
-    const result = spawnSync(process.execPath, [resolve('packages/rpx/bin/cli.ts'), 'register', '--config', config, '--ref', 'outside', '--scope-root', f.root, '--skip-spawn', '--rpx-dir', state, '--registry-dir', join(state, 'registry.d'), '--json'], { encoding: 'utf8', cwd: f.root, timeout: 10000, shell: false })
+    const result = spawnSync(process.execPath, [resolve(import.meta.dir, '../bin/cli.ts'), 'register', '--config', config, '--ref', 'outside', '--scope-root', f.root, '--skip-spawn', '--rpx-dir', state, '--registry-dir', join(state, 'registry.d'), '--json'], { encoding: 'utf8', cwd: f.root, timeout: 10000, shell: false })
     expect(result.status).toBe(1)
     expect(result.stdout).toContain('outside-project')
     expect(await readdir(join(state, 'registry.d')).catch(() => [])).toEqual([])

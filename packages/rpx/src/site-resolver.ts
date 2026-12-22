@@ -181,20 +181,28 @@ const defaultProbes: ResolverProbes = {
 export function expandHome(p: string, home: string): string {
   if (p === '~')
     return home
-  if (p.startsWith('~/'))
+  if (p.startsWith('~/') || p.startsWith('~\\'))
     return join(home, p.slice(2))
   return p
 }
 
 /** Strip the port from a Host header value (`a.localhost:443` → `a.localhost`). */
 function hostOnly(host: string): string {
-  const colon = host.indexOf(':')
-  return (colon === -1 ? host : host.slice(0, colon)).toLowerCase()
+  const trimmed = host.trim()
+  if (trimmed.startsWith('[')) {
+    const endBracket = trimmed.indexOf(']')
+    return (endBracket === -1 ? trimmed : trimmed.slice(0, endBracket + 1)).toLowerCase()
+  }
+  const colon = trimmed.indexOf(':')
+  return (colon === -1 ? trimmed : trimmed.slice(0, colon)).toLowerCase()
 }
 
 /** A discovery/display id derived from a host; never use it as managed identity. */
 export function siteIdForHost(host: string): string {
-  return host.replace(/[^a-z0-9._-]/gi, '-').replace(/^[-.]+|[-.]+$/g, '') || 'site'
+  const sanitized = host.replace(/[^a-z0-9._-]/gi, '-').replace(/^[-.]+|[-.]+$/g, '')
+  if (!sanitized)
+    return 'site'
+  return sanitized.length > 128 ? sanitized.slice(0, 128).replace(/[-.]+$/, '') || 'site' : sanitized
 }
 
 /**
@@ -215,6 +223,67 @@ export function projectNameFromHost(host: string, tlds: string[]): string | null
   return null
 }
 
+
+function sanitizeManifest(raw: unknown): SiteManifest | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+    return null
+  const obj = raw as Record<string, unknown>
+  const out: SiteManifest = {}
+  if (obj.command !== undefined) {
+    if (typeof obj.command !== 'string' || obj.command.trim().length === 0)
+      return null
+    out.command = obj.command
+  }
+  if (obj.env !== undefined) {
+    if (!obj.env || typeof obj.env !== 'object' || Array.isArray(obj.env))
+      return null
+    const env: Record<string, string> = {}
+    for (const [k, v] of Object.entries(obj.env as Record<string, unknown>)) {
+      if (typeof v !== 'string')
+        return null
+      env[k] = v
+    }
+    out.env = env
+  }
+  if (obj.selfRegisters !== undefined) {
+    if (typeof obj.selfRegisters !== 'boolean')
+      return null
+    out.selfRegisters = obj.selfRegisters
+  }
+  if (obj.urlEnv !== undefined) {
+    if (!Array.isArray(obj.urlEnv) || !obj.urlEnv.every(x => typeof x === 'string'))
+      return null
+    out.urlEnv = obj.urlEnv
+  }
+  if (obj.routes !== undefined) {
+    if (!Array.isArray(obj.routes))
+      return null
+    const routes: SiteRouteTemplate[] = []
+    for (const item of obj.routes) {
+      if (!item || typeof item !== 'object' || Array.isArray(item))
+        return null
+      const r = item as Record<string, unknown>
+      if (typeof r.path !== 'string' || typeof r.portEnv !== 'string' || r.portEnv.length === 0)
+        return null
+      if (r.defaultPort !== undefined && (typeof r.defaultPort !== 'number' || !Number.isInteger(r.defaultPort) || r.defaultPort < 1 || r.defaultPort > 65535))
+        return null
+      if (r.stripPrefix !== undefined && typeof r.stripPrefix !== 'boolean')
+        return null
+      if (r.readyGate !== undefined && typeof r.readyGate !== 'boolean')
+        return null
+      routes.push({
+        path: r.path,
+        portEnv: r.portEnv,
+        defaultPort: r.defaultPort as number | undefined,
+        stripPrefix: r.stripPrefix as boolean | undefined,
+        readyGate: r.readyGate as boolean | undefined,
+      })
+    }
+    out.routes = routes
+  }
+  return out
+}
+
 /**
  * Read a per-project {@link SiteManifest} so users can define the dev startup
  * manually. Checked sources, in order: a `rpx.site.json` file in the project,
@@ -225,9 +294,9 @@ export function readSiteManifest(dir: string, deps: ResolverProbes): SiteManifes
   const fileRaw = deps.readText(join(dir, 'rpx.site.json'))
   if (fileRaw) {
     try {
-      const parsed = JSON.parse(fileRaw)
-      if (parsed && typeof parsed === 'object')
-        return parsed as SiteManifest
+      const sanitized = sanitizeManifest(JSON.parse(fileRaw))
+      if (sanitized)
+        return sanitized
     }
     catch {
       // fall through to the package.json key
@@ -236,9 +305,10 @@ export function readSiteManifest(dir: string, deps: ResolverProbes): SiteManifes
   const pkgRaw = deps.readText(join(dir, 'package.json'))
   if (pkgRaw) {
     try {
-      const pkg = JSON.parse(pkgRaw) as { rpx?: SiteManifest }
-      if (pkg.rpx && typeof pkg.rpx === 'object')
-        return pkg.rpx
+      const pkg = JSON.parse(pkgRaw) as { rpx?: unknown }
+      const sanitized = sanitizeManifest(pkg?.rpx)
+      if (sanitized)
+        return sanitized
     }
     catch {
       // malformed package.json — treated as no manifest
@@ -279,6 +349,19 @@ export function detectProjectPreset(dir: string, deps: ResolverProbes): SitePres
   if (manifest?.command)
     return presetFromManifest(manifest)
 
+  const mergeManifest = (base: SitePreset): SitePreset => {
+    if (!manifest)
+      return base
+    const selfRegisters = manifest.selfRegisters ?? base.selfRegisters
+    return {
+      command: base.command,
+      env: manifest.env ? { ...(base.env ?? {}), ...manifest.env } : base.env,
+      urlEnv: manifest.urlEnv ?? base.urlEnv,
+      selfRegisters,
+      routes: manifest.routes ?? (selfRegisters ? undefined : base.routes),
+    }
+  }
+
   const hasBuddy = deps.fileExists(join(dir, 'buddy'))
   const pkgRaw = deps.readText(join(dir, 'package.json'))
   let pkg: { scripts?: Record<string, string>, dependencies?: Record<string, string>, devDependencies?: Record<string, string> } | null = null
@@ -295,7 +378,7 @@ export function detectProjectPreset(dir: string, deps: ResolverProbes): SitePres
   const isStacks = hasBuddy || Object.keys(deplist).some(name => name === 'stacks' || name.startsWith('@stacksjs/'))
 
   if (isStacks) {
-    return {
+    return mergeManifest({
       command: hasBuddy ? './buddy dev' : 'bun run dev',
       env: { STACKS_PROXY_MANAGED: '1' },
       urlEnv: ['APP_URL'],
@@ -304,14 +387,14 @@ export function detectProjectPreset(dir: string, deps: ResolverProbes): SitePres
         { path: '/api', portEnv: 'PORT_API', defaultPort: 3008, stripPrefix: false, readyGate: false },
         { path: '/docs', portEnv: 'PORT_DOCS', defaultPort: 3006, stripPrefix: true, readyGate: false },
       ],
-    }
+    })
   }
 
   if (pkg?.scripts?.dev) {
-    return {
+    return mergeManifest({
       command: 'bun run dev',
       routes: [{ path: '/', portEnv: 'PORT', defaultPort: 3000, readyGate: true }],
-    }
+    })
   }
 
   return null
@@ -337,7 +420,9 @@ export function createSiteResolver(config: OnDemandSitesConfig, deps: SiteResolv
   }
   const detect = deps.detect ?? detectProjectPreset
   const home = deps.homeDir ?? homedir()
-  const tlds = config.tlds ?? DEFAULT_TLDS
+  const tlds = (config.tlds ?? DEFAULT_TLDS)
+    .map(t => t.trim().replace(/^\.+/, '').toLowerCase())
+    .filter(Boolean)
   const roots = (config.roots ?? DEFAULT_ROOTS).map(r => expandHome(r, home))
   const defaultIdle = config.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS
   const byId = new Map<string, ResolvedSite>()
@@ -346,7 +431,7 @@ export function createSiteResolver(config: OnDemandSitesConfig, deps: SiteResolv
   const explicit = new Map<string, SiteConfig>()
   for (const site of config.sites ?? []) {
     if (site.to)
-      explicit.set(site.to, site)
+      explicit.set(site.to.toLowerCase(), site)
   }
 
   const idleFor = (site: SiteConfig): number => site.idleTimeoutMs ?? defaultIdle
@@ -541,7 +626,7 @@ export function createManagedSiteResolver(initial: RegistryEntry[] = []): Manage
 function defaultReaddir(dir: string): string[] {
   try {
     return readdirSync(dir, { withFileTypes: true })
-      .filter(e => e.isDirectory())
+      .filter(e => e.isDirectory() || (e.isSymbolicLink() && defaultProbes.dirExists(join(dir, e.name))))
       .map(e => e.name)
   }
   catch {

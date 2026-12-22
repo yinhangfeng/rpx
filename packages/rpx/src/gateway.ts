@@ -122,19 +122,19 @@ export async function readGatewayFragments(
     return []
   }
 
-  const results = await Promise.all(names.map(async (file): Promise<GatewayFragmentFile | null> => {
+  const results: GatewayFragmentFile[] = []
+  for (const file of names) {
     try {
       const parsed: unknown = JSON.parse(await readFile(path.join(sitesDir, file), 'utf8'))
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
         throw new TypeError('fragment is not a JSON object')
-      return { file, fragment: parsed as GatewayFragment }
+      results.push({ file, fragment: parsed as GatewayFragment })
     }
     catch (err) {
       onFragmentError(file, err instanceof Error ? err : new Error(String(err)))
-      return null
     }
-  }))
-  return results.filter((item): item is GatewayFragmentFile => item !== null)
+  }
+  return results
 }
 
 export interface MergeGatewayOptions {

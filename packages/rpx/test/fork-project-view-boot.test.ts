@@ -11,6 +11,7 @@ describe('fork edge cases: project view client top-level bootstrap', () => {
           ? { dataset: { bootstrap: 'not-base64!!' } }
           : id === 'project-notice' ? notice : null,
       }
+      // @ts-ignore Bun query-suffix import
       const first = await import('../src/project-view-client.ts?boot=bad')
       expect(typeof first.mountProjectView).toBe('function')
       expect(notice.hidden).toBe(false)
@@ -23,6 +24,7 @@ describe('fork edge cases: project view client top-level bootstrap', () => {
           ? { dataset: { bootstrap: Buffer.from('{}').toString('base64') }, querySelector: () => { throw new Error('stop mount') } }
           : id === 'project-notice' ? mountedNotice : null,
       }
+      // @ts-ignore Bun query-suffix import
       const second = await import('../src/project-view-client.ts?boot=badjson')
       expect(typeof second.mountProjectView).toBe('function')
       expect(mountedNotice.hidden).toBe(false)

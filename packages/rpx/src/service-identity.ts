@@ -61,6 +61,8 @@ export interface StaticServiceDefinition {
   cleanUrls?: boolean
   changeOrigin?: boolean
   imgx?: boolean | import('./types').ImgxOptions
+  redirect?: string | import('./redirect').RedirectRouteConfig
+  scan?: boolean | import('./scan').ScanOptions
   static?: string | import('./types').StaticRouteConfig
   auth?: import('./types').BasicAuthConfig
   loadBalancer?: import('./types').LoadBalancerConfig
@@ -80,6 +82,8 @@ export interface PersistentServiceRecord {
   cleanUrls?: boolean
   changeOrigin?: boolean
   imgx?: boolean | import('./types').ImgxOptions
+  redirect?: string | import('./redirect').RedirectRouteConfig
+  scan?: boolean | import('./scan').ScanOptions
   static?: string | import('./types').StaticRouteConfig
   auth?: import('./types').BasicAuthConfig
   loadBalancer?: import('./types').LoadBalancerConfig
