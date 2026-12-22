@@ -79,7 +79,6 @@ for (const target of targets) {
   // rather than packages/rpx/bin/... paths.
   rmSync(zip, { force: true })
   const archive = Bun.spawnSync(['zip', '-j', '-q', zip, binary], { stdout: 'inherit', stderr: 'inherit' })
-  rmSync(binary, { force: true })
   if (archive.exitCode !== 0) {
     console.error(`FAIL ${target.name}: zip failed`)
     failed++
