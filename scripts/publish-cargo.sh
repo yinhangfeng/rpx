@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# 发布 rpx-core 与 rpx 到 crates.io。
+# 发布 rpx-core、rpx-storage 与 rpx-cli（二进制名 rpx）到 crates.io。
 #
 # 用法: scripts/publish-cargo.sh [--dry-run]
 # 认证：先执行 cargo login，或设置环境变量 CARGO_REGISTRY_TOKEN。
+# `--workspace` 会按 workspace 依赖顺序发布三个 crate 并等待其出现在索引中。
 set -euo pipefail
 
 DRY_RUN=0
@@ -28,9 +29,9 @@ if [[ -n "${GITHUB_REF_NAME:-}" && "${GITHUB_REF_NAME}" != "v${VERSION}" ]]; the
 fi
 
 if [[ "$DRY_RUN" == "1" ]]; then
-  echo "== dry-run rpx-core + rpx @ $VERSION =="
-  cargo publish --workspace --dry-run --allow-dirty
+  echo "== dry-run rpx-core + rpx-storage + rpx-cli @ $VERSION =="
+  cargo publish --workspace --locked --dry-run --allow-dirty
 else
-  echo "== publish rpx-core + rpx @ $VERSION =="
-  cargo publish --workspace
+  echo "== publish rpx-core + rpx-storage + rpx-cli @ $VERSION =="
+  cargo publish --workspace --locked
 fi

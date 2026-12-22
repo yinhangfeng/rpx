@@ -1,61 +1,90 @@
 # rpx
 
-`rpx` 是一个本地开发反向代理、服务守护进程与开发网关，现已完整重写为 Rust。
-它提供：
+`rpx` 是一个本地开发反向代理、服务守护进程与开发网关。当前仓库是完整的 Rust 重写版本，使用 Rust 2024 edition（MSRV 1.89），并与旧版 TypeScript 实现保持磁盘状态与协议双向兼容。
 
-- 本地 HTTPS：首次启动生成并复用根 CA，按域名动态签发证书；
-- 域名路由：共享 80/443 监听、`Host`/SNI 路由、最长路径前缀匹配；
-- 按需服务：登记开发服务后按需启动，空闲自动休眠，访问时再次唤醒；
-- 专用 listener：loopback HTTPS/HTTP、固定端口、`auto` 或 `upstream` 端口；
-- 静态目录、SPA fallback、路径重写、Basic Auth、重定向、WebSocket 透传；
-- 生产 gateway：合并 `<sitesDir>/*.json` fragment，支持自定义域名证书、ACME challenge、Origin Guard；
-- 与旧版双向兼容的磁盘状态（registry、daemon state、控制协议、hosts 标记、CA 路径等）。
+主要能力：
+
+- **本地 HTTPS**：首次启动生成并复用根 CA，按 SNI 动态签发域名证书；支持 `--certs-dir` 优先加载真实 PEM 证书；
+- **域名与端口路由**：共享 80/443 监听、`Host`/SNI 路由、最长路径前缀匹配，以及 loopback HTTP/HTTPS、固定端口或自动端口的专用 listener；
+- **按需服务**：登记开发服务后按需启动、空闲休眠、访问唤醒，支持依赖编排与环境变量模板；
+- **反向代理**：WebSocket 透传、流式请求/响应体、大小上限与逐帧空闲超时、重定向、静态目录、SPA fallback、路径重写与 Basic Auth；
+- **生产网关**：合并 `<sitesDir>/*.json` fragment，支持自定义域名证书、ACME challenge、Origin Guard 与热加载；
+- **安全防护**：Dashboard 默认监听 `127.0.0.1` 并校验 `Host`/`Origin`，`/etc/hosts` 原子写入加跨进程锁，Basic Auth 常量时间比较，静态路径防目录逃逸；
+- **兼容旧项目**：主配置为 `rpx.config.yaml`/`.yml`；旧版 `rpx.config.ts` 通过系统 Node.js 执行兼容；保留旧版 registry、daemon state、control v2、CA 路径与 hosts 标记。
+
+## Fork 相对上游增加的能力
+
+本仓库 fork 自 `stacksjs/rpx`。除上游已有的单/多代理、HTTPS、静态文件与生产 gateway 外，本 fork 主要增加了：
+
+- **托管服务与身份模型**：服务拥有不可变随机 `uid` 与可选 `id`，支持按 uid/前缀、id、hostname、公共端口或 cwd key 定位；区分持久与临时服务，状态为 `sleeping`、`starting`、`running`、`failed` 或 `active`，并提供 `register` / `start` / `stop` / `restart` / `unregister` 完整生命周期。
+- **daemon 控制面与专用 listener**：共享 80/443 hostname 路由之外，可为单个服务分配 loopback HTTP/HTTPS、固定端口、自动端口或 `upstream` 端口 listener；daemon 使用 control v2 协议、单实例 pid 锁与空闲休眠/访问唤醒。
+- **项目配置与批量操作**：以 `rpx.config.yaml`/`.yml` 为主配置格式，并兼容旧版 `rpx.config.ts`；支持 `register/start --config` 批量处理、`--ref` 选择配置项及其依赖、`--force` 整份原子替换定义、`config:resolve --json` 只读解析，以及 `dependsOn` 依赖声明。
+- **管理台与可观测性**：提供 Dashboard 管理控制台（服务状态、start/stop/restart、`/api/status`、`/api/services`、`/ca.crt`、`/trust`，带 Host/Origin 校验）、严格只读的 `inspect --json` 稳定信封、服务日志 `logs` 与进程树资源统计 `ps`。
+- **Rust 重写与独立发行**：核心与服务迁移为三 crate Rust workspace（MSRV 1.89），CLI 以预编译二进制 + npm 平台子包分发，不再依赖 Bun 或 JS 运行时；仅 `rpx.config.ts` 兼容路径可选调用系统 Node.js。
+
+旧版 fork 中尚未移植到 Rust 的能力（如 systemd 自动安装、Dashboard 依赖编辑/项目视图、集群 worker 等）及兼容边界见 [docs/compatibility.md](docs/compatibility.md)。
 
 ## 安装
 
-从源码构建：
+通过 crates.io 安装：
 
 ```bash
-cargo build --release
+cargo install rpx-cli
+```
+
+从源码构建（需要 Rust 1.89+）：
+
+```bash
+cargo build --release --locked
 install -m 0755 target/release/rpx ~/.local/bin/rpx
-# 或者
+
+# 或者直接使用仓库脚本
 bash scripts/install-local.sh
 ```
 
-npm 包 `@vuact/rpx` 通过平台子包分发预编译二进制；也可以直接从 GitHub Release 下载对应平台压缩包。
+也可以通过 npm 安装预编译二进制：
+
+```bash
+npm install -g @vuact/rpx
+```
+
+当前 npm 平台子包覆盖 Linux x64/arm64 与 macOS x64/arm64；其他平台可从 GitHub Release 下载对应压缩包或从源码构建。npm 包 `@vuact/rpx` 提供 `rpx` 与 `reverse-proxy` 两个 bin。
 
 ## 快速开始
 
 ```bash
-# 1. 启动 daemon（默认后台运行；本地 CA 位于 ~/.stacks/ssl）
+# 1. 启动 daemon（默认后台运行）
 rpx daemon:start
 
 # 2. 登记并启动一个服务：把 app.localhost 代理到本地开发进程
 rpx start --to app.localhost -- node server.js
 
-# 3. 查看服务
+# 3. 查看服务并访问
 rpx sites --json
 curl -k --resolve app.localhost:443:127.0.0.1 https://app.localhost/
 ```
 
-也可以登记项目配置中的全部站点：
+默认状态目录为 `~/.stacks/rpx`，根 CA 位于 `~/.stacks/ssl`（可用 `RPX_DIR`、`RPX_SSL_DIR` 覆盖）。
+
+也可以按项目配置批量登记：
 
 ```bash
+rpx config:resolve --json
+rpx register --config rpx.config.yaml
 rpx start --config rpx.config.yaml
 rpx start --config rpx.config.yaml --ref web
-rpx config:resolve --json
 ```
 
 ## 配置
 
-主配置格式为 `rpx.config.yaml`（也支持 `rpx.config.yml`）。配置发现顺序：
+主配置格式为 `rpx.config.yaml`（也支持 `.yml`）。发现顺序：
 
 1. 命令行显式传入的配置路径；
 2. 当前目录的 `rpx.config.yaml`；
 3. 当前目录的 `rpx.config.yml`；
-4. 当前目录的 `rpx.config.ts`（兼容旧项目：通过系统 `node` 加载并输出 JSON）。
+4. 当前目录的 `rpx.config.ts`（通过系统 `node` 加载默认导出对象）。
 
-同一目录同时存在 YAML 和 TS 配置会直接报错，避免歧义。相对 `cwd` 以配置文件所在目录为基准。
+同一目录同时存在 YAML 与 TS 配置会直接报错。相对 `cwd` 以配置文件所在目录为基准。
 
 ```yaml
 sites:
@@ -82,7 +111,7 @@ sites:
       - ref:db
 ```
 
-旧版 `rpx.config.ts` 仍可用系统 Node.js 执行，导出对象结构与 YAML 一致（默认导出对象包含 `sites` 数组）：
+旧版 `rpx.config.ts` 仍可用系统 Node.js 执行，导出对象结构与 YAML 一致：
 
 ```ts
 export default {
@@ -92,68 +121,78 @@ export default {
 }
 ```
 
-完整字段与机器级配置说明见 [docs/config.md](docs/config.md)。
+机器级配置位于 `<rpxDir>/config.json`（daemon 端口、Dashboard 管理台等）。完整字段说明见 [docs/config.md](docs/config.md)。
 
 ## 常用命令
 
 | 命令 | 作用 |
 | --- | --- |
 | `rpx start [--to <host>] -- <cmd...>` | 创建并启动服务；或 `start <selector>` 启动已有定义 |
+| `rpx start --config <file> [--ref <ref>]` | 按项目配置登记并启动 |
 | `rpx register -- <cmd...>` | 仅登记持久服务定义 |
 | `rpx stop <selector>` / `rpx restart <selector>` | 停止 / 重启服务 |
 | `rpx unregister <selector>` | 删除持久服务定义 |
-| `rpx sites [--json] [--running]` | 列出服务；指定 selector 返回单条 |
+| `rpx sites [selector] [--running] [--json]` | 列出或查看服务 |
 | `rpx inspect [selector] --json` | 只读查看 daemon 与服务运行状态 |
 | `rpx logs <selector> [--follow]` | 查看服务日志 |
 | `rpx ps [selector] [--json]` | 查看 daemon 或服务进程树资源占用 |
 | `rpx daemon:start` / `daemon:stop` / `daemon:restart` / `daemon:status` | 管理共享 daemon |
 | `rpx config:resolve [--ref <ref>] --json` | 只读解析配置并对照 registry 输出身份 |
 | `rpx dns:reconcile` | 清理 daemon 退出后的 DNS 覆盖 |
-| `rpx dashboard [--json] [--open]` | 查看管理控制台 URL |
+| `rpx dashboard [--json] [--open]` | 查看管理控制台地址 |
 | `rpx gateway --sites-dir <dir>` | 启动生产网关 |
 | `rpx skill` | 输出内置 AI 使用说明 |
 
-所有命令支持 `--rpx-dir` / `--registry-dir` 覆盖状态目录；selector 支持 uid/唯一前缀、id、hostname、公共监听端口与 cwd。
+所有命令支持 `--rpx-dir` / `--registry-dir` 覆盖状态目录；selector 支持 uid/唯一前缀、id、hostname、公共监听端口与 cwd。常用环境变量：
 
-## 磁盘状态兼容
+- `RPX_DIR` / `RPX_SSL_DIR`：状态目录与共享证书目录；
+- `RPX_NODE`：执行 `rpx.config.ts` 的 Node 可执行文件；
+- `RPX_UPSTREAM_TIMEOUT` / `RPX_RESPONSE_BODY_TIMEOUT` / `RPX_TLS_HANDSHAKE_TIMEOUT`：上游、响应体逐帧空闲与 TLS 握手超时（毫秒）；
+- `RPX_MAX_REQUEST_BODY_SIZE`：请求/响应体上限（字节）。
 
-Rust 版本与旧 TS 版本共享以下磁盘状态，升级后仍可降级：
+完整列表见 [docs/api-reference.md](docs/api-reference.md)。
 
-- `~/.stacks/rpx/`（或 `RPX_DIR`）下的 registry、daemon state、pid、dashboard、control.d、sites 日志等 JSON/状态文件；
-- `~/.stacks/ssl/` 下的 `rpx-root-ca.crt` / `.key`、共享 leaf 与按域名证书；
+## 磁盘与协议兼容
+
+Rust 版本与旧版 TS 版本共享以下磁盘状态，升级后可以降级：
+
+- `<rpxDir>/registry.d/` 下的服务记录、`.registry.lock` 目录锁；
+- `<rpxDir>/daemon.state.json`、`daemon.pid`、`dashboard.json` 与 `control.d/` 请求/结果文件；
+- `~/.stacks/ssl/` 下的 `rpx-root-ca.crt` / `.key`、域名证书与 `--certs-dir` 证书目录；
 - `/etc/hosts` 中的 `# rpx`、`# rpx:pid=` 与旧版 `# Added by rpx` 标记；
-- 项目文件 `rpx.site.json` 与 `package.json` 的 `rpx` 字段；
-- 旧版 control 协议请求/结果文件（`<rpxDir>/control.d/`）。
+- 项目文件 `rpx.site.json` 与 `package.json` 的 `rpx` 字段。
 
-Rust 专属元数据写入 sidecar，不向旧版共享 JSON 添加未知字段。详见 [docs/compatibility.md](docs/compatibility.md)。
+Rust 专属元数据写入 sidecar 或单独文件，不向旧版共享 JSON 添加未知字段。部分旧能力（如 macOS 运行期 DNS、systemd 守护安装、集群 worker、Dashboard 依赖绑定等）在当前 Rust 版中未移植，记录字段仍会原样保留。详见 [docs/compatibility.md](docs/compatibility.md)。
 
 ## 开发
 
-本仓库工程基建参考 `~/work/abx`，使用严格的 Rust workspace lint 与本地 `just` 工作流：
+本仓库使用三 crate 分层，依赖方向严格单向：
+
+- `crates/rpx-core`：纯领域与兼容 DTO，不依赖文件系统/环境变量/进程；
+- `crates/rpx-storage`：状态目录、原子写入、项目配置发现与机器配置加载等磁盘适配层；
+- `crates/rpx`（crate 包名 `rpx-cli`）：库与二进制，包含 CLI、daemon/runtime、代理与生产 gateway、TLS/CA、control 协议、Dashboard。
+
+工作流使用严格的 workspace lint 与本地 `just`：
 
 ```bash
-just check        # fmt-check + clippy + doc + test + deny + typos + taplo
+just check        # fmt-check + clippy + doc + nextest + doctest + deny + typos + taplo
 just lint         # cargo clippy --workspace --all-targets --all-features -- -D warnings
-just test
+just test         # cargo nextest run --workspace --all-features
 ```
 
-当前环境无法访问 crates.io 时可使用镜像：
+无法访问 crates.io 时可使用镜像：
 
 ```bash
 export CARGO_SOURCE_CRATES_IO_REPLACE_WITH=rsproxy-sparse
 export CARGO_SOURCE_RSPROXY_SPARSE_REGISTRY='sparse+https://rsproxy.cn/index/'
 ```
 
-架构概览：
-
-- `crates/rpx-core`：配置解析/归一化、服务身份与 registry schema、机器配置、hosts/resolver/证书路径辅助、磁盘状态格式；
-- `crates/rpx`：CLI、daemon 生命周期、runtime 进程监督、HTTP/HTTPS 代理、TLS/CA、control 协议、生产 gateway、Dashboard。
-
 更多文档：
 
 - [使用说明](docs/usage.md)
 - [配置参考](docs/config.md)
-- [Gateway](docs/gateway.md)
-- [磁盘兼容](docs/compatibility.md)
-- [CLI 参考](docs/api-reference.md)
+- [CLI 与环境变量](docs/api-reference.md)
+- [生产 Gateway](docs/gateway.md)
+- [磁盘与协议兼容](docs/compatibility.md)
+- [架构说明](docs/architecture.md)
 - [发布流程](docs/releasing.md)

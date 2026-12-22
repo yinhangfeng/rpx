@@ -8,4 +8,4 @@ fi
 if [[ -x "$ROOT/target/debug/rpx" ]]; then
   exec "$ROOT/target/debug/rpx" "$@"
 fi
-exec cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p rpx -- "$@"
+exec cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p rpx-cli -- "$@"

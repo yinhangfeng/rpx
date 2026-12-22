@@ -25,6 +25,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+      - name: Check crate packaging
+        run: cargo publish --workspace --locked --dry-run
 
   msrv:
     name: msrv (1.89)

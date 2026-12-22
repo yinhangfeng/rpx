@@ -35,7 +35,7 @@ use crate::registry_store::{
     read_registry_records, registry_dir_for, remove_registry_record, write_registry_record,
 };
 
-const SKILL_MARKDOWN: &str = include_str!("../../../skills/rpx/SKILL.md");
+const SKILL_MARKDOWN: &str = include_str!("../skills/rpx/SKILL.md");
 
 #[derive(Debug, Parser)]
 #[command(

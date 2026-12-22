@@ -38,7 +38,7 @@ rpx（库 + 二进制：CLI、daemon 运行时、HTTP 代理/网关、TLS）
 - `project`：项目配置发现（`rpx.config.yaml/.yml/.ts` 优先级、冲突检测、
   `package.json#rpx`、`rpx.site.json` 读写）。
 
-### `crates/rpx` — 库与 CLI 二进制
+### `crates/rpx` — 库与 CLI 二进制（crate 包名 `rpx-cli`）
 
 `src/lib.rs` 暴露模块，`src/main.rs` 仅做错误格式化与退出码；CLI 在 `src/cli.rs`。
 
