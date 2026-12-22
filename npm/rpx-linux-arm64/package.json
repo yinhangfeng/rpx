@@ -1,0 +1,20 @@
+{
+  "name": "@vuact/rpx-linux-arm64",
+  "version": "0.14.0-rust.0",
+  "description": "Prebuilt rpx binary for @vuact/rpx on Linux arm64.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yinhangfeng/rpx.git"
+  },
+  "homepage": "https://github.com/yinhangfeng/rpx",
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "bin"
+  ]
+}

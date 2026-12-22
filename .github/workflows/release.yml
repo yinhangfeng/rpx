@@ -1,157 +1,133 @@
-name: Releaser
+name: Release
 
 on:
   push:
-    tags:
-      - 'v*'
+    tags: ["v*"]
   workflow_dispatch:
 
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
-  npm:
+  build:
+    name: build (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x64
+          - os: ubuntu-22.04
+            target: aarch64-unknown-linux-gnu
+            platform: linux-arm64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            platform: darwin-arm64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            platform: darwin-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Install aarch64 linux cross toolchain
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+      - name: Package binary
+        run: |
+          mkdir -p "dist/${{ matrix.platform }}"
+          cp "target/${{ matrix.target }}/release/rpx" "dist/${{ matrix.platform }}/rpx"
+          archive="dist/rpx-${{ github.ref_name }}-${{ matrix.platform }}.tar.gz"
+          tar -C "dist/${{ matrix.platform }}" -czf "$archive" rpx
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$archive" > "$archive.sha256"
+          else
+            shasum -a 256 "$archive" > "$archive.sha256"
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+
+  publish-crates:
+    name: crates.io
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check crates.io token
+        id: crates_token
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -n "${CARGO_REGISTRY_TOKEN}" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::CARGO_REGISTRY_TOKEN 未配置，跳过 crates.io 发布"
+          fi
+      - name: Publish to crates.io
+        if: steps.crates_token.outputs.available == 'true'
+        run: bash scripts/publish-cargo.sh
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+  publish:
+    name: github release + npm
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      # npm 可信发布（Trusted Publishing）：用 GitHub 的 OIDC token 换发行凭据，
-      # 不需要 NPM_TOKEN，也不需要人工 OTP。
       id-token: write
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        # provenance 需要完整历史来关联 commit
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
-          fetch-depth: 0
-
-      # Stable versions ship from main; a prerelease is cut on a throwaway branch
-      # by `bun run release:alpha`, so its bump commit is deliberately absent
-      # from main. Enforcing both directions keeps `git log v<stable>` a straight
-      # line of features and stops a prerelease version from landing on main,
-      # where it would advertise an unfinished build as the next release.
-      - name: Check the tag belongs where it should
-        run: |
-          git fetch --no-tags origin main:refs/remotes/origin/main
-          if git merge-base --is-ancestor "$(git rev-parse HEAD)" origin/main; then
-            on_main=1
-          else
-            on_main=0
-          fi
-          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
-            if [[ "$on_main" == 1 ]]; then
-              echo "${GITHUB_REF_NAME} is a prerelease but its commit is on main." >&2
-              echo "Cut prereleases with 'bun run release:alpha' so the version bump stays off main." >&2
-              exit 1
-            fi
-            echo "${GITHUB_REF_NAME} is a prerelease shipping from a temporary branch."
-          else
-            if [[ "$on_main" != 1 ]]; then
-              echo "stable tag ${GITHUB_REF_NAME} must point at a commit on main." >&2
-              exit 1
-            fi
-            echo "${GITHUB_REF_NAME} is a stable release from main."
-          fi
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.5
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
+          node-version: '24'
           registry-url: https://registry.npmjs.org
-
-      # 可信发布需要 npm >= 11.6；runner 自带的往往更旧。
+          package-manager-cache: false
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
       - name: Ensure npm supports trusted publishing
         run: |
           npm install -g npm@latest
           npm --version
-
-      - name: Install Dependencies
-        run: bun install
-
-      # 发布前必须先把二进制编译进平台包，否则平台包会发出空的 bin/。
-      - name: Compile Linux binaries
-        run: bun run build:binaries linux-x64 linux-arm64
-
-      - name: Compile macOS and Windows binaries
-        continue-on-error: true
-        run: bun run build:binaries windows-x64 darwin-x64 darwin-arm64
-
-      - name: Stage binaries into platform packages
-        run: bun scripts/sync-platform-packages.ts
-
-      - name: Resolve version and dist-tag
-        id: version
+      - name: Verify tag matches workspace version
         run: |
-          version=$(node -p "require('./packages/rpx/package.json').version")
-          # -alpha.N is an opt-in preview channel: it must never move `next`
-          # either, so a deliberate alpha cannot be picked up by `npm i pkg@next`.
-          case "$version" in
-            *-alpha.*) tag=alpha ;;
-            *-*)       tag=next ;;
-            *)         tag=latest ;;
-          esac
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          if [ "${{ github.event_name }}" = "push" ]; then
-            expected="v$version"
-            if [ "$expected" != "${GITHUB_REF_NAME}" ]; then
-              echo "tag ${GITHUB_REF_NAME} does not match package version $expected" >&2
-              exit 1
-            fi
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "tag ${GITHUB_REF_NAME} 与 Cargo.toml 版本 v${version} 不一致" >&2
+            exit 1
           fi
-
-      # 平台分包先发：主包的 optionalDependencies 指向它们。
-      # 已发布过的版本直接跳过，tag 重跑不会失败。
-      - name: Publish platform packages
-        run: |
-          tag='${{ steps.version.outputs.tag }}'
-          for dir in rpx-linux-x64 rpx-linux-arm64 rpx-darwin-x64 rpx-darwin-arm64; do
-            name=$(node -p "require('./packages/$dir/package.json').name")
-            version=$(node -p "require('./packages/$dir/package.json').version")
-            if npm view "$name@$version" version >/dev/null 2>&1; then
-              echo "$name@$version already published, skipping"
-              continue
-            fi
-            echo "publishing $name@$version (dist-tag: $tag)"
-            ( cd "packages/$dir" && npm publish --provenance --access public --tag "$tag" )
-          done
-
-      - name: Publish @vuact/rpx
-        run: |
-          tag='${{ steps.version.outputs.tag }}'
-          version='${{ steps.version.outputs.version }}'
-          if npm view "@vuact/rpx@$version" version >/dev/null 2>&1; then
-            echo "@vuact/rpx@$version already published, skipping"
-          else
-            ( cd packages/rpx && npm publish --provenance --access public --tag "$tag" )
-          fi
-
-      - name: Create GitHub Release
-        if: github.event_name == 'push'
+          echo "VERSION=${version}" >> "$GITHUB_ENV"
+      - name: Publish to npm
+        run: bash scripts/publish-npm.sh "$VERSION" artifacts
+      - name: Create GitHub release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          files=()
-          for zip in packages/rpx/bin/rpx-*.zip; do
-            [ -e "$zip" ] && files+=("$zip")
-          done
-          # Re-pushing a tag (for example after rewriting the release commit) must
-          # not fail the whole release: reuse the existing release and overwrite
-          # its assets instead of calling `gh release create` a second time.
-          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            echo "release ${GITHUB_REF_NAME} already exists; overwriting its assets"
-            if [ ${#files[@]} -gt 0 ]; then
-              gh release upload "${GITHUB_REF_NAME}" "${files[@]}" --clobber
-            fi
-          else
-            gh release create "${GITHUB_REF_NAME}" \
-              --title "${GITHUB_REF_NAME}" \
-              --generate-notes \
-              "${files[@]}"
+          prerelease_flag=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            prerelease_flag+=(--prerelease)
           fi
+          gh release create "$GITHUB_REF_NAME" artifacts/*.tar.gz artifacts/*.sha256 \
+            --title "$GITHUB_REF_NAME" --generate-notes "${prerelease_flag[@]}"

@@ -15,7 +15,7 @@ rpx <command> --help
 ```
 
 采用用户指定的安装版本与仓库 checkout；源码运行时，从 rpx 仓库根执行
-`bun packages/rpx/bin/cli.ts <command>`。参数以当前版本的 `--help` 为准。
+`cargo run -p rpx -- <command>`（或已构建的 `target/release/rpx`）。参数以当前版本的 `--help` 为准。
 本 skill 的跨文件依赖与可选环境模板适用于 0.12.3 起的版本；旧版先确认能力，
 升级另取授权。
 
@@ -50,8 +50,8 @@ rpx start <uid>
 更新已有定义时按“身份与更新”提供完整定义和 `--force`。
 
 创建/启动命令可按需启动 daemon；共享 daemon 的重启、机器配置变更与 systemd
-清理会影响其它服务，先说明范围并取得授权。配置文件是可执行的 TypeScript，
-仅加载本任务明确指定且可信的文件。
+清理会影响其它服务，先说明范围并取得授权。配置主格式是 YAML（`rpx.config.yaml`/`.yml`），
+也会通过系统 Node 兼容执行旧项目的 `rpx.config.ts`；仅加载本任务明确指定且可信的文件。
 
 **完成条件：**命令成功，写操作已定位正确 uid；定义变更落到正确记录。登记成功仍不代表业务可用。
 
@@ -110,8 +110,10 @@ loopback 打开就走 `http://localhost:<port>`，局域网 IP 打开就走发�
 
 ## 配置与依赖
 
-`rpx.config.ts` 是显式、增量的项目服务导入，使用顶层 `sites`。相对 cwd 以配置
-文件所在目录为基准。没有 `--ref` 时处理全部条目；指定 ref 时包含它的同文件
+`rpx.config.yaml`（或 `.yml`）是显式、增量的项目服务导入，使用顶层 `sites`；
+旧项目也可继续使用 `rpx.config.ts`（经系统 Node 执行）。发现顺序为显式路径 →
+`rpx.config.yaml` → `rpx.config.yml` → `rpx.config.ts`，同目录 YAML 与 TS 并存会报错。
+相对 cwd 以配置文件所在目录为基准。没有 `--ref` 时处理全部条目；指定 ref 时包含它的同文件
 `ref:` 依赖闭包。文件中未出现的其它服务不会因此被停止或删除。
 
 `register --config` 只登记；`start --config` 登记后启动；仅前者可配
@@ -122,17 +124,15 @@ loopback 打开就走 `http://localhost:<port>`，局域网 IP 打开就走发�
 
 前端配置只保存地址模板，不保存每个任务变化的后端 checkout：
 
-```ts
-// 前端 rpx.config.ts
-export default {
-  sites: [{
-    ref: 'web',
-    cwd: '.',
-    cwdKey: 'web',
-    env: { VITE_IBN_BASE_API: '${ibn_be.url?}' },
-    command: ['pnpm', 'dev'],
-  }],
-}
+```yaml
+# 前端 rpx.config.yaml
+sites:
+  - ref: web
+    cwd: .
+    cwdKey: web
+    env:
+      VITE_IBN_BASE_API: "${ibn_be.url?}"
+    command: [pnpm, dev]
 ```
 
 后端可独立登记和启动；用于 `${alias.url}` 的目标应声明 listener，模板取该
@@ -141,18 +141,15 @@ listener 地址而非裸上游端口。`url`/`host` 是本机 loopback 端点（
 手机、需要展示给用户的链接）用 `${alias.publicUrl}`/`${alias.publicHost}`。
 以下示例不用 hostname：
 
-```ts
-// 后端 rpx.config.ts
-export default {
-  sites: [{
-    ref: 'api',
-    cwd: '.',
-    cwdKey: 'api',
-    serviceType: 'api',
-    listen: { protocol: 'http', address: '127.0.0.1', port: 'auto' },
-    command: ['pnpm', 'dev'],
-  }],
-}
+```yaml
+# 后端 rpx.config.yaml
+sites:
+  - ref: api
+    cwd: .
+    cwdKey: api
+    serviceType: api
+    listen: { protocol: http, address: 127.0.0.1, port: auto }
+    command: [pnpm, dev]
 ```
 
 `serviceType` 默认 web，可返回启动页；此后端示例用 api，让普通 HTTP 请求在启动
@@ -161,8 +158,8 @@ export default {
 绑定当前任务的后端（将路径替换为调用方给出的真实 checkout）：
 
 ```bash
-IBN_BE_DIR=/path/to/ibn-be-worktree rpx start --config rpx.config.ts --ref web --force \
-  --depends-on 'ibn_be=config:${env:IBN_BE_DIR}/rpx.config.ts#api'
+IBN_BE_DIR=/path/to/ibn-be-worktree rpx start --config rpx.config.yaml --ref web --force \
+  --depends-on 'ibn_be=config:${env:IBN_BE_DIR}/rpx.config.yaml#api'
 ```
 
 - `config:<path>#<ref>` 导入目标 ref 及其同文件依赖闭包，一次事务提交定义，再按
@@ -257,12 +254,12 @@ Dependencies 默认展示列表和 `+ Add dependency`；每点一次追加独立
 公开参考，无需本机有仓库副本；不同版本先核对对应 tag，冲突以实际 CLI/源码为准。
 
 - 配置字段、公共 listener、同号 LAN 端口与机器策略：读
-  [配置说明](https://github.com/yinhangfeng/rpx/blob/v0.12.3/docs/config.md#service-parameters)。
+  [配置说明](https://github.com/yinhangfeng/rpx/blob/rust/docs/config.md)。
 - selector 细节、持久/临时生命周期与静态路由：读
-  [服务工作流](https://github.com/yinhangfeng/rpx/blob/v0.12.3/docs/usage.md#uid-service-workflow)。
+  [服务工作流](https://github.com/yinhangfeng/rpx/blob/rust/docs/usage.md)。
 - systemd 启停/禁用、日志轮转、证书/hosts 与生产 gateway：读
-  [专题入口](https://github.com/yinhangfeng/rpx/blob/v0.12.3/README.md)，仅进入本任务分支。
+  [专题入口](https://github.com/yinhangfeng/rpx/blob/rust/README.md)，仅进入本任务分支。
   同号 LAN 模式需 upstream 只绑定 loopback；机器级配置改后须重启 daemon，先确认影响范围。
-- 库模式或 `sites.d` 生产网关：分别读
-  [库配置](https://github.com/yinhangfeng/rpx/blob/v0.12.3/docs/config.md#library-api) 或
-  [gateway](https://github.com/yinhangfeng/rpx/blob/v0.12.3/docs/config.md#gateway-mode)，不套用开发服务的 register/start 流程。
+- `sites.d` 生产网关与磁盘/协议兼容：分别读
+  [Gateway 文档](https://github.com/yinhangfeng/rpx/blob/rust/docs/gateway.md) 或
+  [磁盘兼容](https://github.com/yinhangfeng/rpx/blob/rust/docs/compatibility.md)，不套用开发服务的 register/start 流程。

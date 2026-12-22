@@ -1,0 +1,1269 @@
+//! Production gateway: merge `<sitesDir>/*.json` fragments and serve them on
+//! shared HTTP/HTTPS ports.
+
+use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use base64::Engine as _;
+use bytes::Bytes;
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt as _, Full, combinators::BoxBody};
+use hyper::body::Incoming;
+use hyper::client::conn::http1 as client_http1;
+use hyper::server::conn::http1 as server_http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use serde_json::Value;
+use sha1::Digest as _;
+use tokio::net::TcpListener;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+use crate::proxy::{BoxError, full_body, text_response};
+use crate::tls::LocalCa;
+
+/// Default fragment directory.
+pub(crate) const DEFAULT_GATEWAY_SITES_DIR: &str = "/etc/rpx/sites.d";
+/// Default fallback certificates directory.
+pub(crate) const DEFAULT_GATEWAY_CERTS_DIR: &str = "/etc/rpx/certs";
+/// Reserved dashboard path prefix blocked on the public gateway.
+const RESERVED_DASHBOARD_PATH: &str = "/__rpx__";
+
+type GatewayBody = BoxBody<Bytes, BoxError>;
+
+#[derive(Debug, Clone)]
+struct GatewayRoute {
+    id: Option<String>,
+    to: String,
+    path: String,
+    from: Value,
+    r#static: Option<Value>,
+    redirect: Option<Value>,
+    auth: Option<Value>,
+    clean_urls: bool,
+    change_origin: bool,
+    path_rewrites: Option<Vec<Value>>,
+}
+
+#[derive(Debug, Clone)]
+struct OriginGuard {
+    header: HeaderName,
+    value: String,
+    hosts: HashSet<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct GatewayMeta {
+    acme_webroot: Option<PathBuf>,
+    origin_guard: Option<OriginGuard>,
+}
+
+struct GatewaySnapshot {
+    routes: Vec<GatewayRoute>,
+    meta: GatewayMeta,
+    cert_files: HashMap<String, (PathBuf, PathBuf)>,
+    allowed_suffixes: Vec<String>,
+}
+
+fn normalize_fragment_host(raw: &str) -> Option<String> {
+    let value = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if value.is_empty() { None } else { Some(value) }
+}
+
+fn normalize_path_prefix(raw: Option<&str>) -> String {
+    let Some(value) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return "/".to_owned();
+    };
+    let mut path = if value.starts_with('/') { value.to_owned() } else { format!("/{value}") };
+    while path.len() > 1 && path.ends_with('/') {
+        path.pop();
+    }
+    path
+}
+
+fn fragment_route(object: &serde_json::Map<String, Value>, file: &str) -> Option<GatewayRoute> {
+    let Some(to) = object.get("to").and_then(Value::as_str) else {
+        eprintln!("[rpx gateway] route entry in {file} missing valid \"to\" hostname; ignored");
+        return None;
+    };
+    let Some(to) = normalize_fragment_host(to) else {
+        eprintln!("[rpx gateway] route entry in {file} missing valid \"to\" hostname; ignored");
+        return None;
+    };
+    let path = normalize_path_prefix(object.get("path").and_then(Value::as_str));
+    Some(GatewayRoute {
+        id: object
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned),
+        to,
+        path,
+        from: object.get("from").cloned().unwrap_or(Value::Null),
+        r#static: object.get("static").cloned(),
+        redirect: object.get("redirect").cloned(),
+        auth: object.get("auth").cloned(),
+        clean_urls: object.get("cleanUrls").and_then(Value::as_bool).unwrap_or(false),
+        change_origin: object.get("changeOrigin").and_then(Value::as_bool).unwrap_or(false),
+        path_rewrites: object.get("pathRewrites").and_then(Value::as_array).cloned(),
+    })
+}
+
+fn load_snapshot(sites_dir: &Path, fallback_certs_dir: &Path) -> Result<GatewaySnapshot> {
+    let mut files: Vec<PathBuf> = match std::fs::read_dir(sites_dir) {
+        Ok(entries) => entries
+            .filter_map(std::result::Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error).with_context(|| format!("read {}", sites_dir.display())),
+    };
+    files.sort();
+
+    let mut routes: Vec<GatewayRoute> = Vec::new();
+    let mut seen_ids: HashMap<String, String> = HashMap::new();
+    let mut seen_targets: HashMap<String, String> = HashMap::new();
+    let mut suffixes: Vec<String> = Vec::new();
+    let mut on_demand = false;
+    let mut certs_dir = fallback_certs_dir.to_path_buf();
+    let mut explicit_domains: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+    let mut seen_domains: HashSet<String> = HashSet::new();
+    let mut acme_webroot: Option<PathBuf> = None;
+    let mut guard: Option<OriginGuard> = None;
+    let mut guard_hosts: HashSet<String> = HashSet::new();
+
+    for file in files {
+        let display =
+            file.file_name().and_then(|name| name.to_str()).unwrap_or("fragment.json").to_owned();
+        let raw = match std::fs::read_to_string(&file) {
+            Ok(raw) => raw,
+            Err(error) => {
+                eprintln!("[rpx gateway] SKIPPING malformed fragment {}: {error}", file.display());
+                continue;
+            }
+        };
+        let fragment: Value = match serde_json::from_str::<Value>(&raw) {
+            Ok(value) if value.is_object() => value,
+            Ok(_) => {
+                eprintln!(
+                    "[rpx gateway] SKIPPING malformed fragment {}: fragment is not a JSON object",
+                    file.display()
+                );
+                continue;
+            }
+            Err(error) => {
+                eprintln!("[rpx gateway] SKIPPING malformed fragment {}: {error}", file.display());
+                continue;
+            }
+        };
+        if let Some(proxies) = fragment.get("proxies").and_then(Value::as_array) {
+            for proxy in proxies {
+                let Some(object) = proxy.as_object() else {
+                    eprintln!("[rpx gateway] invalid non-object route entry in {display} ignored");
+                    continue;
+                };
+                let Some(route) = fragment_route(object, &display) else {
+                    continue;
+                };
+                let target_key = format!("{}|{}", route.to, route.path);
+                if let Some(id) = &route.id {
+                    if let Some(first) = seen_ids.get(id) {
+                        eprintln!(
+                            "[rpx gateway] duplicate route {id} in {display} ignored; first declared by {first}"
+                        );
+                        continue;
+                    }
+                }
+                if let Some(first) = seen_targets.get(&target_key) {
+                    eprintln!(
+                        "[rpx gateway] duplicate route {}{} in {display} ignored; first declared by {first}",
+                        route.to,
+                        if route.path == "/" { "" } else { &route.path }
+                    );
+                    continue;
+                }
+                if let Some(id) = &route.id {
+                    seen_ids.insert(id.clone(), display.clone());
+                }
+                seen_targets.insert(target_key, display.clone());
+                routes.push(route);
+            }
+        }
+        if let Some(od) = fragment.get("onDemandTls").and_then(Value::as_object)
+            && od.get("enabled").and_then(Value::as_bool) != Some(false)
+        {
+            on_demand = true;
+            if let Some(items) = od.get("allowedSuffixes").and_then(Value::as_array) {
+                for item in items {
+                    if let Some(suffix) =
+                        item.as_str().map(str::trim).filter(|suffix| !suffix.is_empty())
+                        && !suffixes.iter().any(|existing| existing.eq_ignore_ascii_case(suffix))
+                    {
+                        suffixes.push(suffix.to_owned());
+                    }
+                }
+            }
+        }
+        if let Some(dir) = fragment
+            .get("productionCerts")
+            .and_then(|value| value.get("certsDir"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())
+        {
+            certs_dir = PathBuf::from(dir);
+        }
+        if let Some(domains) = fragment
+            .get("productionCerts")
+            .and_then(|value| value.get("domains"))
+            .and_then(Value::as_object)
+        {
+            for (domain, pair) in domains {
+                let key = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+                if key.is_empty()
+                    || matches!(key.as_str(), "__proto__" | "constructor" | "prototype")
+                {
+                    continue;
+                }
+                let Some(cert_path) = pair.get("certPath").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(key_path) = pair.get("keyPath").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !seen_domains.insert(key.clone()) {
+                    eprintln!(
+                        "[rpx gateway] duplicate domain cert for {key} in {display} ignored; keeping first declared cert"
+                    );
+                    continue;
+                }
+                explicit_domains.push((key, PathBuf::from(cert_path), PathBuf::from(key_path)));
+            }
+        }
+        if acme_webroot.is_none()
+            && let Some(webroot) = fragment
+                .get("acmeChallengeWebroot")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|webroot| !webroot.is_empty())
+        {
+            acme_webroot = Some(PathBuf::from(webroot));
+        }
+        if let Some(og) = fragment.get("originGuard").and_then(Value::as_object) {
+            let header = og.get("header").and_then(Value::as_str).map(str::trim).unwrap_or("");
+            let value = og.get("value").and_then(Value::as_str).unwrap_or("");
+            if !header.is_empty()
+                && !value.is_empty()
+                && let Ok(header_name) = HeaderName::from_bytes(header.as_bytes())
+            {
+                let agrees = guard
+                    .as_ref()
+                    .is_none_or(|current| current.header == header_name && current.value == value);
+                if agrees {
+                    if guard.is_none() {
+                        guard = Some(OriginGuard {
+                            header: header_name.clone(),
+                            value: value.to_owned(),
+                            hosts: HashSet::new(),
+                        });
+                    }
+                    if let Some(hosts) = og.get("hosts").and_then(Value::as_array) {
+                        for host in hosts {
+                            if let Some(host) =
+                                host.as_str().map(str::trim).filter(|host| !host.is_empty())
+                            {
+                                guard_hosts.insert(host.to_ascii_lowercase());
+                            }
+                        }
+                    }
+                } else {
+                    eprintln!(
+                        "[rpx gateway] origin-guard secret in {display} differs from the one already in force; its hosts stay unguarded rather than rejecting all traffic"
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(current) = &mut guard {
+        current.hosts.clone_from(&guard_hosts);
+    }
+
+    let mut cert_files: HashMap<String, (PathBuf, PathBuf)> = HashMap::new();
+    for (domain, cert_path, key_path) in explicit_domains {
+        cert_files.insert(domain, (cert_path, key_path));
+    }
+    if let Ok(entries) = std::fs::read_dir(&certs_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Some(stem) = name.strip_suffix(".crt") else {
+                continue;
+            };
+            let key_path = certs_dir.join(format!("{stem}.key"));
+            if !key_path.is_file() {
+                continue;
+            }
+            let host = if let Some(apex) = stem.strip_prefix("_wildcard.") {
+                format!("*.{}", apex.to_ascii_lowercase())
+            } else {
+                stem.to_ascii_lowercase()
+            };
+            cert_files.entry(host).or_insert((path, key_path));
+        }
+    }
+
+    let meta = GatewayMeta { acme_webroot, origin_guard: guard };
+    Ok(GatewaySnapshot {
+        routes,
+        meta,
+        cert_files,
+        allowed_suffixes: if on_demand { suffixes } else { Vec::new() },
+    })
+}
+
+/// Shared TLS resolver with static cert files plus on-demand local CA certificates.
+struct GatewayTls {
+    certs: RwLock<HashMap<String, Arc<rustls::sign::CertifiedKey>>>,
+    issued: Mutex<HashMap<String, Arc<rustls::sign::CertifiedKey>>>,
+    route_hosts: RwLock<HashSet<String>>,
+    allowed_suffixes: RwLock<Vec<String>>,
+    ca: LocalCa,
+}
+
+impl std::fmt::Debug for GatewayTls {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("GatewayTls").finish_non_exhaustive()
+    }
+}
+
+impl GatewayTls {
+    fn new(ca: LocalCa) -> Arc<Self> {
+        Arc::new(Self {
+            certs: RwLock::new(HashMap::new()),
+            issued: Mutex::new(HashMap::new()),
+            route_hosts: RwLock::new(HashSet::new()),
+            allowed_suffixes: RwLock::new(Vec::new()),
+            ca,
+        })
+    }
+
+    fn reload(
+        &self,
+        cert_files: &HashMap<String, (PathBuf, PathBuf)>,
+        suffixes: Vec<String>,
+        routes: &[GatewayRoute],
+    ) {
+        let mut loaded = HashMap::new();
+        for (host, (cert_path, key_path)) in cert_files {
+            match certified_key_from_files(cert_path, key_path) {
+                Ok(key) => {
+                    loaded.insert(host.clone(), key);
+                }
+                Err(error) => {
+                    eprintln!(
+                        "[rpx gateway] failed to load certificate {host} ({} / {}): {error:#}",
+                        cert_path.display(),
+                        key_path.display()
+                    );
+                }
+            }
+        }
+        if let Ok(mut guard) = self.certs.write() {
+            *guard = loaded;
+        }
+        if let Ok(mut guard) = self.allowed_suffixes.write() {
+            *guard = suffixes;
+        }
+        if let Ok(mut guard) = self.route_hosts.write() {
+            guard.clear();
+            for route in routes {
+                guard.insert(route.to.split(':').next().unwrap_or(&route.to).to_ascii_lowercase());
+            }
+        }
+    }
+
+    fn resolve_host(&self, raw_name: &str) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let name = raw_name.trim_end_matches('.').to_ascii_lowercase();
+        if let Ok(certs) = self.certs.read() {
+            if let Some(found) = certs.get(&name) {
+                return Some(Arc::clone(found));
+            }
+            let mut wildcard_match = None;
+            for (host, key) in certs.iter() {
+                if let Some(suffix) = host.strip_prefix("*.") {
+                    let suffix = format!(".{suffix}");
+                    if name.ends_with(&suffix) && wildcard_match.is_none() {
+                        wildcard_match = Some(Arc::clone(key));
+                    }
+                }
+            }
+            if wildcard_match.is_some() {
+                return wildcard_match;
+            }
+        }
+        if let Ok(issued) = self.issued.lock()
+            && let Some(found) = issued.get(&name)
+        {
+            return Some(Arc::clone(found));
+        }
+        let allowed = self.allowed_suffixes.read().map(|list| list.clone()).unwrap_or_default();
+        let routed = self.route_hosts.read().map(|hosts| hosts.contains(&name)).unwrap_or(false);
+        let suffix_allowed = allowed.iter().any(|suffix| {
+            let suffix = suffix.trim_start_matches('.').to_ascii_lowercase();
+            name == suffix || name.ends_with(&format!(".{suffix}"))
+        });
+        if !routed && !suffix_allowed {
+            return None;
+        }
+        let pair = self.ca.issue_leaf(std::slice::from_ref(&name)).ok()?;
+        let certs = crate::tls::parse_certs(&pair.cert).ok()?;
+        let key = crate::tls::parse_key(&pair.key).ok()?;
+        let provider = crate::tls::crypto_provider();
+        let signing_key = provider.key_provider.load_private_key(key).ok()?;
+        let certified = Arc::new(rustls::sign::CertifiedKey::new(certs, signing_key));
+        if let Ok(mut cache) = self.issued.lock() {
+            cache.insert(name, Arc::clone(&certified));
+        }
+        Some(certified)
+    }
+}
+
+impl rustls::server::ResolvesServerCert for GatewayTls {
+    fn resolve(
+        &self,
+        client_hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        client_hello.server_name().and_then(|name| self.resolve_host(name))
+    }
+}
+
+fn certified_key_from_files(
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<Arc<rustls::sign::CertifiedKey>> {
+    let cert_pem = std::fs::read_to_string(cert_path)
+        .with_context(|| format!("read certificate {}", cert_path.display()))?;
+    let key_pem = std::fs::read_to_string(key_path)
+        .with_context(|| format!("read private key {}", key_path.display()))?;
+    let certs = crate::tls::parse_certs(&cert_pem)?;
+    let key = crate::tls::parse_key(&key_pem)?;
+    let provider = crate::tls::crypto_provider();
+    let signing_key = provider
+        .key_provider
+        .load_private_key(key)
+        .map_err(|error| anyhow::anyhow!("load private key: {error}"))?;
+    Ok(Arc::new(rustls::sign::CertifiedKey::new(certs, signing_key)))
+}
+
+struct GatewayState {
+    routes: Mutex<Vec<GatewayRoute>>,
+    meta: RwLock<GatewayMeta>,
+    tls: Arc<GatewayTls>,
+    round_robin: AtomicUsize,
+    https_port: u16,
+    https_enabled: bool,
+    verbose: bool,
+}
+
+impl GatewayState {
+    fn refresh(&self, sites_dir: &Path, fallback_certs_dir: &Path) {
+        match load_snapshot(sites_dir, fallback_certs_dir) {
+            Ok(snapshot) => {
+                self.tls.reload(
+                    &snapshot.cert_files,
+                    snapshot.allowed_suffixes.clone(),
+                    &snapshot.routes,
+                );
+                if let Ok(mut routes) = self.routes.lock() {
+                    let changed = routes.len() != snapshot.routes.len();
+                    *routes = snapshot.routes;
+                    if changed && self.verbose {
+                        eprintln!("[rpx gateway] routes now {} entries", routes.len());
+                    }
+                }
+                if let Ok(mut meta) = self.meta.write() {
+                    *meta = snapshot.meta;
+                }
+            }
+            Err(error) => {
+                eprintln!("[rpx gateway] failed to load fragments: {error:#}");
+            }
+        }
+    }
+
+    fn current_routes(&self) -> Vec<GatewayRoute> {
+        self.routes.lock().map(|routes| routes.clone()).unwrap_or_default()
+    }
+
+    fn current_meta(&self) -> GatewayMeta {
+        self.meta.read().map(|meta| meta.clone()).unwrap_or_default()
+    }
+}
+
+/// Entry point for `rpx gateway`.
+///
+/// # Errors
+///
+/// Returns an error when binding fails or no listener is enabled.
+pub(crate) fn run_gateway_command(
+    sites_dir: Option<PathBuf>,
+    certs_dir: Option<PathBuf>,
+    no_https: bool,
+    http_port: Option<u16>,
+    https_port: Option<u16>,
+    verbose: bool,
+) -> Result<()> {
+    let sites_dir = sites_dir.unwrap_or_else(|| PathBuf::from(DEFAULT_GATEWAY_SITES_DIR));
+    let certs_dir = certs_dir.unwrap_or_else(|| PathBuf::from(DEFAULT_GATEWAY_CERTS_DIR));
+    let http_port = http_port.unwrap_or(80);
+    let https_port = https_port.unwrap_or(443);
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    runtime.block_on(async move {
+        let rpx_dir = crate::registry_store::default_rpx_dir();
+        let ssl_dir = crate::tls::ssl_dir();
+        let ca = crate::tls::load_or_create_shared_ca(&ssl_dir, &rpx_dir)?;
+        let tls = GatewayTls::new(ca);
+        let http_enabled = http_port > 0;
+        let https_enabled = !no_https && https_port > 0;
+        if !http_enabled && !https_enabled {
+            bail!("no gateway listener enabled");
+        }
+        let state = Arc::new(GatewayState {
+            routes: Mutex::new(Vec::new()),
+            meta: RwLock::new(GatewayMeta::default()),
+            tls: Arc::clone(&tls),
+            round_robin: AtomicUsize::new(0),
+            https_port,
+            https_enabled,
+            verbose,
+        });
+        state.refresh(&sites_dir, &certs_dir);
+        tokio::spawn({
+            let state = Arc::clone(&state);
+            let sites_dir = sites_dir.clone();
+            let certs_dir = certs_dir.clone();
+            async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(2));
+                loop {
+                    tick.tick().await;
+                    state.refresh(&sites_dir, &certs_dir);
+                }
+            }
+        });
+        if http_enabled {
+            let listener = TcpListener::bind(("0.0.0.0", http_port))
+                .await
+                .with_context(|| format!("bind gateway HTTP :{http_port}"))?;
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                serve_gateway_http(listener, state).await;
+            });
+        }
+        if https_enabled {
+            let resolver = Arc::clone(&tls) as Arc<dyn rustls::server::ResolvesServerCert>;
+            let config = crate::tls::server_config_with_resolver(resolver)?;
+            let listener = TcpListener::bind(("0.0.0.0", https_port))
+                .await
+                .with_context(|| format!("bind gateway HTTPS :{https_port}"))?;
+            let acceptor = TlsAcceptor::from(config);
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                serve_gateway_https(listener, state, acceptor).await;
+            });
+        }
+        let route_count = state.current_routes().len();
+        let listening = match (http_enabled, https_enabled) {
+            (true, true) => format!(":{http_port} (http) and :{https_port} (https)"),
+            (true, false) => format!(":{http_port} (http only)"),
+            (false, true) => format!(":{https_port} (https)"),
+            (false, false) => String::new(),
+        };
+        eprintln!(
+            "[rpx gateway] serving {route_count} route(s) from {}; listening on {listening}",
+            sites_dir.display()
+        );
+        wait_for_shutdown().await;
+        Ok(())
+    })
+}
+
+async fn wait_for_shutdown() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut interrupt) = signal(SignalKind::interrupt())
+            && let Ok(mut terminate) = signal(SignalKind::terminate())
+        {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+async fn serve_gateway_http(listener: TcpListener, state: Arc<GatewayState>) {
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        };
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let io = TokioIo::new(stream);
+            let service = service_fn(move |request| {
+                let state = Arc::clone(&state);
+                async move { Ok::<_, Infallible>(handle_gateway_request(request, state, false).await) }
+            });
+            let _ = server_http1::Builder::new().serve_connection(io, service).await;
+        });
+    }
+}
+
+async fn serve_gateway_https(
+    listener: TcpListener,
+    state: Arc<GatewayState>,
+    acceptor: TlsAcceptor,
+) {
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        };
+        let state = Arc::clone(&state);
+        let acceptor = acceptor.clone();
+        tokio::spawn(async move {
+            let Ok(tls_stream) = acceptor.accept(stream).await else {
+                return;
+            };
+            let io = TokioIo::new(tls_stream);
+            let service = service_fn(move |request| {
+                let state = Arc::clone(&state);
+                async move { Ok::<_, Infallible>(handle_gateway_request(request, state, true).await) }
+            });
+            let _ = server_http1::Builder::new().serve_connection(io, service).await;
+        });
+    }
+}
+
+async fn handle_gateway_request(
+    request: Request<Incoming>,
+    state: Arc<GatewayState>,
+    is_https: bool,
+) -> Response<GatewayBody> {
+    let host = request
+        .headers()
+        .get(http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let meta = state.current_meta();
+    let path = request.uri().path().to_owned();
+
+    if let Some(webroot) = &meta.acme_webroot
+        && let Some(token) = path.strip_prefix("/.well-known/acme-challenge/")
+        && !token.is_empty()
+        && !token.contains("..")
+        && !token.contains('/')
+    {
+        return serve_acme_challenge(webroot, token, request.method()).await;
+    }
+
+    if !is_https && state.https_enabled {
+        let port_suffix =
+            if state.https_port == 443 { String::new() } else { format!(":{}", state.https_port) };
+        let host_header = request
+            .headers()
+            .get(http::header::HOST)
+            .and_then(|value| value.to_str().ok())
+            .map_or_else(|| host.clone(), str::to_owned);
+        let host_only = host_header.split(':').next().unwrap_or(&host_header);
+        let location = format!(
+            "https://{host_only}{port_suffix}{}{}",
+            request.uri().path(),
+            request.uri().query().map(|query| format!("?{query}")).unwrap_or_default()
+        );
+        let mut response = Response::new(full_body(Bytes::new()));
+        *response.status_mut() = StatusCode::PERMANENT_REDIRECT;
+        if let Ok(value) = HeaderValue::from_str(&location) {
+            response.headers_mut().insert(http::header::LOCATION, value);
+        }
+        return response;
+    }
+
+    if path == RESERVED_DASHBOARD_PATH || path.starts_with(&format!("{RESERVED_DASHBOARD_PATH}/")) {
+        return text_response(StatusCode::NOT_FOUND, "not found\n".to_owned());
+    }
+
+    if let Some(guard) = &meta.origin_guard
+        && guard.hosts.contains(&host)
+    {
+        let supplied = request
+            .headers()
+            .get(&guard.header)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        if supplied != guard.value {
+            return text_response(StatusCode::FORBIDDEN, "Forbidden\n".to_owned());
+        }
+    }
+
+    let routes = state.current_routes();
+    let mut candidates: Vec<&GatewayRoute> = routes
+        .iter()
+        .filter(|route| route.to.split(':').next().unwrap_or(&route.to) == host)
+        .filter(|route| {
+            route.path == "/" || path == route.path || path.starts_with(&format!("{}/", route.path))
+        })
+        .collect();
+    candidates.sort_by_key(|route| std::cmp::Reverse(route.path.len()));
+    let Some(route) = candidates.first().copied() else {
+        return text_response(StatusCode::NOT_FOUND, "rpx gateway: no route for host\n".to_owned());
+    };
+    if let Some(auth) = &route.auth
+        && !check_gateway_auth(auth, &request)
+    {
+        let mut response =
+            text_response(StatusCode::UNAUTHORIZED, "Authentication required\n".to_owned());
+        response.headers_mut().insert(
+            http::header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Basic realm=\"Restricted\""),
+        );
+        return response;
+    }
+    if let Some(redirect) = &route.redirect {
+        return gateway_redirect(redirect, request.uri());
+    }
+    if let Some(static_cfg) = &route.r#static {
+        return gateway_static(
+            static_cfg,
+            &path,
+            &route.path,
+            route.clean_urls,
+            request.method(),
+            request.uri().query(),
+        )
+        .await;
+    }
+    proxy_gateway_upstream(request, route, &state, is_https).await
+}
+
+async fn serve_acme_challenge(
+    webroot: &Path,
+    token: &str,
+    method: &Method,
+) -> Response<GatewayBody> {
+    let file = webroot.join(".well-known").join("acme-challenge").join(token);
+    let Ok(content) = tokio::fs::read(&file).await else {
+        return text_response(StatusCode::NOT_FOUND, "not found\n".to_owned());
+    };
+    let mut response = Response::new(full_body(if method == Method::HEAD {
+        Bytes::new()
+    } else {
+        Bytes::from(content)
+    }));
+    response
+        .headers_mut()
+        .insert(http::header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+    response
+}
+
+fn gateway_redirect(redirect: &Value, uri: &http::Uri) -> Response<GatewayBody> {
+    let target = redirect
+        .as_str()
+        .or_else(|| redirect.get("to").and_then(Value::as_str))
+        .or_else(|| redirect.get("target").and_then(Value::as_str))
+        .unwrap_or("/");
+    let status = redirect.get("status").and_then(Value::as_u64).unwrap_or(301) as u16;
+    let preserve = redirect.get("preservePath").and_then(Value::as_bool).unwrap_or(true);
+    let location = if target.starts_with('/') {
+        target.to_owned()
+    } else {
+        let mut base =
+            if target.contains("://") { target.to_owned() } else { format!("https://{target}") };
+        if preserve {
+            base = format!(
+                "{}{}{}",
+                base.trim_end_matches('/'),
+                uri.path(),
+                uri.query().map(|query| format!("?{query}")).unwrap_or_default()
+            );
+        }
+        base
+    };
+    let mut response = Response::new(full_body(Bytes::new()));
+    *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::MOVED_PERMANENTLY);
+    if let Ok(value) = HeaderValue::from_str(&location) {
+        response.headers_mut().insert(http::header::LOCATION, value);
+    }
+    response
+}
+
+fn percent_decode_path(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[index + 1] as char).to_digit(16)?;
+            let lo = (bytes[index + 2] as char).to_digit(16)?;
+            out.push((hi * 16 + lo) as u8);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    if decoded.bytes().any(|byte| byte == 0 || byte == b'\\' || byte < 0x20 || byte == 0x7f) {
+        return None;
+    }
+    Some(decoded)
+}
+
+fn clean_static_relative(decoded: &str) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in decoded.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    segments.join("/")
+}
+
+fn clean_url_location(mount: &str, rel: &str, query: Option<&str>) -> String {
+    let mounted = mount.trim_end_matches('/');
+    let clean = if rel.eq_ignore_ascii_case("index.html") {
+        "/".to_owned()
+    } else if let Some(stripped) =
+        rel.strip_suffix("/index.html").or_else(|| rel.strip_suffix("/index.HTML"))
+    {
+        format!("/{stripped}/")
+    } else if let Some(stripped) = rel.strip_suffix(".html").or_else(|| rel.strip_suffix(".HTML")) {
+        format!("/{stripped}")
+    } else {
+        format!("/{rel}")
+    };
+    let mut location = format!("{mounted}{clean}");
+    if location.is_empty() {
+        location.push('/');
+    }
+    if let Some(query) = query {
+        location.push('?');
+        location.push_str(query);
+    }
+    location
+}
+
+async fn gateway_static(
+    cfg: &Value,
+    request_path: &str,
+    mount_path: &str,
+    clean_urls: bool,
+    method: &Method,
+    query: Option<&str>,
+) -> Response<GatewayBody> {
+    if method != Method::GET && method != Method::HEAD {
+        let mut response =
+            text_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed\n".to_owned());
+        response.headers_mut().insert(http::header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+        return response;
+    }
+    let (dir, spa, max_age, flat, dotfiles_allow) = match cfg {
+        Value::String(dir) => (dir.clone(), false, 0u64, false, false),
+        value => (
+            value.get("dir").and_then(Value::as_str).unwrap_or(".").to_owned(),
+            value.get("spa").and_then(Value::as_bool).unwrap_or(false),
+            value.get("maxAge").and_then(Value::as_u64).unwrap_or(0),
+            value.get("pathRewriteStyle").and_then(Value::as_str) == Some("flat"),
+            value.get("dotfiles").and_then(Value::as_str) == Some("allow"),
+        ),
+    };
+    let base = Path::new(&dir);
+    let Ok(base_real) = tokio::fs::canonicalize(base).await else {
+        return text_response(StatusCode::NOT_FOUND, "not found\n".to_owned());
+    };
+    let mount = if mount_path.is_empty() { "/" } else { mount_path };
+    let trimmed_request = if mount == "/" {
+        request_path
+    } else if request_path == mount {
+        "/"
+    } else if let Some(rest) = request_path.strip_prefix(mount)
+        && rest.starts_with('/')
+    {
+        rest
+    } else {
+        return text_response(StatusCode::NOT_FOUND, "not found\n".to_owned());
+    };
+    let Some(decoded) = percent_decode_path(trimmed_request) else {
+        return text_response(StatusCode::FORBIDDEN, "forbidden\n".to_owned());
+    };
+    let rel = clean_static_relative(&decoded);
+    let hidden = rel.split('/').any(|segment| segment.starts_with('.') && segment != ".well-known");
+    if hidden && !dotfiles_allow {
+        return text_response(StatusCode::FORBIDDEN, "forbidden\n".to_owned());
+    }
+    let ext = Path::new(&rel)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if clean_urls && ext == "html" {
+        let mut response = Response::new(full_body(Bytes::new()));
+        *response.status_mut() = StatusCode::MOVED_PERMANENTLY;
+        if let Ok(value) = HeaderValue::from_str(&clean_url_location(mount, &rel, query)) {
+            response.headers_mut().insert(http::header::LOCATION, value);
+        }
+        return response;
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if rel.is_empty() || trimmed_request.ends_with('/') {
+        candidates.push(PathBuf::from(&rel).join("index.html"));
+    } else if !ext.is_empty() {
+        candidates.push(PathBuf::from(&rel));
+    } else if flat {
+        candidates.push(PathBuf::from(format!("{rel}.html")));
+    } else {
+        candidates.push(PathBuf::from(&rel).join("index.html"));
+    }
+    if spa {
+        candidates.push(PathBuf::from("index.html"));
+    }
+    let mut chosen: Option<(PathBuf, std::fs::Metadata)> = None;
+    for candidate in candidates {
+        let full = base.join(&candidate);
+        let Ok(real) = tokio::fs::canonicalize(&full).await else {
+            continue;
+        };
+        if !real.starts_with(&base_real) {
+            return text_response(StatusCode::FORBIDDEN, "forbidden\n".to_owned());
+        }
+        if let Ok(meta) = tokio::fs::metadata(&real).await
+            && meta.is_file()
+        {
+            chosen = Some((real, meta));
+            break;
+        }
+    }
+    let Some((file, _metadata)) = chosen else {
+        return text_response(StatusCode::NOT_FOUND, "not found\n".to_owned());
+    };
+    let Ok(bytes) = tokio::fs::read(&file).await else {
+        return text_response(StatusCode::INTERNAL_SERVER_ERROR, "read error\n".to_owned());
+    };
+    let mut response = Response::new(full_body(if method == Method::HEAD {
+        Bytes::new()
+    } else {
+        Bytes::from(bytes)
+    }));
+    let mime = mime_guess::from_path(&file).first_or_octet_stream();
+    if let Ok(value) = HeaderValue::from_str(mime.as_ref()) {
+        response.headers_mut().insert(http::header::CONTENT_TYPE, value);
+    }
+    if max_age > 0
+        && let Ok(value) = HeaderValue::from_str(&format!("public, max-age={max_age}"))
+    {
+        response.headers_mut().insert(http::header::CACHE_CONTROL, value);
+    }
+    response
+}
+
+async fn proxy_gateway_upstream(
+    mut request: Request<Incoming>,
+    route: &GatewayRoute,
+    state: &GatewayState,
+    is_https: bool,
+) -> Response<GatewayBody> {
+    let mut upstream = None;
+    let mut strip_prefix = None;
+    if let Some(rewrites) = &route.path_rewrites {
+        let path = request.uri().path();
+        for rewrite in rewrites {
+            let from = rewrite.get("from").and_then(Value::as_str).unwrap_or("");
+            let to = rewrite.get("to").and_then(Value::as_str).unwrap_or("");
+            if !to.is_empty() && (path == from || path.starts_with(&format!("{from}/"))) {
+                if rewrite.get("stripPrefix").and_then(Value::as_bool) == Some(true) {
+                    strip_prefix = Some(from.to_owned());
+                }
+                upstream = Some(to.to_owned());
+                break;
+            }
+        }
+    }
+    let upstream = upstream.or_else(|| {
+        let candidates: Vec<String> = match &route.from {
+            Value::String(value) => vec![value.clone()],
+            Value::Array(items) => items
+                .iter()
+                .filter_map(|item| {
+                    item.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| item.get("url").and_then(Value::as_str).map(str::to_owned))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        if candidates.is_empty() {
+            None
+        } else {
+            let index = state.round_robin.fetch_add(1, Ordering::Relaxed) % candidates.len();
+            Some(candidates[index].clone())
+        }
+    });
+    let Some(upstream) = upstream else {
+        return text_response(
+            StatusCode::BAD_GATEWAY,
+            "rpx gateway: route has no upstream\n".to_owned(),
+        );
+    };
+    let (scheme, host, port) = if let Ok(url) = url::Url::parse(&upstream) {
+        (
+            url.scheme().to_ascii_lowercase(),
+            url.host_str().unwrap_or("127.0.0.1").to_owned(),
+            url.port_or_known_default().unwrap_or(80),
+        )
+    } else if let Some((host, port)) = upstream.rsplit_once(':') {
+        ("http".to_owned(), host.to_owned(), port.parse::<u16>().unwrap_or(80))
+    } else {
+        ("http".to_owned(), upstream.clone(), 80)
+    };
+    let Ok(stream) = tokio::net::TcpStream::connect((host.as_str(), port)).await else {
+        return text_response(
+            StatusCode::BAD_GATEWAY,
+            format!("rpx gateway: cannot connect upstream {host}:{port}\n"),
+        );
+    };
+    let body =
+        request.body_mut().collect().await.map_or_else(|_| Bytes::new(), |body| body.to_bytes());
+    let mut path = request.uri().path().to_owned();
+    if let Some(prefix) = strip_prefix
+        && let Some(rest) = path.strip_prefix(&prefix)
+    {
+        path = if rest.is_empty() { "/".to_owned() } else { rest.to_owned() };
+        if !path.starts_with('/') {
+            path.insert(0, '/');
+        }
+    }
+    let query = request.uri().query().map(|query| format!("?{query}")).unwrap_or_default();
+    let target = format!("{path}{query}");
+    let mut builder = Request::builder().method(request.method().clone()).uri(&target);
+    if let Some(headers) = builder.headers_mut() {
+        for (name, value) in request.headers() {
+            if is_hop_by_hop(&name)
+                || name == http::header::HOST
+                || name == http::header::CONTENT_LENGTH
+            {
+                continue;
+            }
+            headers.append(name.clone(), value.clone());
+        }
+        let host_header = if route.change_origin {
+            if port == 80 && scheme == "http" { host.clone() } else { format!("{host}:{port}") }
+        } else {
+            request
+                .headers()
+                .get(http::header::HOST)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or(&host)
+                .to_owned()
+        };
+        if let Ok(value) = HeaderValue::from_str(&host_header) {
+            headers.insert(http::header::HOST, value);
+        }
+        headers.insert(
+            HeaderName::from_static("x-forwarded-proto"),
+            HeaderValue::from_static(if is_https { "https" } else { "http" }),
+        );
+    }
+    let Ok(outbound) = builder.body(Full::new(body)) else {
+        return text_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "invalid upstream request\n".to_owned(),
+        );
+    };
+    let response = if scheme == "https" {
+        let mut roots = rustls::RootCertStore::empty();
+        let certs = rustls_native_certs::load_native_certs();
+        for cert in certs.certs {
+            let _ = roots.add(cert);
+        }
+        let Ok(builder) =
+            rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider())
+                .with_safe_default_protocol_versions()
+        else {
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                "rpx gateway: TLS config error\n".to_owned(),
+            );
+        };
+        let config = builder.with_root_certificates(roots).with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(config));
+        let server_name = match rustls::pki_types::ServerName::try_from(host.clone()) {
+            Ok(name) => name,
+            Err(_) => {
+                return text_response(
+                    StatusCode::BAD_GATEWAY,
+                    "rpx gateway: invalid upstream TLS server name\n".to_owned(),
+                );
+            }
+        };
+        let Ok(tls_stream) = connector.connect(server_name, stream).await else {
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                "rpx gateway: upstream TLS handshake failed\n".to_owned(),
+            );
+        };
+        let Ok((mut sender, connection)) =
+            client_http1::Builder::new().handshake(TokioIo::new(tls_stream)).await
+        else {
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                "rpx gateway: upstream handshake failed\n".to_owned(),
+            );
+        };
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        match sender.send_request(outbound).await {
+            Ok(response) => response,
+            Err(error) => {
+                return text_response(
+                    StatusCode::BAD_GATEWAY,
+                    format!("rpx gateway: upstream error: {error}\n"),
+                );
+            }
+        }
+    } else {
+        let Ok((mut sender, connection)) =
+            client_http1::Builder::new().handshake(TokioIo::new(stream)).await
+        else {
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                "rpx gateway: upstream handshake failed\n".to_owned(),
+            );
+        };
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        match sender.send_request(outbound).await {
+            Ok(response) => response,
+            Err(error) => {
+                return text_response(
+                    StatusCode::BAD_GATEWAY,
+                    format!("rpx gateway: upstream error: {error}\n"),
+                );
+            }
+        }
+    };
+    let status = response.status();
+    let headers: HeaderMap = response.headers().clone();
+    let body =
+        response.into_body().collect().await.map_or_else(|_| Bytes::new(), |body| body.to_bytes());
+    let mut result = Response::builder().status(status);
+    if let Some(result_headers) = result.headers_mut() {
+        for (name, value) in headers {
+            if let Some(name) = name
+                && !is_hop_by_hop(&name)
+                && name != http::header::CONTENT_LENGTH
+            {
+                result_headers.append(name, value);
+            }
+        }
+    }
+    result
+        .body(full_body(body))
+        .unwrap_or_else(|_| text_response(StatusCode::BAD_GATEWAY, "bad response\n".to_owned()))
+}
+
+fn is_hop_by_hop(name: &HeaderName) -> bool {
+    name == http::header::CONNECTION
+        || name == http::header::PROXY_AUTHENTICATE
+        || name == http::header::PROXY_AUTHORIZATION
+        || name == http::header::TE
+        || name == http::header::TRAILER
+        || name == http::header::TRANSFER_ENCODING
+        || name == http::header::UPGRADE
+        || name.as_str() == "keep-alive"
+}
+
+fn check_gateway_auth(auth: &Value, request: &Request<Incoming>) -> bool {
+    let mut users: HashMap<String, String> = HashMap::new();
+    if let (Some(username), Some(password)) =
+        (auth.get("username").and_then(Value::as_str), auth.get("password").and_then(Value::as_str))
+    {
+        users.insert(username.to_owned(), password.to_owned());
+    }
+    if let Some(items) = auth.get("users").and_then(Value::as_array) {
+        for item in items {
+            if let (Some(username), Some(password)) = (
+                item.get("username").and_then(Value::as_str),
+                item.get("password").and_then(Value::as_str),
+            ) {
+                users.insert(username.to_owned(), password.to_owned());
+            }
+        }
+    }
+    if let Some(file) = auth.get("htpasswdFile").and_then(Value::as_str)
+        && let Ok(content) = std::fs::read_to_string(file)
+    {
+        for line in content.lines() {
+            if let Some((username, hash)) = line.trim().split_once(':') {
+                users.insert(username.to_owned(), format!("htpasswd:{hash}"));
+            }
+        }
+    }
+    if users.is_empty() {
+        return true;
+    }
+    let Some(header) =
+        request.headers().get(http::header::AUTHORIZATION).and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let Some(encoded) = header.strip_prefix("Basic ") else {
+        return false;
+    };
+    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded.trim()) else {
+        return false;
+    };
+    let Ok(decoded) = String::from_utf8(decoded) else {
+        return false;
+    };
+    let Some((username, password)) = decoded.split_once(':') else {
+        return false;
+    };
+    let Some(stored) = users.get(username) else {
+        return false;
+    };
+    if let Some(hash) = stored.strip_prefix("htpasswd:") {
+        if let Some(sha) = hash.strip_prefix("{SHA}") {
+            return base64::engine::general_purpose::STANDARD
+                .encode(sha1::Sha1::digest(password.as_bytes()))
+                == sha;
+        }
+        return hash == password;
+    }
+    stored == password
+}

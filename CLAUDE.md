@@ -1,27 +1,26 @@
-# Claude Code Guidelines
+# rpx 开发指南
 
-## About
+## 项目
 
-rpx is a zero-config reverse proxy for local development that provides HTTPS by default, custom domain mapping with wildcard support, automatic HTTP-to-HTTPS redirection, `/etc/hosts` management, and clean URLs (removing `.html` extensions). It works as both a library (`startProxy()`) and a CLI. Project service configuration uses explicit `rpx.config.ts` imports with a top-level `sites` array; library proxy options are passed directly to the library APIs.
+rpx 是本地开发反向代理、服务守护进程与开发网关，当前为完整 Rust 实现（workspace：`crates/rpx-core` + `crates/rpx`）。
+配置文件主格式为 `rpx.config.yaml`/`.yml`；旧项目 `rpx.config.ts` 通过系统 Node 执行兼容。
+磁盘状态（registry、daemon state、control.d、CA、hosts、resolver）必须保持与旧版本双向兼容，Rust 专属元数据放 sidecar 或单独文件。
 
-## Linting
+## 构建与检查
 
-- Use **pickier** for linting — never use eslint directly
-- Run `bunx --bun pickier .` to lint, `bunx --bun pickier . --fix` to auto-fix
-- When fixing unused variable warnings, prefer `// eslint-disable-next-line` comments over prefixing with `_`
+```bash
+just check        # fmt-check + clippy + doc + test + deny + typos + taplo
+cargo test --workspace --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+```
 
-## Frontend
+- 使用仓库 `justfile`；没有 just 时直接运行对应的 cargo 命令。
+- lint 策略来自 workspace：`unsafe_code = forbid`，clippy all=deny、pedantic=warn，禁止 `unwrap`/`expect`/`dbg`/`todo`/`unimplemented`（测试由 `clippy.toml` 放开）。
+- 格式化使用 `cargo fmt --all`。
 
-- Use **stx** for templating — never write vanilla JS (`var`, `document.*`, `window.*`) in stx templates
-- Use **crosswind** as the default CSS framework which enables standard Tailwind-like utility classes
-- stx `<script>` tags should only contain stx-compatible code (signals, composables, directives)
+## 约定
 
-## Dependencies
-
-- **buddy-bot** handles dependency updates — not renovatebot
-- **better-dx** provides shared dev tooling as peer dependencies — do not install its peers (e.g., `typescript`, `pickier`, `bun-plugin-dtsx`) separately if `better-dx` is already in `package.json`
-- If `better-dx` is in `package.json`, ensure `bunfig.toml` includes `linker = "hoisted"`
-
-## Commits
-
-- Use conventional commit messages (e.g., `fix:`, `feat:`, `chore:`)
+- 提交信息使用 conventional commit（`feat:`、`fix:`、`chore:` 等）。
+- 不引入 Vite/Bun 插件或 JS 运行时依赖；TypeScript 配置兼容仅通过系统 `node` 执行。
+- 修改磁盘 schema、control 协议、CA 路径或 hosts 标记时，同步更新 `docs/compatibility.md` 与测试。
+- 新增 CLI 行为时同步更新 `README.md`、`docs/`，以及需要时更新内嵌的 `skills/rpx/SKILL.md`（编译时 `include_str!`）。

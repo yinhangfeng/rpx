@@ -1,0 +1,20 @@
+{
+  "name": "@vuact/rpx-darwin-arm64",
+  "version": "0.14.0-rust.0",
+  "description": "Prebuilt rpx binary for @vuact/rpx on macOS arm64.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yinhangfeng/rpx.git"
+  },
+  "homepage": "https://github.com/yinhangfeng/rpx",
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "bin"
+  ]
+}

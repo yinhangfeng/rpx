@@ -1,13 +1,4 @@
 # GitHub Actions
 
-This folder contains the following GitHub Actions:
-
-- [CI][CI] - all CI jobs for the project
-  - lints the code
-  - `typecheck`s the code
-  - runs test suite
-  - runs on `ubuntu-latest`
-- [Release][Release] - automates the release process & changelog generation
-
-[CI]: ./ci.yml
-[Release]: ./release.yml
+- [CI](./ci.yml)：Rust fmt / clippy / doc、Linux 与 macOS 测试、依赖与 TOML 卫生检查。
+- [Release](./release.yml)：tag `v*` 触发，交叉构建四个平台二进制，发布 GitHub Release、npm 平台包与 crates.io。

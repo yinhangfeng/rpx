@@ -1,7 +1,7 @@
 {
   "recommendations": [
-    "pickier.pickier-vscode",
-    "streetsidesoftware.code-spell-checker",
-    "davidanson.vscode-markdownlint"
+    "rust-lang.rust-analyzer",
+    "tamasfe.even-better-toml",
+    "streetsidesoftware.code-spell-checker"
   ]
 }

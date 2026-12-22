@@ -1,255 +1,33 @@
-# API Reference
+# CLI 参考
 
-This page documents the available APIs, functions, and types in the rpx library.
+运行 `rpx <command> --help` 查看完整参数。通用选项：
 
-## Core Functions
+- `--rpx-dir <dir>`：覆盖状态目录（默认 `RPX_DIR` 或 `~/.stacks/rpx`）；
+- `--registry-dir <dir>`：覆盖 registry 目录；
+- `--verbose`：输出详细日志；
+- `--json`：输出稳定 JSON 便于脚本消费。
 
-### `startProxy(options)`
+命令一览：
 
-Starts a single reverse proxy.
+| 命令 | 说明 |
+| --- | --- |
+| `config:resolve [path] [--ref <ref>] [--json]` | 解析并归一化配置，不修改 registry |
+| `start [selector] [--to host] [--command...]` | 创建/更新并启动，或启动已有服务 |
+| `register` | 仅登记持久定义 |
+| `stop` / `restart` / `unregister <selector>` | 生命周期管理 |
+| `logs <selector> [--follow] [--lines N]` | 读取 `sites/<uid>.log` |
+| `sites [selector] [--running] [--long] [--json]` | 服务列表/详情 |
+| `inspect [selector] [--json]` | 严格只读状态信封（schemaVersion 1） |
+| `ps [selector] [--json]` | 进程树 CPU/RSS 统计 |
+| `gateway [--sites-dir] [--certs-dir] [--http-port] [--https-port] [--no-https]` | 生产网关 |
+| `daemon:start [--foreground] [--no-on-demand] ...` | 启动 daemon |
+| `daemon:stop [--timeout ms] [--no-force]` | 停止 daemon |
+| `daemon:restart` | 重启 daemon |
+| `daemon:status [--json]` | 查看 daemon 状态 |
+| `dns:reconcile` | 清理 stale DNS 条目 |
+| `dashboard [--json] [--open]` | 管理控制台地址 |
+| `skill` | 输出 AI skill 文档 |
+| `version` | 输出版本号 |
 
-```ts
-import { startProxy } from '@vuact/rpx'
-
-startProxy({
-  from: 'localhost:3000',
-  to: 'myapp.test',
-  https: true
-})
-```
-
-### `startProxies(options)`
-
-Starts multiple reverse proxies.
-
-```ts
-import { startProxies } from '@vuact/rpx'
-
-startProxies({
-  https: true,
-  proxies: [
-    { from: 'localhost:3000', to: 'api.myapp.test' },
-    { from: 'localhost:5173', to: 'app.myapp.test' }
-  ]
-})
-```
-
-### `startGateway(options)`
-
-Starts a production gateway: reads every `*.json` fragment under `sitesDir`,
-merges them, and hands the result to `startProxies`. Resolves once the
-listeners are bound, then serves until `SIGINT` or `SIGTERM`. See
-[Gateway mode](/config#gateway-mode).
-
-```ts
-import { startGateway } from '@vuact/rpx'
-
-await startGateway({
-  sitesDir: '/etc/rpx/sites.d',
-  localCa: { dir: '/etc/rpx/local-ca', hosts: ['pi-stacks.local'], ips: ['192.168.1.20'] },
-  maxTlsContexts: 64,
-})
-```
-
-### `resolveGatewayOptions(options)`
-
-The same merge without starting anything: returns the `startProxies` options a
-sites directory assembles into. `readGatewayFragments(sitesDir)` and
-`mergeGatewayFragments(fragments)` are the two halves it is built from.
-
-### `ensureLocalCa(config, options?)`
-
-Loads or creates the local Root CA under `config.dir`, then reuses or re-mints
-the LAN leaf covering `hosts` and `ips`. Idempotent. Returns the PEMs, the SNI
-entries, the default TLS context, the expiry, and why the leaf was re-minted.
-See [`localCa`](/config#localca).
-
-```ts
-import { ensureLocalCa } from '@vuact/rpx'
-
-const material = await ensureLocalCa({
-  dir: '/etc/rpx/local-ca',
-  hosts: ['pi-stacks.local'],
-  ips: ['192.168.1.20'],
-})
-// material.caCert, material.notAfter, material.renewalReason
-```
-
-### `cleanup(options)`
-
-Cleans up resources like hosts file entries and certificates.
-
-```ts
-import { cleanup } from '@vuact/rpx'
-
-// Clean up everything
-cleanup({
-  hosts: true,
-  certs: true,
-  domains: ['myapp.test', 'api.myapp.test'],
-  verbose: true
-})
-```
-
-## Utility Functions
-
-### `addHosts(hosts, verbose?)`
-
-Adds entries to the hosts file.
-
-```ts
-import { addHosts } from '@vuact/rpx'
-
-// Add entries to the hosts file
-await addHosts(['myapp.test', 'api.myapp.test'], true)
-```
-
-### `removeHosts(hosts, verbose?)`
-
-Removes entries from the hosts file.
-
-```ts
-import { removeHosts } from '@vuact/rpx'
-
-// Remove entries from the hosts file
-await removeHosts(['myapp.test', 'api.myapp.test'], true)
-```
-
-### `checkHosts(hosts, verbose?)`
-
-Checks if hosts exist in the hosts file.
-
-```ts
-import { checkHosts } from '@vuact/rpx'
-
-// Check if hosts exist in the hosts file
-const exists = await checkHosts(['myapp.test', 'api.myapp.test'], true)
-// Returns an array of booleans, e.g. [true, false]
-```
-
-### `generateCertificate(options)`
-
-Generates SSL certificates for the given domains.
-
-```ts
-import { generateCertificate } from '@vuact/rpx'
-
-// Generate certificates
-await generateCertificate({
-  to: 'myapp.test',
-  https: {
-    commonName: 'myapp.test',
-    validityDays: 365
-  }
-})
-```
-
-### `cleanupCertificates(domain, verbose?)`
-
-Cleans up certificates for a specific domain.
-
-```ts
-import { cleanupCertificates } from '@vuact/rpx'
-
-// Clean up certificates
-await cleanupCertificates('myapp.test', true)
-```
-
-## Types
-
-### `ProxyOptions`
-
-Options for configuring a single proxy.
-
-```ts
-interface ProxyOptions {
-  from?: string // The source URL to proxy from (e.g., 'localhost:3000')
-  to?: string // The destination URL to proxy to (e.g., 'myapp.test')
-  https?: boolean | TlsOption // HTTPS configuration
-  cleanup?: boolean | { // Cleanup configuration
-    hosts?: boolean // Whether to clean up hosts file
-    certs?: boolean // Whether to clean up certificates
-  }
-  verbose?: boolean // Whether to log verbose output
-  cleanUrls?: boolean // Whether to clean URLs (remove .html extension)
-  changeOrigin?: boolean // Rewrite the Origin header to the upstream target (default: false)
-  start?: { // Command to start the proxied server
-    command: string // Command to run
-    cwd?: string // Working directory
-    env?: Record<string, string> // Environment variables
-  }
-}
-```
-
-### `MultiProxyOptions`
-
-Options for configuring multiple proxies.
-
-```ts
-interface MultiProxyOptions {
-  https?: boolean | TlsOption // Shared HTTPS configuration
-  cleanup?: boolean | { // Shared cleanup configuration
-    hosts?: boolean
-    certs?: boolean
-  }
-  changeOrigin?: boolean // Shared default for rewriting the Origin header (default: false)
-  singlePortMode?: boolean // Route all proxies through one shared listener (default: false)
-  httpPort?: number // Shared HTTP listener / redirect port (default: 80)
-  httpsPort?: number // Shared HTTPS listener port (default: 443)
-  proxies: Array<{ // Array of proxy configurations
-    from: string
-    to: string
-    cleanUrls?: boolean
-    changeOrigin?: boolean // Per-proxy override of the shared changeOrigin default
-    start?: {
-      command: string
-      cwd?: string
-      env?: Record<string, string>
-    }
-  }>
-  verbose?: boolean // Whether to log verbose output
-}
-```
-
-### `TlsOption`
-
-Options for configuring TLS/SSL.
-
-```ts
-interface TlsOption {
-  domain?: string // Domain name
-  hostCertCN?: string // Host certificate common name
-  caCertPath?: string // Path to CA certificate
-  certPath?: string // Path to certificate
-  keyPath?: string // Path to key
-  altNameIPs?: string[] // Alternative IP addresses
-  altNameURIs?: string[] // Alternative URIs
-  organizationName?: string // Organization name
-  countryName?: string // Country name
-  stateName?: string // State/province name
-  localityName?: string // Locality/city name
-  commonName?: string // Common name
-  validityDays?: number // Validity period in days
-  verbose?: boolean // Whether to log verbose output
-}
-```
-
-## Bun Plugin
-
-### `rpxPlugin(options)`
-
-Creates a Bun plugin for reverse proxy with pretty domains.
-
-```ts
-import rpxPlugin from 'bun-plugin-rpx'
-
-export default {
-  plugins: [
-    rpxPlugin({
-      domain: 'myapp.test', // Domain to use (optional, defaults to package.json name)
-      https: true, // Whether to use HTTPS (optional, defaults to true)
-      verbose: false // Whether to log verbose output (optional, defaults to false)
-    })
-  ]
-}
-```
+环境变量：`RPX_DIR`、`RPX_SSL_DIR`、`RPX_DISABLE_DASHBOARD=1`、
+`RPX_DAEMON_FOREGROUND=1`。

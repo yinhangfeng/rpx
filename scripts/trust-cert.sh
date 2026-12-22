@@ -1,35 +1,25 @@
 #!/usr/bin/env bash
+# 打印/导入 rpx 本地根证书的辅助脚本。证书由 daemon 或 gateway 首次运行生成。
 set -euo pipefail
-
-CA_CERT="${HOME:?HOME must be set}/.stacks/rpx/ca/rpx-root-ca.crt"
-printf '===== RPX Certificate Trust Helper =====\n'
-if [[ ! -f "$CA_CERT" ]]; then
-  printf 'Unified RPX Root CA not found: %s\n' "$CA_CERT" >&2
-  printf 'Start or restart the rpx daemon first. Do not install legacy CA files from ~/.stacks/ssl.\n' >&2
+SSL_DIR="${RPX_SSL_DIR:-$HOME/.stacks/ssl}"
+CERT="$SSL_DIR/rpx-root-ca.crt"
+if [[ ! -f "$CERT" ]]; then
+  echo "未找到根证书：$CERT（先启动一次 rpx daemon 或 gateway）" >&2
   exit 1
 fi
-
-printf 'Trust exactly this public Root CA: %s\n' "$CA_CERT"
-printf 'Never copy or install the adjacent rpx-root-ca.key private key.\n'
-
 case "$(uname -s)" in
-  Darwin*)
-    printf 'sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain %q\n' "$CA_CERT"
+  Darwin)
+    sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$CERT"
     ;;
-  Linux*)
+  Linux)
     if command -v update-ca-certificates >/dev/null 2>&1; then
-      printf 'sudo mkdir -p /usr/local/share/ca-certificates/rpx && sudo cp %q /usr/local/share/ca-certificates/rpx/rpx-root-ca.crt && sudo update-ca-certificates\n' "$CA_CERT"
-    elif command -v update-ca-trust >/dev/null 2>&1; then
-      printf 'sudo mkdir -p /etc/pki/ca-trust/source/anchors && sudo cp %q /etc/pki/ca-trust/source/anchors/rpx-root-ca.crt && sudo update-ca-trust extract\n' "$CA_CERT"
+      sudo cp "$CERT" /usr/local/share/ca-certificates/rpx-root-ca.crt
+      sudo update-ca-certificates
     else
-      printf 'Install %s into the system Root CA store using your distribution documentation.\n' "$CA_CERT"
+      echo "请手动把 $CERT 加入系统/浏览器信任库"
     fi
     ;;
-  MINGW*|CYGWIN*|MSYS*)
-    printf 'certutil -addstore -f "ROOT" "%s"\n' "$CA_CERT"
-    ;;
   *)
-    printf 'Import %s into the system Root CA store.\n' "$CA_CERT"
+    echo "请手动导入 $CERT 到系统信任库"
     ;;
 esac
-printf 'Restart the browser after trusting the CA.\n'

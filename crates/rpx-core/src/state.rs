@@ -528,7 +528,7 @@ mod tests {
             "onDemand": true,
             "sharedPorts": [443],
             "sharedGatewayPort": null,
-            "startupTimeoutMs": 120000,
+            "startupTimeoutMs": 120_000,
             "listenPortStart": 8200,
             "createdAt": "2026-12-22T09:00:00.000Z"
         });
@@ -555,7 +555,7 @@ mod tests {
         let target = dir.path().join("nested/state.json");
         write_json_atomic(&target, &json!({ "version": 1 })).expect("writes");
         let raw = std::fs::read_to_string(&target).expect("reads");
-        assert!(raw.ends_with("\n"));
+        assert!(raw.ends_with('\n'));
         assert!(raw.contains("\"version\": 1"));
     }
 
@@ -581,7 +581,7 @@ mod tests {
         assert_eq!(value["management"]["port"], 7777);
         let sni: ClusterSni =
             serde_json::from_value(json!({ "sni": [], "dev": null })).expect("parses");
-        assert!(sni.sni.is_empty());
+        assert_eq!(sni.sni.len(), 0);
     }
 
     #[test]

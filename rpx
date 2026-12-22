@@ -1,2 +1,11 @@
-#!/usr/bin/env bun
-import('./packages/rpx/bin/cli')
+#!/usr/bin/env bash
+# 开发用 launcher：优先使用已构建二进制，否则通过 cargo 运行。
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -x "$ROOT/target/release/rpx" ]]; then
+  exec "$ROOT/target/release/rpx" "$@"
+fi
+if [[ -x "$ROOT/target/debug/rpx" ]]; then
+  exec "$ROOT/target/debug/rpx" "$@"
+fi
+exec cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p rpx -- "$@"

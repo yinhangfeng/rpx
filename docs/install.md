@@ -1,79 +1,23 @@
-# Install
+# 安装
 
-Installing `rpx` is easy. Simply pull it in via your package manager of choice, or download the binary directly.
+## 源码
 
-## Package Managers
-
-Install the standalone CLI from npm:
-
-```sh
-npm install --global @vuact/rpx
+```bash
+cargo build --release
+install -m 0755 target/release/rpx ~/.local/bin/rpx
 ```
 
-The package-manager installation uses a bundled standalone CLI binary on
-Linux and macOS (x64 and arm64), so Bun is not required to run `rpx`. Importing
-`@vuact/rpx` as a JavaScript library still requires the Bun runtime.
+## npm
 
-Read more about how to use it in the [Usage](/usage) section of the documentation or check out the [Bun Plugin](/features/bun-plugin) documentation.
+`@vuact/rpx` 是主包，通过 optionalDependencies 选择平台二进制包：
 
-## Binaries
+- `@vuact/rpx-linux-x64`
+- `@vuact/rpx-linux-arm64`
+- `@vuact/rpx-darwin-x64`
+- `@vuact/rpx-darwin-arm64`
 
-Choose the binary that matches your platform and architecture:
+## 本地 CA 信任
 
-::: code-group
-
-```sh [macOS (arm64)]
-# Download the binary
-curl -L https://github.com/stacksjs/rpx/releases/download/v0.9.1/rpx-darwin-arm64 -o rpx
-
-# Make it executable
-chmod +x rpx
-
-# Move it to your PATH
-mv rpx /usr/local/bin/rpx
-```
-
-```sh [macOS (x64)]
-# Download the binary
-curl -L https://github.com/stacksjs/rpx/releases/download/v0.9.1/rpx-darwin-x64 -o rpx
-
-# Make it executable
-chmod +x rpx
-
-# Move it to your PATH
-mv rpx /usr/local/bin/rpx
-```
-
-```sh [Linux (arm64)]
-# Download the binary
-curl -L https://github.com/stacksjs/rpx/releases/download/v0.9.1/rpx-linux-arm64 -o rpx
-
-# Make it executable
-chmod +x rpx
-
-# Move it to your PATH
-mv rpx /usr/local/bin/rpx
-```
-
-```sh [Linux (x64)]
-# Download the binary
-curl -L https://github.com/stacksjs/rpx/releases/download/v0.9.1/rpx-linux-x64 -o rpx
-
-# Make it executable
-chmod +x rpx
-
-# Move it to your PATH
-mv rpx /usr/local/bin/rpx
-```
-
-```sh [Windows (x64)]
-# Download the binary
-curl -L https://github.com/stacksjs/rpx/releases/download/v0.9.1/rpx-windows-x64.exe -o rpx.exe
-
-# Move it to your PATH (adjust the path as needed)
-move rpx.exe C:\Windows\System32\rpx.exe
-```
-
-::: tip
-You can also find the `rpx` binaries in GitHub [releases](https://github.com/stacksjs/rpx/releases).
-:::
+首次启动 daemon 或 gateway 时会在 `~/.stacks/ssl/`（可用 `RPX_SSL_DIR` 覆盖）生成
+`rpx-root-ca.crt` 与 `rpx-root-ca.key`。Dashboard 提供 `/ca.crt` 下载；也可运行
+`bash scripts/trust-cert.sh` 导入系统信任库。

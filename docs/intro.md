@@ -1,102 +1,12 @@
-<p align="center"><img src="https://github.com/stacksjs/rpx/blob/main/.github/art/cover.jpg?raw=true" alt="Social Card of this repo"></p>
+# 简介
 
-# A Better Developer Experience
+rpx 是面向本地开发与轻量生产入口的反向代理工具，Rust 版本提供单二进制 CLI：
 
-> A zero-config reverse proxy for local development with SSL support, custom domains, and more.
+- 本地根 CA 与按 SNI 动态签发的 HTTPS 证书；
+- 共享 80/443 网关与按服务分配的专用 listener；
+- 受管开发进程的按需启动、空闲休眠与日志采集；
+- 静态站点、SPA、路径重写、Basic Auth、重定向、WebSocket；
+- 生产 gateway 的 fragment 合并、真实证书加载、ACME challenge 与 Origin Guard。
 
-## Features
-
-- Simple, lightweight Reverse Proxy
-- Custom Domains _(with wildcard support)_
-- Zero-Config Setup
-- SSL Support _(HTTPS by default)_
-- Auto HTTP-to-HTTPS Redirection
-- Self `/etc/hosts` Management
-- Bun Plugin for seamless integration
-
-## Usage Options
-
-### CLI
-
-```bash
-# Simple usage
-rpx --from localhost:3000 --to my-app.test
-
-# With HTTPS (enabled by default)
-rpx --from localhost:5173 --to my-app.test --https
-```
-
-### Library
-
-```typescript
-import { startProxy } from '@vuact/rpx'
-
-startProxy({
-  from: 'localhost:3000',
-  to: 'my-app.test',
-  https: true
-})
-```
-
-### Bun Plugin
-
-```typescript
-import rpxPlugin from 'bun-plugin-rpx'
-
-export default {
-  plugins: [
-    rpxPlugin({
-      domain: 'my-app.test', // Optional, uses package.json name if not specified
-      https: true // Optional, default is true
-    })
-  ]
-}
-```
-
-## Changelog
-
-Please see our [releases](https://github.com/stacksjs/stacks/releases) page for more information on what has changed recently.
-
-## Stargazers
-
-[![Stargazers](https://starchart.cc/stacksjs/rpx.svg?variant=adaptive)](https://starchart.cc/stacksjs/rpx)
-
-## Contributing
-
-Please review the [Contributing Guide](https://github.com/stacksjs/contributing) for details.
-
-## Community
-
-For help, discussion about best practices, or any other conversation that would benefit from being searchable:
-
-[Discussions on GitHub](https://github.com/stacksjs/stacks/discussions)
-
-For casual chit-chat with others using this package:
-
-[Join the Stacks Discord Server](https://stacksjs.com/discord)
-
-## Postcardware
-
-Two things are true: Stacks OSS will always stay open-source, and we do love to receive postcards from wherever Stacks is used! 🌍 _We also publish them on our website. And thank you, Spatie_
-
-Our address: Stacks.js, 12665 Village Ln #2306, Playa Vista, CA 90094
-
-## Sponsors
-
-We would like to extend our thanks to the following sponsors for funding Stacks development. If you are interested in becoming a sponsor, please reach out to us.
-
-- [JetBrains](https://www.jetbrains.com/)
-- [The Solana Foundation](https://solana.com/)
-
-## Credits
-
-- [Chris Breuer](https://github.com/chrisbbreuer)
-- [All Contributors](https://github.com/stacksjs/rpx/graphs/contributors)
-
-## License
-
-The MIT License (MIT). Please see [LICENSE](https://github.com/stacksjs/stacks/tree/main/LICENSE.md) for more information.
-
-Made with 💙
-
-<!-- Badges -->
+配置文件主格式为 YAML（`rpx.config.yaml`），同时通过系统 Node 兼容旧版 `rpx.config.ts`。
+旧版 TS/Zig 实现以及 Vite/Bun 插件已移除。

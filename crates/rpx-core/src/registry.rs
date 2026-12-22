@@ -1,5 +1,9 @@
-//! Registry record identity and validation shared with disk compatibility code.
+//! Registry records, identity claims and selection helpers compatible with the
+//! legacy `registry.d/<uid>.json` format.
 
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::CwdKeyValue;
@@ -8,6 +12,19 @@ use crate::config::CwdKeyValue;
 #[must_use]
 pub fn is_service_uid(uid: &str) -> bool {
     uid.len() == 32 && uid.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Generate a random 32-character lowercase hex service uid.
+#[must_use]
+pub fn generate_service_uid() -> String {
+    let mut bytes = [0u8; 16];
+    let _ = getrandom::fill(&mut bytes);
+    let mut out = String::with_capacity(32);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 /// Minimal identity fields needed to resolve config sites against the registry.
@@ -49,4 +66,384 @@ pub fn parse_registry_identity(value: &Value) -> Option<RegistryRecordIdentity> 
         cwd_key,
         listen: object.get("listen").cloned(),
     })
+}
+
+/// Listener configuration persisted on a service record.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ListenerConfig {
+    /// Listener protocol (`http` or `https`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    /// Bind address or `auto`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// Port, `auto` or `upstream`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<Value>,
+    /// Resolved bind address at runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_address: Option<String>,
+    /// Resolved port at runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_port: Option<u16>,
+    /// Loopback sibling address at runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_address: Option<String>,
+}
+
+/// `listen` may be `false` or a listener object.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum ListenValue {
+    /// `false` disables listeners.
+    Disabled(bool),
+    /// Listener config object.
+    Listener(ListenerConfig),
+}
+
+/// Persistent service record (`registry.d/<uid>.json`).
+///
+/// Unknown future/legacy fields are preserved via `extra` so a round-trip
+/// through the Rust implementation never loses data written by another version.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistentServiceRecord {
+    /// 32-char hex uid.
+    pub uid: String,
+    /// `managed` or `static`.
+    pub kind: String,
+    /// `persistent` or `ephemeral`.
+    pub persistence: String,
+    /// Optional stable alias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Public hostname.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// Canonical project cwd.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Canonical-cwd marker (string or explicit null).
+    #[serde(default, skip_serializing_if = "CwdKeyValue::is_unset")]
+    pub cwd_key: CwdKeyValue,
+    /// Upstream address for static routes (e.g. `localhost:3000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Trimmed request path prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Path rewrites.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_rewrites: Option<Vec<Value>>,
+    /// Static clean-urls option.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clean_urls: Option<bool>,
+    /// Static change-origin option.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_origin: Option<bool>,
+    /// Image transform option.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imgx: Option<Value>,
+    /// Redirect target or route config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect: Option<Value>,
+    /// Scan option.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan: Option<Value>,
+    /// Static root/config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#static: Option<Value>,
+    /// Basic auth config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<Value>,
+    /// Load balancer config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_balancer: Option<Value>,
+    /// Managed command argv.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
+    /// Service type (`web` or `api`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_type: Option<String>,
+    /// Extra process environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<BTreeMap<String, String>>,
+    /// Idle timeout in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_ms: Option<u64>,
+    /// cwd-check override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_cwd_on_idle: Option<bool>,
+    /// Fixed upstream port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_port: Option<u16>,
+    /// Managed route templates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routes: Option<Vec<Value>>,
+    /// Whether the command registers its own routes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_registers: Option<bool>,
+    /// Dedicated listener or `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<ListenValue>,
+    /// Starting port for automatic listener allocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_port_start: Option<u16>,
+    /// Runtime process id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// Sleeping-since timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleeping_since_at: Option<String>,
+    /// Definition generation.
+    pub generation: u64,
+    /// ISO creation timestamp.
+    pub created_at: String,
+    /// Pending replacement (blue/green update).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_replacement: Option<Value>,
+    /// Resolved dependencies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depends_on: Option<Vec<Value>>,
+    /// Dependency selectors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depends_on_selector: Option<Vec<Value>>,
+    /// Unknown or legacy fields preserved verbatim.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, Value>,
+}
+
+impl PersistentServiceRecord {
+    /// Construct a new managed record for a command.
+    #[must_use]
+    pub fn new_managed(uid: String, cwd: String, command: Vec<String>, created_at: String) -> Self {
+        Self {
+            uid,
+            kind: "managed".to_owned(),
+            persistence: "persistent".to_owned(),
+            id: None,
+            to: None,
+            cwd: Some(cwd),
+            cwd_key: CwdKeyValue::Unset,
+            from: None,
+            path: None,
+            path_rewrites: None,
+            clean_urls: None,
+            change_origin: None,
+            imgx: None,
+            redirect: None,
+            scan: None,
+            r#static: None,
+            auth: None,
+            load_balancer: None,
+            command: Some(command),
+            service_type: Some("web".to_owned()),
+            env: None,
+            idle_timeout_ms: None,
+            check_cwd_on_idle: None,
+            upstream_port: None,
+            routes: None,
+            self_registers: None,
+            listen: None,
+            listen_port_start: None,
+            pid: None,
+            sleeping_since_at: None,
+            generation: 1,
+            created_at,
+            pending_replacement: None,
+            depends_on: None,
+            depends_on_selector: None,
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    /// Whether this is a persistent managed definition.
+    #[must_use]
+    pub fn is_persistent_managed(&self) -> bool {
+        self.kind == "managed" && self.persistence == "persistent"
+    }
+
+    /// Convert the record to the identity shape used by config resolution.
+    #[must_use]
+    pub fn identity(&self) -> Option<RegistryRecordIdentity> {
+        if !is_service_uid(&self.uid) {
+            return None;
+        }
+        let listen = self.listen.as_ref().and_then(|value| serde_json::to_value(value).ok());
+        Some(RegistryRecordIdentity {
+            uid: self.uid.clone(),
+            id: self.id.clone(),
+            to: self.to.clone(),
+            cwd: self.cwd.clone(),
+            cwd_key: self.cwd_key.clone(),
+            listen,
+        })
+    }
+
+    /// Whether the record owns a claim overlapping `other`.
+    #[must_use]
+    pub fn conflicts_with(&self, other: &Self) -> bool {
+        if self.uid == other.uid {
+            return false;
+        }
+        if self.id.is_some() && self.id == other.id {
+            return true;
+        }
+        if let (Some(left), Some(right)) = (&self.to, &other.to)
+            && left.eq_ignore_ascii_case(right)
+        {
+            return true;
+        }
+        if self.cwd.is_some()
+            && self.cwd == other.cwd
+            && self.cwd_key.is_set()
+            && self.cwd_key == other.cwd_key
+        {
+            return true;
+        }
+        if let (Some(ListenValue::Listener(left)), Some(ListenValue::Listener(right))) =
+            (&self.listen, &other.listen)
+            && left.resolved_address.is_some()
+            && left.resolved_port.is_some()
+            && left.resolved_address == right.resolved_address
+            && left.resolved_port == right.resolved_port
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Effective route hostname, if any.
+    #[must_use]
+    pub fn hostname(&self) -> Option<&str> {
+        self.to.as_deref()
+    }
+}
+
+/// Match a selector against a record (exact uid, unique uid prefix, id,
+/// hostname, resolved port, or cwd suffix).
+#[must_use]
+pub fn record_matches_selector(record: &PersistentServiceRecord, selector: &str) -> bool {
+    let selector = selector.trim();
+    if selector.is_empty() {
+        return false;
+    }
+    if record.uid == selector {
+        return true;
+    }
+    if selector.len() >= 4
+        && selector.len() < 32
+        && selector.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && record.uid.starts_with(selector)
+    {
+        return true;
+    }
+    if record.id.as_deref().is_some_and(|id| id == selector) {
+        return true;
+    }
+    if record.to.as_deref().is_some_and(|host| host.eq_ignore_ascii_case(selector)) {
+        return true;
+    }
+    if let Some(cwd) = &record.cwd
+        && (cwd == selector || cwd.ends_with(selector))
+    {
+        return true;
+    }
+    if let Some(ListenValue::Listener(listen)) = &record.listen {
+        let port_text = selector.strip_prefix(':').unwrap_or(selector);
+        if let Ok(port) = port_text.parse::<u16>()
+            && listen.resolved_port == Some(port)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve one selector against records.
+///
+/// # Errors
+///
+/// Returns a human-readable error when the selector matches zero or multiple records.
+pub fn select_record<'a>(
+    records: &'a [PersistentServiceRecord],
+    selector: &str,
+) -> Result<&'a PersistentServiceRecord, String> {
+    let selector = selector.trim();
+    if selector.is_empty() {
+        return Err("service selector is empty".to_owned());
+    }
+    let exact: Vec<&PersistentServiceRecord> = records
+        .iter()
+        .filter(|record| {
+            record.uid == selector
+                || record.id.as_deref() == Some(selector)
+                || record.to.as_deref().is_some_and(|host| host.eq_ignore_ascii_case(selector))
+        })
+        .collect();
+    if exact.len() == 1 {
+        return Ok(exact[0]);
+    }
+    if exact.len() > 1 {
+        return Err(format!("selector {selector:?} matches multiple services; pass --uid"));
+    }
+    let prefixed: Vec<&PersistentServiceRecord> =
+        records.iter().filter(|record| record_matches_selector(record, selector)).collect();
+    match prefixed.len() {
+        0 => Err(format!("no service matches selector {selector:?}")),
+        1 => Ok(prefixed[0]),
+        count => Err(format!("selector {selector:?} is ambiguous ({count} matches)")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(uid: &str, host: &str) -> PersistentServiceRecord {
+        let mut record = PersistentServiceRecord::new_managed(
+            uid.to_owned(),
+            "/tmp/app".to_owned(),
+            vec!["npm".to_owned(), "run".to_owned(), "dev".to_owned()],
+            "2026-12-22T00:00:00.000Z".to_owned(),
+        );
+        record.to = Some(host.to_owned());
+        record
+    }
+
+    #[test]
+    fn uid_generation_is_valid() {
+        let uid = generate_service_uid();
+        assert!(is_service_uid(&uid));
+        assert!(!is_service_uid("ABC"));
+    }
+
+    #[test]
+    fn record_roundtrip_preserves_unknown_fields() {
+        let mut original = record("0123456789abcdef0123456789abcdef", "app.test");
+        original.extra.insert("legacyFutureField".to_owned(), Value::Bool(true));
+        let json = serde_json::to_value(&original).expect("serialize");
+        let parsed: PersistentServiceRecord = serde_json::from_value(json).expect("parse");
+        assert!(parsed.extra.contains_key("legacyFutureField"));
+        assert_eq!(parsed.generation, 1);
+    }
+
+    #[test]
+    fn selector_matches_uid_prefix_id_host_port_cwd() {
+        let mut one = record("abcdef0123456789abcdef0123456789", "app.test");
+        one.id = Some("api".to_owned());
+        one.listen = Some(ListenValue::Listener(ListenerConfig {
+            resolved_address: Some("127.0.0.1".to_owned()),
+            resolved_port: Some(9001),
+            ..ListenerConfig::default()
+        }));
+        let records = vec![one];
+        assert_eq!(select_record(&records, "api").expect("id").uid, records[0].uid);
+        assert_eq!(select_record(&records, "app.test").expect("host").uid, records[0].uid);
+        assert_eq!(select_record(&records, "abcdef01").expect("uid prefix").uid, records[0].uid);
+        assert_eq!(select_record(&records, ":9001").expect("port").uid, records[0].uid);
+        assert_eq!(select_record(&records, "/tmp/app").expect("cwd").uid, records[0].uid);
+        assert!(select_record(&records, "missing").is_err());
+    }
 }

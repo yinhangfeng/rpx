@@ -1,0 +1,683 @@
+//! Service process supervisor and runtime state.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use rpx_core::registry::{ListenValue, PersistentServiceRecord};
+use serde_json::{Value, json};
+use tokio::io::AsyncBufReadExt as _;
+use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
+
+use crate::registry_store::{now_iso, read_registry_records, write_registry_record};
+use crate::tls::LocalCa;
+
+/// Default start of auto-allocated upstream ports.
+pub(crate) const DEFAULT_PORT_SCAN_START: u16 = 3000;
+
+/// Shared daemon runtime.
+#[allow(dead_code)]
+pub(crate) struct Runtime {
+    /// State directory.
+    pub rpx_dir: PathBuf,
+    /// Registry directory.
+    pub registry_dir: PathBuf,
+    /// Shared TLS directory.
+    pub ssl_dir: PathBuf,
+    /// Bind host for shared gateway.
+    pub hostname: String,
+    /// Shared HTTP port (0 disabled).
+    pub http_port: u16,
+    /// Shared HTTPS port (0 disabled).
+    pub https_port: u16,
+    /// Starting port for allocation.
+    pub listen_port_start: u16,
+    /// Max service startup readiness wait in ms.
+    pub startup_timeout_ms: u64,
+    /// Verbose logging.
+    pub verbose: bool,
+    /// On-demand service mode.
+    pub on_demand: bool,
+    services: Mutex<HashMap<String, RunningService>>,
+    connections: Mutex<HashMap<String, Arc<AtomicU64>>>,
+    last_activity: Mutex<HashMap<String, Arc<StdMutex<Instant>>>>,
+    start_gate: Mutex<()>,
+    port_cursor: AtomicUsize,
+    round_robin: AtomicUsize,
+    /// Shared local CA.
+    pub ca: LocalCa,
+    /// Daemon log sink.
+    pub log: Arc<LogSink>,
+}
+
+#[allow(dead_code)]
+struct RunningService {
+    child: Child,
+    port: u16,
+    started_at: Instant,
+    active: Arc<AtomicU64>,
+    log_tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+/// Public status view for one service.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ServiceStatus {
+    /// Service uid.
+    pub uid: String,
+    /// Public state (`running`, `sleeping`, `stopped`).
+    pub state: String,
+    /// Process id.
+    pub pid: Option<u32>,
+    /// Allocated upstream port.
+    pub port: Option<u16>,
+    /// Active proxied connections.
+    pub active_connections: u64,
+    /// Uptime seconds.
+    pub uptime_seconds: u64,
+}
+
+/// Append-only log sink with 3-generation 5 MiB rotation.
+pub(crate) struct LogSink {
+    path: PathBuf,
+    lock: StdMutex<()>,
+}
+
+const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
+impl LogSink {
+    /// Create a log sink at `path`.
+    #[must_use]
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path, lock: StdMutex::new(()) }
+    }
+
+    /// Append a line, rotating at 5 MiB.
+    pub(crate) fn write_line(&self, line: &str) {
+        let _guard = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let size = std::fs::metadata(&self.path).map_or(0, |meta| meta.len());
+        if size >= MAX_LOG_BYTES {
+            let _ = std::fs::rename(
+                self.path.with_extension("log.2"),
+                self.path.with_extension("log.3"),
+            );
+            let _ = std::fs::rename(
+                self.path.with_extension("log.1"),
+                self.path.with_extension("log.2"),
+            );
+            let _ = std::fs::rename(&self.path, self.path.with_extension("log.1"));
+        }
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&self.path)
+        {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+}
+
+impl Runtime {
+    /// Create a runtime, ensuring the shared CA exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the CA cannot be loaded or generated.
+    pub(crate) fn new(
+        rpx_dir: PathBuf,
+        registry_dir: PathBuf,
+        ssl_dir: PathBuf,
+        hostname: String,
+        http_port: u16,
+        https_port: u16,
+        listen_port_start: u16,
+        startup_timeout_ms: u64,
+        verbose: bool,
+        on_demand: bool,
+    ) -> Result<Arc<Self>> {
+        std::fs::create_dir_all(&rpx_dir)
+            .with_context(|| format!("failed to create {}", rpx_dir.display()))?;
+        std::fs::create_dir_all(&registry_dir)
+            .with_context(|| format!("failed to create {}", registry_dir.display()))?;
+        let ca = crate::tls::load_or_create_shared_ca(&ssl_dir, &rpx_dir)?;
+        let log = Arc::new(LogSink::new(rpx_dir.join("daemon.log")));
+        Ok(Arc::new(Self {
+            rpx_dir,
+            registry_dir,
+            ssl_dir,
+            hostname,
+            http_port,
+            https_port,
+            listen_port_start: if listen_port_start == 0 {
+                DEFAULT_PORT_SCAN_START
+            } else {
+                listen_port_start
+            },
+            startup_timeout_ms,
+            verbose,
+            on_demand,
+            services: Mutex::new(HashMap::new()),
+            connections: Mutex::new(HashMap::new()),
+            last_activity: Mutex::new(HashMap::new()),
+            start_gate: Mutex::new(()),
+            port_cursor: AtomicUsize::new(0),
+            round_robin: AtomicUsize::new(0),
+            ca,
+            log,
+        }))
+    }
+
+    /// Log a daemon message with UTC timestamp.
+    pub(crate) fn log(&self, message: impl AsRef<str>) {
+        let line = format!("[{}] {}", now_iso(), message.as_ref());
+        if self.verbose {
+            eprintln!("{line}");
+        }
+        self.log.write_line(&line);
+    }
+
+    /// Load registry records.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the registry directory cannot be read.
+    pub(crate) fn records(&self) -> Result<Vec<PersistentServiceRecord>> {
+        read_registry_records(&self.registry_dir)
+    }
+
+    /// Next round-robin index.
+    pub(crate) fn next_round_robin(&self, len: usize) -> usize {
+        if len == 0 {
+            return 0;
+        }
+        self.round_robin.fetch_add(1, Ordering::Relaxed) % len
+    }
+
+    /// Track a request connection for a service; decrements on drop.
+    pub(crate) async fn track_connection(self: &Arc<Self>, uid: &str) -> ConnectionGuard {
+        let counter = {
+            let mut connections = self.connections.lock().await;
+            Arc::clone(
+                connections.entry(uid.to_owned()).or_insert_with(|| Arc::new(AtomicU64::new(0))),
+            )
+        };
+        let last_activity = {
+            let mut activity = self.last_activity.lock().await;
+            let entry = Arc::clone(
+                activity
+                    .entry(uid.to_owned())
+                    .or_insert_with(|| Arc::new(StdMutex::new(Instant::now()))),
+            );
+            if let Ok(mut instant) = entry.lock() {
+                *instant = Instant::now();
+            }
+            entry
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        ConnectionGuard { counter, last_activity }
+    }
+
+    /// Stop managed services whose idle timeout has elapsed with no activity.
+    pub(crate) async fn reap_idle_services(&self) {
+        let records = self.records().unwrap_or_default();
+        let now = Instant::now();
+        let mut candidates = Vec::new();
+        {
+            let services = self.services.lock().await;
+            let activity = self.last_activity.lock().await;
+            for (uid, running) in services.iter() {
+                if running.active.load(Ordering::Relaxed) > 0 {
+                    continue;
+                }
+                let timeout_ms = records
+                    .iter()
+                    .find(|record| record.uid == *uid)
+                    .and_then(|record| record.idle_timeout_ms)
+                    .unwrap_or(rpx_core::config::DEFAULT_IDLE_TIMEOUT_MS);
+                if timeout_ms == 0 {
+                    continue;
+                }
+                let last = activity
+                    .get(uid)
+                    .and_then(|entry| entry.lock().ok().map(|instant| *instant))
+                    .unwrap_or(running.started_at);
+                if now.duration_since(last) >= Duration::from_millis(timeout_ms) {
+                    candidates.push(uid.clone());
+                }
+            }
+        }
+        for uid in candidates {
+            let _ = self.stop_service(&uid).await;
+        }
+        // Reap managed services whose process exited on its own.
+        let mut exited = Vec::new();
+        {
+            let mut services = self.services.lock().await;
+            let mut dead = Vec::new();
+            for (uid, running) in services.iter_mut() {
+                if let Ok(Some(_)) = running.child.try_wait() {
+                    dead.push(uid.clone());
+                }
+            }
+            for uid in dead {
+                if let Some(running) = services.remove(&uid) {
+                    for task in running.log_tasks {
+                        task.abort();
+                    }
+                    exited.push(uid);
+                }
+            }
+        }
+        for uid in exited {
+            self.update_record_runtime(&uid, None, Some(now_iso())).await;
+            self.log(format!("service {uid} exited; marked sleeping"));
+        }
+    }
+
+    /// List runtime status for every registered service.
+    pub(crate) async fn statuses(&self) -> Vec<ServiceStatus> {
+        let records = self.records().unwrap_or_default();
+        let services = self.services.lock().await;
+        let connections = self.connections.lock().await;
+        records
+            .iter()
+            .map(|record| {
+                let active = connections
+                    .get(&record.uid)
+                    .map_or(0, |counter| counter.load(Ordering::Relaxed));
+                if let Some(running) = services.get(&record.uid) {
+                    ServiceStatus {
+                        uid: record.uid.clone(),
+                        state: "running".to_owned(),
+                        pid: running.child.id(),
+                        port: Some(running.port),
+                        active_connections: active,
+                        uptime_seconds: running.started_at.elapsed().as_secs(),
+                    }
+                } else {
+                    let state = if record.kind == "static" {
+                        "active".to_owned()
+                    } else if record.persistence == "persistent"
+                        || record.sleeping_since_at.is_some()
+                    {
+                        "sleeping".to_owned()
+                    } else {
+                        "stopped".to_owned()
+                    };
+                    ServiceStatus {
+                        uid: record.uid.clone(),
+                        state,
+                        pid: None,
+                        port: None,
+                        active_connections: active,
+                        uptime_seconds: 0,
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// Stop a service process and mark its record sleeping.
+    pub(crate) async fn stop_service(&self, uid: &str) -> Result<bool> {
+        let running = self.services.lock().await.remove(uid);
+        let Some(mut running) = running else {
+            return Ok(false);
+        };
+        terminate_child(&mut running.child).await;
+        for task in running.log_tasks {
+            task.abort();
+        }
+        self.update_record_runtime(uid, None, Some(now_iso())).await;
+        self.log(format!("stopped service {uid}"));
+        Ok(true)
+    }
+
+    /// Stop every running service.
+    pub(crate) async fn stop_all(&self) {
+        let uids: Vec<String> = self.services.lock().await.keys().cloned().collect();
+        for uid in uids {
+            let _ = self.stop_service(&uid).await;
+        }
+    }
+
+    async fn update_record_runtime(
+        &self,
+        uid: &str,
+        pid: Option<u32>,
+        sleeping_since_at: Option<String>,
+    ) {
+        let records = self.records().unwrap_or_default();
+        let Some(mut record) = records.into_iter().find(|record| record.uid == uid) else {
+            return;
+        };
+        record.pid = pid;
+        record.sleeping_since_at = sleeping_since_at;
+        let _ = write_registry_record(&self.registry_dir, &record);
+    }
+
+    /// Ensure the record's process is running and return its upstream port.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when spawning or readiness waiting fails.
+    pub(crate) async fn ensure_started(&self, record: &PersistentServiceRecord) -> Result<u16> {
+        if record.kind == "static" {
+            return Ok(record.upstream_port.unwrap_or(0));
+        }
+        let _gate = self.start_gate.lock().await;
+        if let Some(port) = self.living_port(&record.uid).await {
+            return Ok(port);
+        }
+        // Refresh record from disk to pick up env/command updates.
+        let latest = self
+            .records()
+            .ok()
+            .and_then(|records| records.into_iter().find(|item| item.uid == record.uid))
+            .unwrap_or_else(|| record.clone());
+        let Some(command) = latest.command.as_ref().filter(|command| !command.is_empty()) else {
+            bail!("service {} has no command", latest.uid);
+        };
+        let Some(cwd) = latest.cwd.as_deref().filter(|cwd| !cwd.is_empty()) else {
+            bail!("service {} has no cwd", latest.uid);
+        };
+        if !Path::new(cwd).is_dir() {
+            bail!("service {} cwd does not exist: {cwd}", latest.uid);
+        }
+        let port = self.allocate_port(latest.upstream_port).await?;
+        let mut process = if command.len() == 1 && command[0].contains(' ') {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(&command[0]);
+            cmd
+        } else {
+            let mut cmd = Command::new(&command[0]);
+            cmd.args(&command[1..]);
+            cmd
+        };
+        process
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .env("PORT", port.to_string())
+            .env("RPX_PORT", port.to_string())
+            .env("RPX_SERVICE_UID", &latest.uid)
+            .kill_on_drop(false);
+        if let Some(env) = &latest.env {
+            for (key, value) in env {
+                process.env(key, render_env_template(value, &latest));
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            process.as_std_mut().process_group(0);
+        }
+        let mut child = process.spawn().with_context(|| {
+            format!("failed to spawn service {} ({})", latest.uid, command.join(" "))
+        })?;
+        let pid = child.id();
+        let site_log = self.rpx_dir.join("sites").join(format!("{}.log", latest.uid));
+        if let Some(parent) = site_log.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut log_tasks = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            log_tasks.push(spawn_log_reader(stdout, site_log.clone(), "out"));
+        }
+        if let Some(stderr) = child.stderr.take() {
+            log_tasks.push(spawn_log_reader(stderr, site_log.clone(), "err"));
+        }
+        let active = Arc::new(AtomicU64::new(0));
+        let timeout = Duration::from_millis(self.startup_timeout_ms.max(1000));
+        let deadline = Instant::now() + timeout;
+        let mut ready = false;
+        loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                let tail = tail_file(&site_log, 20);
+                for task in &log_tasks {
+                    task.abort();
+                }
+                bail!(
+                    "service {} exited before becoming ready ({status}){}",
+                    latest.uid,
+                    if tail.is_empty() { String::new() } else { format!(":\n{tail}") }
+                );
+            }
+            if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                ready = true;
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if !ready {
+            terminate_child(&mut child).await;
+            for task in &log_tasks {
+                task.abort();
+            }
+            let tail = tail_file(&site_log, 20);
+            bail!(
+                "service {} did not listen on port {port} within {}ms{}",
+                latest.uid,
+                timeout.as_millis(),
+                if tail.is_empty() { String::new() } else { format!(":\n{tail}") }
+            );
+        }
+        {
+            let mut services = self.services.lock().await;
+            services.insert(
+                latest.uid.clone(),
+                RunningService {
+                    child,
+                    port,
+                    started_at: Instant::now(),
+                    active: Arc::clone(&active),
+                    log_tasks,
+                },
+            );
+        }
+        {
+            let mut connections = self.connections.lock().await;
+            connections.insert(latest.uid.clone(), active);
+        }
+        self.update_record_runtime(&latest.uid, pid, None).await;
+        self.log(format!("started service {} pid={pid:?} port={port}", latest.uid));
+        Ok(port)
+    }
+
+    async fn living_port(&self, uid: &str) -> Option<u16> {
+        let mut services = self.services.lock().await;
+        if let Some(running) = services.get_mut(uid) {
+            match running.child.try_wait() {
+                Ok(Some(_)) => {
+                    services.remove(uid);
+                    None
+                }
+                _ => Some(running.port),
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Resolve upstream port for a record, starting managed processes if needed.
+    pub(crate) async fn upstream_port(&self, record: &PersistentServiceRecord) -> Result<u16> {
+        if let Some(port) = record.upstream_port {
+            return Ok(port);
+        }
+        if record.kind == "managed" {
+            return self.ensure_started(record).await;
+        }
+        let Some(from) = record.from.as_deref() else {
+            bail!("service {} has no upstream", record.uid);
+        };
+        parse_upstream_port(from)
+            .ok_or_else(|| anyhow::anyhow!("invalid upstream address {from:?}"))
+    }
+
+    async fn allocate_port(&self, fixed: Option<u16>) -> Result<u16> {
+        if let Some(port) = fixed {
+            return Ok(port);
+        }
+        let start = self.listen_port_start;
+        for attempt in 0..200u16 {
+            let offset = self.port_cursor.fetch_add(1, Ordering::Relaxed);
+            let candidate = start.saturating_add((offset % 200) as u16).saturating_add(attempt);
+            let port = if candidate < 1024 { DEFAULT_PORT_SCAN_START } else { candidate };
+            if tokio::net::TcpListener::bind(("127.0.0.1", port)).await.is_ok() {
+                return Ok(port);
+            }
+        }
+        // Fallback: OS-assigned ephemeral port probe.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        Ok(listener.local_addr()?.port())
+    }
+}
+
+fn render_env_template(value: &str, record: &PersistentServiceRecord) -> String {
+    let mut out = value.to_owned();
+    if let Some(port) = record.upstream_port {
+        out = out
+            .replace("${upstreamPort}", &port.to_string())
+            .replace("{{upstreamPort}}", &port.to_string());
+    }
+    if let Some(uid) = Some(record.uid.as_str()) {
+        out = out.replace("${uid}", uid).replace("{{uid}}", uid);
+    }
+    if let Some(cwd) = record.cwd.as_deref() {
+        out = out.replace("${cwd}", cwd).replace("{{cwd}}", cwd);
+    }
+    out
+}
+
+fn parse_upstream_port(from: &str) -> Option<u16> {
+    let trimmed = from.split('/').next().unwrap_or(from);
+    let authority = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    authority.rsplit(':').next()?.parse::<u16>().ok()
+}
+
+fn spawn_log_reader(
+    stream: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+    path: PathBuf,
+    kind: &'static str,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut reader = tokio::io::BufReader::new(stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if let Some(parent) = path.parent() {
+                        let _ = tokio::fs::create_dir_all(parent).await;
+                    }
+                    use tokio::io::AsyncWriteExt as _;
+                    if let Ok(mut file) =
+                        tokio::fs::OpenOptions::new().create(true).append(true).open(&path).await
+                    {
+                        let _ = file.write_all(format!("[{kind}] {line}").as_bytes()).await;
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Read last `lines` lines of a file.
+#[must_use]
+pub(crate) fn tail_file(path: &Path, lines: usize) -> String {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let all: Vec<&str> = content.lines().collect();
+    let start = all.len().saturating_sub(lines);
+    all[start..].join("\n")
+}
+
+/// Terminate a child process group gracefully then forcefully.
+pub(crate) async fn terminate_child(child: &mut Child) {
+    if let Ok(Some(_)) = child.try_wait() {
+        return;
+    }
+    let pid = child.id();
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        let _ = std::process::Command::new("kill")
+            .arg("-TERM")
+            .arg(format!("-{pid}"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    if tokio::time::timeout(Duration::from_secs(3), child.wait()).await.is_ok() {
+        return;
+    }
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        let _ = std::process::Command::new("kill")
+            .arg("-KILL")
+            .arg(format!("-{pid}"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let _ = child.wait().await;
+}
+
+/// Connection guard decrementing the active connection counter.
+pub(crate) struct ConnectionGuard {
+    counter: Arc<AtomicU64>,
+    last_activity: Arc<StdMutex<Instant>>,
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Relaxed);
+        if let Ok(mut instant) = self.last_activity.lock() {
+            *instant = Instant::now();
+        }
+    }
+}
+
+/// Build a JSON record update helper for the dashboard.
+#[must_use]
+pub(crate) fn service_json(
+    record: &PersistentServiceRecord,
+    status: Option<&ServiceStatus>,
+) -> Value {
+    let mut value = serde_json::to_value(record).unwrap_or_else(|_| json!({}));
+    if let Some(status) = status
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert("state".to_owned(), Value::String(status.state.clone()));
+        object.insert("pid".to_owned(), status.pid.map_or(Value::Null, |pid| json!(pid)));
+        object.insert("activeConnections".to_owned(), json!(status.active_connections));
+        if let Some(port) = status.port {
+            object.insert("resolvedPort".to_owned(), json!(port));
+        }
+    }
+    value
+}
+
+/// Resolve listener config from a record.
+#[must_use]
+#[allow(dead_code)]
+pub(crate) fn record_listener(
+    record: &PersistentServiceRecord,
+) -> Option<&rpx_core::registry::ListenerConfig> {
+    match &record.listen {
+        Some(ListenValue::Listener(listener)) => Some(listener),
+        _ => None,
+    }
+}

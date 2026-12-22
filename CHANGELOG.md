@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.14.0-rust.0
+
+### Rust 全量重写
+
+- CLI、daemon、HTTP/HTTPS 代理、TLS/CA、runtime supervisor、control 协议、gateway 与 dashboard 全部由 Rust 实现。
+- 项目配置主格式改为 `rpx.config.yaml` / `rpx.config.yml`，保留通过系统 Node 执行 `rpx.config.ts` 的兼容路径。
+- 移除旧 TypeScript/Zig 实现、Vite/Bun 插件及相关 Bun 工具链。
+- 保持 registry、daemon state、control.d、CA、hosts、resolver、项目元数据与 dashboard 发布文件的旧版磁盘双向兼容。
+- 新增空闲休眠与访问唤醒、Gateway fragment 热刷新、ACME challenge、Origin Guard 与动态证书回退。
+- 构建、CI 与发布切换到 Cargo workspace、GitHub Release 与 npm 平台包。
+
 [Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.12.5...v0.13.0)
 
 ## ✨ Features
