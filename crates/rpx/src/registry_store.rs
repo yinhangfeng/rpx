@@ -161,6 +161,7 @@ pub(crate) fn acquire_registry_lock(
 }
 
 /// Held registry lock; removes the lock directory on drop.
+#[derive(Debug)]
 pub(crate) struct RegistryLock {
     dir: PathBuf,
 }
@@ -225,5 +226,141 @@ pub(crate) fn now_iso() -> String {
                 .map_or(0, |duration| duration.as_millis());
             format!("{millis}ms")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rpx_core::config::CwdKeyValue;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    fn record(uid: &str, to: &str) -> PersistentServiceRecord {
+        let mut record = PersistentServiceRecord::new_managed(
+            uid.to_owned(),
+            "/tmp".to_owned(),
+            vec!["true".to_owned()],
+            "now".to_owned(),
+        );
+        record.to = Some(to.to_owned());
+        record
+    }
+
+    #[test]
+    fn directory_helpers_match_layout() {
+        assert_eq!(registry_dir_for(Path::new("/state")), Path::new("/state/registry.d"));
+        assert!(
+            default_rpx_dir().ends_with(".stacks/rpx") || std::env::var_os("RPX_DIR").is_some()
+        );
+    }
+
+    #[test]
+    fn identity_reader_ignores_malformed_invalid_and_mismatched_files() {
+        let dir = TempDir::new().expect("tempdir");
+        assert_eq!(
+            read_registry_identities(&dir.path().join("missing")).expect("missing").len(),
+            0
+        );
+        let registry = dir.path().join("registry.d");
+        std::fs::create_dir(&registry).expect("mkdir");
+        let valid_a = "a".repeat(32);
+        let valid_b = "b".repeat(32);
+        std::fs::write(
+            registry.join(format!("{valid_b}.json")),
+            json!({"uid": valid_b, "to": "b.test", "cwdKey": "dev"}).to_string(),
+        )
+        .expect("write");
+        std::fs::write(
+            registry.join(format!("{valid_a}.json")),
+            json!({"uid": valid_a, "to": "a.test", "cwdKey": null, "listen": true}).to_string(),
+        )
+        .expect("write");
+        std::fs::write(registry.join(format!("{}.json", "c".repeat(32))), "{bad").expect("write");
+        std::fs::write(registry.join("not-a-uid.json"), "{}").expect("write");
+        std::fs::write(registry.join("readme.txt"), "ignored").expect("write");
+        std::fs::write(
+            registry.join(format!("{valid_a}.json.tmp")),
+            json!({"uid": valid_a}).to_string(),
+        )
+        .expect("write");
+        // mismatched filename/uid
+        std::fs::write(
+            registry.join(format!("{}.json", "d".repeat(32))),
+            json!({"uid": "e".repeat(32)}).to_string(),
+        )
+        .expect("write");
+        let identities = read_registry_identities(&registry).expect("read");
+        assert_eq!(identities.len(), 2);
+        assert_eq!(identities[0].uid, valid_a);
+        assert_eq!(identities[0].cwd_key, CwdKeyValue::Null);
+        assert_eq!(identities[0].listen, Some(Value::Bool(true)));
+        assert_eq!(identities[1].uid, valid_b);
+        assert_eq!(identities[1].cwd_key, CwdKeyValue::Named("dev".to_owned()));
+    }
+
+    #[test]
+    fn record_reader_parses_full_records_and_skips_bad_ones() {
+        let dir = TempDir::new().expect("tempdir");
+        let registry = dir.path().join("registry.d");
+        assert_eq!(read_registry_records(&registry).expect("missing").len(), 0);
+        std::fs::create_dir(&registry).expect("mkdir");
+        let uid = "1".repeat(32);
+        write_registry_record(&registry, &record(&uid, "one.test")).expect("write");
+        std::fs::write(registry.join(format!("{}.json", "2".repeat(32))), "{bad").expect("write");
+        let mut wrong = record(&"3".repeat(32), "three.test");
+        wrong.uid = "4".repeat(32);
+        std::fs::write(
+            registry.join(format!("{}.json", "3".repeat(32))),
+            serde_json::to_string(&wrong).expect("json"),
+        )
+        .expect("write");
+        let records = read_registry_records(&registry).expect("read");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].uid, uid);
+        assert_eq!(records[0].to.as_deref(), Some("one.test"));
+    }
+
+    #[test]
+    fn write_and_remove_validate_uid_and_report_presence() {
+        let dir = TempDir::new().expect("tempdir");
+        let registry = dir.path().join("registry.d");
+        assert!(write_registry_record(&registry, &record("bad", "x.test")).is_err());
+        let uid = "f".repeat(32);
+        write_registry_record(&registry, &record(&uid, "x.test")).expect("write");
+        assert!(registry.join(format!("{uid}.json")).is_file());
+        assert!(remove_registry_record(&registry, &uid).expect("remove"));
+        assert!(!remove_registry_record(&registry, &uid).expect("second"));
+        assert!(remove_registry_record(&registry, "bad").is_err());
+    }
+
+    #[test]
+    fn registry_lock_drops_stale_owner_and_times_out_on_live_owner() {
+        let dir = TempDir::new().expect("tempdir");
+        let registry = dir.path().join("registry.d");
+        let lock_dir = registry.join(".registry.lock");
+        std::fs::create_dir_all(&lock_dir).expect("mkdir");
+        std::fs::write(lock_dir.join("owner.pid"), "999999999\n").expect("owner");
+        let lock =
+            acquire_registry_lock(&registry, Duration::from_millis(100)).expect("stale lock");
+        assert!(lock_dir.is_dir());
+        std::fs::write(lock_dir.join("owner.pid"), format!("{}\n", std::process::id()))
+            .expect("owner");
+        // Our own lock is already held; a second waiter sees a live owner and times out.
+        let error =
+            acquire_registry_lock(&registry, Duration::from_millis(60)).expect_err("timeout");
+        assert!(error.to_string().contains("timed out waiting for registry lock"));
+        drop(lock);
+        assert!(!lock_dir.exists());
+    }
+
+    #[test]
+    fn pid_and_timestamp_helpers() {
+        assert!(!is_pid_alive(0));
+        assert!(is_pid_alive(std::process::id()));
+        assert!(!is_pid_alive(999_999_999));
+        let now = now_iso();
+        assert!(now.contains('T'));
+        assert!(now.len() >= 20);
     }
 }

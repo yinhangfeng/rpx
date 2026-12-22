@@ -772,4 +772,250 @@ mod tests {
             Some("[4,\"/cwd\",\"dev\"]".to_owned())
         );
     }
+
+    #[test]
+    fn parse_requires_object_and_site_entries() {
+        assert!(parse_project_config(&json!([])).is_err());
+        assert!(parse_project_config(&json!({"sites": [1]})).is_err());
+        let config = parse_project_config(&json!({"sites": [null]})).expect_err("null site");
+        assert!(config.to_string().contains("invalid config site"));
+        let config = parse_project_config(&json!({})).expect("default");
+        assert_eq!(config.sites.len(), 0);
+    }
+
+    #[test]
+    fn service_type_defaults_to_web_and_accepts_api() {
+        let sites = normalize(&json!({"sites": [
+            {"cwd": "./a", "command": "true"},
+            {"cwd": "./b", "command": "true", "serviceType": "api"}
+        ]}));
+        assert_eq!(sites[0].input.service_type, "web");
+        assert_eq!(sites[1].input.service_type, "api");
+        let error = normalize_project_config(
+            &parse_project_config(
+                &json!({"sites": [{"cwd": "./a", "command": "true", "serviceType": "worker"}]}),
+            )
+            .expect("parse"),
+            Path::new("/repo"),
+            &|p| Ok(p.to_path_buf()),
+        )
+        .expect_err("bad type");
+        assert!(error.to_string().contains("invalid managed service type"));
+    }
+
+    #[test]
+    fn hostnames_are_lowercased_and_trailing_dot_trimmed() {
+        let sites = normalize(
+            &json!({"sites": [{"cwd": "./a", "command": "true", "to": "API.Example.Test."}]}),
+        );
+        assert_eq!(sites[0].input.to.as_deref(), Some("api.example.test"));
+        for host in ["bad host", "-bad.test", "bad-.test", "a..test"] {
+            let parsed = parse_project_config(
+                &json!({"sites": [{"cwd": "./a", "command": "true", "to": host}]}),
+            )
+            .expect("parse");
+            assert!(
+                normalize_project_config(&parsed, Path::new("/repo"), &|p| Ok(p.to_path_buf()))
+                    .is_err(),
+                "host {host} must fail"
+            );
+        }
+    }
+
+    #[test]
+    fn commands_normalize_shell_and_argvs() {
+        let sites = normalize(&json!({"sites": [
+            {"cwd": "./a", "command": "pnpm dev"},
+            {"cwd": "./b", "command": ["node", "server.js"]}
+        ]}));
+        assert_eq!(sites[0].input.command, ["sh", "-c", "pnpm dev"]);
+        assert_eq!(sites[1].input.command, ["node", "server.js"]);
+        for command in [json!([]), json!(["", "arg"])] {
+            let parsed =
+                parse_project_config(&json!({"sites": [{"cwd": "./a", "command": command}]}))
+                    .expect("parse");
+            assert!(
+                normalize_project_config(&parsed, Path::new("/repo"), &|p| Ok(p.to_path_buf()))
+                    .is_err()
+            );
+        }
+        let parsed = parse_project_config(&json!({"sites": [{"cwd": "./a"}]})).expect("parse");
+        assert!(
+            normalize_project_config(&parsed, Path::new("/repo"), &|p| Ok(p.to_path_buf()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn cwd_resolution_supports_dir_alias_and_cwd_key_realpath() {
+        let sites = normalize(&json!({"sites": [
+            {"dir": "../a/./b", "command": "true"},
+            {"cwd": "/abs/./x/../y", "command": "true"}
+        ]}));
+        assert_eq!(sites[0].input.cwd, "/a/b");
+        assert_eq!(sites[1].input.cwd, "/abs/y");
+        let parsed = parse_project_config(&json!({"sites": [
+            {"cwd": "./a", "command": "true", "cwdKey": null}
+        ]}))
+        .expect("parse");
+        let normalized = normalize_project_config(&parsed, Path::new("/repo"), &|p| {
+            Ok(PathBuf::from("/real").join(p.file_name().expect("name")))
+        })
+        .expect("normalizes");
+        assert_eq!(normalized[0].input.cwd, "/real/a");
+        assert_eq!(normalized[0].input.cwd_key, CwdKeyValue::Null);
+        let parsed = parse_project_config(
+            &json!({"sites": [{"cwd": "./a", "command": "true", "cwdKey": "bad key"}]}),
+        )
+        .expect("parse");
+        assert!(
+            normalize_project_config(&parsed, Path::new("/repo"), &|p| Ok(p.to_path_buf()))
+                .is_err()
+        );
+        let parsed = parse_project_config(
+            &json!({"sites": [{"cwd": "./a", "command": "true", "cwdKey": null}]}),
+        )
+        .expect("parse");
+        let err =
+            normalize_project_config(&parsed, Path::new("/repo"), &|_| Err("miss".to_owned()))
+                .expect_err("realpath");
+        assert!(err.to_string().contains("failed to resolve realpath"));
+    }
+
+    #[test]
+    fn ids_are_validated() {
+        let parsed = parse_project_config(
+            &json!({"sites": [{"cwd": "./a", "command": "true", "id": "bad id"}]}),
+        )
+        .expect("parse");
+        assert!(
+            normalize_project_config(&parsed, Path::new("/repo"), &|p| Ok(p.to_path_buf()))
+                .is_err()
+        );
+        let sites = normalize(&json!({"sites": [{"cwd": "./a", "command": "true", "id": ""}]}));
+        assert_eq!(sites[0].input.id, None);
+        let sites =
+            normalize(&json!({"sites": [{"cwd": "./a", "command": "true", "id": "web_1.x-y"}]}));
+        assert_eq!(sites[0].input.id.as_deref(), Some("web_1.x-y"));
+    }
+
+    #[test]
+    fn listeners_default_to_loopback_https_auto_when_identity_free() {
+        let sites = normalize(&json!({"sites": [{"cwd": "./a", "command": "true"}]}));
+        let listen = sites[0].input.listen.as_ref().expect("listener");
+        assert_eq!(listen.protocol, "https");
+        assert_eq!(listen.address, "127.0.0.1");
+        assert_eq!(listen.port, Some(ListenPort::Keyword("auto".to_owned())));
+        assert_eq!(sites[0].input.listen_port_start, None);
+        let sites = normalize(
+            &json!({"sites": [{"cwd": "./a", "command": "true", "listen": {"protocol": "http", "port": 9001}}]}),
+        );
+        let listen = sites[0].input.listen.as_ref().expect("listener");
+        assert_eq!(listen.protocol, "http");
+        assert_eq!(listen.address, "127.0.0.1");
+        assert_eq!(listen.port, Some(ListenPort::Number(9001)));
+        assert_eq!(listen.resolved_address.as_deref(), Some("127.0.0.1"));
+        assert_eq!(listen.resolved_port, Some(9001));
+    }
+
+    #[test]
+    fn listener_rejects_invalid_combinations() {
+        for listen in [
+            json!(false),
+            json!(true),
+            json!({"port": "upstream"}),
+            json!({"port": "upstream", "address": "auto"}),
+        ] {
+            let parsed = parse_project_config(
+                &json!({"sites": [{"cwd": "./a", "command": "true", "listen": listen}]}),
+            )
+            .expect("parse");
+            assert!(
+                normalize_project_config(&parsed, Path::new("/repo"), &|p| Ok(p.to_path_buf()))
+                    .is_err()
+            );
+        }
+        let parsed = parse_project_config(&json!({"sites": [{"cwd": "./a", "command": "true", "to": "a.test", "listen": {"port": 9001}}]}))
+            .expect("parse");
+        let error = normalize_project_config(&parsed, Path::new("/repo"), &|p| Ok(p.to_path_buf()))
+            .expect_err("both");
+        assert!(error.to_string().contains("cannot set both `to` and `listen`"));
+        let sites = normalize(
+            &json!({"sites": [{"cwd": "./a", "command": "true", "listen": {"port": "upstream"}, "upstreamPort": 3001}]}),
+        );
+        let listen = sites[0].input.listen.as_ref().expect("listener");
+        assert_eq!(listen.address, "auto");
+    }
+
+    #[test]
+    fn listen_port_start_requires_auto_dedicated_listener() {
+        let sites = normalize(
+            &json!({"sites": [{"cwd": "./a", "command": "true", "listenPortStart": 8200}]}),
+        );
+        assert_eq!(sites[0].input.listen_port_start, Some(8200));
+        let sites = normalize(
+            &json!({"sites": [{"cwd": "./a", "command": "true", "listen": {"port": "auto"}, "listenPortStart": 1024}]}),
+        );
+        assert_eq!(sites[0].input.listen_port_start, Some(1024));
+        for site in [
+            json!({"cwd": "./a", "command": "true", "listenPortStart": 1023}),
+            json!({"cwd": "./a", "command": "true", "listenPortStart": 70000}),
+            json!({"cwd": "./a", "command": "true", "listenPortStart": 8200, "to": "a.test"}),
+            json!({"cwd": "./a", "command": "true", "listenPortStart": 8200, "listen": {"port": 9001}}),
+        ] {
+            let result = parse_project_config(&json!({"sites": [site]})).and_then(|parsed| {
+                normalize_project_config(&parsed, Path::new("/repo"), &|p| Ok(p.to_path_buf()))
+            });
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn conflict_validation_checks_id_hostname_cwd_key_and_listener() {
+        let duplicate_id = normalize(&json!({"sites": [
+            {"cwd": "./a", "command": "true", "id": "same"},
+            {"cwd": "./b", "command": "true", "id": "same"}
+        ]}));
+        assert!(validate_managed_site_conflicts(&duplicate_id).is_err());
+        let duplicate_host = normalize(&json!({"sites": [
+            {"cwd": "./a", "command": "true", "to": "API.test"},
+            {"cwd": "./b", "command": "true", "to": "api.test."}
+        ]}));
+        assert!(validate_managed_site_conflicts(&duplicate_host).is_err());
+        let same_cwd_different_key = normalize(&json!({"sites": [
+            {"cwd": "./a", "command": "true", "cwdKey": null},
+            {"cwd": "./a", "command": "true", "cwdKey": "other"}
+        ]}));
+        assert!(validate_managed_site_conflicts(&same_cwd_different_key).is_ok());
+        let duplicate_key = normalize(&json!({"sites": [
+            {"cwd": "./a", "command": "true", "cwdKey": null},
+            {"cwd": "./a", "command": "true", "cwdKey": null}
+        ]}));
+        assert!(validate_managed_site_conflicts(&duplicate_key).is_err());
+        let duplicate_listener = normalize(&json!({"sites": [
+            {"cwd": "./a", "command": "true", "listen": {"protocol": "http", "address": "127.0.0.1", "port": 9001}},
+            {"cwd": "./b", "command": "true", "listen": {"protocol": "http", "address": "127.0.0.1", "port": 9001}}
+        ]}));
+        assert!(validate_managed_site_conflicts(&duplicate_listener).is_err());
+        let different_protocol = normalize(&json!({"sites": [
+            {"cwd": "./a", "command": "true", "listen": {"protocol": "http", "port": 9001}},
+            {"cwd": "./b", "command": "true", "listen": {"protocol": "https", "port": 9001}}
+        ]}));
+        assert!(validate_managed_site_conflicts(&different_protocol).is_ok());
+    }
+
+    #[test]
+    fn defaults_preserve_idle_timeout_override_and_extra_fields() {
+        let sites = normalize(&json!({"sites": [
+            {"cwd": "./a", "command": "true"},
+            {"cwd": "./b", "command": "true", "idleTimeoutMs": 0, "checkCwdOnIdle": false, "env": {"A": "1"}}
+        ]}));
+        assert_eq!(sites[0].input.idle_timeout_ms, DEFAULT_IDLE_TIMEOUT_MS);
+        assert_eq!(sites[1].input.idle_timeout_ms, 0);
+        assert_eq!(sites[1].input.check_cwd_on_idle, Some(false));
+        assert_eq!(
+            sites[1].input.env.as_ref().expect("env").get("A").map(String::as_str),
+            Some("1")
+        );
+    }
 }

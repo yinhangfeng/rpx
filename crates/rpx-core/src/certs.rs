@@ -103,4 +103,39 @@ mod tests {
         assert!(!is_valid_dns_name("a..b"));
         assert!(!is_valid_dns_name("*.bad host"));
     }
+
+    #[test]
+    fn shared_hostnames_are_deterministic_even_without_primary() {
+        assert_eq!(
+            shared_dev_hostnames("", &[String::new(), "Web.Test".to_owned()]),
+            ["rpx.localhost", "web.test"]
+        );
+    }
+
+    #[test]
+    fn classify_sans_skips_invalid_duplicates_and_groups_ip_versions() {
+        let (dns, ips) = classify_sans(&[
+            "app.test".to_owned(),
+            "APP.TEST".to_owned(),
+            String::new(),
+            "bad_host.test".to_owned(),
+            "127.0.0.1".to_owned(),
+            "127.0.0.1".to_owned(),
+        ]);
+        assert_eq!(dns, ["app.test"]);
+        assert_eq!(ips.len(), 1);
+    }
+
+    #[test]
+    fn wildcard_eligibility_and_dns_validation_boundaries() {
+        assert!(!is_wildcard_eligible("example.com"));
+        assert!(!is_wildcard_eligible("localhost"));
+        assert!(is_wildcard_eligible("app.example.com"));
+        assert!(is_valid_dns_name("APP.TEST"));
+        assert!(!is_valid_dns_name("*.*.test"));
+        assert!(!is_valid_dns_name(""));
+        let label = "a".repeat(64);
+        assert!(!is_valid_dns_name(&label));
+        assert!(!is_valid_dns_name("-bad.test"));
+    }
 }

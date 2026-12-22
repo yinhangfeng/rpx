@@ -1,0 +1,365 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::needless_pass_by_value,
+    clippy::similar_names,
+    clippy::used_underscore_binding,
+    clippy::uninlined_format_args,
+    clippy::assert_is_empty,
+    clippy::manual_assert_eq,
+    clippy::bool_comparison,
+    clippy::needless_raw_string_hashes,
+    clippy::while_let_loop
+)]
+mod common;
+
+use common::TempEnv;
+use serde_json::Value;
+
+#[test]
+fn version_and_skill_commands() {
+    let env = TempEnv::new();
+    let version = env.run_ok(&["version"]);
+    assert_eq!(String::from_utf8_lossy(&version.stdout).trim(), env!("CARGO_PKG_VERSION"));
+    let skill = env.run_ok(&["skill"]);
+    let text = String::from_utf8_lossy(&skill.stdout);
+    assert!(text.contains("rpx.config.yaml"));
+    assert!(text.contains("# rpx"));
+}
+
+#[test]
+fn config_resolve_discovers_yaml_and_emits_report_with_registered_match() {
+    let env = TempEnv::new();
+    let app = env.root().join("app");
+    std::fs::create_dir(&app).expect("app");
+    std::fs::write(
+        env.root().join("rpx.config.yaml"),
+        "sites:\n  - ref: web\n    cwd: ./app\n    command: node server.js\n    to: web.test\n  - cwd: ./app\n    command: echo free\n",
+    )
+    .expect("config");
+    let env_uid = "a".repeat(32);
+    std::fs::create_dir_all(env.registry_dir()).expect("registry dir");
+    std::fs::write(
+        env.registry_dir().join(format!("{env_uid}.json")),
+        serde_json::json!({"uid": env_uid, "to": "web.test"}).to_string(),
+    )
+    .expect("registry");
+    let report = env.run_json(&["config:resolve", "--json"]);
+    assert_eq!(report["schemaVersion"], 1);
+    assert_eq!(report["sites"].as_array().expect("sites").len(), 2);
+    assert_eq!(report["sites"][0]["ref"], "web");
+    assert_eq!(report["sites"][0]["uid"], env_uid);
+    assert_eq!(report["sites"][0]["persistence"], "persistent");
+    assert_eq!(report["sites"][0]["registered"], true);
+    assert_eq!(report["sites"][1]["persistence"], "ephemeral");
+    assert!(report["sites"][1].get("uid").is_none() || report["sites"][1]["uid"].is_null());
+    let plain = env.run_ok(&["config:resolve"]);
+    let text = String::from_utf8_lossy(&plain.stdout);
+    assert!(text.contains("web"));
+    assert!(text.contains("registered aaaaaaaa"));
+    let selected = env.run_json(&["config:resolve", "--ref", "web", "--json"]);
+    assert_eq!(selected["sites"].as_array().expect("sites").len(), 1);
+    let error = env.run_fail(&["config:resolve", "--ref", "missing"]);
+    assert!(error.contains("unknown config ref"));
+}
+
+#[test]
+fn config_resolve_reports_invalid_ambiguous_and_missing_configs() {
+    let env = TempEnv::new();
+    let error = env.run_fail(&["config:resolve"]);
+    assert!(error.contains("no rpx config found"));
+    std::fs::write(env.root().join("rpx.config.yaml"), "sites: []\n").expect("yaml");
+    std::fs::write(env.root().join("rpx.config.ts"), "export default { sites: [] }\n").expect("ts");
+    let error = env.run_fail(&["config:resolve"]);
+    assert!(error.contains("both rpx.config.yaml and rpx.config.ts exist"));
+    let custom = env.root().join("custom.yaml");
+    std::fs::write(&custom, "sites:\n  - cwd: ./app\n    command: \"true\"\n").expect("custom");
+    std::fs::create_dir(env.root().join("app")).expect("app");
+    let report = env.run_json(&["config:resolve", "custom.yaml", "--json"]);
+    assert_eq!(report["sites"].as_array().expect("sites").len(), 1);
+    let error = env.run_fail(&["config:resolve", "nope.yaml"]);
+    assert!(error.contains("config file not found"));
+    std::fs::write(&custom, "sites: [\n").expect("bad");
+    let error = env.run_fail(&["config:resolve", "custom.yaml"]);
+    assert!(error.contains("failed to parse YAML"));
+}
+
+#[test]
+fn register_managed_service_validates_inputs_and_records_fields() {
+    let env = TempEnv::new();
+    std::fs::create_dir(env.root().join("app")).expect("app");
+    let output = env.run_ok(&[
+        "register",
+        "--skip-spawn",
+        "--json",
+        "--id",
+        "web",
+        "--cwd",
+        "app",
+        "--to",
+        "App.Test",
+        "--service-type",
+        "api",
+        "--env",
+        "A=1",
+        "--env",
+        "B=x=y",
+        "--idle-timeout",
+        "5s",
+        "--check-cwd",
+        "--depends-on",
+        "api=id:api",
+        "--",
+        "node",
+        "server.js",
+    ]);
+    let value: Value = serde_json::from_slice(&output.stdout).expect("json");
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["verb"], "register");
+    let service = &value["service"];
+    assert_eq!(service["id"], "web");
+    assert_eq!(service["to"], "app.test");
+    assert_eq!(service["serviceType"], "api");
+    assert_eq!(service["env"]["A"], "1");
+    assert_eq!(service["env"]["B"], "x=y");
+    assert_eq!(service["idleTimeoutMs"], 5000);
+    assert_eq!(service["checkCwdOnIdle"], true);
+    assert_eq!(service["generation"], 1);
+    assert_eq!(service["kind"], "managed");
+    assert_eq!(service["persistence"], "persistent");
+    assert_eq!(service["state"], "sleeping");
+    assert_eq!(service["command"], serde_json::json!(["node", "server.js"]));
+    assert_eq!(service["dependsOnSelector"][0]["alias"], "api");
+    assert_eq!(service["dependsOnSelector"][0]["selector"], "id:api");
+    assert_eq!(service["localUrl"], Value::Null);
+    assert_eq!(service["publicUrl"], "https://app.test");
+
+    for args in [
+        vec!["register", "--skip-spawn", "--service-type", "bad", "--", "true"],
+        vec!["register", "--skip-spawn", "--idle-timeout", "5d", "--", "true"],
+        vec!["register", "--skip-spawn", "--env", "NO_EQUALS", "--", "true"],
+        vec!["register", "--skip-spawn", "--to", "bad host", "--", "true"],
+        vec!["register", "--skip-spawn", "--listen-protocol", "ftp", "--", "true"],
+        vec!["register", "--skip-spawn", "--check-cwd", "--no-check-cwd", "--", "true"],
+        vec!["register", "--skip-spawn"],
+    ] {
+        let error = env.run_fail(&args);
+        assert!(!error.is_empty(), "{args:?}");
+    }
+}
+
+#[test]
+fn register_force_and_conflicts_update_generation_and_unregister_removes() {
+    let env = TempEnv::new();
+    std::fs::create_dir(env.root().join("app")).expect("app");
+    let first = env.run_json(&[
+        "register",
+        "--skip-spawn",
+        "--json",
+        "--id",
+        "web",
+        "--cwd",
+        "app",
+        "--listen-port",
+        "9001",
+        "--",
+        "sleep",
+        "10",
+    ]);
+    let uid = first["service"]["uid"].as_str().expect("uid").to_owned();
+    assert_eq!(first["service"]["generation"], 1);
+    let error = env.run_fail(&[
+        "register",
+        "--skip-spawn",
+        "--id",
+        "web",
+        "--cwd",
+        "app",
+        "--",
+        "sleep",
+        "20",
+    ]);
+    assert!(error.contains("conflicts with existing registration"));
+    let updated = env.run_json(&[
+        "register",
+        "--skip-spawn",
+        "--json",
+        "--force",
+        "--id",
+        "web",
+        "--cwd",
+        "app",
+        "--",
+        "sleep",
+        "20",
+    ]);
+    assert_eq!(updated["service"]["uid"], uid);
+    assert_eq!(updated["service"]["generation"], 2);
+    assert_eq!(updated["service"]["command"], serde_json::json!(["sleep", "20"]));
+
+    let sites = env.run_json(&["sites", "--json"]);
+    assert_eq!(sites.as_array().expect("array").len(), 1);
+    assert_eq!(sites[0]["uid"], uid);
+    let selected = env.run_json(&["sites", "--id", "web", "--json"]);
+    assert_eq!(selected["uid"], uid);
+    let by_cwd = env.run_json(&["sites", "--cwd", "app", "--json"]);
+    assert_eq!(by_cwd["uid"], uid);
+
+    let removed = env.run_json(&["unregister", "--id", "web", "--json"]);
+    assert_eq!(removed["ok"], true);
+    assert_eq!(removed["uid"], uid);
+    assert_eq!(env.run_json(&["sites", "--json"]).as_array().expect("array").len(), 0);
+    let error = env.run_fail(&["sites", "--id", "web"]);
+    assert!(error.contains("no service"));
+}
+
+#[test]
+fn register_static_from_and_listener_options() {
+    let env = TempEnv::new();
+    std::fs::create_dir(env.root().join("app")).expect("app");
+    let output = env.run_json(&[
+        "register",
+        "--skip-spawn",
+        "--json",
+        "--cwd",
+        "app",
+        "--from",
+        "http://127.0.0.1:9000",
+        "--clean-urls",
+        "--change-origin",
+        "--listen-port",
+        "9002",
+        "--listen-protocol",
+        "http",
+    ]);
+    let service = &output["service"];
+    assert_eq!(service["kind"], "static");
+    assert_eq!(service["from"], "http://127.0.0.1:9000");
+    assert_eq!(service["cleanUrls"], true);
+    assert_eq!(service["changeOrigin"], true);
+    assert_eq!(service["listen"]["protocol"], "http");
+    assert_eq!(service["listen"]["address"], "127.0.0.1");
+    assert_eq!(service["listen"]["port"], 9002);
+    assert_eq!(output["service"]["state"], "active");
+    let error = env.run_fail(&[
+        "register",
+        "--skip-spawn",
+        "--to",
+        "app.test",
+        "--listen-port",
+        "9002",
+        "--",
+        "true",
+    ]);
+    assert!(error.contains("cannot set both"));
+    let error = env.run_fail(&[
+        "register",
+        "--skip-spawn",
+        "--listen-port-start",
+        "8200",
+        "--listen-port",
+        "9002",
+        "--",
+        "true",
+    ]);
+    assert!(error.contains("cannot set both --listen-port and --listen-port-start"));
+}
+
+#[test]
+fn register_config_batch_selects_refs_and_updates_existing_records() {
+    let env = TempEnv::new();
+    std::fs::create_dir_all(env.root().join("a")).expect("dirs");
+    std::fs::create_dir_all(env.root().join("b")).expect("dirs");
+    let config = env.root().join("batch.yaml");
+    std::fs::write(
+        &config,
+        "sites:\n  - ref: a\n    id: a-id\n    cwd: ./a\n    command: echo a\n    dependsOn: [ref:b]\n  - ref: b\n    id: b-id\n    cwd: ./b\n    command: echo b\n  - ref: c\n    id: c-id\n    cwd: ./a\n    command: echo c\n    to: c.test\n",
+    )
+    .expect("config");
+    let output = env.run_json(&[
+        "register",
+        "--skip-spawn",
+        "--json",
+        "--config",
+        "batch.yaml",
+        "--ref",
+        "a",
+    ]);
+    let services = output["services"].as_array().expect("services");
+    assert_eq!(services.len(), 2);
+    assert_eq!(services[0]["ref"], Value::Null, "record has no ref field");
+    let sites = env.run_json(&["sites", "--json"]);
+    let sites = sites.as_array().expect("sites");
+    assert_eq!(sites.len(), 2);
+    let a = sites
+        .iter()
+        .find(|row| row["cwd"].as_str().is_some_and(|cwd| cwd.ends_with("/a")))
+        .expect("a");
+    assert_eq!(a["command"], serde_json::json!(["sh", "-c", "echo a"]));
+    assert_eq!(a["dependsOnSelector"][0]["selector"], "ref:b");
+    let again = env.run_json(&[
+        "register",
+        "--skip-spawn",
+        "--json",
+        "--config",
+        "batch.yaml",
+        "--ref",
+        "a",
+    ]);
+    assert_eq!(again["services"][0]["generation"], 2);
+    let all = env.run_json(&["sites", "--json"]).as_array().expect("all").len();
+    assert_eq!(all, 2, "no duplicates on re-register");
+}
+
+#[test]
+fn logs_and_offline_inspection_commands() {
+    let env = TempEnv::new();
+    std::fs::create_dir(env.root().join("app")).expect("app");
+    let record = env.run_json(&[
+        "register",
+        "--skip-spawn",
+        "--json",
+        "--id",
+        "web",
+        "--cwd",
+        "app",
+        "--",
+        "true",
+    ]);
+    let uid = record["service"]["uid"].as_str().expect("uid").to_owned();
+    let log_dir = env.rpx_dir().join("sites");
+    std::fs::create_dir_all(&log_dir).expect("log dir");
+    std::fs::write(log_dir.join(format!("{uid}.log")), "one\ntwo\nthree\n").expect("log");
+    let logs = env.run_ok(&["logs", "--id", "web", "--lines", "2"]);
+    assert_eq!(String::from_utf8_lossy(&logs.stdout), "two\nthree\n");
+
+    let inspect = env.run_json(&["inspect", "--json"]);
+    assert_eq!(inspect["schemaVersion"], 1);
+    assert_eq!(inspect["daemon"]["running"], false);
+    assert_eq!(inspect["services"][0]["uid"], uid);
+    let one = env.run_json(&["inspect", "--id", "web", "--json"]);
+    assert_eq!(one["service"]["uid"], uid);
+    let plain = env.run_ok(&["inspect"]);
+    assert!(String::from_utf8_lossy(&plain.stdout).contains("rpx daemon: not running"));
+
+    let status = env.run_json(&["daemon:status", "--json"]);
+    assert_eq!(status["running"], false);
+    assert_eq!(status["entries"][0]["command"], Value::Null);
+    assert_eq!(status["entries"][0]["env"], Value::Null);
+    assert!(env.run_fail(&["ps"]).contains("daemon is not running"));
+    assert!(env.run_fail(&["dashboard"]).contains("dashboard is not available"));
+    assert!(env.run_fail(&["stop", "--id", "web"]).contains("daemon is not running"));
+}
+
+#[test]
+fn dns_reconcile_removes_state_when_daemon_is_stopped() {
+    let env = TempEnv::new();
+    std::fs::create_dir_all(env.rpx_dir()).expect("rpx dir");
+    let path = env.rpx_dir().join("dns-state.json");
+    std::fs::write(&path, serde_json::json!({"version": 1, "resolvers": ["a.test"], "domains": ["a.test"], "ownerPid": 1, "updatedAt": "now"}).to_string()).expect("state");
+    let output = env.run_ok(&["dns:reconcile"]);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("DNS reconcile complete"));
+    assert!(!path.exists());
+}

@@ -559,7 +559,7 @@ fn parse_duration_ms(value: &str) -> Result<u64> {
         "h" => 3_600_000,
         _ => bail!("invalid duration: {value}"),
     };
-    Ok(amount * multiplier)
+    amount.checked_mul(multiplier).with_context(|| format!("invalid duration: {value}"))
 }
 
 fn normalize_hostname(raw: &str) -> Result<String> {
@@ -1754,4 +1754,380 @@ fn block_on<F: Future>(future: F) -> F::Output {
         .build()
         .unwrap_or_else(|error| panic!("tokio runtime: {error}"))
         .block_on(future)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rpx_core::config::{NormalizedConfigSite, NormalizedServiceInput};
+    use rpx_core::state::DaemonState;
+    use tempfile::TempDir;
+
+    fn create_args() -> ServiceCreateArgs {
+        ServiceCreateArgs {
+            selector: None,
+            common: SelectorOptions::default(),
+            force: false,
+            config: None,
+            refs: Vec::new(),
+            from: None,
+            service_type: None,
+            listen_protocol: None,
+            listen_address: None,
+            listen_port_start: None,
+            env: Vec::new(),
+            depends_on: Vec::new(),
+            idle_timeout: None,
+            upstream_port: None,
+            check_cwd: false,
+            no_check_cwd: false,
+            clean_urls: false,
+            change_origin: false,
+            skip_spawn: false,
+            json: false,
+            command: Vec::new(),
+        }
+    }
+
+    fn daemon_state(
+        shared_gateway_port: Option<Option<u16>>,
+        shared_ports: Option<Vec<u16>>,
+    ) -> DaemonState {
+        DaemonState {
+            instance_id: "inst".to_owned(),
+            pid: 1234,
+            version: None,
+            build_id: None,
+            on_demand: true,
+            shared_ports,
+            shared_gateway_port,
+            startup_timeout_ms: Some(5000),
+            listen_port_start: Some(3000),
+            created_at: "now".to_owned(),
+        }
+    }
+
+    #[test]
+    fn parse_duration_ms_accepts_units_and_rejects_bad_or_overflowing_values() {
+        assert_eq!(parse_duration_ms("0").expect("zero"), 0);
+        assert_eq!(parse_duration_ms("250ms").expect("ms"), 250);
+        assert_eq!(parse_duration_ms("5s").expect("s"), 5000);
+        assert_eq!(parse_duration_ms("2m").expect("m"), 120_000);
+        assert_eq!(parse_duration_ms("1h").expect("h"), 3_600_000);
+        for bad in ["", "5", "5d", "-1s", "1.5s", "abc", "18446744073709551615h"] {
+            assert!(parse_duration_ms(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn normalize_hostname_normalizes_and_validates_labels() {
+        assert_eq!(normalize_hostname("  App.Example.Test. ").expect("host"), "app.example.test");
+        assert_eq!(normalize_hostname("127.0.0.1").expect("ip"), "127.0.0.1");
+        assert_eq!(normalize_hostname("a-b.c").expect("dash"), "a-b.c");
+        for bad in [
+            "",
+            ".",
+            "bad host",
+            "-leading.test",
+            "trailing-.test",
+            "under_score.test",
+            "double..dot",
+            "主机.test",
+        ] {
+            assert!(normalize_hostname(bad).is_err(), "{bad:?}");
+        }
+        let long_label = format!("{}.test", "a".repeat(64));
+        assert!(normalize_hostname(&long_label).is_err());
+        let long_host =
+            format!("{}.{}.{}.{}", "a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(62));
+        assert!(normalize_hostname(&long_host).is_err());
+    }
+
+    #[test]
+    fn listener_from_args_handles_to_conflicts_ports_protocol_and_addresses() {
+        let mut args = create_args();
+        assert_eq!(
+            listener_from_args(&args).expect("default"),
+            Some(ListenValue::Listener(ListenerConfig {
+                protocol: Some("https".to_owned()),
+                address: Some("127.0.0.1".to_owned()),
+                port: Some(json!("auto")),
+                ..ListenerConfig::default()
+            }))
+        );
+
+        args = create_args();
+        args.common.listen_port = Some("8080".to_owned());
+        args.listen_protocol = Some("http".to_owned());
+        args.listen_address = Some("0.0.0.0".to_owned());
+        let listener = listener_from_args(&args).expect("explicit").expect("some");
+        let ListenValue::Listener(listener) = listener else { panic!("listener") };
+        assert_eq!(listener.protocol.as_deref(), Some("http"));
+        assert_eq!(listener.address.as_deref(), Some("0.0.0.0"));
+        assert_eq!(listener.port, Some(json!(8080)));
+        assert_eq!(listener.resolved_address, None);
+
+        args = create_args();
+        args.common.listen_port = Some("upstream".to_owned());
+        let Some(ListenValue::Listener(listener)) = listener_from_args(&args).expect("upstream")
+        else {
+            panic!("listener");
+        };
+        assert_eq!(listener.port, Some(json!("upstream")));
+        assert_eq!(listener.address.as_deref(), Some("auto"));
+        assert_eq!(listener.protocol.as_deref(), Some("https"));
+
+        args = create_args();
+        args.common.to = Some("app.test".to_owned());
+        assert_eq!(listener_from_args(&args).expect("to"), None);
+        for mutate in [
+            |args: &mut ServiceCreateArgs| args.common.listen_port = Some("8080".to_owned()),
+            |args: &mut ServiceCreateArgs| args.listen_protocol = Some("http".to_owned()),
+            |args: &mut ServiceCreateArgs| args.listen_address = Some("127.0.0.1".to_owned()),
+            |args: &mut ServiceCreateArgs| args.listen_port_start = Some(4000),
+        ] {
+            let mut args = create_args();
+            args.common.to = Some("app.test".to_owned());
+            mutate(&mut args);
+            assert!(listener_from_args(&args).is_err());
+        }
+
+        for (port, protocol, start) in [
+            (Some("0"), None, None),
+            (Some("abc"), None, None),
+            (None, Some("ftp"), None),
+            (Some("8080"), None, Some(4000)),
+        ] {
+            let mut args = create_args();
+            args.common.listen_port = port.map(str::to_owned);
+            args.listen_protocol = protocol.map(str::to_owned);
+            args.listen_port_start = start;
+            assert!(listener_from_args(&args).is_err());
+        }
+    }
+
+    #[test]
+    fn shared_gateway_availability_checks_new_and_legacy_state_fields() {
+        assert!(ensure_shared_gateway_available(&daemon_state(Some(Some(443)), None)).is_ok());
+        assert!(
+            ensure_shared_gateway_available(&daemon_state(Some(None), Some(vec![80]))).is_err()
+        );
+        assert!(ensure_shared_gateway_available(&daemon_state(None, Some(vec![80]))).is_ok());
+        assert!(ensure_shared_gateway_available(&daemon_state(None, Some(vec![443]))).is_ok());
+        assert!(ensure_shared_gateway_available(&daemon_state(None, Some(vec![8080]))).is_err());
+        assert!(ensure_shared_gateway_available(&daemon_state(None, None)).is_err());
+        let message = ensure_shared_gateway_available(&daemon_state(Some(None), None))
+            .expect_err("error")
+            .to_string();
+        assert!(message.contains("shared gateway unavailable"));
+        assert!(message.contains("Remove --to"));
+    }
+
+    #[test]
+    fn canonical_cwd_resolves_existing_directories_and_rejects_missing() {
+        let dir = TempDir::new().expect("tempdir");
+        let existing = std::fs::canonicalize(dir.path()).expect("canonical");
+        assert_eq!(PathBuf::from(canonical_cwd(dir.path()).expect("cwd")), existing);
+        let missing = dir.path().join("missing");
+        assert!(
+            canonical_cwd(&missing).expect_err("missing").to_string().contains("does not exist")
+        );
+    }
+
+    fn sample_site(
+        id: Option<&str>,
+        to: Option<&str>,
+        cwd_key: CwdKeyValue,
+    ) -> NormalizedConfigSite {
+        NormalizedConfigSite {
+            index: 0,
+            ref_name: Some("web".to_owned()),
+            input: NormalizedServiceInput {
+                id: id.map(str::to_owned),
+                to: to.map(str::to_owned),
+                cwd: "/work/web".to_owned(),
+                cwd_key,
+                command: vec!["node".to_owned(), "server.js".to_owned()],
+                env: Some(BTreeMap::from([("KEY".to_owned(), "v".to_owned())])),
+                idle_timeout_ms: 60_000,
+                check_cwd_on_idle: Some(true),
+                service_type: "api".to_owned(),
+                upstream_port: Some(3000),
+                listen: None,
+                listen_port_start: Some(4000),
+                self_registers: None,
+                routes: None,
+            },
+            depends_on: vec!["alias=ref:api".to_owned(), "uid:abc".to_owned()],
+        }
+    }
+
+    #[test]
+    fn record_from_site_copies_fields_and_preserves_existing_identity() {
+        let site = sample_site(Some("web"), Some("web.test"), CwdKeyValue::Named("dev".to_owned()));
+        let mut existing = PersistentServiceRecord::new_managed(
+            "a".repeat(32),
+            "/old".to_owned(),
+            vec!["old".to_owned()],
+            "created".to_owned(),
+        );
+        existing.generation = 3;
+        let record = record_from_site(&site, Some(&existing));
+        assert_eq!(record.uid, "a".repeat(32));
+        assert_eq!(record.generation, 4);
+        assert_eq!(record.created_at, "created");
+        assert_eq!(record.cwd.as_deref(), Some("/work/web"));
+        assert_eq!(record.command, Some(vec!["node".to_owned(), "server.js".to_owned()]));
+        assert_eq!(record.id.as_deref(), Some("web"));
+        assert_eq!(record.to.as_deref(), Some("web.test"));
+        assert_eq!(record.cwd_key, CwdKeyValue::Named("dev".to_owned()));
+        assert_eq!(record.service_type.as_deref(), Some("api"));
+        assert_eq!(
+            record.env.as_ref().and_then(|env| env.get("KEY")).map(String::as_str),
+            Some("v")
+        );
+        assert_eq!(record.idle_timeout_ms, Some(60_000));
+        assert_eq!(record.check_cwd_on_idle, Some(true));
+        assert_eq!(record.upstream_port, Some(3000));
+        assert_eq!(record.listen_port_start, Some(4000));
+        assert_eq!(
+            record.depends_on_selector,
+            Some(vec![
+                json!({"alias": "alias", "selector": "ref:api"}),
+                json!({"selector": "uid:abc"}),
+            ])
+        );
+        assert_eq!(record.persistence, "persistent");
+        let fresh = record_from_site(&site, None);
+        assert_eq!(fresh.generation, 1);
+        assert_ne!(fresh.uid, existing.uid);
+    }
+
+    #[test]
+    fn find_config_target_matches_id_hostname_and_cwd_key_cases() {
+        let mut by_id = PersistentServiceRecord::new_managed(
+            "a".repeat(32),
+            "/x".to_owned(),
+            vec!["x".to_owned()],
+            "t".to_owned(),
+        );
+        by_id.id = Some("web".to_owned());
+        let mut by_host = PersistentServiceRecord::new_managed(
+            "b".repeat(32),
+            "/x".to_owned(),
+            vec!["x".to_owned()],
+            "t".to_owned(),
+        );
+        by_host.to = Some("web.test".to_owned());
+        let mut by_cwd = PersistentServiceRecord::new_managed(
+            "c".repeat(32),
+            "/work/web".to_owned(),
+            vec!["x".to_owned()],
+            "t".to_owned(),
+        );
+        by_cwd.cwd_key = CwdKeyValue::Null;
+        let records = vec![by_id, by_host, by_cwd];
+        let site = sample_site(Some("web"), Some("other.test"), CwdKeyValue::Unset);
+        assert_eq!(find_config_target(&records, &site), Some(0));
+        let site = sample_site(None, Some("web.test"), CwdKeyValue::Unset);
+        assert_eq!(find_config_target(&records, &site), Some(1));
+        let site = sample_site(None, None, CwdKeyValue::Null);
+        assert_eq!(find_config_target(&records, &site), Some(2));
+        let site = sample_site(None, None, CwdKeyValue::Unset);
+        assert_eq!(find_config_target(&records, &site), None);
+        let site = sample_site(None, Some("nope.test"), CwdKeyValue::Unset);
+        assert_eq!(find_config_target(&records, &site), None);
+    }
+
+    #[test]
+    fn service_to_row_reports_states_and_urls() {
+        let mut record = PersistentServiceRecord::new_managed(
+            "a".repeat(32),
+            "/app".to_owned(),
+            vec!["true".to_owned()],
+            "t".to_owned(),
+        );
+        record.to = Some("app.test".to_owned());
+        record.listen = Some(ListenValue::Listener(ListenerConfig {
+            protocol: Some("http".to_owned()),
+            address: Some("127.0.0.1".to_owned()),
+            port: Some(json!("auto")),
+            resolved_address: Some("127.0.0.1".to_owned()),
+            resolved_port: Some(8123),
+            local_address: None,
+        }));
+        let row = service_to_row(&record, None);
+        assert_eq!(row["state"], "sleeping");
+        assert_eq!(row["pid"], Value::Null);
+        assert_eq!(row["activeConnections"], 0);
+        assert_eq!(row["publicUrl"], "https://app.test");
+        assert_eq!(row["localUrl"], "http://127.0.0.1:8123");
+        let status = runtime::ServiceStatus {
+            uid: record.uid.clone(),
+            state: "running".to_owned(),
+            pid: Some(4321),
+            port: Some(8123),
+            active_connections: 2,
+            uptime_seconds: 10,
+        };
+        let row = service_to_row(&record, Some(&status));
+        assert_eq!(row["state"], "running");
+        assert_eq!(row["pid"], 4321);
+        assert_eq!(row["activeConnections"], 2);
+
+        let mut static_record = record.clone();
+        static_record.kind = "static".to_owned();
+        assert_eq!(service_to_row(&static_record, None)["state"], "active");
+        let mut ephemeral = record.clone();
+        ephemeral.persistence = "ephemeral".to_owned();
+        assert_eq!(service_to_row(&ephemeral, None)["state"], "stopped");
+    }
+
+    #[test]
+    fn daemon_status_snapshot_reports_running_entries_without_secrets() {
+        let dir = TempDir::new().expect("tempdir");
+        let rpx_dir = dir.path().join("rpx");
+        let registry = dir.path().join("registry.d");
+        std::fs::create_dir_all(&registry).expect("registry");
+        std::fs::create_dir_all(&rpx_dir).expect("rpx");
+        std::fs::write(rpx_dir.join("daemon.pid"), "999999999\n").expect("pid");
+        let mut record = PersistentServiceRecord::new_managed(
+            "a".repeat(32),
+            "/app".to_owned(),
+            vec!["secret".to_owned()],
+            "t".to_owned(),
+        );
+        record.env = Some(BTreeMap::from([("TOKEN".to_owned(), "value".to_owned())]));
+        std::fs::write(
+            registry.join(format!("{}.json", record.uid)),
+            serde_json::to_string(&record).expect("json"),
+        )
+        .expect("record");
+        let snapshot = daemon_status_snapshot(&rpx_dir, &registry);
+        assert_eq!(snapshot["running"], false);
+        assert_eq!(snapshot["pid"], Value::Null);
+        assert_eq!(snapshot["rpxDir"], rpx_dir.to_string_lossy().as_ref());
+        assert_eq!(snapshot["registryDir"], registry.to_string_lossy().as_ref());
+        assert_eq!(snapshot["entries"][0]["command"], Value::Null);
+        assert_eq!(snapshot["entries"][0]["env"], Value::Null);
+        assert!(snapshot["pidFile"].as_str().is_some_and(|path| path.ends_with("daemon.pid")));
+    }
+
+    #[test]
+    fn make_control_generates_v2_request_with_unique_ids() {
+        let state = daemon_state(Some(Some(443)), Some(vec![443]));
+        let first = make_control(&state, "start", Some("abc"), Some(2));
+        let second = make_control(&state, "stop", None, None);
+        assert_eq!(first.version, 2);
+        assert_eq!(first.action, "start");
+        assert_eq!(first.uid.as_deref(), Some("abc"));
+        assert_eq!(first.generation, Some(2));
+        assert_eq!(first.daemon_instance_id, "inst");
+        assert_eq!(first.request_id.len(), 32);
+        assert!(first.request_id.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(first.request_id, second.request_id);
+        assert!(first.definition.is_none());
+        assert!(first.target.is_none());
+        assert_ne!(first.created_at, "");
+    }
 }

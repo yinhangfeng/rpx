@@ -456,4 +456,190 @@ mod tests {
         assert!(error.to_string().contains("unknown config ref \"missing\""));
         assert!(error.to_string().contains("available: db, api, web, other"));
     }
+
+    #[allow(clippy::needless_pass_by_value)]
+    fn normalized(value: Value) -> Vec<NormalizedConfigSite> {
+        let parsed = crate::config::parse_project_config(&value).expect("parse config");
+        crate::config::normalize_project_config(&parsed, std::path::Path::new("/repo"), &|p| {
+            Ok(p.to_path_buf())
+        })
+        .expect("normalize")
+    }
+
+    #[test]
+    fn describe_strips_commands_env_and_secrets() {
+        let sites = normalized(serde_json::json!({"sites": [{
+            "ref": "api",
+            "cwd": "./api",
+            "command": "API_TOKEN=secret pnpm dev",
+            "env": {"SECRET": "top-secret"},
+            "to": "api.test"
+        }]}));
+        let described = describe_config_sites(&sites);
+        let text = serde_json::to_string(&described).expect("serialize");
+        assert!(!text.contains("pnpm"));
+        assert!(!text.contains("secret"));
+        assert_eq!(described[0].ref_name.as_deref(), Some("api"));
+        assert_eq!(described[0].to.as_deref(), Some("api.test"));
+    }
+
+    #[test]
+    fn resolves_by_id_before_hostname_and_keeps_identity_free_ephemeral() {
+        let sites = normalized(serde_json::json!({"sites": [
+            {"id": "api", "to": "api.test", "cwd": "./a", "command": "true"},
+            {"cwd": "./free", "command": "true"}
+        ]}));
+        let records = vec![
+            RegistryRecordIdentity {
+                uid: "a".repeat(32),
+                id: Some("api".to_owned()),
+                to: Some("other.test".to_owned()),
+                cwd: Some("/repo/a".to_owned()),
+                cwd_key: CwdKeyValue::Unset,
+                listen: None,
+            },
+            RegistryRecordIdentity {
+                uid: "b".repeat(32),
+                id: None,
+                to: Some("api.test".to_owned()),
+                cwd: None,
+                cwd_key: CwdKeyValue::Unset,
+                listen: None,
+            },
+        ];
+        let resolved = resolve_config_sites(&sites, &records);
+        assert_eq!(resolved[0].uid.as_deref(), Some("a".repeat(32).as_str()));
+        assert_eq!(resolved[0].persistence, "persistent");
+        assert_eq!(resolved[1].uid, None);
+        assert_eq!(resolved[1].persistence, "ephemeral");
+        assert!(!resolved[1].registered);
+    }
+
+    #[test]
+    fn matches_listener_by_protocol_address_and_port() {
+        let sites = normalized(serde_json::json!({"sites": [
+            {"cwd": "./a", "command": "true", "listen": {"protocol": "http", "address": "127.0.0.1", "port": 9001}},
+            {"cwd": "./b", "command": "true", "listen": {"port": 9002}}
+        ]}));
+        let records = vec![
+            RegistryRecordIdentity {
+                uid: "c".repeat(32),
+                id: None,
+                to: None,
+                cwd: None,
+                cwd_key: CwdKeyValue::Unset,
+                listen: Some(
+                    serde_json::json!({"protocol": "http", "resolvedAddress": "127.0.0.1", "resolvedPort": 9001}),
+                ),
+            },
+            RegistryRecordIdentity {
+                uid: "d".repeat(32),
+                id: None,
+                to: None,
+                cwd: None,
+                cwd_key: CwdKeyValue::Unset,
+                listen: Some(serde_json::json!({"address": "127.0.0.1", "port": 9002})),
+            },
+        ];
+        let resolved = resolve_config_sites(&sites, &records);
+        assert_eq!(resolved[0].uid.as_deref(), Some("c".repeat(32).as_str()));
+        assert_eq!(resolved[1].uid.as_deref(), Some("d".repeat(32).as_str()));
+    }
+
+    #[test]
+    fn matches_cwd_key_only_when_marker_and_cwd_match() {
+        let sites = normalized(serde_json::json!({"sites": [
+            {"cwd": "./a", "command": "true", "cwdKey": null},
+            {"cwd": "./a", "command": "true", "cwdKey": "dev"}
+        ]}));
+        let record = |uid: &str, marker: CwdKeyValue| RegistryRecordIdentity {
+            uid: uid.to_owned(),
+            id: None,
+            to: None,
+            cwd: Some("/repo/a".to_owned()),
+            cwd_key: marker,
+            listen: None,
+        };
+        let records = vec![
+            record(&"e".repeat(32), CwdKeyValue::Named("dev".to_owned())),
+            record(&"f".repeat(32), CwdKeyValue::Null),
+        ];
+        let resolved = resolve_config_sites(&sites, &records);
+        assert_eq!(resolved[0].uid.as_deref(), Some("f".repeat(32).as_str()));
+        assert_eq!(resolved[1].uid.as_deref(), Some("e".repeat(32).as_str()));
+        let records = vec![record(&"e".repeat(32), CwdKeyValue::Unset)];
+        let resolved = resolve_config_sites(&sites, &records);
+        assert_eq!(resolved[0].uid, None);
+        assert_eq!(resolved[0].persistence, "persistent");
+        assert_eq!(resolved[0].cwd_key, None);
+        let resolved_named = resolve_config_sites(&sites[1..], &records);
+        assert_eq!(resolved_named[0].uid, None);
+        assert_eq!(resolved_named[0].cwd_key.as_deref(), Some("dev"));
+    }
+
+    #[test]
+    fn cached_definitions_resolve_against_new_registry_snapshots() {
+        let sites = normalized(
+            serde_json::json!({"sites": [{"to": "api.test", "cwd": "./a", "command": "true"}]}),
+        );
+        let definitions = describe_config_sites(&sites);
+        assert!(!resolve_config_definitions(&definitions, &[])[0].registered);
+        let records = vec![RegistryRecordIdentity {
+            uid: "1".repeat(32),
+            id: None,
+            to: Some("api.test".to_owned()),
+            cwd: None,
+            cwd_key: CwdKeyValue::Unset,
+            listen: None,
+        }];
+        let resolved = resolve_config_definitions(&definitions, &records);
+        assert_eq!(resolved[0].uid.as_deref(), Some("1".repeat(32).as_str()));
+        assert!(resolved[0].registered);
+    }
+
+    #[test]
+    fn selection_handles_multiple_refs_aliases_cycles_and_missing_refs() {
+        let sites = normalized(serde_json::json!({"sites": [
+            {"ref": "a", "cwd": "./a", "command": "true", "dependsOn": ["alias=ref:b"]},
+            {"ref": "b", "cwd": "./b", "command": "true"},
+            {"ref": "c", "cwd": "./c", "command": "true", "dependsOn": ["ref:missing"]},
+            {"cwd": "./d", "command": "true"}
+        ]}));
+        let selected =
+            select_config_sites(&sites, &["c".to_owned(), "a".to_owned()]).expect("select");
+        let refs: Vec<Option<&str>> =
+            selected.iter().map(|site| site.ref_name.as_deref()).collect();
+        assert_eq!(refs, [Some("a"), Some("b"), Some("c")]);
+        let error =
+            select_config_sites(&sites, &["a".to_owned(), "nope".to_owned()]).expect_err("missing");
+        assert!(error.to_string().contains("unknown config ref \"nope\""));
+        assert_eq!(config_ref_dependency("alias=ref:b"), Some("b"));
+        assert_eq!(config_ref_dependency("ref:a"), Some("a"));
+        assert_eq!(config_ref_dependency("uid:abc"), None);
+        assert_eq!(config_ref_dependency("ref:"), None);
+
+        let cycle = normalized(serde_json::json!({"sites": [
+            {"ref": "x", "cwd": "./x", "command": "true", "dependsOn": ["ref:y"]},
+            {"ref": "y", "cwd": "./y", "command": "true", "dependsOn": ["ref:x"]}
+        ]}));
+        assert_eq!(select_config_sites(&cycle, &["x".to_owned()]).expect("cycle").len(), 2);
+        assert!(select_config_sites(&cycle, &["z".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn report_envelope_contains_version_and_path() {
+        let sites = normalized(
+            serde_json::json!({"sites": [{"ref": "web", "to": "web.test", "cwd": "./web", "command": "true"}]}),
+        );
+        let report = build_config_resolve_report("/repo/rpx.config.yaml", &sites, &[]);
+        assert_eq!(report.schema_version, CONFIG_RESOLVE_SCHEMA_VERSION);
+        assert_eq!(report.config_path, "/repo/rpx.config.yaml");
+        assert_eq!(report.sites.len(), 1);
+        assert_eq!(report.sites[0].ref_name.as_deref(), Some("web"));
+        let value = serde_json::to_value(&report).expect("json");
+        assert_eq!(value["schemaVersion"], 1);
+        assert_eq!(value["sites"][0]["dependsOn"], serde_json::json!([]));
+        assert!(is_auto_port(&ListenPort::Keyword("auto".to_owned())));
+        assert!(!is_auto_port(&ListenPort::Keyword("upstream".to_owned())));
+    }
 }

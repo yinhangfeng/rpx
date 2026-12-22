@@ -53,6 +53,7 @@ process.stdout.write(JSON.stringify(value));
 "#;
 
 /// Resolved project configuration ready for config resolution commands.
+#[derive(Debug)]
 pub(crate) struct LoadedProjectConfig {
     /// Absolute config path that was loaded.
     pub(crate) path: PathBuf,
@@ -197,4 +198,130 @@ pub(crate) fn load_project_config(path: &Path) -> Result<LoadedProjectConfig> {
     let sites = normalize_project_config(&config, cwd_base, &realpath)
         .map_err(|error| anyhow::Error::msg(error.to_string()))?;
     Ok(LoadedProjectConfig { path: path.to_path_buf(), sites })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn write(path: &Path, content: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(path, content).expect("write");
+    }
+
+    #[test]
+    fn absolute_path_normalizes_lexically_without_filesystem() {
+        assert_eq!(absolute_path(Path::new("/a/b"), Path::new("../c/./d")), Path::new("/a/c/d"));
+        assert_eq!(absolute_path(Path::new("/a/b"), Path::new("/x/y/../z")), Path::new("/x/z"));
+        assert_eq!(absolute_path(Path::new("/a/b"), Path::new("../../../../x")), Path::new("/x"));
+        assert_eq!(absolute_path(Path::new("/a/b"), Path::new(".")), Path::new("/a/b"));
+    }
+
+    #[test]
+    fn discover_refuses_yaml_with_ts_and_reports_missing() {
+        let dir = TempDir::new().expect("tempdir");
+        let missing = discover_config_path(dir.path()).expect_err("missing");
+        assert!(missing.to_string().contains("no rpx config found"));
+        write(&dir.path().join("rpx.config.ts"), "export default {}");
+        assert_eq!(discover_config_path(dir.path()).expect("ts"), dir.path().join("rpx.config.ts"));
+        write(&dir.path().join("rpx.config.yml"), "sites: []\n");
+        let error = discover_config_path(dir.path()).expect_err("ambiguous");
+        assert!(error.to_string().contains("rpx.config.yml and rpx.config.ts"));
+        write(&dir.path().join("rpx.config.yaml"), "sites: []\n");
+        let error = discover_config_path(dir.path()).expect_err("ambiguous long");
+        assert!(error.to_string().contains("rpx.config.yaml and rpx.config.ts"));
+        std::fs::remove_file(dir.path().join("rpx.config.ts")).expect("rm");
+        assert_eq!(
+            discover_config_path(dir.path()).expect("yaml wins"),
+            dir.path().join("rpx.config.yaml")
+        );
+    }
+
+    #[test]
+    fn yaml_loading_normalizes_sites_and_resolves_realpaths() {
+        let dir = TempDir::new().expect("tempdir");
+        std::fs::create_dir(dir.path().join("app")).expect("app");
+        let path = dir.path().join("rpx.config.yaml");
+        write(
+            &path,
+            "sites:\n  - cwd: ./app\n    command: echo hi\n    to: App.Test\n  - cwdKey: dev\n    dir: app\n    command: [node, app.js]\n",
+        );
+        let loaded = load_project_config(&path).expect("load");
+        assert_eq!(loaded.path, path);
+        assert_eq!(loaded.sites.len(), 2);
+        assert_eq!(loaded.sites[0].input.to.as_deref(), Some("app.test"));
+        assert_eq!(loaded.sites[0].input.command, ["sh", "-c", "echo hi"]);
+        assert_eq!(
+            loaded.sites[1].input.cwd_key,
+            rpx_core::config::CwdKeyValue::Named("dev".to_owned())
+        );
+        let canonical = std::fs::canonicalize(dir.path().join("app")).expect("canonical");
+        assert_eq!(loaded.sites[1].input.cwd, canonical.to_string_lossy());
+    }
+
+    #[test]
+    fn loading_reports_missing_malformed_and_unsupported_configs() {
+        let dir = TempDir::new().expect("tempdir");
+        assert!(load_project_config(&dir.path().join("missing.yaml")).is_err());
+        write(&dir.path().join("bad.yaml"), "sites: [");
+        let error = load_project_config(&dir.path().join("bad.yaml")).expect_err("syntax");
+        assert!(error.to_string().contains("failed to parse YAML"));
+        write(&dir.path().join("shape.yaml"), "sites: 1\n");
+        assert!(load_project_config(&dir.path().join("shape.yaml")).is_err());
+        write(&dir.path().join("empty.yaml"), "");
+        assert!(load_project_config(&dir.path().join("empty.yaml")).is_err());
+        write(&dir.path().join("config.json"), "{}");
+        let error = load_project_config(&dir.path().join("config.json")).expect_err("extension");
+        assert!(error.to_string().contains("unsupported rpx config extension"));
+    }
+
+    fn node_available() -> bool {
+        let output = Command::new(std::env::var_os("RPX_NODE").unwrap_or_else(|| "node".into()))
+            .arg("--version")
+            .output();
+        let Ok(output) = output else { return false };
+        if !output.status.success() {
+            return false;
+        }
+        let version = String::from_utf8_lossy(&output.stdout);
+        let mut parts = version.trim().trim_start_matches('v').split('.');
+        let major: u32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let minor: u32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        major > 22 || (major == 22 && minor >= 6)
+    }
+
+    #[test]
+    fn node_typescript_compatibility_handles_define_config_imports_and_errors() {
+        if !node_available() {
+            eprintln!("skipping Node TS compatibility test: Node.js >= 22.6 is unavailable");
+            return;
+        }
+        let dir = TempDir::new().expect("tempdir");
+        std::fs::create_dir(dir.path().join("app")).expect("app");
+        write(
+            &dir.path().join("base.ts"),
+            "export const app = { cwd: './app', command: ['node', 'server.js'] } as const;\n",
+        );
+        let path = dir.path().join("rpx.config.ts");
+        write(
+            &path,
+            "import { defineConfig } from '@vuact/rpx';\nimport { app } from './base';\nexport default defineConfig({ sites: [{ ...app, to: 'ts.test' }, { ref: 'api', cwd: './app', command: 'echo ok', dependsOn: ['uid:abc'] }] });\n",
+        );
+        let loaded = load_project_config(&path).expect("ts config");
+        assert_eq!(loaded.sites.len(), 2);
+        assert_eq!(loaded.sites[0].input.to.as_deref(), Some("ts.test"));
+        assert_eq!(loaded.sites[1].ref_name.as_deref(), Some("api"));
+        assert_eq!(loaded.sites[1].depends_on, ["uid:abc"]);
+
+        let bad = dir.path().join("bad.ts");
+        write(&bad, "export default { sites: [{ cwd: './app', command: () => 'x' }] };\n");
+        let error = load_project_config(&bad).expect_err("function");
+        assert!(error.to_string().contains("not JSON-serializable"));
+        let empty = dir.path().join("empty.ts");
+        write(&empty, "export default 42;\n");
+        assert!(load_project_config(&empty).is_err());
+    }
 }

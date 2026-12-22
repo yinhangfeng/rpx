@@ -227,4 +227,58 @@ mod tests {
         let manifest = read_site_manifest(dir.path()).expect("read").expect("some");
         assert_eq!(manifest["uid"], "demo");
     }
+
+    #[test]
+    fn discovery_order_yml_and_ambiguous_yaml_with_ts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join(SECONDARY_YAML_CONFIG), "sites: []\n").expect("write");
+        let found = discover_project_config(dir.path()).expect("found").expect("some");
+        assert_eq!(found.kind, ConfigSourceKind::Yml);
+        assert_eq!(found.path.file_name().and_then(|name| name.to_str()), Some("rpx.config.yml"));
+        std::fs::write(dir.path().join(TS_CONFIG), "export default {}").expect("write");
+        let error = discover_project_config(dir.path()).expect_err("ambiguous");
+        assert!(error.to_string().contains("rpx.config.yml and rpx.config.ts"));
+        std::fs::write(dir.path().join(PRIMARY_YAML_CONFIG), "sites: []\n").expect("write");
+        let error = discover_project_config(dir.path()).expect_err("ambiguous");
+        assert!(error.to_string().contains("rpx.config.yaml and rpx.config.ts"));
+    }
+
+    #[test]
+    fn directories_and_explicit_extensions_are_handled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join(PRIMARY_YAML_CONFIG)).expect("mkdir");
+        assert_eq!(discover_project_config(dir.path()).expect("none"), None);
+        assert_eq!(
+            config_kind_for_path(Path::new("rpx.config.yml")).expect("yml"),
+            ConfigSourceKind::Yml
+        );
+        assert_eq!(
+            config_kind_for_path(Path::new("rpx.config.ts")).expect("ts"),
+            ConfigSourceKind::Ts
+        );
+        assert!(config_kind_for_path(Path::new("rpx.config")).is_err());
+        assert!(config_kind_for_path(Path::new("rpx.config.json")).is_err());
+    }
+
+    #[test]
+    fn package_json_rpx_nulls_and_malformed_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("package.json"), r#"{"name":"demo","rpx":null}"#)
+            .expect("write");
+        assert_eq!(read_package_json_rpx(dir.path()).expect("ok"), None);
+        std::fs::write(dir.path().join("package.json"), "{bad").expect("write");
+        let error = read_package_json_rpx(dir.path()).expect_err("malformed");
+        assert!(error.to_string().contains("project:"));
+    }
+
+    #[test]
+    fn site_manifest_errors_include_path_and_write_creates_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(site_manifest_path(dir.path()), "{bad").expect("write");
+        let error = read_site_manifest(dir.path()).expect_err("malformed");
+        assert!(error.to_string().contains("rpx.site.json"));
+        write_site_manifest(dir.path(), &serde_json::json!({"to": "demo.test"})).expect("write");
+        let manifest = read_site_manifest(dir.path()).expect("read").expect("some");
+        assert_eq!(manifest["to"], "demo.test");
+    }
 }

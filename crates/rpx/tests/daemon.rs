@@ -1,0 +1,988 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::needless_pass_by_value,
+    clippy::similar_names,
+    clippy::used_underscore_binding,
+    clippy::uninlined_format_args,
+    clippy::assert_is_empty,
+    clippy::manual_assert_eq,
+    clippy::bool_comparison,
+    clippy::needless_raw_string_hashes,
+    clippy::while_let_loop
+)]
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::{TempEnv, free_port, http_request, wait_port};
+use serde_json::{Value, json};
+
+struct DaemonCleanup<'a> {
+    env: &'a TempEnv,
+}
+
+impl Drop for DaemonCleanup<'_> {
+    fn drop(&mut self) {
+        let is_alive = self.env.rpx_dir().join("daemon.pid").is_file();
+        if is_alive {
+            let _ = self.env.run(&["daemon:stop", "--timeout", "3000"]);
+        }
+    }
+}
+
+fn write_machine_config(env: &TempEnv, dashboard_port: u16) {
+    std::fs::create_dir_all(env.rpx_dir()).expect("rpx dir");
+    std::fs::write(
+        env.rpx_dir().join("config.json"),
+        json!({
+            "dashboard": {
+                "sitePath": "/__rpx__",
+                "management": {
+                    "enabled": true,
+                    "host": "127.0.0.1",
+                    "port": dashboard_port,
+                    "allowHosts": ["console.test"]
+                },
+                "tailLines": 50
+            },
+            "daemon": {
+                "httpPort": 0,
+                "httpsPort": 0,
+                "startupTimeoutMs": 3000,
+                "checkCwdOnIdle": false,
+                "reapIdleDefinitions": false,
+                "reapIdleDefinitionsAfterMs": 60000,
+                "maxAutoStartServices": 2
+            }
+        })
+        .to_string(),
+    )
+    .expect("config");
+}
+
+fn start_daemon(env: &TempEnv) -> Value {
+    let output = env.run_ok(&[
+        "daemon:start",
+        "--http-port",
+        "0",
+        "--https-port",
+        "0",
+        "--hostname",
+        "127.0.0.1",
+    ]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("rpx daemon started"), "{text}");
+    let rpx_dir = env.rpx_dir();
+    serde_json::from_str(
+        &std::fs::read_to_string(rpx_dir.join("daemon.state.json")).expect("daemon state"),
+    )
+    .expect("state json")
+}
+
+fn wait_until<F: FnMut() -> bool>(timeout: Duration, mut check: F) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if check() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+fn get(port: u16, path: &str) -> common::HttpResponse {
+    http_request(
+        port,
+        &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+    )
+}
+
+fn post(port: u16, path: &str) -> common::HttpResponse {
+    http_request(
+        port,
+        &format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    )
+}
+
+fn control_exchange(
+    env: &TempEnv,
+    instance_id: &str,
+    request_id: &str,
+    action: &str,
+    uid: Option<&str>,
+    generation: Option<u64>,
+    definition: Option<Value>,
+    target: Option<Value>,
+) -> Value {
+    let dir = env.rpx_dir().join("control.d");
+    std::fs::create_dir_all(&dir).expect("control dir");
+    let request = json!({
+        "version": 2,
+        "requestId": request_id,
+        "daemonInstanceId": instance_id,
+        "action": action,
+        "uid": uid,
+        "generation": generation,
+        "definition": definition,
+        "target": target,
+        "createdAt": "2026-01-01T00:00:00.000Z"
+    });
+    std::fs::write(dir.join(format!("{request_id}.request.json")), request.to_string())
+        .expect("write request");
+    let result_path = dir.join(format!("{request_id}.result.json"));
+    assert!(
+        wait_until(Duration::from_secs(5), || result_path.is_file()),
+        "control result timeout for {action}"
+    );
+    let result: Value =
+        serde_json::from_str(&std::fs::read_to_string(&result_path).expect("read result"))
+            .expect("result json");
+    let _ = std::fs::remove_file(&result_path);
+    let _ = std::fs::remove_file(dir.join(format!("{request_id}.request.json")));
+    result
+}
+
+#[test]
+fn daemon_lifecycle_dashboard_proxy_logs_ps_and_restart() {
+    let env = TempEnv::new();
+    let dashboard_port = free_port();
+    write_machine_config(&env, dashboard_port);
+    let app = env.root().join("app");
+    std::fs::create_dir_all(&app).expect("app");
+    std::fs::write(app.join("index.html"), "upstream page").expect("index");
+
+    let upstream_port = free_port();
+    let listen_port = free_port();
+    let record = env.run_json(&[
+        "register",
+        "--skip-spawn",
+        "--json",
+        "--id",
+        "web",
+        "--cwd",
+        "app",
+        "--env",
+        "RPX_TEST_FLAG=1",
+        "--upstream-port",
+        &upstream_port.to_string(),
+        "--listen-protocol",
+        "http",
+        "--listen-address",
+        "127.0.0.1",
+        "--listen-port",
+        &listen_port.to_string(),
+        "--",
+        "python3",
+        "-m",
+        "http.server",
+        &upstream_port.to_string(),
+        "--bind",
+        "127.0.0.1",
+    ]);
+    let web_uid = record["service"]["uid"].as_str().expect("uid").to_owned();
+
+    let state = start_daemon(&env);
+    let _cleanup = DaemonCleanup { env: &env };
+    let pid = state["pid"].as_u64().expect("pid");
+    assert!(state["onDemand"].as_bool().expect("onDemand"));
+    assert_eq!(state["sharedPorts"], json!([]));
+    assert_eq!(state["sharedGatewayPort"], Value::Null);
+    assert_eq!(state["listenPortStart"], json!(3000));
+    assert!(wait_port(dashboard_port, Duration::from_secs(5)));
+
+    let dashboard_json = env.run_json(&["dashboard", "--json"]);
+    let urls = dashboard_json["management"]["urls"].as_array().expect("urls");
+    assert!(urls.iter().any(|url| url == &json!(format!("http://localhost:{dashboard_port}"))));
+    assert!(urls.iter().any(|url| url == &json!(format!("http://127.0.0.1:{dashboard_port}"))));
+    assert!(urls.iter().any(|url| url == &json!(format!("http://console.test:{dashboard_port}"))));
+    assert_eq!(dashboard_json["sites"], json!([]));
+    let plain_dashboard = env.run_ok(&["dashboard"]);
+    assert!(String::from_utf8_lossy(&plain_dashboard.stdout).contains("CA download"));
+
+    let second_start = env.run_ok(&["daemon:start"]);
+    assert!(String::from_utf8_lossy(&second_start.stdout).contains("already running"));
+
+    let status = env.run_json(&["daemon:status", "--json"]);
+    assert_eq!(status["running"], true);
+    assert_eq!(status["pid"], pid);
+    assert_eq!(status["entries"].as_array().expect("entries").len(), 1);
+    assert_eq!(status["entries"][0]["command"], Value::Null);
+    assert_eq!(status["entries"][0]["env"], Value::Null);
+
+    let inspect = env.run_json(&["inspect", "--json"]);
+    assert_eq!(inspect["daemon"]["running"], true);
+    assert_eq!(inspect["daemon"]["pid"], pid);
+    assert_eq!(inspect["services"][0]["uid"], web_uid);
+
+    let page = get(dashboard_port, "/");
+    assert_eq!(page.status, 200);
+    let html = page.text();
+    assert!(html.contains("rpx dashboard"));
+    assert!(html.contains(&web_uid));
+    let prefixed = get(dashboard_port, "/__rpx__/api/status");
+    assert_eq!(prefixed.status, 200);
+    let api_status = prefixed.json();
+    assert_eq!(api_status["running"], true);
+    assert_eq!(api_status["pid"], pid);
+    assert_eq!(api_status["services"][0]["state"], "sleeping");
+    assert_eq!(get(dashboard_port, "/api/services").status, 200);
+    let ca = get(dashboard_port, "/ca.crt");
+    assert_eq!(ca.status, 200);
+    assert_eq!(
+        ca.text(),
+        std::fs::read_to_string(env.ssl_dir().join("rpx-root-ca.crt")).expect("ca file")
+    );
+    assert!(get(dashboard_port, "/trust").text().contains("rpx local CA"));
+    assert_eq!(get(dashboard_port, "/missing").status, 404);
+
+    let started = env.run_json(&["start", "--id", "web", "--json"]);
+    assert_eq!(started["ok"], true);
+    assert_eq!(started["service"]["state"], "running");
+    let running_pid = started["service"]["pid"].as_u64().expect("service pid");
+    assert!(running_pid > 0);
+    assert!(wait_port(listen_port, Duration::from_secs(3)));
+    let proxied = get(listen_port, "/");
+    assert_eq!(proxied.status, 200);
+    assert!(proxied.text().contains("upstream page"));
+
+    let running_sites = env.run_json(&["sites", "--running", "--json"]);
+    assert_eq!(running_sites.as_array().expect("running").len(), 1);
+    assert_eq!(running_sites[0]["uid"], web_uid);
+    assert_eq!(running_sites[0]["localUrl"], format!("http://127.0.0.1:{listen_port}"));
+
+    let daemon_ps = env.run_json(&["ps", "--json"]);
+    assert_eq!(daemon_ps["rootPid"], pid);
+    let service_ps = env.run_json(&["ps", "--id", "web", "--json"]);
+    assert_eq!(service_ps["rootPid"], running_pid);
+    let plain_ps = env.run_ok(&["ps", "--id", "web"]);
+    assert!(String::from_utf8_lossy(&plain_ps.stdout).contains("pid="));
+
+    let log_path = env.rpx_dir().join("sites").join(format!("{web_uid}.log"));
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            std::fs::read_to_string(&log_path).is_ok_and(|log| log.contains("GET /"))
+        }),
+        "service log should capture upstream request"
+    );
+    let logs = env.run_ok(&["logs", "--id", "web", "--lines", "20"]);
+    assert!(String::from_utf8_lossy(&logs.stdout).contains("GET /"));
+
+    let stopped = env.run_json(&["stop", "--id", "web", "--json"]);
+    assert_eq!(stopped["service"]["state"], "sleeping");
+    assert_eq!(stopped["service"]["pid"], Value::Null);
+    let restarted = env.run_json(&["restart", "--id", "web", "--json"]);
+    assert_eq!(restarted["service"]["state"], "running");
+    let restarted_pid = restarted["service"]["pid"].as_u64().expect("pid");
+    assert!(restarted_pid > 0 && restarted_pid != running_pid);
+    assert!(wait_until(Duration::from_secs(3), || get(listen_port, "/").status == 200));
+
+    let stopped_dashboard = post(dashboard_port, &format!("/api/services/{web_uid}/stop"));
+    assert_eq!(stopped_dashboard.status, 200);
+    assert_eq!(stopped_dashboard.json()["ok"], true);
+    let started_dashboard = post(dashboard_port, &format!("/api/services/{web_uid}/start"));
+    assert_eq!(started_dashboard.status, 200);
+    assert_eq!(started_dashboard.json()["ok"], true);
+    assert_eq!(post(dashboard_port, &format!("/api/services/{web_uid}/bogus")).status, 400);
+    assert_eq!(post(dashboard_port, "/api/services/missing/start").status, 404);
+
+    let old_pid = state["pid"].as_u64().expect("pid");
+    let old_instance = state["instanceId"].as_str().expect("instance").to_owned();
+    let restarted_daemon = env.run_ok(&["daemon:restart", "--hostname", "127.0.0.1"]);
+    assert!(String::from_utf8_lossy(&restarted_daemon.stdout).contains("restarted"));
+    let new_state: Value = serde_json::from_str(
+        &std::fs::read_to_string(env.rpx_dir().join("daemon.state.json")).expect("state"),
+    )
+    .expect("state json");
+    assert_ne!(new_state["pid"], old_pid);
+    assert_ne!(new_state["instanceId"], old_instance.as_str());
+    assert!(wait_port(dashboard_port, Duration::from_secs(5)));
+    assert_eq!(get(dashboard_port, "/api/status").status, 200);
+
+    let stop_output = env.run_ok(&["daemon:stop", "--timeout", "2000"]);
+    assert!(String::from_utf8_lossy(&stop_output.stdout).contains("stopped"));
+    assert!(!env.rpx_dir().join("daemon.pid").exists());
+    assert!(!env.rpx_dir().join("daemon.state.json").exists());
+    assert!(!env.rpx_dir().join("dashboard.json").exists());
+    assert!(!env.rpx_dir().join("ephemeral-claims.json").exists());
+    assert!(env.run_fail(&["ps"]).contains("daemon is not running"));
+}
+
+#[test]
+fn daemon_idle_sleep_status_and_dashboard_json_offline_fallback() {
+    let env = TempEnv::new();
+    let dashboard_port = free_port();
+    write_machine_config(&env, dashboard_port);
+    std::fs::create_dir_all(env.root().join("app")).expect("app");
+    let upstream_port = free_port();
+    let record = env.run_json(&[
+        "register",
+        "--skip-spawn",
+        "--json",
+        "--id",
+        "idle",
+        "--cwd",
+        "app",
+        "--idle-timeout",
+        "100ms",
+        "--upstream-port",
+        &upstream_port.to_string(),
+        "--",
+        "python3",
+        "-m",
+        "http.server",
+        &upstream_port.to_string(),
+        "--bind",
+        "127.0.0.1",
+    ]);
+    let uid = record["service"]["uid"].as_str().expect("uid").to_owned();
+    let _state = start_daemon(&env);
+    let _cleanup = DaemonCleanup { env: &env };
+    assert!(wait_port(dashboard_port, Duration::from_secs(5)));
+
+    let started = env.run_json(&["start", "--id", "idle", "--json"]);
+    assert_eq!(started["service"]["state"], "running");
+    let slept = wait_until(Duration::from_secs(6), || {
+        let sites = env.run_json(&["sites", "--json"]);
+        sites
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["uid"] == uid))
+            .is_some_and(|row| row["state"] == "sleeping")
+    });
+    assert!(slept, "idle service should sleep after idle timeout");
+
+    let api = get(dashboard_port, "/__rpx__/api/services").json();
+    let service = api["services"]
+        .as_array()
+        .expect("services")
+        .iter()
+        .find(|service| service["uid"] == uid)
+        .expect("service");
+    assert_eq!(service["state"], "sleeping");
+
+    // Dashboard option `false` disables publication; CLI reports unavailable.
+    env.run_ok(&["daemon:stop"]);
+    drop(_cleanup);
+    let original = std::fs::read_to_string(env.rpx_dir().join("config.json")).expect("config");
+    let mut config: Value = serde_json::from_str(&original).expect("json");
+    config["dashboard"] = Value::Bool(false);
+    std::fs::write(env.rpx_dir().join("config.json"), config.to_string()).expect("config");
+    let _state = start_daemon(&env);
+    let _cleanup = DaemonCleanup { env: &env };
+    // Nothing listens on the disabled management port.
+    assert!(std::net::TcpStream::connect(("127.0.0.1", dashboard_port)).is_err());
+    let error = env.run_fail(&["dashboard"]);
+    assert!(error.contains("dashboard is not available"));
+    env.run_ok(&["daemon:stop"]);
+}
+
+#[test]
+fn daemon_control_protocol_v2_status_validation_quarantine_ephemeral_and_cleanup() {
+    let env = TempEnv::new();
+    let dashboard_port = free_port();
+    write_machine_config(&env, dashboard_port);
+    let app = env.root().join("app");
+    std::fs::create_dir_all(&app).expect("app");
+    std::fs::write(app.join("index.html"), "ephemeral").expect("index");
+    let upstream_port = free_port();
+    let listen_port = free_port();
+    let record = env.run_json(&[
+        "register",
+        "--skip-spawn",
+        "--json",
+        "--id",
+        "web",
+        "--cwd",
+        "app",
+        "--upstream-port",
+        &upstream_port.to_string(),
+        "--listen-protocol",
+        "http",
+        "--listen-address",
+        "127.0.0.1",
+        "--listen-port",
+        &listen_port.to_string(),
+        "--",
+        "python3",
+        "-m",
+        "http.server",
+        &upstream_port.to_string(),
+        "--bind",
+        "127.0.0.1",
+    ]);
+    let web_uid = record["service"]["uid"].as_str().expect("uid").to_owned();
+    let state = start_daemon(&env);
+    let _cleanup = DaemonCleanup { env: &env };
+    let instance = state["instanceId"].as_str().expect("instance").to_owned();
+    let daemon_pid = state["pid"].as_u64().expect("pid");
+
+    let status = control_exchange(
+        &env,
+        &instance,
+        "00000000000000000000000000000001",
+        "status",
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(status["outcome"], "applied");
+    assert_eq!(status["requestId"], "00000000000000000000000000000001");
+    assert_eq!(status["daemonInstanceId"], instance);
+    assert_eq!(status["action"], "status");
+    assert_eq!(status["status"]["sharedPorts"], json!([]));
+    assert_eq!(status["status"]["services"][0]["uid"], web_uid);
+    assert!(status["requestFingerprint"].as_str().is_some_and(|fp| !fp.is_empty()));
+
+    let resources = control_exchange(
+        &env,
+        &instance,
+        "00000000000000000000000000000002",
+        "process-resources",
+        None,
+        None,
+        None,
+        Some(json!({"kind": "daemon"})),
+    );
+    assert_eq!(resources["outcome"], "applied");
+    assert_eq!(resources["resource"]["rootPid"], daemon_pid);
+    let unavailable = control_exchange(
+        &env,
+        &instance,
+        "00000000000000000000000000000003",
+        "process-resources",
+        None,
+        None,
+        None,
+        Some(json!({"kind": "service", "uid": "f".repeat(32)})),
+    );
+    assert_eq!(unavailable["outcome"], "rejected");
+    assert_eq!(unavailable["error"]["code"], "target-unavailable");
+
+    let mismatch = control_exchange(
+        &env,
+        &instance,
+        "00000000000000000000000000000004",
+        "start",
+        Some(&web_uid),
+        Some(999),
+        None,
+        None,
+    );
+    assert_eq!(mismatch["outcome"], "rejected");
+    assert_eq!(mismatch["error"]["code"], "generation-mismatch");
+
+    let missing_uid = control_exchange(
+        &env,
+        &instance,
+        "00000000000000000000000000000005",
+        "stop",
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(missing_uid["outcome"], "rejected");
+    assert_eq!(missing_uid["error"]["code"], "invalid-request");
+
+    let unknown_service = control_exchange(
+        &env,
+        &instance,
+        "00000000000000000000000000000006",
+        "start",
+        Some(&"e".repeat(32)),
+        Some(1),
+        None,
+        None,
+    );
+    assert_eq!(unknown_service["outcome"], "rejected");
+    assert_eq!(unknown_service["error"]["code"], "service-not-found");
+
+    let unsupported = control_exchange(
+        &env,
+        &instance,
+        "00000000000000000000000000000007",
+        "bogus-action",
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(unsupported["outcome"], "rejected");
+    assert_eq!(unsupported["error"]["code"], "unsupported-action");
+
+    // Malformed JSON and old protocol versions are quarantined by the daemon.
+    let control_dir = env.rpx_dir().join("control.d");
+    std::fs::write(control_dir.join("bad.request.json"), "{oops").expect("bad request");
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            control_dir.join("bad.request.malformed.json").is_file()
+        }),
+        "malformed request should be quarantined"
+    );
+    let old_version = json!({
+        "version": 1,
+        "requestId": "00000000000000000000000000000008",
+        "daemonInstanceId": instance,
+        "action": "status"
+    });
+    std::fs::write(control_dir.join("old.request.json"), old_version.to_string())
+        .expect("old request");
+    assert!(wait_until(Duration::from_secs(3), || {
+        control_dir.join("old.request.malformed.json").is_file()
+    }));
+
+    // Requests for a previous daemon instance are dropped, and bad request ids quarantined.
+    let previous = json!({
+        "version": 2,
+        "requestId": "00000000000000000000000000000009",
+        "daemonInstanceId": "f".repeat(32),
+        "action": "status",
+        "createdAt": "2026-01-01T00:00:00.000Z"
+    });
+    std::fs::write(control_dir.join("previous.request.json"), previous.to_string())
+        .expect("previous request");
+    assert!(wait_until(Duration::from_secs(3), || {
+        !control_dir.join("previous.request.json").exists()
+    }));
+    let traversal = json!({
+        "version": 2,
+        "requestId": "../bad",
+        "daemonInstanceId": instance,
+        "action": "status",
+        "createdAt": "2026-01-01T00:00:00.000Z"
+    });
+    std::fs::write(control_dir.join("traversal.request.json"), traversal.to_string())
+        .expect("traversal request");
+    assert!(wait_until(Duration::from_secs(3), || {
+        control_dir.join("traversal.request.malformed.json").is_file()
+    }));
+
+    // Ephemeral creation starts a service, is visible in status and registry, and is
+    // deleted when the daemon shuts down.
+    let ephemeral_port = free_port();
+    let ephemeral_upstream = free_port();
+    let created = control_exchange(
+        &env,
+        &instance,
+        "0000000000000000000000000000000a",
+        "create-ephemeral",
+        None,
+        None,
+        Some(json!({
+            "cwd": app,
+            "command": ["python3", "-m", "http.server", ephemeral_upstream.to_string(), "--bind", "127.0.0.1"],
+            "upstreamPort": ephemeral_upstream,
+            "id": "eph",
+            "listen": {"protocol": "http", "address": "127.0.0.1", "port": ephemeral_port}
+        })),
+        None,
+    );
+    assert_eq!(created["outcome"], "applied", "{created}");
+    assert!(created["service"].get("listen").is_some(), "created listen missing: {created}");
+    let ephemeral_uid = created["service"]["uid"].as_str().expect("uid").to_owned();
+    assert_eq!(created["service"]["persistence"], "ephemeral");
+    assert_eq!(created["service"]["id"], "eph");
+    assert_eq!(created["service"]["state"], "running");
+    let details = get(dashboard_port, "/__rpx__/api/services");
+    assert_eq!(details.status, 200);
+    assert!(wait_port(ephemeral_port, Duration::from_secs(3)));
+    let ephemeral_ok = wait_until(Duration::from_secs(3), || {
+        common::try_http_request(
+            ephemeral_port,
+            "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .is_ok_and(|response| response.status == 200)
+    });
+    assert!(ephemeral_ok, "ephemeral listener should serve HTTP");
+    assert!(env.registry_dir().join(format!("{ephemeral_uid}.json")).is_file());
+    let ephemeral_status = control_exchange(
+        &env,
+        &instance,
+        "0000000000000000000000000000000b",
+        "status",
+        None,
+        None,
+        None,
+        None,
+    );
+    assert!(
+        ephemeral_status["status"]["services"]
+            .as_array()
+            .expect("services")
+            .iter()
+            .any(|service| service["uid"] == ephemeral_uid && service["state"] == "running")
+    );
+
+    let stopped = control_exchange(
+        &env,
+        &instance,
+        "0000000000000000000000000000000c",
+        "stop",
+        Some(&ephemeral_uid),
+        None,
+        None,
+        None,
+    );
+    assert_eq!(stopped["outcome"], "applied");
+    assert!(env.run_ok(&["daemon:stop", "--timeout", "2000"]).status.success());
+    assert!(!env.registry_dir().join(format!("{ephemeral_uid}.json")).exists());
+}
+
+fn seed_record(env: &TempEnv, uid: &str, value: Value) {
+    std::fs::create_dir_all(env.registry_dir()).expect("registry dir");
+    std::fs::write(env.registry_dir().join(format!("{uid}.json")), value.to_string())
+        .expect("seed record");
+}
+
+#[test]
+fn daemon_dedicated_static_auth_dashboard_panel_and_https_listener() {
+    let env = TempEnv::new();
+    let dashboard_port = free_port();
+    write_machine_config(&env, dashboard_port);
+    let static_root = env.root().join("site");
+    std::fs::create_dir_all(static_root.join("docs")).expect("site dirs");
+    std::fs::write(static_root.join("index.html"), "static home").expect("home");
+    std::fs::write(static_root.join("about.html"), "about html").expect("about");
+    std::fs::write(static_root.join("docs/index.html"), "docs page").expect("docs");
+    let now = "2026-01-01T00:00:00.000Z";
+    let http_port = free_port();
+    let http_uid = "1".repeat(32);
+    seed_record(
+        &env,
+        &http_uid,
+        json!({
+            "uid": http_uid,
+            "kind": "static",
+            "persistence": "persistent",
+            "id": "static-site",
+            "cwd": static_root,
+            "path": "/",
+            "cleanUrls": true,
+            "static": {"dir": static_root},
+            "auth": {"realm": "Panel", "users": [{"username": "u", "password": "p"}]},
+            "listen": {"protocol": "http", "address": "127.0.0.1", "port": http_port},
+            "generation": 1,
+            "createdAt": now
+        }),
+    );
+    let https_port = free_port();
+    let https_uid = "2".repeat(32);
+    seed_record(
+        &env,
+        &https_uid,
+        json!({
+            "uid": https_uid,
+            "kind": "static",
+            "persistence": "persistent",
+            "id": "tls-site",
+            "cwd": static_root,
+            "path": "/",
+            "static": {"dir": static_root},
+            "listen": {"protocol": "https", "address": "127.0.0.1", "port": https_port},
+            "generation": 1,
+            "createdAt": now
+        }),
+    );
+
+    let _state = start_daemon(&env);
+    let _cleanup = DaemonCleanup { env: &env };
+    assert!(wait_port(dashboard_port, Duration::from_secs(5)));
+    assert!(wait_port(http_port, Duration::from_secs(5)));
+    assert!(wait_port(https_port, Duration::from_secs(5)));
+
+    let unauth = get(http_port, "/");
+    assert_eq!(unauth.status, 401);
+    assert_eq!(unauth.header("www-authenticate"), Some("Basic realm=\"Panel\", charset=\"UTF-8\""));
+    let auth_header = format!(
+        "Basic {}",
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, "u:p")
+    );
+    let with_auth = |path: &str| {
+        http_request(
+            http_port,
+            &format!(
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_header}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+    };
+    assert_eq!(with_auth("/").text(), "static home");
+    assert_eq!(with_auth("/docs").text(), "docs page");
+    assert_eq!(with_auth("/about.html").text(), "about html");
+    assert_eq!(with_auth("/about").text(), "about html");
+    assert_eq!(with_auth("/missing.html").status, 404);
+    assert_eq!(with_auth("/..%2fCargo.toml").status, 403);
+
+    // Reserved site panel bypasses static auth and exposes its JSON bootstrap.
+    let panel = get(http_port, "/__rpx__");
+    assert_eq!(panel.status, 200);
+    assert!(panel.text().contains("rpx · "));
+    let panel_json = get(http_port, "/__rpx__/api.json");
+    assert_eq!(panel_json.status, 200);
+    let panel_json = panel_json.json();
+    assert_eq!(panel_json["service"]["uid"], http_uid);
+    assert_eq!(panel_json["services"].as_array().expect("services").len(), 2);
+
+    let ca = env.ssl_dir().join("rpx-root-ca.crt");
+    let tls = common::https_request(
+        https_port,
+        "localhost",
+        &ca,
+        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .expect("https static");
+    assert_eq!(tls.status, 200);
+    assert_eq!(tls.text(), "static home");
+    // The single dedicated certificate is issued for localhost, not arbitrary SNI.
+    assert!(
+        common::https_request(
+            https_port,
+            "wrong.test",
+            &ca,
+            "GET / HTTP/1.1\r\nHost: wrong.test\r\nConnection: close\r\n\r\n"
+        )
+        .is_err()
+    );
+
+    let inspect = env.run_json(&["inspect", "--id", "static-site", "--json"]);
+    assert_eq!(inspect["service"]["uid"], http_uid);
+    assert_eq!(inspect["service"]["localUrl"], format!("http://127.0.0.1:{http_port}"));
+    env.run_ok(&["daemon:stop"]);
+}
+
+#[test]
+fn daemon_proxy_rewrites_headers_and_tunnels_websocket() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpStream;
+
+    let env = TempEnv::new();
+    let dashboard_port = free_port();
+    write_machine_config(&env, dashboard_port);
+    let scripts = env.root().join("scripts");
+    std::fs::create_dir_all(&scripts).expect("scripts");
+    let echo_script = scripts.join("echo.py");
+    std::fs::write(
+        &echo_script,
+        r#"
+import sys, json, socket
+port = int(sys.argv[1])
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(('127.0.0.1', port))
+srv.listen(16)
+while True:
+    conn, _ = srv.accept()
+    try:
+        data = b''
+        while b'\r\n\r\n' not in data:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        if b'\r\n\r\n' not in data:
+            continue
+        head, rest = data.split(b'\r\n\r\n', 1)
+        lines = head.split(b'\r\n')
+        method, path, _ = lines[0].decode().split(' ', 2)
+        headers = {}
+        for line in lines[1:]:
+            key, value = line.decode('latin1').split(':', 1)
+            headers[key.strip().lower()] = value.strip()
+        length = int(headers.get('content-length', '0'))
+        body = rest
+        while len(body) < length:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            body += chunk
+        payload = json.dumps({"method": method, "path": path, "headers": headers, "body": body.decode()}).encode()
+        response = b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ' + str(len(payload)).encode() + b'\r\nConnection: close\r\n\r\n' + payload
+        conn.sendall(response)
+    finally:
+        conn.close()
+"#,
+    )
+    .expect("echo script");
+    let ws_script = scripts.join("ws.py");
+    std::fs::write(
+        &ws_script,
+        r#"
+import sys, socket, base64, hashlib
+port = int(sys.argv[1])
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(('127.0.0.1', port))
+srv.listen(16)
+while True:
+    conn, _ = srv.accept()
+    data = b''
+    while b'\r\n\r\n' not in data:
+        chunk = conn.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    if b'\r\n\r\n' not in data:
+        conn.close()
+        continue
+    headers = {}
+    for line in data.split(b'\r\n\r\n', 1)[0].split(b'\r\n')[1:]:
+        key, value = line.decode('latin1').split(':', 1)
+        headers[key.strip().lower()] = value.strip()
+    key = headers.get('sec-websocket-key')
+    if not key or 'websocket' not in headers.get('upgrade', '').lower():
+        conn.close()
+        continue
+    accept = base64.b64encode(hashlib.sha1((key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
+    conn.sendall(('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n').encode())
+    while True:
+        chunk = conn.recv(4096)
+        if not chunk:
+            break
+        conn.sendall(b'ECHO:' + chunk)
+    conn.close()
+"#,
+    )
+    .expect("ws script");
+
+    let echo_port = free_port();
+    let ws_port = free_port();
+    let http_listen = free_port();
+    let ws_listen = free_port();
+    let mut echo_command = std::process::Command::new("python3");
+    echo_command
+        .arg(&echo_script)
+        .arg(echo_port.to_string())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let _echo_guard = common::ChildGuard::spawn(echo_command);
+    let mut ws_command = std::process::Command::new("python3");
+    ws_command
+        .arg(&ws_script)
+        .arg(ws_port.to_string())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let _ws_guard = common::ChildGuard::spawn(ws_command);
+    assert!(wait_port(echo_port, Duration::from_secs(3)));
+    assert!(wait_port(ws_port, Duration::from_secs(3)));
+
+    let now = "2026-01-01T00:00:00.000Z";
+    let http_uid = "3".repeat(32);
+    seed_record(
+        &env,
+        &http_uid,
+        json!({
+            "uid": http_uid,
+            "kind": "proxy",
+            "persistence": "persistent",
+            "from": format!("http://127.0.0.1:{echo_port}"),
+            "path": "/",
+            "pathRewrites": [{"from": "/api", "to": format!("http://127.0.0.1:{echo_port}"), "stripPrefix": true}],
+            "changeOrigin": true,
+            "listen": {"protocol": "http", "address": "127.0.0.1", "port": http_listen},
+            "generation": 1,
+            "createdAt": now
+        }),
+    );
+    let ws_uid = "4".repeat(32);
+    seed_record(
+        &env,
+        &ws_uid,
+        json!({
+            "uid": ws_uid,
+            "kind": "proxy",
+            "persistence": "persistent",
+            "from": format!("http://127.0.0.1:{ws_port}"),
+            "path": "/",
+            "listen": {"protocol": "http", "address": "127.0.0.1", "port": ws_listen},
+            "generation": 1,
+            "createdAt": now
+        }),
+    );
+
+    let _state = start_daemon(&env);
+    let _cleanup = DaemonCleanup { env: &env };
+    assert!(wait_port(dashboard_port, Duration::from_secs(5)));
+    assert!(wait_port(http_listen, Duration::from_secs(5)));
+    assert!(wait_port(ws_listen, Duration::from_secs(5)));
+
+    let response = http_request(
+        http_listen,
+        "POST /api/users/42?q=1 HTTP/1.1\r\nHost: public.test\r\nX-Custom: yes\r\nX-Forwarded-For: 9.9.9.9\r\nX-Real-IP: 9.9.9.9\r\nX-Forwarded-Host: evil.test\r\nX-Forwarded-Proto: https\r\nContent-Length: 7\r\nConnection: close\r\n\r\npayload",
+    );
+    assert_eq!(response.status, 200);
+    let echo = response.json();
+    assert_eq!(echo["method"], "POST");
+    assert_eq!(echo["path"], "/users/42?q=1");
+    assert_eq!(echo["body"], "payload");
+    assert_eq!(echo["headers"]["host"], format!("127.0.0.1:{echo_port}"));
+    assert_eq!(echo["headers"]["x-custom"], "yes");
+    assert_eq!(echo["headers"]["x-forwarded-proto"], "http");
+    assert_eq!(echo["headers"]["x-real-ip"], "127.0.0.1");
+    assert_eq!(echo["headers"]["x-forwarded-for"], "127.0.0.1");
+    assert_eq!(echo["headers"]["x-forwarded-host"], "public.test");
+
+    // Direct upstream proxy without rewrite keeps the request path.
+    let plain_listen = free_port();
+    let plain_uid = "5".repeat(32);
+    seed_record(
+        &env,
+        &plain_uid,
+        json!({
+            "uid": plain_uid,
+            "kind": "proxy",
+            "persistence": "persistent",
+            "from": format!("http://127.0.0.1:{echo_port}"),
+            "path": "/",
+            "listen": {"protocol": "http", "address": "127.0.0.1", "port": plain_listen},
+            "generation": 1,
+            "createdAt": now
+        }),
+    );
+    assert!(wait_port(plain_listen, Duration::from_secs(3)));
+    let plain = http_request(
+        plain_listen,
+        "GET /hello HTTP/1.1\r\nHost: public.test\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(plain.status, 200);
+    let echo = plain.json();
+    assert_eq!(echo["path"], "/hello");
+    assert_eq!(echo["headers"]["host"], "public.test");
+
+    // WebSocket upgrade is forwarded and upgraded connections tunnel raw bytes.
+    let mut stream = TcpStream::connect(("127.0.0.1", ws_listen)).expect("ws connect");
+    stream.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    stream
+        .write_all(
+            b"GET /socket HTTP/1.1\r\nHost: public.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .expect("ws request");
+    let mut raw = Vec::new();
+    let mut byte = [0u8; 1];
+    while !raw.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte).expect("ws headers");
+        raw.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&raw);
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains(&"Sec-Websocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".to_ascii_lowercase()),
+        "ws headers: {head:?}"
+    );
+    stream.write_all(b"hello-ws").expect("ws send");
+    let mut echoed = [0u8; 13];
+    stream.read_exact(&mut echoed).expect("ws echo");
+    assert_eq!(&echoed, b"ECHO:hello-ws");
+
+    // A non-websocket upgrade to a plain HTTP route falls back to normal proxying.
+    let not_upgraded = http_request(
+        plain_listen,
+        "GET /plain HTTP/1.1\r\nHost: public.test\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(not_upgraded.status, 200);
+    env.run_ok(&["daemon:stop"]);
+}

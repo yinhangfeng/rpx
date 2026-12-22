@@ -1219,3 +1219,128 @@ async fn dashboard_route(
 async fn _terminate(child: &mut tokio::process::Child) {
     terminate_child(child).await;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rpx_core::state::write_json_atomic;
+    use tempfile::TempDir;
+
+    #[test]
+    fn resolve_dirs_and_pid_helpers() {
+        let options = DaemonOptions {
+            rpx_dir: Some(PathBuf::from("/tmp/rpx-state")),
+            registry_dir: None,
+            ..DaemonOptions::default()
+        };
+        let (rpx, registry) = resolve_dirs(&options);
+        assert_eq!(rpx, Path::new("/tmp/rpx-state"));
+        assert_eq!(registry, Path::new("/tmp/rpx-state/registry.d"));
+        let options = DaemonOptions {
+            rpx_dir: Some(PathBuf::from("/a")),
+            registry_dir: Some(PathBuf::from("/b")),
+            ..DaemonOptions::default()
+        };
+        assert_eq!(resolve_dirs(&options), (PathBuf::from("/a"), PathBuf::from("/b")));
+
+        let dir = TempDir::new().expect("tempdir");
+        assert_eq!(read_daemon_pid(dir.path()), None);
+        assert!(!is_daemon_running(dir.path()));
+        std::fs::write(dir.path().join("daemon.pid"), " 123 \n").expect("write");
+        assert_eq!(read_daemon_pid(dir.path()), Some(123));
+        std::fs::write(dir.path().join("daemon.pid"), "bad").expect("write");
+        assert_eq!(read_daemon_pid(dir.path()), None);
+        std::fs::write(dir.path().join("daemon.pid"), format!("{}\n", std::process::id()))
+            .expect("write");
+        assert!(is_daemon_running(dir.path()));
+    }
+
+    #[tokio::test]
+    async fn wait_for_daemon_state_times_out_and_matches_pid() {
+        let dir = TempDir::new().expect("tempdir");
+        assert!(wait_for_daemon_state(dir.path(), 42, Duration::from_millis(30)).await.is_none());
+        write_json_atomic(
+            &daemon_state_path(dir.path()),
+            &DaemonState {
+                instance_id: "inst".to_owned(),
+                pid: 42,
+                version: None,
+                build_id: None,
+                on_demand: true,
+                shared_ports: None,
+                shared_gateway_port: None,
+                startup_timeout_ms: None,
+                listen_port_start: None,
+                created_at: "now".to_owned(),
+            },
+        )
+        .expect("write");
+        let state =
+            wait_for_daemon_state(dir.path(), 42, Duration::from_millis(30)).await.expect("state");
+        assert_eq!(state.instance_id, "inst");
+        assert!(wait_for_daemon_state(dir.path(), 43, Duration::from_millis(30)).await.is_none());
+    }
+
+    #[test]
+    fn management_urls_cover_loopback_ipv6_custom_and_allow_hosts() {
+        assert_eq!(
+            management_urls("127.0.0.1", 7777, None),
+            ["http://localhost:7777", "http://127.0.0.1:7777"]
+        );
+        assert_eq!(
+            management_urls("::1", 7777, None),
+            ["http://localhost:7777", "http://[::1]:7777"]
+        );
+        assert_eq!(
+            management_urls("192.168.1.5", 7777, Some(&["allowed.test".to_owned()])),
+            ["http://192.168.1.5:7777", "http://allowed.test:7777"]
+        );
+        let urls = management_urls("auto", 7777, Some(&["localhost".to_owned()]));
+        assert_eq!(urls[0], "http://localhost:7777");
+        assert_eq!(urls.iter().filter(|url| *url == "http://localhost:7777").count(), 1);
+    }
+
+    #[test]
+    fn process_resource_dto_samples_current_process_and_handles_missing_pid() {
+        let dto = process_resource_dto(std::process::id());
+        assert_eq!(dto["rootPid"], std::process::id());
+        assert_eq!(dto["cpuPercent"], 0.0);
+        assert_eq!(dto["processCount"], 1);
+        assert_eq!(dto["sampleWindowMs"], 100);
+        assert!(dto["sampledAt"].as_u64().expect("sampledAt") > 0);
+        assert!(dto.get("rssBytes").is_some());
+        let missing = process_resource_dto(999_999_999);
+        assert_eq!(missing["rootPid"], 999_999_999);
+        assert_eq!(missing["rssBytes"], 0);
+    }
+
+    #[tokio::test]
+    async fn stop_daemon_handles_missing_dead_pid_and_force_kill() {
+        let dir = TempDir::new().expect("tempdir");
+        let missing = stop_daemon(dir.path(), 100, false).await.expect("missing");
+        assert!(!missing.stopped);
+        assert!(missing.pid.is_none());
+
+        std::fs::write(dir.path().join("daemon.pid"), "999999999\n").expect("pid");
+        std::fs::write(daemon_state_path(dir.path()), "{}").expect("state");
+        std::fs::write(dashboard_path(dir.path()), "{}").expect("dashboard");
+        let stale = stop_daemon(dir.path(), 100, false).await.expect("stale");
+        assert!(!stale.stopped);
+        assert_eq!(stale.pid, Some(999_999_999));
+        assert!(!daemon_state_path(dir.path()).exists());
+        assert!(!dashboard_path(dir.path()).exists());
+        assert!(!dir.path().join("daemon.pid").exists());
+
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", "trap '' TERM; while true; do sleep 1; done"])
+            .spawn()
+            .expect("spawn");
+        let pid = child.id().expect("pid");
+        std::fs::write(dir.path().join("daemon.pid"), format!("{pid}\n")).expect("pid");
+        let result = stop_daemon(dir.path(), 120, true).await.expect("stop");
+        assert!(result.stopped);
+        assert!(result.forced);
+        let _ = child.wait().await;
+        assert!(!is_pid_alive(pid));
+    }
+}

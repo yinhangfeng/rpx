@@ -446,4 +446,121 @@ mod tests {
         assert_eq!(select_record(&records, "/tmp/app").expect("cwd").uid, records[0].uid);
         assert!(select_record(&records, "missing").is_err());
     }
+
+    #[test]
+    fn parse_identity_handles_cwd_key_shapes_and_invalid_records() {
+        let uid = "a".repeat(32);
+        let identity = parse_registry_identity(&serde_json::json!({"uid": uid})).expect("id");
+        assert_eq!(identity.cwd_key, CwdKeyValue::Unset);
+        let identity = parse_registry_identity(&serde_json::json!({"uid": uid, "cwdKey": null}))
+            .expect("null");
+        assert_eq!(identity.cwd_key, CwdKeyValue::Null);
+        let identity = parse_registry_identity(
+            &serde_json::json!({"uid": uid, "cwdKey": "dev", "listen": false}),
+        )
+        .expect("named");
+        assert_eq!(identity.cwd_key, CwdKeyValue::Named("dev".to_owned()));
+        assert_eq!(identity.listen, Some(Value::Bool(false)));
+        assert!(parse_registry_identity(&serde_json::json!({"uid": uid, "cwdKey": 1})).is_none());
+        assert!(parse_registry_identity(&serde_json::json!({"uid": "A".repeat(32)})).is_none());
+        assert!(parse_registry_identity(&serde_json::json!({"uid": uid.to_uppercase()})).is_none());
+        assert!(parse_registry_identity(&serde_json::json!({"id": "no-uid"})).is_none());
+        assert!(parse_registry_identity(&serde_json::json!([])).is_none());
+    }
+
+    #[test]
+    fn conflicts_cover_id_hostname_cwd_key_and_listener() {
+        let base = record(&"1".repeat(32), "app.test");
+        let mut same = base.clone();
+        assert!(!base.conflicts_with(&same), "same uid never conflicts");
+        same.uid = "2".repeat(32);
+        assert!(base.conflicts_with(&same));
+        let mut other_host = same.clone();
+        other_host.to = Some("APP.TEST".to_owned());
+        assert!(base.conflicts_with(&other_host));
+        let mut by_id = same.clone();
+        by_id.to = Some("other.test".to_owned());
+        let mut other_id = base.clone();
+        other_id.uid = "3".repeat(32);
+        other_id.to = Some("third.test".to_owned());
+        by_id.id = Some("api".to_owned());
+        other_id.id = Some("api".to_owned());
+        assert!(by_id.conflicts_with(&other_id));
+        assert!(!base.conflicts_with(&other_id), "only id shared? base has no id");
+        let mut cwd_a = base.clone();
+        cwd_a.uid = "4".repeat(32);
+        cwd_a.to = None;
+        cwd_a.cwd_key = CwdKeyValue::Null;
+        let mut cwd_b = base.clone();
+        cwd_b.uid = "5".repeat(32);
+        cwd_b.to = None;
+        cwd_b.cwd_key = CwdKeyValue::Null;
+        assert!(cwd_a.conflicts_with(&cwd_b));
+        cwd_b.cwd_key = CwdKeyValue::Unset;
+        assert!(!cwd_a.conflicts_with(&cwd_b));
+        let listener = |addr: &str, port: u16| {
+            ListenValue::Listener(ListenerConfig {
+                resolved_address: Some(addr.to_owned()),
+                resolved_port: Some(port),
+                ..ListenerConfig::default()
+            })
+        };
+        let mut listener_a = base.clone();
+        listener_a.uid = "6".repeat(32);
+        listener_a.to = None;
+        listener_a.listen = Some(listener("127.0.0.1", 9001));
+        let mut listener_b = base.clone();
+        listener_b.uid = "7".repeat(32);
+        listener_b.to = None;
+        listener_b.listen = Some(listener("127.0.0.1", 9001));
+        assert!(listener_a.conflicts_with(&listener_b));
+        listener_b.listen = Some(listener("127.0.0.1", 9002));
+        assert!(!listener_a.conflicts_with(&listener_b));
+    }
+
+    #[test]
+    fn selectors_require_four_char_uid_prefixes_and_report_ambiguity() {
+        let mut a = record("abcdef0123456789abcdef0123456789", "a.test");
+        a.id = Some("api".to_owned());
+        let mut b = record("abcdef1123456789abcdef0123456789", "b.test");
+        b.id = Some("b-api".to_owned());
+        let records = vec![a, b];
+        assert!(select_record(&records, "abc").is_err());
+        assert!(select_record(&records, "abcd").is_err(), "ambiguous uid prefix");
+        assert_eq!(
+            select_record(&records, "abcdef01").expect("prefix").to.as_deref(),
+            Some("a.test")
+        );
+        assert_eq!(select_record(&records, "api").expect("exact id").to.as_deref(), Some("a.test"));
+        assert!(select_record(&records, "").is_err());
+        assert!(select_record(&records, "   ").is_err());
+        assert!(select_record(&records, "A.TEST").is_ok());
+        assert!(record_matches_selector(&records[0], "a.test"));
+        assert!(!record_matches_selector(&records[0], "9001"));
+    }
+
+    #[test]
+    fn record_roundtrip_serializes_camel_case_and_skips_unset_options() {
+        let mut record = record("0123456789abcdef0123456789abcdef", "app.test");
+        record.service_type = Some("api".to_owned());
+        record.cwd_key = CwdKeyValue::Null;
+        record.idle_timeout_ms = Some(0);
+        record.check_cwd_on_idle = Some(false);
+        record.path_rewrites = Some(vec![serde_json::json!({"path": "/api", "stripPrefix": true})]);
+        record.depends_on = Some(vec![serde_json::json!({"uid": "x"})]);
+        let value = serde_json::to_value(&record).expect("serialize");
+        assert_eq!(value["serviceType"], "api");
+        assert!(value.get("cwdKey").is_some_and(Value::is_null));
+        assert_eq!(value["idleTimeoutMs"], 0);
+        assert_eq!(value["checkCwdOnIdle"], false);
+        assert!(value.get("id").is_none());
+        let parsed: PersistentServiceRecord = serde_json::from_value(value).expect("parse");
+        assert_eq!(parsed, record);
+        assert!(record.is_persistent_managed());
+        record.kind = "static".to_owned();
+        assert!(!record.is_persistent_managed());
+        record.kind = "managed".to_owned();
+        record.persistence = "ephemeral".to_owned();
+        assert!(!record.is_persistent_managed());
+    }
 }

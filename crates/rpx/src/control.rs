@@ -141,3 +141,148 @@ pub(crate) fn quarantine_request(path: &Path) {
     let target_name = name.replace(".request.json", ".request.malformed.json");
     let _ = std::fs::rename(path, path.with_file_name(target_name));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rpx_core::state::{ControlError, daemon_state_path, write_json_atomic};
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    fn request(id: &str, action: &str) -> ControlRequest {
+        ControlRequest {
+            version: 2,
+            request_id: id.to_owned(),
+            daemon_instance_id: "inst".to_owned(),
+            action: action.to_owned(),
+            target: None,
+            uid: Some("u".to_owned()),
+            generation: Some(1),
+            definition: None,
+            created_at: "created".to_owned(),
+        }
+    }
+
+    fn result_for(request: &ControlRequest, outcome: &str) -> ControlResult {
+        ControlResult {
+            version: 2,
+            request_id: request.request_id.clone(),
+            daemon_instance_id: request.daemon_instance_id.clone(),
+            action: request.action.clone(),
+            request_fingerprint: request_fingerprint(request).expect("fingerprint"),
+            outcome: outcome.to_owned(),
+            created_at: "result".to_owned(),
+            service: None,
+            status: None,
+            resource: None,
+            error: Some(ControlError { code: "E".to_owned(), message: "bad".to_owned() }),
+        }
+    }
+
+    #[test]
+    fn fingerprint_excludes_created_at_and_changes_with_payload() {
+        let base = request("req", "start");
+        let mut changed = base.clone();
+        changed.created_at = "different".to_owned();
+        assert_eq!(
+            request_fingerprint(&base).expect("a"),
+            request_fingerprint(&changed).expect("b")
+        );
+        changed.action = "stop".to_owned();
+        assert_ne!(
+            request_fingerprint(&base).expect("a"),
+            request_fingerprint(&changed).expect("b")
+        );
+        changed = base.clone();
+        changed.uid = Some("other".to_owned());
+        assert_ne!(
+            request_fingerprint(&base).expect("a"),
+            request_fingerprint(&changed).expect("b")
+        );
+        changed = base.clone();
+        changed.target = Some(json!({"kind": "daemon"}));
+        assert!(
+            request_fingerprint(&changed)
+                .expect("target")
+                .contains("\"target\":{\"kind\":\"daemon\"}")
+        );
+    }
+
+    #[test]
+    fn request_ids_are_32_hex_and_unique() {
+        let first = new_request_id();
+        let second = new_request_id();
+        assert_eq!(first.len(), 32);
+        assert!(first.chars().all(|ch| ch.is_ascii_hexdigit()));
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn write_list_quarantine_and_cleanup_control_files() {
+        let dir = TempDir::new().expect("tempdir");
+        let b = request("req_b", "status");
+        let a = request("req_a", "status");
+        write_control_request(dir.path(), &b).expect("write");
+        write_control_request(dir.path(), &a).expect("write");
+        std::fs::write(control_dir(dir.path()).join("ignore.txt"), "x").expect("write");
+        let pending = pending_request_files(dir.path());
+        let names: Vec<String> = pending
+            .iter()
+            .map(|path| path.file_name().expect("name").to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["req_a.request.json", "req_b.request.json"]);
+
+        let malformed = control_dir(dir.path()).join("broken.request.json");
+        std::fs::write(&malformed, "{bad").expect("write");
+        quarantine_request(&malformed);
+        assert!(!malformed.exists());
+        assert!(control_dir(dir.path()).join("broken.request.malformed.json").is_file());
+
+        cleanup_control_files(dir.path(), "req_a");
+        assert!(!control_dir(dir.path()).join("req_a.request.json").exists());
+        assert!(control_dir(dir.path()).join("req_b.request.json").exists());
+    }
+
+    #[test]
+    fn wait_control_result_accepts_matching_result_and_rejects_mismatches() {
+        let dir = TempDir::new().expect("tempdir");
+        let req = request("req", "start");
+        let result_path = control_path(dir.path(), "req", "result").expect("path");
+        let expected = result_for(&req, "applied");
+        let mut wrong_fp = expected.clone();
+        wrong_fp.request_fingerprint = "wrong".to_owned();
+        let mut wrong_id = expected.clone();
+        wrong_id.request_id = "other".to_owned();
+        let mut wrong_instance = expected.clone();
+        wrong_instance.daemon_instance_id = "other".to_owned();
+        let mut wrong_action = expected.clone();
+        wrong_action.action = "stop".to_owned();
+        for wrong in [wrong_fp, wrong_id, wrong_instance, wrong_action] {
+            write_json_atomic(&result_path, &wrong).expect("write");
+            let error = wait_control_result(dir.path(), &req, Duration::from_millis(30))
+                .expect_err("mismatch");
+            assert!(error.to_string().contains("timed out"));
+        }
+        write_json_atomic(&result_path, &expected).expect("write");
+        let got = wait_control_result(dir.path(), &req, Duration::from_millis(30)).expect("match");
+        assert_eq!(got.outcome, "applied");
+        assert_eq!(got.error.expect("error").code, "E");
+    }
+
+    #[test]
+    fn read_daemon_state_returns_none_for_missing_or_corrupt_file() {
+        let dir = TempDir::new().expect("tempdir");
+        assert!(read_daemon_state(dir.path()).is_none());
+        std::fs::create_dir_all(dir.path()).expect("mkdir");
+        std::fs::write(daemon_state_path(dir.path()), "{bad").expect("write");
+        assert!(read_daemon_state(dir.path()).is_none());
+        write_json_atomic(
+            &daemon_state_path(dir.path()),
+            &json!({"instanceId":"i","pid":7,"onDemand":false,"createdAt":"now"}),
+        )
+        .expect("write");
+        let state = read_daemon_state(dir.path()).expect("state");
+        assert_eq!(state.pid, 7);
+        assert_eq!(state.instance_id, "i");
+    }
+}

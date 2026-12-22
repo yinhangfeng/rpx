@@ -740,10 +740,9 @@ async fn handle_gateway_request(
     {
         let mut response =
             text_response(StatusCode::UNAUTHORIZED, "Authentication required\n".to_owned());
-        response.headers_mut().insert(
-            http::header::WWW_AUTHENTICATE,
-            HeaderValue::from_static("Basic realm=\"Restricted\""),
-        );
+        response
+            .headers_mut()
+            .insert(http::header::WWW_AUTHENTICATE, crate::proxy::auth_challenge(auth));
         return response;
     }
     if let Some(redirect) = &route.redirect {
@@ -1209,6 +1208,10 @@ fn is_hop_by_hop(name: &HeaderName) -> bool {
 }
 
 fn check_gateway_auth(auth: &Value, request: &Request<Incoming>) -> bool {
+    check_gateway_auth_headers(auth, request.headers())
+}
+
+fn check_gateway_auth_headers(auth: &Value, headers: &HeaderMap) -> bool {
     let mut users: HashMap<String, String> = HashMap::new();
     if let (Some(username), Some(password)) =
         (auth.get("username").and_then(Value::as_str), auth.get("password").and_then(Value::as_str))
@@ -1238,7 +1241,7 @@ fn check_gateway_auth(auth: &Value, request: &Request<Incoming>) -> bool {
         return true;
     }
     let Some(header) =
-        request.headers().get(http::header::AUTHORIZATION).and_then(|value| value.to_str().ok())
+        headers.get(http::header::AUTHORIZATION).and_then(|value| value.to_str().ok())
     else {
         return false;
     };
@@ -1266,4 +1269,359 @@ fn check_gateway_auth(auth: &Value, request: &Request<Incoming>) -> bool {
         return hash == password;
     }
     stored == password
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    fn write(path: &Path, content: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(path, content).expect("write");
+    }
+
+    #[test]
+    fn host_and_path_prefix_normalization() {
+        assert_eq!(normalize_fragment_host("  App.Test. "), Some("app.test".to_owned()));
+        assert_eq!(normalize_fragment_host("."), None);
+        assert_eq!(normalize_fragment_host(""), None);
+        assert_eq!(normalize_path_prefix(None), "/");
+        assert_eq!(normalize_path_prefix(Some("")), "/");
+        assert_eq!(normalize_path_prefix(Some("api/")), "/api");
+        assert_eq!(normalize_path_prefix(Some("/api///")), "/api");
+        assert_eq!(normalize_path_prefix(Some("///")), "/");
+    }
+
+    #[test]
+    fn fragment_route_requires_target_and_normalizes_fields() {
+        let map = |value: Value| value.as_object().expect("object").clone();
+        assert!(fragment_route(&map(json!({})), "f.json").is_none());
+        assert!(fragment_route(&map(json!({"to": "  "})), "f.json").is_none());
+        assert!(fragment_route(&map(json!({"to": 3})), "f.json").is_none());
+        let route = fragment_route(
+            &map(json!({
+                "to": " App.Test. ", "path": "api/", "id": " web ", "from": "http://127.0.0.1:3000",
+                "static": {"dir": "dist"}, "cleanUrls": true, "changeOrigin": true,
+                "pathRewrites": [{"from": "/api", "to": "http://127.0.0.1:4000"}]
+            })),
+            "f.json",
+        )
+        .expect("route");
+        assert_eq!(route.to, "app.test");
+        assert_eq!(route.path, "/api");
+        assert_eq!(route.id.as_deref(), Some("web"));
+        assert_eq!(route.from, json!("http://127.0.0.1:3000"));
+        assert_eq!(route.r#static, Some(json!({"dir": "dist"})));
+        assert!(route.clean_urls);
+        assert!(route.change_origin);
+        assert_eq!(route.path_rewrites.expect("rewrites").len(), 1);
+        let blank_id =
+            fragment_route(&map(json!({"to": "a.test", "id": "   "})), "f.json").expect("route");
+        assert_eq!(blank_id.id, None);
+        assert_eq!(blank_id.path, "/");
+    }
+
+    #[test]
+    fn snapshot_missing_dir_is_empty_and_malformed_fragments_are_skipped() {
+        let dir = TempDir::new().expect("tempdir");
+        let snapshot =
+            load_snapshot(&dir.path().join("missing"), &dir.path().join("certs")).expect("missing");
+        assert!(snapshot.routes.is_empty());
+        assert!(snapshot.cert_files.is_empty());
+        assert_eq!(snapshot.allowed_suffixes.len(), 0);
+        let sites = dir.path().join("sites.d");
+        write(&sites.join("01-bad.json"), "{bad");
+        write(&sites.join("02-array.json"), "[]");
+        write(&sites.join("03-empty.json"), "{}");
+        write(&sites.join("04-good.json"), r#"{"proxies":[null,{"noTo":true},{"to":"a.test"}]}"#);
+        write(&sites.join("ignored.txt"), r#"{"proxies":[{"to":"ignored.test"}]}"#);
+        let snapshot = load_snapshot(&sites, &dir.path().join("certs")).expect("snapshot");
+        assert_eq!(snapshot.routes.len(), 1);
+        assert_eq!(snapshot.routes[0].to, "a.test");
+    }
+
+    #[test]
+    fn snapshot_deduplicates_ids_and_targets_in_sorted_file_order() {
+        let dir = TempDir::new().expect("tempdir");
+        let sites = dir.path().join("sites.d");
+        write(
+            &sites.join("a.json"),
+            &json!({"proxies":[
+                {"id":"web","to":"one.test","path":"/api"},
+                {"id":"api","to":"one.test","path":"/api"},
+                {"id":"other","to":"two.test"}
+            ]})
+            .to_string(),
+        );
+        write(
+            &sites.join("b.json"),
+            &json!({"proxies":[
+                {"id":"web","to":"three.test"},
+                {"to":"one.test","path":"/api"},
+                {"to":"two.test","path":"/v2"},
+                {"to":"four.test"}
+            ]})
+            .to_string(),
+        );
+        let snapshot = load_snapshot(&sites, &dir.path().join("certs")).expect("snapshot");
+        let routes: Vec<(&str, &str)> =
+            snapshot.routes.iter().map(|route| (route.to.as_str(), route.path.as_str())).collect();
+        assert_eq!(
+            routes,
+            [("one.test", "/api"), ("two.test", "/"), ("two.test", "/v2"), ("four.test", "/")]
+        );
+        assert_eq!(snapshot.routes[0].id.as_deref(), Some("web"));
+        assert_eq!(snapshot.routes[2].id, None);
+    }
+
+    #[test]
+    fn snapshot_collects_cert_files_domains_and_ignores_prototype_keys() {
+        let dir = TempDir::new().expect("tempdir");
+        let sites = dir.path().join("sites.d");
+        let default_certs = dir.path().join("default-certs");
+        let explicit_certs = dir.path().join("explicit-certs");
+        write(&default_certs.join("fallback.test.crt"), "cert");
+        write(&default_certs.join("fallback.test.key"), "key");
+        write(&default_certs.join("missingkey.test.crt"), "cert");
+        write(&explicit_certs.join("_wildcard.platform.test.crt"), "wild-cert");
+        write(&explicit_certs.join("_wildcard.platform.test.key"), "wild-key");
+        write(&explicit_certs.join("app.test.crt"), "file-app-cert");
+        write(&explicit_certs.join("app.test.key"), "file-app-key");
+        write(
+            &sites.join("certs.json"),
+            &json!({
+                "productionCerts": {
+                    "certsDir": explicit_certs.to_string_lossy(),
+                    "domains": {
+                        "App.Test.": {"certPath": "/explicit/app.crt", "keyPath": "/explicit/app.key"},
+                        "app.test": {"certPath": "/dup/app.crt", "keyPath": "/dup/app.key"},
+                        "__proto__": {"certPath": "/bad", "keyPath": "/bad"},
+                        "constructor": {"certPath": "/bad", "keyPath": "/bad"},
+                        "prototype": {"certPath": "/bad", "keyPath": "/bad"},
+                        "empty": {"certPath": "only"}
+                    }
+                }
+            })
+            .to_string(),
+        );
+        let snapshot = load_snapshot(&sites, &default_certs).expect("snapshot");
+        assert_eq!(
+            snapshot.cert_files.get("app.test").expect("app").0,
+            Path::new("/explicit/app.crt")
+        );
+        let wildcard = snapshot.cert_files.get("*.platform.test").expect("wildcard");
+        assert_eq!(wildcard.0, explicit_certs.join("_wildcard.platform.test.crt"));
+        assert!(!snapshot.cert_files.contains_key("missingkey.test"));
+        assert!(
+            !snapshot.cert_files.contains_key("fallback.test"),
+            "explicit certsDir replaces fallback dir"
+        );
+        assert_eq!(snapshot.cert_files.len(), 2);
+    }
+
+    #[test]
+    fn snapshot_handles_on_demand_suffixes_acme_and_origin_guard() {
+        let dir = TempDir::new().expect("tempdir");
+        let sites = dir.path().join("sites.d");
+        write(
+            &sites.join("a.json"),
+            &json!({
+                "onDemandTls": {"allowedSuffixes": [" Test ", "test", "", "localhost"]},
+                "acmeChallengeWebroot": "/www/acme",
+                "originGuard": {"header": "X-RPX-Token", "value": "secret", "hosts": ["App.Test", "", 3]}
+            })
+            .to_string(),
+        );
+        write(
+            &sites.join("b.json"),
+            &json!({
+                "acmeChallengeWebroot": "/second",
+                "originGuard": {"header": "X-RPX-Token", "value": "secret", "hosts": ["other.test"]}
+            })
+            .to_string(),
+        );
+        let snapshot = load_snapshot(&sites, &dir.path().join("certs")).expect("snapshot");
+        assert_eq!(snapshot.allowed_suffixes, ["Test", "localhost"]);
+        assert_eq!(snapshot.meta.acme_webroot.as_deref(), Some(Path::new("/www/acme")));
+        let guard = snapshot.meta.origin_guard.expect("guard");
+        assert_eq!(guard.header.as_str(), "x-rpx-token");
+        assert_eq!(guard.value, "secret");
+        assert!(guard.hosts.contains("app.test"));
+        assert!(guard.hosts.contains("other.test"));
+        assert!(!guard.hosts.contains(""));
+    }
+
+    #[test]
+    fn snapshot_disabled_on_demand_and_conflicting_origin_guard_are_ignored() {
+        let dir = TempDir::new().expect("tempdir");
+        let sites = dir.path().join("sites.d");
+        write(
+            &sites.join("a.json"),
+            &json!({
+                "onDemandTls": {"enabled": false, "allowedSuffixes": ["test"]},
+                "originGuard": {"header": "X-Token", "value": "one", "hosts": ["a.test"]}
+            })
+            .to_string(),
+        );
+        write(
+            &sites.join("b.json"),
+            &json!({
+                "onDemandTls": {"allowedSuffixes": ["other"]},
+                "originGuard": {"header": "X-Token", "value": "two", "hosts": ["b.test"]}
+            })
+            .to_string(),
+        );
+        let snapshot = load_snapshot(&sites, &dir.path().join("certs")).expect("snapshot");
+        assert_eq!(snapshot.allowed_suffixes, ["other"]);
+        let guard = snapshot.meta.origin_guard.expect("guard");
+        assert_eq!(guard.value, "one");
+        assert!(guard.hosts.contains("a.test"));
+        assert!(!guard.hosts.contains("b.test"));
+        let invalid = dir.path().join("invalid");
+        write(
+            &invalid.join("a.json"),
+            &json!({"originGuard": {"header": "bad header", "value": "x", "hosts": ["a.test"]}})
+                .to_string(),
+        );
+        let snapshot = load_snapshot(&invalid, &dir.path().join("certs")).expect("snapshot");
+        assert!(snapshot.meta.origin_guard.is_none());
+    }
+
+    #[test]
+    fn gateway_redirects_handle_relative_external_preserve_and_bad_status() {
+        let uri: http::Uri = "/old?q=1".parse().expect("uri");
+        let response = gateway_redirect(&json!("/login"), &uri);
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(response.headers()[http::header::LOCATION], "/login");
+
+        let response = gateway_redirect(&json!({"to": "example.test", "status": 302}), &uri);
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(response.headers()[http::header::LOCATION], "https://example.test/old?q=1");
+
+        let response = gateway_redirect(
+            &json!({"target": "https://other.test/", "preservePath": false}),
+            &uri,
+        );
+        assert_eq!(response.headers()[http::header::LOCATION], "https://other.test/");
+
+        let response = gateway_redirect(&json!({"to": "/root"}), &uri);
+        assert_eq!(response.headers()[http::header::LOCATION], "/root");
+
+        let response = gateway_redirect(&json!({"to": "example.test", "status": 1000}), &uri);
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(response.headers()[http::header::LOCATION], "https://example.test/old?q=1");
+
+        let response = gateway_redirect(&json!({}), &uri);
+        assert_eq!(response.headers()[http::header::LOCATION], "/");
+    }
+
+    #[test]
+    fn path_and_url_helpers_sanitize_inputs() {
+        assert_eq!(percent_decode_path("/a%20b").as_deref(), Some("/a b"));
+        assert_eq!(percent_decode_path("/%E4%B8%AD").as_deref(), Some("/中"));
+        assert_eq!(percent_decode_path("/a%00b"), None);
+        assert_eq!(percent_decode_path("/a%0Ab"), None);
+        assert_eq!(percent_decode_path("/a%5Cb"), None);
+        assert_eq!(percent_decode_path("/a%zz"), None);
+        assert_eq!(percent_decode_path("/a%2"), None);
+        assert_eq!(percent_decode_path("/a%FF"), None);
+        assert_eq!(clean_static_relative("/a//b/./c/../d"), "a/b/d");
+        assert_eq!(clean_static_relative("/../a"), "a");
+        assert_eq!(clean_static_relative("/"), "");
+        assert_eq!(clean_url_location("", "index.html", None), "/");
+        assert_eq!(clean_url_location("/app", "about.html", Some("x=1")), "/app/about?x=1");
+        assert_eq!(clean_url_location("/app/", "docs/index.html", None), "/app/docs/");
+        assert_eq!(clean_url_location("/", "page/index.HTML", None), "/page/");
+        assert_eq!(clean_url_location("/", "FILE.HTML", None), "/FILE");
+        assert_eq!(clean_url_location("/", "assets/app.js", None), "/assets/app.js");
+    }
+
+    #[test]
+    fn gateway_auth_supports_inline_users_and_htpasswd_sha() {
+        let dir = TempDir::new().expect("tempdir");
+        let hash = base64::engine::general_purpose::STANDARD.encode(sha1::Sha1::digest(b"secret"));
+        let htpasswd = dir.path().join("users.htpasswd");
+        write(&htpasswd, &format!("sha:{{SHA}}{hash}\nplain:pass\n"));
+        let auth = json!({
+            "username": "inline",
+            "password": "inlinepass",
+            "users": [{"username": "team", "password": "teampass"}],
+            "htpasswdFile": htpasswd.to_string_lossy()
+        });
+        let encode = |raw: &str| base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
+        let check = |raw: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Basic {}", encode(raw))).expect("header"),
+            );
+            check_gateway_auth_headers(&auth, &headers)
+        };
+        assert!(check("inline:inlinepass"));
+        assert!(check("team:teampass"));
+        assert!(check("sha:secret"));
+        assert!(check("plain:pass"));
+        assert!(!check("sha:wrong"));
+        assert!(!check("missing:pass"));
+        assert!(!check_gateway_auth_headers(&auth, &HeaderMap::new()));
+        assert!(check_gateway_auth_headers(&json!({}), &HeaderMap::new()));
+        assert!(!check_gateway_auth_headers(&auth, &{
+            let mut headers = HeaderMap::new();
+            headers.insert(http::header::AUTHORIZATION, HeaderValue::from_static("Bearer x"));
+            headers
+        }));
+    }
+
+    #[test]
+    fn gateway_tls_resolves_exact_wildcard_routed_and_suffix_hosts() {
+        let dir = TempDir::new().expect("tempdir");
+        let ca =
+            crate::tls::load_or_create_shared_ca(&dir.path().join("ssl"), &dir.path().join("rpx"))
+                .expect("ca");
+        let pair = ca.issue_leaf(&["app.test".to_owned(), "*.wild.test".to_owned()]).expect("leaf");
+        let cert_path = dir.path().join("app.crt");
+        let key_path = dir.path().join("app.key");
+        write(&cert_path, &pair.cert);
+        write(&key_path, &pair.key);
+        let tls = GatewayTls::new(ca);
+        let mut cert_files = HashMap::new();
+        cert_files.insert("app.test".to_owned(), (cert_path.clone(), key_path.clone()));
+        cert_files.insert("*.wild.test".to_owned(), (cert_path, key_path));
+        cert_files.insert(
+            "broken.test".to_owned(),
+            (dir.path().join("missing"), dir.path().join("missing")),
+        );
+        let route = GatewayRoute {
+            id: None,
+            to: "routed.test".to_owned(),
+            path: "/".to_owned(),
+            from: Value::Null,
+            r#static: None,
+            redirect: None,
+            auth: None,
+            clean_urls: false,
+            change_origin: false,
+            path_rewrites: None,
+        };
+        tls.reload(&cert_files, vec!["allowed.test".to_owned()], std::slice::from_ref(&route));
+        assert!(tls.resolve_host("APP.TEST.").is_some());
+        assert!(tls.resolve_host("api.wild.test").is_some());
+        assert!(tls.resolve_host("wild.test").is_none(), "wildcard does not match apex");
+        assert!(tls.resolve_host("broken.test").is_none());
+        assert!(tls.resolve_host("routed.test").is_some());
+        let routed = tls.resolve_host("routed.test").expect("cached");
+        assert!(Arc::ptr_eq(&routed, &tls.resolve_host("routed.test").expect("cached")));
+        assert!(tls.resolve_host("allowed.test").is_some());
+        assert!(tls.resolve_host("sub.allowed.test").is_some());
+        assert!(tls.resolve_host("notallowed.test").is_none());
+        assert!(tls.resolve_host("evilallowed.test").is_none());
+        assert!(
+            certified_key_from_files(&dir.path().join("missing"), &dir.path().join("missing"))
+                .is_err()
+        );
+    }
 }

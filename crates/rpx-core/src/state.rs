@@ -596,4 +596,106 @@ mod tests {
         .expect("parses");
         assert_eq!(state.version, 1);
     }
+
+    #[test]
+    fn daemon_state_accepts_legacy_without_version_or_build_and_distinguishes_absent_gateway() {
+        let legacy: DaemonState = serde_json::from_value(json!({
+            "instanceId": "inst",
+            "pid": 1,
+            "onDemand": false,
+            "createdAt": "now"
+        }))
+        .expect("legacy");
+        assert_eq!(legacy.version, None);
+        assert_eq!(legacy.build_id, None);
+        assert_eq!(legacy.shared_gateway_port, None);
+        let value = serde_json::to_value(&legacy).expect("serialize");
+        assert!(value.get("version").is_none());
+        assert!(value.get("sharedGatewayPort").is_none());
+        let gate: DaemonState = serde_json::from_value(json!({
+            "instanceId": "inst", "pid": 1, "onDemand": true,
+            "sharedGatewayPort": 443, "createdAt": "now"
+        }))
+        .expect("port");
+        assert_eq!(gate.shared_gateway_port, Some(Some(443)));
+    }
+
+    #[test]
+    fn control_paths_reject_unsafe_ids_and_allow_normal_punctuation() {
+        let dir = Path::new("/tmp/rpx");
+        assert!(control_path(dir, "req_1-a.b", "request").is_ok());
+        for bad in ["", "../x", "a/b", "a b", "a\\b"] {
+            assert!(control_path(dir, bad, "request").is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn read_json_optional_handles_missing_valid_and_malformed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing =
+            read_json_optional::<DaemonState>(&dir.path().join("missing.json")).expect("missing");
+        assert_eq!(missing, None);
+        let path = dir.path().join("state.json");
+        write_json_atomic(&path, &json!({"a": 1})).expect("write");
+        let present = read_json_optional::<Value>(&path).expect("read").expect("some");
+        assert_eq!(present["a"], 1);
+        std::fs::write(&path, "{bad").expect("write");
+        assert!(read_json_optional::<Value>(&path).is_err());
+    }
+
+    #[test]
+    fn atomic_writes_fail_for_directory_target_without_leaving_temp_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("state.json");
+        std::fs::create_dir(&target).expect("dir");
+        assert!(write_json_atomic(&target, &json!({"a": 1})).is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn control_result_outcome_and_error_roundtrip() {
+        let result = ControlResult {
+            version: 2,
+            request_id: "req".to_owned(),
+            daemon_instance_id: "inst".to_owned(),
+            action: "start".to_owned(),
+            request_fingerprint: "fp".to_owned(),
+            outcome: "applied".to_owned(),
+            created_at: "now".to_owned(),
+            service: None,
+            status: None,
+            resource: None,
+            error: Some(ControlError { code: "E".to_owned(), message: "bad".to_owned() }),
+        };
+        assert!(outcome_is_applied(&result));
+        let value = serde_json::to_value(&result).expect("json");
+        assert_eq!(value["requestId"], "req");
+        assert_eq!(value["error"]["code"], "E");
+        let mut rejected = result;
+        rejected.outcome = "rejected".to_owned();
+        assert!(!outcome_is_applied(&rejected));
+    }
+
+    #[test]
+    fn path_helpers_match_disk_compatibility_layout() {
+        let rpx = Path::new("/state");
+        assert_eq!(daemon_state_path(rpx), Path::new("/state/daemon.state.json"));
+        assert_eq!(dashboard_path(rpx), Path::new("/state/dashboard.json"));
+        assert_eq!(cluster_sni_path(rpx), Path::new("/state/cluster-sni.json"));
+        assert_eq!(ephemeral_claims_path(rpx), Path::new("/state/ephemeral.claims.json"));
+        assert_eq!(dns_state_path(rpx), Path::new("/state/dns-state.json"));
+        assert_eq!(control_dir(rpx), Path::new("/state/control.d"));
+        assert_eq!(site_log_path(rpx, "abc"), Path::new("/state/sites/abc.log"));
+        assert_eq!(registry_dir(rpx), Path::new("/state/registry.d"));
+        assert_eq!(canonical_ca_dir(rpx), Path::new("/state/ca"));
+        assert_eq!(dedicated_ca_dir(rpx), Path::new("/state/dedicated-ca"));
+        assert_eq!(dashboard_ca_dir(rpx), Path::new("/state/dashboard-ca"));
+        assert_eq!(on_demand_certs_dir(rpx), Path::new("/state/on-demand-certs"));
+        assert_eq!(acme_account_key_path(rpx), Path::new("/state/acme-account.key"));
+    }
 }

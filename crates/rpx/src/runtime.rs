@@ -558,12 +558,18 @@ fn render_env_template(value: &str, record: &PersistentServiceRecord) -> String 
 }
 
 fn parse_upstream_port(from: &str) -> Option<u16> {
-    let trimmed = from.split('/').next().unwrap_or(from);
+    let trimmed = from.trim();
+    if trimmed.chars().all(|ch| ch.is_ascii_digit()) {
+        return trimmed.parse::<u16>().ok();
+    }
     let authority = trimmed
         .strip_prefix("http://")
         .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed)
+        .split('/')
+        .next()
         .unwrap_or(trimmed);
-    authority.rsplit(':').next()?.parse::<u16>().ok()
+    authority.rsplit_once(':')?.1.parse::<u16>().ok()
 }
 
 fn spawn_log_reader(
@@ -679,5 +685,357 @@ pub(crate) fn record_listener(
     match &record.listen {
         Some(ListenValue::Listener(listener)) => Some(listener),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rpx_core::registry::PersistentServiceRecord;
+    use tempfile::TempDir;
+
+    fn record(uid: &str, kind: &str, persistence: &str) -> PersistentServiceRecord {
+        let mut record = PersistentServiceRecord::new_managed(
+            uid.to_owned(),
+            "/tmp".to_owned(),
+            vec!["true".to_owned()],
+            "test".to_owned(),
+        );
+        record.kind = kind.to_owned();
+        record.persistence = persistence.to_owned();
+        record
+    }
+
+    fn runtime(dir: &TempDir) -> Arc<Runtime> {
+        static NEXT_PORT: AtomicUsize = AtomicUsize::new(40000);
+        let start_port = u16::try_from(NEXT_PORT.fetch_add(20, Ordering::Relaxed)).expect("port");
+        let root = dir.path();
+        Runtime::new(
+            root.join("rpx"),
+            root.join("registry"),
+            root.join("ssl"),
+            "127.0.0.1".to_owned(),
+            8080,
+            8443,
+            start_port,
+            3000,
+            false,
+            false,
+        )
+        .expect("runtime")
+    }
+
+    #[test]
+    fn log_sink_rotates_three_generations_at_five_mebibytes() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("nested").join("daemon.log");
+        let sink = LogSink::new(path.clone());
+        sink.write_line("first");
+        assert!(std::fs::read_to_string(&path).expect("log").contains("first"));
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        for generation in 1..=3 {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&path)
+                .expect("create")
+                .set_len(MAX_LOG_BYTES)
+                .expect("sparse");
+            sink.write_line(&format!("rotation-{generation}"));
+        }
+        assert!(path.with_extension("log.1").is_file());
+        assert!(path.with_extension("log.2").is_file());
+        assert!(path.with_extension("log.3").is_file());
+        assert!(std::fs::read_to_string(&path).expect("log").contains("rotation-3"));
+    }
+
+    #[test]
+    fn tail_file_handles_missing_and_window() {
+        let dir = TempDir::new().expect("tempdir");
+        assert_eq!(tail_file(&dir.path().join("missing"), 5), "");
+        let path = dir.path().join("log");
+        std::fs::write(&path, "1\n2\n3\n4\n").expect("write");
+        assert_eq!(tail_file(&path, 2), "3\n4");
+        assert_eq!(tail_file(&path, 0), "");
+        assert_eq!(tail_file(&path, 20), "1\n2\n3\n4");
+    }
+
+    #[test]
+    fn render_env_template_replaces_all_supported_tokens() {
+        let mut record = record("u", "managed", "persistent");
+        record.upstream_port = Some(4567);
+        record.cwd = Some("/srv/app".to_owned());
+        assert_eq!(
+            render_env_template(
+                "p=${upstreamPort} q={{upstreamPort}} u=${uid} v={{uid}} c=${cwd} d={{cwd}} x=${unknown}",
+                &record
+            ),
+            "p=4567 q=4567 u=u v=u c=/srv/app d=/srv/app x=${unknown}"
+        );
+        record.upstream_port = None;
+        record.cwd = None;
+        assert_eq!(
+            render_env_template("${upstreamPort} ${cwd}", &record),
+            "${upstreamPort} ${cwd}"
+        );
+    }
+
+    #[test]
+    fn parse_upstream_port_handles_schemes_paths_and_invalid_values() {
+        assert_eq!(parse_upstream_port("3000"), Some(3000));
+        assert_eq!(parse_upstream_port("http://localhost:3100/api"), Some(3100));
+        assert_eq!(parse_upstream_port("https://127.0.0.1:443/"), Some(443));
+        assert_eq!(parse_upstream_port("localhost:9001"), Some(9001));
+        assert_eq!(parse_upstream_port("http://localhost"), None);
+        assert_eq!(parse_upstream_port("bad"), None);
+        assert_eq!(parse_upstream_port("localhost:99999"), None);
+    }
+
+    #[test]
+    fn service_json_merges_status_without_mutating_base_record() {
+        let record = record("uid", "managed", "persistent");
+        let base = service_json(&record, None);
+        assert_eq!(base["uid"], "uid");
+        assert!(base.get("state").is_none());
+        let status = ServiceStatus {
+            uid: "uid".to_owned(),
+            state: "running".to_owned(),
+            pid: Some(42),
+            port: Some(3100),
+            active_connections: 2,
+            uptime_seconds: 9,
+        };
+        let merged = service_json(&record, Some(&status));
+        assert_eq!(merged["state"], "running");
+        assert_eq!(merged["pid"], 42);
+        assert_eq!(merged["activeConnections"], 2);
+        assert_eq!(merged["resolvedPort"], 3100);
+        let sleeping = ServiceStatus {
+            uid: "uid".to_owned(),
+            state: "sleeping".to_owned(),
+            pid: None,
+            port: None,
+            active_connections: 0,
+            uptime_seconds: 0,
+        };
+        let merged = service_json(&record, Some(&sleeping));
+        assert!(merged["pid"].is_null());
+        assert!(merged.get("resolvedPort").is_none());
+        assert!(record_listener(&record).is_none());
+    }
+
+    #[test]
+    fn round_robin_and_listener_helpers() {
+        let dir = TempDir::new().expect("tempdir");
+        let runtime = runtime(&dir);
+        assert_eq!(runtime.next_round_robin(0), 0);
+        assert_eq!(runtime.next_round_robin(3), 0);
+        assert_eq!(runtime.next_round_robin(3), 1);
+        assert_eq!(runtime.next_round_robin(3), 2);
+        assert_eq!(runtime.next_round_robin(3), 0);
+        let mut record = record("uid", "managed", "persistent");
+        record.listen = Some(ListenValue::Listener(rpx_core::registry::ListenerConfig {
+            protocol: Some("http".to_owned()),
+            address: Some("127.0.0.1".to_owned()),
+            resolved_address: Some("127.0.0.1".to_owned()),
+            resolved_port: Some(9001),
+            ..rpx_core::registry::ListenerConfig::default()
+        }));
+        let listener = record_listener(&record).expect("listener");
+        assert_eq!(listener.resolved_port, Some(9001));
+    }
+
+    #[tokio::test]
+    async fn track_connection_increments_and_decrements() {
+        let dir = TempDir::new().expect("tempdir");
+        let runtime = runtime(&dir);
+        let guard = runtime.track_connection("u").await;
+        assert_eq!(
+            runtime.connections.lock().await.get("u").expect("counter").load(Ordering::Relaxed),
+            1
+        );
+        let second = runtime.track_connection("u").await;
+        assert_eq!(
+            runtime.connections.lock().await.get("u").expect("counter").load(Ordering::Relaxed),
+            2
+        );
+        drop(guard);
+        drop(second);
+        assert_eq!(
+            runtime.connections.lock().await.get("u").expect("counter").load(Ordering::Relaxed),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn statuses_cover_static_persistent_and_ephemeral_records() {
+        let dir = TempDir::new().expect("tempdir");
+        let runtime = runtime(&dir);
+        for record in [
+            record("00000000000000000000000000000001", "static", "persistent"),
+            record("00000000000000000000000000000002", "managed", "persistent"),
+            record("00000000000000000000000000000003", "managed", "ephemeral"),
+        ] {
+            write_registry_record(&runtime.registry_dir, &record).expect("write");
+        }
+        let statuses = runtime.statuses().await;
+        assert_eq!(statuses.len(), 3);
+        let state =
+            |uid: &str| statuses.iter().find(|s| s.uid == uid).expect("status").state.clone();
+        assert_eq!(state("00000000000000000000000000000001"), "active");
+        assert_eq!(state("00000000000000000000000000000002"), "sleeping");
+        assert_eq!(state("00000000000000000000000000000003"), "stopped");
+    }
+
+    #[tokio::test]
+    async fn ensure_started_rejects_missing_command_cwd_and_bad_directory() {
+        let dir = TempDir::new().expect("tempdir");
+        let runtime = runtime(&dir);
+        let mut record = record("u", "managed", "persistent");
+        record.command = None;
+        assert!(
+            runtime
+                .ensure_started(&record)
+                .await
+                .expect_err("command")
+                .to_string()
+                .contains("no command")
+        );
+        record.command = Some(vec!["true".to_owned()]);
+        record.cwd = None;
+        assert!(
+            runtime.ensure_started(&record).await.expect_err("cwd").to_string().contains("no cwd")
+        );
+        record.cwd = Some(dir.path().join("missing").to_string_lossy().into_owned());
+        assert!(
+            runtime
+                .ensure_started(&record)
+                .await
+                .expect_err("dir")
+                .to_string()
+                .contains("does not exist")
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_started_reports_early_exit_with_output_tail() {
+        let dir = TempDir::new().expect("tempdir");
+        let runtime = runtime(&dir);
+        let mut record = record("early", "managed", "persistent");
+        record.cwd = Some(dir.path().to_string_lossy().into_owned());
+        record.command = Some(vec!["sh -c 'echo boom >&2; exit 3'".to_owned()]);
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        record.upstream_port = Some(reserved.local_addr().expect("addr").port());
+        drop(reserved);
+        let error = runtime.ensure_started(&record).await.expect_err("early exit");
+        assert!(error.to_string().contains("exited before becoming ready"));
+        let sleep = tokio::time::sleep(Duration::from_millis(50));
+        tokio::pin!(sleep);
+        let mut tail = String::new();
+        for _ in 0..10 {
+            if tail.contains("boom") {
+                break;
+            }
+            tokio::select! {
+                () = &mut sleep => {},
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            tail = tail_file(&runtime.rpx_dir.join("sites").join("early.log"), 20);
+        }
+        assert!(tail.contains("boom"), "tail was {tail:?}");
+    }
+
+    #[tokio::test]
+    async fn managed_service_starts_serves_and_stops() {
+        let dir = TempDir::new().expect("tempdir");
+        let runtime = runtime(&dir);
+        let web_uid = "a".repeat(32);
+        let mut record = record(&web_uid, "managed", "persistent");
+        record.cwd = Some(dir.path().to_string_lossy().into_owned());
+        record.command =
+            Some(vec!["python3 -m http.server \"$RPX_PORT\" --bind 127.0.0.1".to_owned()]);
+        write_registry_record(&runtime.registry_dir, &record).expect("write");
+        let port = runtime.ensure_started(&record).await.expect("start");
+        assert!(port >= 1024);
+        assert_eq!(runtime.ensure_started(&record).await.expect("reuse"), port);
+        assert_eq!(runtime.upstream_port(&record).await.expect("port"), port);
+        let status =
+            runtime.statuses().await.into_iter().find(|s| s.uid == web_uid).expect("status");
+        assert_eq!(status.state, "running");
+        assert_eq!(status.port, Some(port));
+        assert!(status.pid.is_some());
+        let record_on_disk = runtime
+            .records()
+            .expect("records")
+            .into_iter()
+            .find(|r| r.uid == web_uid)
+            .expect("rec");
+        assert!(record_on_disk.pid.is_some());
+        assert!(runtime.stop_service(&web_uid).await.expect("stop"));
+        assert!(!runtime.stop_service(&web_uid).await.expect("stop again"));
+        let record_on_disk = runtime
+            .records()
+            .expect("records")
+            .into_iter()
+            .find(|r| r.uid == web_uid)
+            .expect("rec");
+        assert!(record_on_disk.pid.is_none());
+        assert!(record_on_disk.sleeping_since_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn reap_idle_services_sleeps_after_timeout_and_reaps_exited_processes() {
+        let dir = TempDir::new().expect("tempdir");
+        let runtime = runtime(&dir);
+        let idle_uid = "b".repeat(32);
+        let mut record = record(&idle_uid, "managed", "persistent");
+        record.cwd = Some(dir.path().to_string_lossy().into_owned());
+        record.command =
+            Some(vec!["python3 -m http.server \"$RPX_PORT\" --bind 127.0.0.1".to_owned()]);
+        record.idle_timeout_ms = Some(40);
+        write_registry_record(&runtime.registry_dir, &record).expect("write");
+        runtime.ensure_started(&record).await.expect("start");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        runtime.reap_idle_services().await;
+        assert_eq!(
+            runtime.statuses().await.into_iter().find(|s| s.uid == idle_uid).expect("status").state,
+            "sleeping"
+        );
+        let record = runtime
+            .records()
+            .expect("records")
+            .into_iter()
+            .find(|r| r.uid == idle_uid)
+            .expect("rec");
+        assert!(record.sleeping_since_at.is_some());
+
+        let mut oneshot = record.clone();
+        oneshot.uid = "c".repeat(32);
+        oneshot.idle_timeout_ms = Some(0);
+        oneshot.command = Some(vec!["sleep 0.2".to_owned()]);
+        write_registry_record(&runtime.registry_dir, &oneshot).expect("write");
+        let _ = runtime.ensure_started(&oneshot).await;
+        runtime.reap_idle_services().await;
+    }
+
+    #[tokio::test]
+    async fn upstream_port_resolves_from_fixed_record_and_from_urls() {
+        let dir = TempDir::new().expect("tempdir");
+        let runtime = runtime(&dir);
+        let mut record = record(&"d".repeat(32), "managed", "persistent");
+        record.upstream_port = Some(9001);
+        assert_eq!(runtime.upstream_port(&record).await.expect("fixed"), 9001);
+        record.upstream_port = None;
+        record.kind = "proxy".to_owned();
+        record.from = Some("http://127.0.0.1:9002/path".to_owned());
+        assert_eq!(runtime.upstream_port(&record).await.expect("from"), 9002);
+        record.from = Some("bad".to_owned());
+        assert!(runtime.upstream_port(&record).await.is_err());
+        record.from = None;
+        assert!(runtime.upstream_port(&record).await.is_err());
+        let mut static_record = record.clone();
+        static_record.kind = "static".to_owned();
+        static_record.upstream_port = None;
     }
 }

@@ -294,3 +294,137 @@ pub(crate) fn ssl_dir() -> PathBuf {
     }
     rpx_core::state::default_ssl_dir()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn generated_ca_is_valid_self_signed_and_distinct_each_time() {
+        let (cert, key) = generate_ca().expect("ca");
+        assert!(cert.contains("BEGIN CERTIFICATE"));
+        assert!(key.contains("PRIVATE KEY"));
+        let certs = parse_certs(&cert).expect("parse certs");
+        assert_eq!(certs.len(), 1);
+        parse_key(&key).expect("parse key");
+        let (cert2, _) = generate_ca().expect("second");
+        assert_ne!(cert, cert2);
+    }
+
+    #[test]
+    fn shared_ca_is_created_once_and_reused_from_ssl_directory() {
+        let dir = TempDir::new().expect("tempdir");
+        let ssl = dir.path().join("ssl");
+        let rpx = dir.path().join("rpx");
+        let first = load_or_create_shared_ca(&ssl, &rpx).expect("create");
+        let cert_path = root_ca_cert_path(&ssl);
+        let key_path = root_ca_key_path(&ssl);
+        assert!(cert_path.is_file());
+        assert!(key_path.is_file());
+        assert_eq!(std::fs::read_to_string(&cert_path).expect("cert"), first.cert_pem());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&key_path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let second = load_or_create_shared_ca(&ssl, &rpx).expect("load");
+        assert_eq!(first.cert_pem(), second.cert_pem());
+        assert_eq!(first.key_pem, second.key_pem);
+    }
+
+    #[test]
+    fn canonical_ca_fallback_supports_legacy_filenames() {
+        for (cert_name, key_name) in
+            [("ca.crt", "ca.key"), ("rpx.crt", "rpx.key"), ("root-ca.crt", "rpx.key")]
+        {
+            let dir = TempDir::new().expect("tempdir");
+            let ssl = dir.path().join("ssl");
+            let rpx = dir.path().join("rpx");
+            let ca_dir = canonical_ca_dir(&rpx);
+            std::fs::create_dir_all(&ca_dir).expect("mkdir");
+            let (cert, key) = generate_ca().expect("generate");
+            std::fs::write(ca_dir.join(cert_name), &cert).expect("cert");
+            std::fs::write(ca_dir.join(key_name), &key).expect("key");
+            let loaded = load_or_create_shared_ca(&ssl, &rpx).expect("load legacy");
+            assert_eq!(loaded.cert_pem(), cert);
+            assert!(!root_ca_cert_path(&ssl).exists());
+        }
+    }
+
+    #[test]
+    fn broken_existing_ca_file_is_reported() {
+        let dir = TempDir::new().expect("tempdir");
+        let ssl = dir.path().join("ssl");
+        let rpx = dir.path().join("rpx");
+        let cert_path = root_ca_cert_path(&ssl);
+        let key_path = root_ca_key_path(&ssl);
+        std::fs::create_dir_all(cert_path.parent().expect("parent")).expect("mkdir");
+        std::fs::create_dir_all(key_path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&cert_path, "not a cert").expect("write");
+        std::fs::write(&key_path, "not a key").expect("write");
+        let loaded = load_or_create_shared_ca(&ssl, &rpx).expect("loads raw strings");
+        assert_eq!(
+            loaded.issue_leaf(&["app.test".to_owned()]).expect_err("cannot sign").to_string(),
+            "parse CA key"
+        );
+    }
+
+    #[test]
+    fn leaf_contains_dns_ip_and_ca_chain_with_fallback() {
+        let (cert, key) = generate_ca().expect("ca");
+        let ca = LocalCa { cert_pem: cert.clone(), key_pem: key };
+        let pair = ca
+            .issue_leaf(&[
+                "app.test".to_owned(),
+                "APP.TEST".to_owned(),
+                "127.0.0.1".to_owned(),
+                "bad_host".to_owned(),
+            ])
+            .expect("leaf");
+        assert!(pair.key.contains("PRIVATE KEY"));
+        let certs = parse_certs(&pair.cert).expect("chain");
+        assert_eq!(certs.len(), 2);
+        let empty = ca.issue_leaf(&[]).expect("fallback");
+        assert_eq!(parse_certs(&empty.cert).expect("chain").len(), 2);
+        assert_ne!(pair.cert, empty.cert);
+        for pem in [&pair.key, &empty.key] {
+            parse_key(pem).expect("key");
+        }
+    }
+
+    #[test]
+    fn pem_parsing_rejects_empty_and_malformed_inputs() {
+        assert!(parse_certs("").is_err());
+        assert!(parse_certs("garbage").is_err());
+        assert!(parse_key("").is_err());
+        assert!(parse_key("garbage").is_err());
+    }
+
+    #[test]
+    fn single_cert_resolver_loads_key_and_rejects_bad_material() {
+        let (cert, key) = generate_ca().expect("ca");
+        let ca = LocalCa { cert_pem: cert.clone(), key_pem: key.clone() };
+        let pair = ca.issue_leaf(&["app.test".to_owned()]).expect("leaf");
+        SingleCertResolver::new(&pair.cert, &pair.key).expect("valid");
+        assert!(SingleCertResolver::new(&pair.cert, "bad").is_err());
+        assert!(SingleCertResolver::new("bad", &pair.key).is_err());
+        let config = server_config_with_resolver(Arc::new(
+            SingleCertResolver::new(&pair.cert, &pair.key).expect("resolver"),
+        ))
+        .expect("config");
+        assert!(!config.alpn_protocols.iter().any(|p| p == b"h2"));
+    }
+
+    #[test]
+    fn dynamic_sni_resolver_lowercases_and_caches_certificates() {
+        let (cert, key) = generate_ca().expect("ca");
+        let resolver = DynamicSniResolver::new(LocalCa { cert_pem: cert, key_pem: key });
+        let first = resolver.certified_key_for("App.Test").expect("key");
+        let second = resolver.certified_key_for("app.test").expect("cached");
+        assert!(Arc::ptr_eq(&first, &second));
+        let fallback = resolver.certified_key_for("bad host").expect("fallback certificate");
+        assert!(!Arc::ptr_eq(&first, &fallback));
+    }
+}

@@ -186,4 +186,82 @@ mod tests {
             ["one.test"]
         );
     }
+
+    #[test]
+    fn normalize_dev_domain_lowercases_trims_and_validates_rfc1123() {
+        assert_eq!(normalize_dev_domain("postline.test").as_deref(), Some("postline.test"));
+        assert_eq!(normalize_dev_domain("api.Postline.COM.").as_deref(), Some("api.postline.com"));
+        for invalid in [
+            "postline.localhost",
+            "localhost",
+            "127.0.0.1",
+            "::1",
+            "...",
+            "..",
+            "foo..test",
+            "-bad.test",
+            "bad-.test",
+            "bad_host.test",
+            "bad host",
+        ] {
+            assert_eq!(normalize_dev_domain(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn resolver_basenames_keep_public_hosts_separate() {
+        assert_eq!(
+            resolver_basename_for_domain("api.postline.test").as_deref(),
+            Some("postline.test")
+        );
+        assert_eq!(resolver_basename_for_domain("postline.test").as_deref(), Some("postline.test"));
+        assert_eq!(
+            resolver_basename_for_domain("dashboard.stacksjs.com").as_deref(),
+            Some("dashboard.stacksjs.com")
+        );
+        assert_eq!(resolver_basename_for_domain("myapp.com").as_deref(), Some("myapp.com"));
+        assert_eq!(resolver_basename_for_domain("postline.localhost"), None);
+        assert_eq!(
+            resolver_basenames_for_domains(&[
+                "postline.test".to_owned(),
+                "api.postline.test".to_owned(),
+                "cdn.postline.test".to_owned(),
+            ]),
+            ["postline.test"]
+        );
+        assert_eq!(
+            resolver_basenames_for_domains(&[
+                "dashboard.stacksjs.com".to_owned(),
+                "docs.stacksjs.com".to_owned(),
+            ]),
+            ["dashboard.stacksjs.com", "docs.stacksjs.com"]
+        );
+        assert_eq!(
+            resolver_basenames_for_domains(&["foo.test".to_owned(), "bar.test".to_owned()]),
+            ["bar.test", "foo.test"]
+        );
+    }
+
+    #[test]
+    fn resolver_file_shape_and_detection() {
+        assert_eq!(resolver_file_content(), "# managed-by: rpx\nnameserver 127.0.0.1\nport 53\n");
+        assert!(content_looks_like_rpx_resolver(&resolver_file_content()));
+        assert!(!content_looks_like_rpx_resolver("nameserver 1.1.1.1\n"));
+        assert!(!content_looks_like_rpx_resolver("nameserver 127.0.0.1\n"));
+    }
+
+    #[test]
+    fn systemd_unit_rejects_bad_input_and_escapes_arguments() {
+        assert!(render_linux_user_daemon_unit("rpx", None).is_err());
+        assert!(render_linux_user_daemon_unit("/usr/bin/rpx\n", None).is_err());
+        assert!(render_linux_user_daemon_unit("/usr/bin/rpx", Some("/bin:/usr/bin\n")).is_err());
+        let unit = render_linux_user_daemon_unit("/opt/rpx-100%/rpx", Some("/opt/a b:/bin"))
+            .expect("unit");
+        assert!(unit.contains("Environment=\"PATH=/opt/a b:/bin\""));
+        assert!(unit.contains("ExecStart=/opt/rpx-100%%/rpx daemon:start --foreground"));
+        assert_eq!(
+            linux_user_daemon_unit_path(Path::new("/home/u")),
+            Path::new("/home/u/.config/systemd/user/rpx-daemon.service")
+        );
+    }
 }

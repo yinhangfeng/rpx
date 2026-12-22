@@ -709,4 +709,204 @@ mod tests {
         let config = parse_machine_config(&json!({ "dashboard": false })).expect("parses");
         assert_eq!(config.dashboard, DashboardConfig::Disabled);
     }
+
+    #[test]
+    fn dashboard_defaults_and_management_false() {
+        let defaults = default_dashboard_options();
+        assert_eq!(defaults.site_path, "/__rpx__");
+        assert_eq!(defaults.tail_lines, 200);
+        let ManagementSetting::Enabled(management) = &defaults.management else {
+            panic!("default management enabled");
+        };
+        assert!(management.enabled);
+        assert_eq!(management.host, "auto");
+        assert_eq!(management.port, 7777);
+        assert_eq!(management.allow_hosts, None);
+        let config =
+            parse_machine_config(&json!({"dashboard": {"management": false}})).expect("parses");
+        let DashboardConfig::Enabled(dash) = config.dashboard else {
+            panic!("enabled");
+        };
+        assert_eq!(dash.management, ManagementSetting::Disabled);
+        let config = parse_machine_config(
+            &json!({"dashboard": {"management": {"enabled": false}, "tailLines": 0}}),
+        )
+        .expect("parses");
+        let DashboardConfig::Enabled(dash) = config.dashboard else {
+            panic!("enabled");
+        };
+        assert_eq!(dash.tail_lines, 0);
+        let ManagementSetting::Enabled(management) = dash.management else {
+            panic!("management enabled config");
+        };
+        assert!(!management.enabled);
+    }
+
+    #[test]
+    fn dashboard_rejects_invalid_site_paths_and_hosts_and_tail_lines() {
+        for path in ["", "/", "__rpx__", "/__rpx__/", " /__rpx__", "/rpx panel", "/a//b"] {
+            let error =
+                parse_machine_config(&json!({"dashboard": {"sitePath": path}})).expect_err(path);
+            assert!(error.to_string().contains("sitePath"), "{path}: {error}");
+        }
+        parse_machine_config(&json!({"dashboard": {"sitePath": "/.rpx/console"}}))
+            .expect("multi segment");
+        for port in [json!(80), json!(70000), json!(0), json!("7777"), json!(7777.5)] {
+            assert!(
+                parse_machine_config(&json!({"dashboard": {"management": {"port": port}}}))
+                    .is_err()
+            );
+        }
+        assert!(
+            parse_machine_config(&json!({"dashboard": {"management": {"enabled": "yes"}}}))
+                .is_err()
+        );
+        assert!(parse_machine_config(&json!({"dashboard": {"management": {"host": ""}}})).is_err());
+        for lines in [json!(-1), json!(10001), json!("200"), json!(1.5)] {
+            assert!(parse_machine_config(&json!({"dashboard": {"tailLines": lines}})).is_err());
+        }
+        for allow in [
+            json!("inline.test"),
+            json!([1]),
+            json!(["http://a.test"]),
+            json!(["a.test:80"]),
+            json!(["bad host"]),
+            json!(["a/b"]),
+        ] {
+            assert!(
+                parse_machine_config(&json!({"dashboard": {"management": {"allowHosts": allow}}}))
+                    .is_err()
+            );
+        }
+        let too_many: Vec<String> = (0..33).map(|i| format!("h{i}.test")).collect();
+        assert!(
+            parse_machine_config(&json!({"dashboard": {"management": {"allowHosts": too_many}}}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn dashboard_rejects_unknown_and_wrong_shape_fields() {
+        assert!(parse_machine_config(&json!({"dashboard": {"nope": 1}})).is_err());
+        assert!(
+            parse_machine_config(&json!({"dashboard": {"management": {"tls": true}}})).is_err()
+        );
+        assert!(parse_machine_config(&json!({"dashboard": true})).is_err());
+        assert!(parse_machine_config(&json!({"dashboard": "off"})).is_err());
+        assert!(parse_machine_config(&json!({"dashboard": {"sitePath": 1}})).is_err());
+    }
+
+    #[test]
+    fn daemon_defaults_disable_shared_gateway_and_disable_discovery() {
+        let defaults = default_daemon_machine_config();
+        assert_eq!(defaults.http_port, 0);
+        assert_eq!(defaults.https_port, 0);
+        assert_eq!(defaults.startup_timeout_ms, DEFAULT_DAEMON_STARTUP_TIMEOUT_MS);
+        assert!(defaults.on_demand.is_none());
+        assert!(!defaults.check_cwd_on_idle);
+        assert!(defaults.reap_idle_definitions);
+        assert_eq!(defaults.max_auto_start_services, 6);
+        assert_eq!(defaults.listen_port_start, None);
+    }
+
+    #[test]
+    fn daemon_on_demand_defaults_tlds_and_idle_timeout() {
+        let config =
+            parse_machine_config(&json!({"daemon": {"onDemand": {"roots": ["/a", "/b"]}}}))
+                .expect("parses");
+        let on_demand = config.daemon.on_demand.expect("onDemand");
+        assert_eq!(on_demand.roots, ["/a", "/b"]);
+        assert_eq!(on_demand.tlds, ["localhost", "test"]);
+        assert_eq!(on_demand.idle_timeout_ms, DEFAULT_DISCOVERY_IDLE_TIMEOUT_MS);
+        let config = parse_machine_config(
+            &json!({"daemon": {"onDemand": {"roots": ["/a"], "idleTimeoutMs": 0}}}),
+        )
+        .expect("parses");
+        assert_eq!(config.daemon.on_demand.expect("od").idle_timeout_ms, 0);
+        let config = parse_machine_config(
+            &json!({"daemon": {"onDemand": {"roots": ["/a"], "idleTimeoutMs": 1.5}}}),
+        )
+        .expect("parses");
+        assert_eq!(config.daemon.on_demand.expect("od").idle_timeout_ms, 2);
+    }
+
+    #[test]
+    fn daemon_rejects_invalid_on_demand_and_ports() {
+        for value in [
+            json!("on"),
+            json!([]),
+            json!({}),
+            json!({"roots": []}),
+            json!({"roots": [""]}),
+            json!({"roots": "/a"}),
+            json!({"roots": ["/a"], "tlds": []}),
+            json!({"roots": ["/a"], "tlds": ["TEST"]}),
+            json!({"roots": ["/a"], "tlds": [".test"]}),
+            json!({"roots": ["/a"], "tlds": ["-test"]}),
+            json!({"roots": ["/a"], "tlds": ["test-"]}),
+            json!({"roots": ["/a"], "idleTimeoutMs": -1}),
+            json!({"roots": ["/a"], "idleTimeoutMs": "1"}),
+            json!({"roots": ["/a"], "extra": 1}),
+        ] {
+            assert!(
+                parse_machine_config(&json!({"daemon": {"onDemand": value}})).is_err(),
+                "{value}"
+            );
+        }
+        for port in [json!(-1), json!(65536), json!("80"), json!(80.5)] {
+            assert!(parse_machine_config(&json!({"daemon": {"httpPort": port}})).is_err());
+            assert!(parse_machine_config(&json!({"daemon": {"httpsPort": port}})).is_err());
+        }
+        for port in [json!(0), json!(80), json!(65535)] {
+            parse_machine_config(&json!({"daemon": {"httpPort": port, "httpsPort": port}}))
+                .expect("valid port");
+        }
+        for start in [json!(1023), json!(65536), json!("8200")] {
+            assert!(parse_machine_config(&json!({"daemon": {"listenPortStart": start}})).is_err());
+        }
+        parse_machine_config(&json!({"daemon": {"listenPortStart": 1024}})).expect("valid start");
+        parse_machine_config(&json!({"daemon": {"listenPortStart": 65535}})).expect("valid start");
+    }
+
+    #[test]
+    fn daemon_rejects_invalid_duration_and_policy_values() {
+        for field in ["startupTimeoutMs", "reapIdleDefinitionsAfterMs"] {
+            for value in [json!(0), json!(-1), json!("1000")] {
+                assert!(
+                    parse_machine_config(&json!({"daemon": {field: value}})).is_err(),
+                    "{field}={value}"
+                );
+            }
+        }
+        let rounded =
+            parse_machine_config(&json!({"daemon": {"startupTimeoutMs": 1.5}})).expect("rounded");
+        assert_eq!(rounded.daemon.startup_timeout_ms, 2);
+        parse_machine_config(&json!({"daemon": {"startupTimeoutMs": 1}})).expect("positive");
+        for value in [json!("yes"), json!(1)] {
+            assert!(parse_machine_config(&json!({"daemon": {"checkCwdOnIdle": value}})).is_err());
+            assert!(
+                parse_machine_config(&json!({"daemon": {"reapIdleDefinitions": value}})).is_err()
+            );
+        }
+        for value in [json!(-1), json!("6"), json!(true)] {
+            assert!(
+                parse_machine_config(&json!({"daemon": {"maxAutoStartServices": value}})).is_err()
+            );
+        }
+        parse_machine_config(&json!({"daemon": {"maxAutoStartServices": 0}})).expect("disable cap");
+    }
+
+    #[test]
+    fn load_machine_config_reports_malformed_and_unknown_file_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("config.json"), "{bad").expect("write");
+        let error = load_machine_config(dir.path()).expect_err("bad json");
+        assert!(error.to_string().contains("config.json"));
+        std::fs::write(dir.path().join("config.json"), json!({"gateway": {}}).to_string())
+            .expect("write");
+        let error = load_machine_config(dir.path()).expect_err("unknown");
+        assert!(error.to_string().contains("unknown top-level key"));
+        std::fs::write(dir.path().join("config.json"), "42").expect("write");
+        assert!(load_machine_config(dir.path()).is_err());
+    }
 }
