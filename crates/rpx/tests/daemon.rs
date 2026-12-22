@@ -986,3 +986,118 @@ while True:
     assert_eq!(not_upgraded.status, 200);
     env.run_ok(&["daemon:stop"]);
 }
+
+#[test]
+fn dashboard_rejects_foreign_host_and_cross_origin_posts() {
+    let env = TempEnv::new();
+    let dashboard_port = free_port();
+    write_machine_config(&env, dashboard_port);
+    let _state = start_daemon(&env);
+    let _cleanup = DaemonCleanup { env: &env };
+    assert!(wait_port(dashboard_port, Duration::from_secs(5)));
+
+    let forbidden = http_request(
+        dashboard_port,
+        "GET /api/status HTTP/1.1\r\nHost: evil.test\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(forbidden.status, 403);
+
+    let allowed_by_config = http_request(
+        dashboard_port,
+        "GET /api/status HTTP/1.1\r\nHost: console.test\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(allowed_by_config.status, 200);
+
+    let cross_origin = http_request(
+        dashboard_port,
+        "POST /api/services/00000000000000000000000000000000/start HTTP/1.1\r\nHost: localhost\r\nOrigin: http://evil.test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(cross_origin.status, 403);
+
+    let same_origin = http_request(
+        dashboard_port,
+        &format!(
+            "POST /api/services/00000000000000000000000000000000/start HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:{dashboard_port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert_ne!(same_origin.status, 403);
+}
+
+#[test]
+fn shared_gateway_routes_by_hostname() {
+    let env = TempEnv::new();
+    let dashboard_port = free_port();
+    write_machine_config(&env, dashboard_port);
+    let alpha_dir = env.root().join("alpha");
+    let beta_dir = env.root().join("beta");
+    std::fs::create_dir_all(&alpha_dir).expect("alpha dir");
+    std::fs::create_dir_all(&beta_dir).expect("beta dir");
+    std::fs::write(alpha_dir.join("index.html"), "alpha-upstream").expect("alpha index");
+    std::fs::write(beta_dir.join("index.html"), "beta-upstream").expect("beta index");
+
+    let alpha_port = free_port();
+    let beta_port = free_port();
+    let mut alpha_command = std::process::Command::new("python3");
+    alpha_command.args(["-m", "http.server", &alpha_port.to_string(), "--bind", "127.0.0.1"]);
+    alpha_command.current_dir(&alpha_dir);
+    let _alpha_server = common::ChildGuard::spawn(alpha_command);
+    let mut beta_command = std::process::Command::new("python3");
+    beta_command.args(["-m", "http.server", &beta_port.to_string(), "--bind", "127.0.0.1"]);
+    beta_command.current_dir(&beta_dir);
+    let _beta_server = common::ChildGuard::spawn(beta_command);
+    assert!(wait_port(alpha_port, Duration::from_secs(5)));
+    assert!(wait_port(beta_port, Duration::from_secs(5)));
+
+    env.run_ok(&[
+        "register",
+        "--skip-spawn",
+        "--json",
+        "--to",
+        "alpha.test",
+        "--cwd",
+        alpha_dir.to_str().expect("alpha path"),
+        "--from",
+        &format!("http://127.0.0.1:{alpha_port}"),
+    ]);
+    env.run_ok(&[
+        "register",
+        "--skip-spawn",
+        "--json",
+        "--to",
+        "beta.test",
+        "--cwd",
+        beta_dir.to_str().expect("beta path"),
+        "--from",
+        &format!("http://127.0.0.1:{beta_port}"),
+    ]);
+
+    let shared_http = free_port();
+    let output = env.run_ok(&[
+        "daemon:start",
+        "--http-port",
+        &shared_http.to_string(),
+        "--https-port",
+        "0",
+        "--hostname",
+        "127.0.0.1",
+    ]);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("rpx daemon started"));
+    let _cleanup = DaemonCleanup { env: &env };
+    assert!(wait_port(shared_http, Duration::from_secs(5)));
+
+    let alpha = http_request(
+        shared_http,
+        "GET / HTTP/1.1\r\nHost: alpha.test\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(alpha.status, 200);
+    assert!(alpha.text().contains("alpha-upstream"));
+    let beta =
+        http_request(shared_http, "GET / HTTP/1.1\r\nHost: beta.test\r\nConnection: close\r\n\r\n");
+    assert_eq!(beta.status, 200);
+    assert!(beta.text().contains("beta-upstream"));
+    let missing = http_request(
+        shared_http,
+        "GET / HTTP/1.1\r\nHost: missing.test\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(missing.status, 404);
+}

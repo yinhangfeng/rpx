@@ -7,6 +7,8 @@
 - `--verbose`：输出详细日志；
 - `--json`：输出稳定 JSON 便于脚本消费。
 
+架构与模块划分见 [架构说明](architecture.md)。
+
 命令一览：
 
 | 命令 | 说明 |
@@ -20,7 +22,7 @@
 | `inspect [selector] [--json]` | 严格只读状态信封（schemaVersion 1） |
 | `ps [selector] [--json]` | 进程树 CPU/RSS 统计 |
 | `gateway [--sites-dir] [--certs-dir] [--http-port] [--https-port] [--no-https]` | 生产网关 |
-| `daemon:start [--foreground] [--no-on-demand] ...` | 启动 daemon |
+| `daemon:start [--foreground] [--no-on-demand] ...` | 启动 daemon（`--no-on-demand` 当前仅关闭按需休眠语义） |
 | `daemon:stop [--timeout ms] [--no-force]` | 停止 daemon |
 | `daemon:restart` | 重启 daemon |
 | `daemon:status [--json]` | 查看 daemon 状态 |
@@ -29,5 +31,13 @@
 | `skill` | 输出 AI skill 文档 |
 | `version` | 输出版本号 |
 
-环境变量：`RPX_DIR`、`RPX_SSL_DIR`、`RPX_DISABLE_DASHBOARD=1`、
-`RPX_DAEMON_FOREGROUND=1`。
+环境变量：
+
+- `RPX_DIR`、`RPX_SSL_DIR`：覆盖状态目录与共享证书目录；
+- `RPX_NODE`：执行 `rpx.config.ts` 的 Node 可执行文件（默认 `node`，建议 ≥22.6）；
+- `RPX_DISABLE_DASHBOARD=1`：禁用管理台；
+- `RPX_DAEMON_FOREGROUND=1`：daemon 前台运行；
+- `RPX_UPSTREAM_TIMEOUT`：上游连接/请求超时（毫秒，默认 10000 连接 / 60000 请求）；
+- `RPX_MAX_REQUEST_BODY_SIZE`：请求/响应体上限（字节，默认 104857600 即 100MB，超限返回 413）；
+- `RPX_TLS_HANDSHAKE_TIMEOUT`：入站 TLS 握手超时（毫秒，默认 10000）；
+- `RPX_RESPONSE_BODY_TIMEOUT`：上游响应体逐帧空闲超时（毫秒，默认 60000，超时终止流）。

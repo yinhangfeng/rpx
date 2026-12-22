@@ -1,0 +1,21 @@
+[package]
+name = "rpx-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Filesystem and environment adapters for rpx state, project files and machine config"
+
+[lints]
+workspace = true
+
+[dependencies]
+getrandom.workspace = true
+rpx-core = { path = "../rpx-core", version = "0.14.0-rust.0" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

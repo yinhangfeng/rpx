@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/rpx-core", "crates/rpx"]
+members = ["crates/rpx-core", "crates/rpx-storage", "crates/rpx"]
 
 [workspace.package]
 version = "0.14.0-rust.0"

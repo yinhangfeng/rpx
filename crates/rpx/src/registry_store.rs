@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use rpx_core::registry::{
     PersistentServiceRecord, RegistryRecordIdentity, is_service_uid, parse_registry_identity,
 };
-use rpx_core::state::write_json_atomic;
+use rpx_storage::state::write_json_atomic;
 use serde_json::Value;
 
 /// Default state directory: `~/.stacks/rpx` (honors `RPX_DIR`).
@@ -16,10 +16,7 @@ pub(crate) fn default_rpx_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("RPX_DIR").filter(|value| !value.is_empty()) {
         return PathBuf::from(dir);
     }
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map_or_else(|| PathBuf::from("."), PathBuf::from);
-    home.join(".stacks").join("rpx")
+    rpx_storage::state::default_rpx_dir()
 }
 
 /// Registry dir under an rpx state dir.
@@ -62,11 +59,19 @@ pub(crate) fn read_registry_identities(registry_dir: &Path) -> Result<Vec<Regist
 
     let mut records = Vec::new();
     for (file_uid, path) in files {
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            continue;
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(error) => {
+                eprintln!("warning: ignoring registry file {}: {error}", path.display());
+                continue;
+            }
         };
-        let Ok(value) = serde_json::from_str::<Value>(&raw) else {
-            continue;
+        let value = match serde_json::from_str::<Value>(&raw) {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("warning: ignoring registry file {}: {error}", path.display());
+                continue;
+            }
         };
         let Some(record) = parse_registry_identity(&value) else {
             continue;
@@ -109,17 +114,54 @@ pub(crate) fn read_registry_records(registry_dir: &Path) -> Result<Vec<Persisten
     files.sort_by(|left, right| left.0.cmp(&right.0));
     let mut records = Vec::new();
     for (file_uid, path) in files {
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            continue;
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(error) => {
+                eprintln!("warning: ignoring registry file {}: {error}", path.display());
+                continue;
+            }
         };
-        let Ok(record) = serde_json::from_str::<PersistentServiceRecord>(&raw) else {
-            continue;
+        let record = match serde_json::from_str::<PersistentServiceRecord>(&raw) {
+            Ok(record) => record,
+            Err(error) => {
+                eprintln!("warning: ignoring registry file {}: {error}", path.display());
+                continue;
+            }
         };
         if record.uid == file_uid {
             records.push(record);
         }
     }
     Ok(records)
+}
+
+/// Name of the atomic takeover marker created inside a stale lock directory
+/// before it is removed by a contender.
+const TAKEOVER_DIR_NAME: &str = ".takeover";
+
+/// Restrict the lock directory to its owner on Unix platforms.
+#[cfg(unix)]
+fn set_lock_dir_permissions(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn set_lock_dir_permissions(_dir: &Path) {}
+
+/// Write the owner pid file with owner-only permissions on Unix platforms.
+fn write_owner_pid(owner_path: &Path, pid: u32) -> Result<()> {
+    use std::io::Write as _;
+    let mut file = std::fs::File::create(owner_path)
+        .with_context(|| format!("failed to create {}", owner_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(owner_path, std::fs::Permissions::from_mode(0o600));
+    }
+    file.write_all(format!("{pid}\n").as_bytes())
+        .with_context(|| format!("failed to write {}", owner_path.display()))?;
+    Ok(())
 }
 
 /// Acquire the disk-compatible registry lock directory, retrying for up to
@@ -132,20 +174,58 @@ pub(crate) fn acquire_registry_lock(
         .with_context(|| format!("failed to create {}", registry_dir.display()))?;
     let lock_dir = registry_dir.join(".registry.lock");
     let owner_path = lock_dir.join("owner.pid");
+    let takeover_path = lock_dir.join(TAKEOVER_DIR_NAME);
     let deadline = std::time::Instant::now() + timeout;
     loop {
         match std::fs::create_dir(&lock_dir) {
             Ok(()) => {
-                let _ = std::fs::write(&owner_path, format!("{}\n", std::process::id()));
-                return Ok(RegistryLock { dir: lock_dir });
+                set_lock_dir_permissions(&lock_dir);
+                let pid = std::process::id();
+                write_owner_pid(&owner_path, pid)?;
+                return Ok(RegistryLock { dir: lock_dir, owner_pid: pid });
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 let owner = std::fs::read_to_string(&owner_path)
                     .ok()
                     .and_then(|raw| raw.trim().parse::<u32>().ok());
-                if owner.is_some_and(|pid| !is_pid_alive(pid)) {
-                    let _ = std::fs::remove_dir_all(&lock_dir);
-                    continue;
+                let stale = owner.is_none_or(|pid| !is_pid_alive(pid));
+                if stale {
+                    // A contender may only remove a stale lock after atomically
+                    // claiming it via a unique takeover marker, so two contenders
+                    // cannot both delete the lock and then recreate it.
+                    match std::fs::create_dir(&takeover_path) {
+                        Ok(()) => {
+                            let still_stale = std::fs::read_to_string(&owner_path)
+                                .ok()
+                                .and_then(|raw| raw.trim().parse::<u32>().ok())
+                                .is_none_or(|pid| !is_pid_alive(pid));
+                            if still_stale {
+                                let _ = std::fs::remove_dir_all(&lock_dir);
+                            } else {
+                                let _ = std::fs::remove_dir_all(&takeover_path);
+                            }
+                            continue;
+                        }
+                        Err(takeover_err)
+                            if takeover_err.kind() == std::io::ErrorKind::AlreadyExists =>
+                        {
+                            std::thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+                        Err(takeover_err)
+                            if takeover_err.kind() == std::io::ErrorKind::NotFound =>
+                        {
+                            continue;
+                        }
+                        Err(takeover_err) => {
+                            return Err(takeover_err).with_context(|| {
+                                format!(
+                                    "failed to claim takeover marker {}",
+                                    takeover_path.display()
+                                )
+                            });
+                        }
+                    }
                 }
                 if std::time::Instant::now() >= deadline {
                     bail!("timed out waiting for registry lock {}", lock_dir.display());
@@ -160,15 +240,24 @@ pub(crate) fn acquire_registry_lock(
     }
 }
 
-/// Held registry lock; removes the lock directory on drop.
+/// Held registry lock; removes the lock directory on drop, but only when the
+/// owner pid still matches this process.
 #[derive(Debug)]
 pub(crate) struct RegistryLock {
     dir: PathBuf,
+    owner_pid: u32,
 }
 
 impl Drop for RegistryLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        let owner_path = self.dir.join("owner.pid");
+        let still_owner = std::fs::read_to_string(&owner_path)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u32>().ok())
+            .is_some_and(|pid| pid == self.owner_pid);
+        if still_owner {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
@@ -181,7 +270,8 @@ pub(crate) fn write_registry_record(
         bail!("invalid service uid: {}", record.uid);
     }
     let path = registry_dir.join(format!("{}.json", record.uid));
-    write_json_atomic(&path, record).map_err(|error| anyhow::anyhow!(error.to_string()))
+    write_json_atomic(&path, record)?;
+    Ok(())
 }
 
 /// Remove a record from `registry.d`.
@@ -194,6 +284,59 @@ pub(crate) fn remove_registry_record(registry_dir: &Path, uid: &str) -> Result<b
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error).with_context(|| format!("failed to remove {}", path.display())),
+    }
+}
+
+/// Persistence seam for registry records.
+///
+/// Production code uses `FsRegistryStore`; tests and future backends can
+/// substitute an in-memory implementation without touching runtime logic.
+pub(crate) trait RegistryStore: Send + Sync {
+    /// Read all valid records.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the backing directory cannot be read.
+    fn read_records(&self) -> Result<Vec<PersistentServiceRecord>>;
+    /// Write or replace one record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when validation or persistence fails.
+    fn write_record(&self, record: &PersistentServiceRecord) -> Result<()>;
+    /// Remove one record by uid, returning whether it existed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when validation or removal fails.
+    fn remove_record(&self, uid: &str) -> Result<bool>;
+}
+
+/// Filesystem-backed registry store rooted at `registry.d`.
+#[derive(Debug, Clone)]
+pub(crate) struct FsRegistryStore {
+    registry_dir: PathBuf,
+}
+
+impl FsRegistryStore {
+    /// Create a store for `registry_dir`.
+    #[must_use]
+    pub(crate) fn new(registry_dir: PathBuf) -> Self {
+        Self { registry_dir }
+    }
+}
+
+impl RegistryStore for FsRegistryStore {
+    fn read_records(&self) -> Result<Vec<PersistentServiceRecord>> {
+        read_registry_records(&self.registry_dir)
+    }
+
+    fn write_record(&self, record: &PersistentServiceRecord) -> Result<()> {
+        write_registry_record(&self.registry_dir, record)
+    }
+
+    fn remove_record(&self, uid: &str) -> Result<bool> {
+        remove_registry_record(&self.registry_dir, uid)
     }
 }
 
@@ -218,15 +361,14 @@ pub(crate) fn is_pid_alive(pid: u32) -> bool {
 /// Current UTC timestamp in ISO-8601 millisecond form.
 #[must_use]
 pub(crate) fn now_iso() -> String {
-    match time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339) {
-        Ok(value) => value,
-        Err(_) => {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| {
             let millis = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |duration| duration.as_millis());
             format!("{millis}ms")
-        }
-    }
+        })
 }
 
 #[cfg(test)]

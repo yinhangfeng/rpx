@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 /// Marker written into macOS resolver files.
 pub const RPX_RESOLVER_MARKER: &str = "# managed-by: rpx";
-/// Local DNS port used by resolver files.
-pub const DNS_PORT: u16 = 53;
+/// Local DNS port used by resolver files (matches the legacy TypeScript implementation).
+pub const DNS_PORT: u16 = 15353;
 /// Linux user systemd unit name.
 pub const LINUX_USER_DAEMON_UNIT: &str = "rpx-daemon.service";
 
@@ -104,25 +104,40 @@ fn escape_systemd_arg(value: &str) -> String {
     }
 }
 
+/// Systemd unit rendering failures.
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+pub enum ResolverError {
+    /// The launcher path is not absolute.
+    #[error("rpx systemd launcher must be an absolute path")]
+    NotAbsolute,
+    /// The launcher path contains a NUL/CR/LF control character.
+    #[error("rpx systemd launcher path contains an invalid control character")]
+    InvalidLauncherControlChar,
+    /// The PATH value contains a NUL/CR/LF control character.
+    #[error("PATH contains an invalid control character")]
+    InvalidPathControlChar,
+}
+
 /// Render the Linux user systemd unit.
 ///
 /// # Errors
 ///
-/// Returns an error when `executable` is not absolute or contains control chars.
+/// Returns a [`ResolverError`] when `executable` is not absolute or contains
+/// control chars, or when `environment_path` contains control chars.
 pub fn render_linux_user_daemon_unit(
     executable: &str,
     environment_path: Option<&str>,
-) -> Result<String, String> {
+) -> Result<String, ResolverError> {
     if !Path::new(executable).is_absolute() {
-        return Err("rpx systemd launcher must be an absolute path".to_owned());
+        return Err(ResolverError::NotAbsolute);
     }
     if executable.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
-        return Err("rpx systemd launcher path contains an invalid control character".to_owned());
+        return Err(ResolverError::InvalidLauncherControlChar);
     }
     let path_environment = match environment_path {
         Some(path) => {
             if path.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
-                return Err("PATH contains an invalid control character".to_owned());
+                return Err(ResolverError::InvalidPathControlChar);
             }
             format!("Environment={}\n", escape_systemd_arg(&format!("PATH={path}")))
         }
@@ -244,7 +259,10 @@ mod tests {
 
     #[test]
     fn resolver_file_shape_and_detection() {
-        assert_eq!(resolver_file_content(), "# managed-by: rpx\nnameserver 127.0.0.1\nport 53\n");
+        assert_eq!(
+            resolver_file_content(),
+            "# managed-by: rpx\nnameserver 127.0.0.1\nport 15353\n"
+        );
         assert!(content_looks_like_rpx_resolver(&resolver_file_content()));
         assert!(!content_looks_like_rpx_resolver("nameserver 1.1.1.1\n"));
         assert!(!content_looks_like_rpx_resolver("nameserver 127.0.0.1\n"));

@@ -5,6 +5,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use rpx_core::config::{NormalizedConfigSite, normalize_project_config, parse_project_config};
+use rpx_core::machine_config::MachineConfig;
 
 const TS_LOADER_SCRIPT: &str = r#"
 import { register } from "node:module";
@@ -61,6 +62,9 @@ pub(crate) struct LoadedProjectConfig {
     pub(crate) sites: Vec<NormalizedConfigSite>,
 }
 
+// NOTE: `rpx-core::config` keeps an equivalent private `normalize_lexical`.
+// It is not `pub` yet; once the core exposes a shared helper this local copy
+// should be removed and replaced with that implementation.
 fn normalize_lexical(path: &Path) -> PathBuf {
     let mut result = PathBuf::new();
     for component in path.components() {
@@ -187,8 +191,8 @@ pub(crate) fn load_project_config(path: &Path) -> Result<LoadedProjectConfig> {
         bail!("config file not found: {}", path.display());
     }
     let value = parse_config_value(path)?;
-    let config =
-        parse_project_config(&value).map_err(|error| anyhow::Error::msg(error.to_string()))?;
+    let config = parse_project_config(&value)
+        .with_context(|| format!("invalid project config in {}", path.display()))?;
     let cwd_base = path.parent().unwrap_or_else(|| Path::new("."));
     let realpath = |target: &Path| {
         std::fs::canonicalize(target)
@@ -196,8 +200,48 @@ pub(crate) fn load_project_config(path: &Path) -> Result<LoadedProjectConfig> {
             .map(|canonical| absolute_path(Path::new("/"), &canonical))
     };
     let sites = normalize_project_config(&config, cwd_base, &realpath)
-        .map_err(|error| anyhow::Error::msg(error.to_string()))?;
+        .with_context(|| format!("failed to normalize project config {}", path.display()))?;
     Ok(LoadedProjectConfig { path: path.to_path_buf(), sites })
+}
+
+/// Configuration source seam used by the runtime and CLI/config commands.
+pub(crate) trait ConfigSource: Send + Sync {
+    /// Load machine-level config, falling back to defaults when missing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed or unreadable config files.
+    fn load_machine_config(&self, rpx_dir: &Path) -> Result<MachineConfig>;
+    /// Discover the project config file in `cwd`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when config files are missing or ambiguous.
+    fn discover_project_config(&self, cwd: &Path) -> Result<PathBuf>;
+    /// Load and normalize a project config file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when parsing or normalization fails.
+    fn load_project_config(&self, path: &Path) -> Result<LoadedProjectConfig>;
+}
+
+/// Filesystem-backed configuration source.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct FsConfigSource;
+
+impl ConfigSource for FsConfigSource {
+    fn load_machine_config(&self, rpx_dir: &Path) -> Result<MachineConfig> {
+        rpx_storage::machine_config::load_machine_config(rpx_dir).map_err(anyhow::Error::new)
+    }
+
+    fn discover_project_config(&self, cwd: &Path) -> Result<PathBuf> {
+        discover_config_path(cwd)
+    }
+
+    fn load_project_config(&self, path: &Path) -> Result<LoadedProjectConfig> {
+        load_project_config(path)
+    }
 }
 
 #[cfg(test)]

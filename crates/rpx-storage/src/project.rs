@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::state::StateError;
+use super::state::StorageError;
 
 /// Primary YAML project config filename.
 pub const PRIMARY_YAML_CONFIG: &str = "rpx.config.yaml";
@@ -56,10 +56,10 @@ pub enum ProjectError {
     },
     /// Filesystem failure.
     #[error("project: {0}")]
-    Io(String),
+    Io(#[from] std::io::Error),
     /// JSON failure.
     #[error("project: {0}")]
-    Json(String),
+    Json(#[from] serde_json::Error),
 }
 
 /// Discover the project configuration in `dir`.
@@ -105,7 +105,7 @@ fn file_exists(path: &Path) -> Result<bool, ProjectError> {
     match std::fs::metadata(path) {
         Ok(metadata) => Ok(metadata.is_file()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(ProjectError::Io(error.to_string())),
+        Err(error) => Err(ProjectError::Io(error)),
     }
 }
 
@@ -148,10 +148,9 @@ pub fn read_package_json_rpx(cwd: &Path) -> Result<Option<Value>, ProjectError> 
     let raw = match std::fs::read_to_string(&path) {
         Ok(raw) => raw,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(ProjectError::Io(error.to_string())),
+        Err(error) => return Err(ProjectError::Io(error)),
     };
-    let value: Value =
-        serde_json::from_str(&raw).map_err(|error| ProjectError::Json(error.to_string()))?;
+    let value: Value = serde_json::from_str(&raw).map_err(ProjectError::Json)?;
     Ok(value.get("rpx").cloned().filter(|value| !value.is_null()))
 }
 
@@ -166,16 +165,16 @@ pub fn site_manifest_path(cwd: &Path) -> PathBuf {
 /// # Errors
 ///
 /// Returns an error on I/O or invalid JSON.
-pub fn read_site_manifest(cwd: &Path) -> Result<Option<Value>, StateError> {
+pub fn read_site_manifest(cwd: &Path) -> Result<Option<Value>, StorageError> {
     let path = site_manifest_path(cwd);
     let raw = match std::fs::read_to_string(&path) {
         Ok(raw) => raw,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(StateError::Io(error.to_string())),
+        Err(error) => return Err(error.into()),
     };
     serde_json::from_str(&raw)
         .map(Some)
-        .map_err(|error| StateError::Json(format!("{}: {error}", path.display())))
+        .map_err(|error| StorageError::Invalid(format!("{}: {error}", path.display())))
 }
 
 /// Write `rpx.site.json` atomically.
@@ -183,8 +182,8 @@ pub fn read_site_manifest(cwd: &Path) -> Result<Option<Value>, StateError> {
 /// # Errors
 ///
 /// Returns an error when the file cannot be written.
-pub fn write_site_manifest(cwd: &Path, value: &Value) -> Result<(), StateError> {
-    crate::state::write_json_atomic(&site_manifest_path(cwd), value)
+pub fn write_site_manifest(cwd: &Path, value: &Value) -> Result<(), StorageError> {
+    super::state::write_json_atomic(&site_manifest_path(cwd), value)
 }
 
 #[cfg(test)]

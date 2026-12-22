@@ -70,10 +70,35 @@ sites:
     "startupTimeoutMs": 120000
   },
   "dashboard": {
-    "management": { "host": "127.0.0.1", "port": 7777, "allowedHosts": ["rpx.localhost"] }
+    "management": { "host": "127.0.0.1", "port": 7777, "allowHosts": ["rpx.localhost"] }
   }
 }
 ```
+
+`dashboard.management` 说明：
+
+- 字段名是 `allowHosts`（不是 `allowedHosts`）；
+- `host` 默认 `127.0.0.1`（回环地址）。设为 `0.0.0.0` 或 LAN 地址会暴露管理台，请仅在可信网络使用；
+- 管理台请求会校验 `Host` 头，只接受 `localhost`、`*.localhost`、回环 IP 以及 `allowHosts` 中的主机名（大小写不敏感）；非安全方法（POST 等）还会校验 `Origin`/`Referer`。跨站或 DNS rebinding 请求返回 403。
+
+## 服务记录路由字段（registry）
+
+`rpx.config.yaml` 的 `sites` 只承载受管进程配置；以下路由字段保存在 registry 记录（`registry.d/<uid>.json`）或生产 gateway fragment 中：
+
+| 字段 | 说明 |
+| --- | --- |
+| `from` | 静态路由上游地址（如 `localhost:3000`；也支持数组或 `{url}` 对象做多上游轮询） |
+| `path` | 请求路径前缀 |
+| `pathRewrites` | `[{ from, to, stripPrefix? }]` 路径重写 |
+| `static` | 静态目录：字符串或 `{ dir, spa, maxAge, cleanUrls, dotfiles, pathRewriteStyle }` |
+| `cleanUrls` / `changeOrigin` | 静态路由与转发选项 |
+| `redirect` | 重定向：字符串目标或 `{ to, status, preservePath }` |
+| `auth` | Basic Auth：`username`/`password`、`users[]`、`htpasswdFile`、`realm` |
+| `loadBalancer` | 上游负载均衡配置（字段以实际记录 JSON 为准） |
+| `routes` | 附加路由模板 |
+| `dependsOn` / `dependsOnSelector` | 服务依赖 |
+
+> 旧版 `imgx`、`scan` 与请求头增删改、LAN DNS 发现、启动页/活动流等能力未在 Rust 版实现；这些记录字段会原样保留以保证 round-trip 兼容，但不会生效。
 
 ## TypeScript 兼容
 

@@ -1,15 +1,34 @@
 //! Local CA and leaf certificate generation using legacy on-disk paths.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
+use rcgen::{Certificate, CertificateParams, KeyPair};
 use rpx_core::state::{canonical_ca_dir, root_ca_cert_path, root_ca_key_path};
 use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::ResolvesServerCert;
 use rustls::sign::CertifiedKey;
+
+/// Maximum number of SNI leaf certificates held in the resolver cache.
+const LEAF_CACHE_CAPACITY: usize = 1024;
+/// Reissue a leaf this long before its expiry to ride out rotation windows.
+const LEAF_REFRESH_MARGIN: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// Leaf certificate lifetime matches the issue params (365 days).
+const LEAF_LIFETIME: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+/// Cache deadline for a freshly issued leaf (lifetime minus refresh margin).
+#[must_use]
+pub(crate) fn leaf_cache_deadline() -> SystemTime {
+    SystemTime::now() + LEAF_LIFETIME - LEAF_REFRESH_MARGIN
+}
+
+fn poison_inner<T>(error: PoisonError<T>) -> T {
+    error.into_inner()
+}
 
 /// Shared ring crypto provider.
 #[must_use]
@@ -18,12 +37,23 @@ pub(crate) fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-/// CA material loaded from disk.
+/// Parsed CA material shared behind an `Arc`; the key and certificate are
+/// parsed once at construction and reused for every leaf issuance.
 #[derive(Clone)]
-#[allow(dead_code)]
 pub(crate) struct LocalCa {
+    inner: Arc<CaInner>,
+}
+
+impl std::fmt::Debug for LocalCa {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("LocalCa").finish_non_exhaustive()
+    }
+}
+
+struct CaInner {
     cert_pem: String,
-    key_pem: String,
+    ca_key: KeyPair,
+    ca_cert: Certificate,
 }
 
 /// Generated PEM certificate/key pair.
@@ -35,8 +65,72 @@ pub(crate) struct PemPair {
     pub key: String,
 }
 
+/// In-process guard serializing first-run CA generation to avoid a TOCTOU
+/// between the existence check and the atomic write.
+static CA_INIT_LOCK: StdMutex<()> = StdMutex::new(());
+
 /// Load an existing CA or generate one at the legacy shared-CA location.
 pub(crate) fn load_or_create_shared_ca(ssl_dir: &Path, rpx_dir: &Path) -> Result<LocalCa> {
+    if let Some(ca) = read_existing_ca(ssl_dir, rpx_dir)? {
+        return Ok(ca);
+    }
+    let _guard = CA_INIT_LOCK.lock().unwrap_or_else(poison_inner);
+    std::fs::create_dir_all(ssl_dir)
+        .with_context(|| format!("failed to create {}", ssl_dir.display()))?;
+    let _file_lock = acquire_ca_file_lock(ssl_dir)?;
+    // Re-check after acquiring both locks; another starter may have written it.
+    if let Some(ca) = read_existing_ca(ssl_dir, rpx_dir)? {
+        return Ok(ca);
+    }
+    let cert_path = root_ca_cert_path(ssl_dir);
+    let key_path = root_ca_key_path(ssl_dir);
+    let (cert_pem, key_pem) = generate_ca()?;
+    write_private_atomic(&cert_path, cert_pem.as_bytes())?;
+    write_private_atomic(&key_path, key_pem.as_bytes())?;
+    LocalCa::from_pem(cert_pem, &key_pem)
+}
+
+/// Cross-process first-start lock for shared CA creation.
+struct CaFileLock {
+    dir: PathBuf,
+}
+
+impl Drop for CaFileLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn acquire_ca_file_lock(ssl_dir: &Path) -> Result<CaFileLock> {
+    let dir = ssl_dir.join(".ca-init.lock");
+    let owner = dir.join("owner.pid");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {
+                let _ = std::fs::write(&owner, std::process::id().to_string());
+                return Ok(CaFileLock { dir });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let stale = std::fs::read_to_string(&owner)
+                    .ok()
+                    .and_then(|raw| raw.trim().parse::<u32>().ok())
+                    .is_some_and(|pid| !crate::registry_store::is_pid_alive(pid));
+                if stale {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    bail!("timed out waiting for CA init lock {}", dir.display());
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => return Err(error).context("create CA init lock"),
+        }
+    }
+}
+
+fn read_existing_ca(ssl_dir: &Path, rpx_dir: &Path) -> Result<Option<LocalCa>> {
     let cert_path = root_ca_cert_path(ssl_dir);
     let key_path = root_ca_key_path(ssl_dir);
     if cert_path.is_file() && key_path.is_file() {
@@ -44,19 +138,14 @@ pub(crate) fn load_or_create_shared_ca(ssl_dir: &Path, rpx_dir: &Path) -> Result
             .with_context(|| format!("failed to read {}", cert_path.display()))?;
         let key_pem = std::fs::read_to_string(&key_path)
             .with_context(|| format!("failed to read {}", key_path.display()))?;
-        return Ok(LocalCa { cert_pem, key_pem });
+        return Ok(Some(LocalCa::from_pem(cert_pem, &key_pem)?));
     }
     // Older layouts placed a CA under `<rpxDir>/ca`; prefer it if present and valid.
     let canonical = canonical_ca_dir(rpx_dir);
     if let Some((cert, key)) = read_ca_dir(&canonical)? {
-        return Ok(LocalCa { cert_pem: cert, key_pem: key });
+        return Ok(Some(LocalCa::from_pem(cert, &key)?));
     }
-    std::fs::create_dir_all(ssl_dir)
-        .with_context(|| format!("failed to create {}", ssl_dir.display()))?;
-    let (cert_pem, key_pem) = generate_ca()?;
-    write_private(&cert_path, cert_pem.as_bytes())?;
-    write_private(&key_path, key_pem.as_bytes())?;
-    Ok(LocalCa { cert_pem, key_pem })
+    Ok(None)
 }
 
 fn read_ca_dir(dir: &Path) -> Result<Option<(String, String)>> {
@@ -77,15 +166,23 @@ fn read_ca_dir(dir: &Path) -> Result<Option<(String, String)>> {
     Ok(None)
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, bytes).with_context(|| format!("failed to write {}", path.display()))?;
+/// Write private material via a sibling temp file + rename, locking the
+/// permissions to `0600` before the atomic swap.
+fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create {}", parent.display()))?;
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("ca");
+    let tmp = parent.join(format!(".{name}.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, bytes).with_context(|| format!("failed to write {}", tmp.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error).with_context(|| format!("failed to rename {}", path.display()));
     }
     Ok(())
 }
@@ -95,7 +192,7 @@ pub(crate) fn generate_ca() -> Result<(String, String)> {
     use rcgen::{BasicConstraints, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose};
 
     let key = KeyPair::generate().context("generate CA key")?;
-    let mut params = rcgen::CertificateParams::default();
+    let mut params = CertificateParams::default();
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, "rpx local development CA");
     dn.push(DnType::OrganizationName, "rpx");
@@ -115,27 +212,35 @@ pub(crate) fn generate_ca() -> Result<(String, String)> {
 }
 
 impl LocalCa {
+    /// Parse CA PEM material once; the resulting key/cert are reused for every
+    /// leaf issuance instead of being re-parsed per handshake.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the CA key or certificate cannot be parsed.
+    pub(crate) fn from_pem(cert_pem: String, key_pem: &str) -> Result<Self> {
+        let ca_key = KeyPair::from_pem(key_pem).context("parse CA key")?;
+        let ca_params =
+            CertificateParams::from_ca_cert_pem(&cert_pem).context("parse CA certificate")?;
+        let ca_cert = ca_params.self_signed(&ca_key).context("rebuild CA cert")?;
+        Ok(Self { inner: Arc::new(CaInner { cert_pem, ca_key, ca_cert }) })
+    }
+
     /// CA certificate PEM.
     #[must_use]
     pub(crate) fn cert_pem(&self) -> &str {
-        &self.cert_pem
+        &self.inner.cert_pem
     }
 
     /// Generate a leaf certificate for the provided DNS names and IPs.
     ///
     /// # Errors
     ///
-    /// Returns an error when the CA key cannot be parsed or signing fails.
+    /// Returns an error when signing fails.
     pub(crate) fn issue_leaf(&self, hosts: &[String]) -> Result<PemPair> {
         use rcgen::{
-            CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-            KeyUsagePurpose,
+            DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
         };
-
-        let ca_key = KeyPair::from_pem(&self.key_pem).context("parse CA key")?;
-        let ca_params =
-            CertificateParams::from_ca_cert_pem(&self.cert_pem).context("parse CA certificate")?;
-        let ca_cert = ca_params.self_signed(&ca_key).context("rebuild CA cert")?;
 
         let (mut dns, ips) = rpx_core::certs::classify_sans(hosts);
         if dns.is_empty() && ips.is_empty() {
@@ -163,10 +268,11 @@ impl LocalCa {
         params.subject_alt_names = sans;
         params.not_before = time::OffsetDateTime::now_utc() - time::Duration::days(1);
         params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(365);
-        let cert =
-            params.signed_by(&leaf_key, &ca_cert, &ca_key).context("sign leaf certificate")?;
+        let cert = params
+            .signed_by(&leaf_key, &self.inner.ca_cert, &self.inner.ca_key)
+            .context("sign leaf certificate")?;
         Ok(PemPair {
-            cert: format!("{}{}", cert.pem(), self.cert_pem),
+            cert: format!("{}{}", cert.pem(), self.inner.cert_pem),
             key: leaf_key.serialize_pem(),
         })
     }
@@ -209,10 +315,8 @@ impl SingleCertResolver {
         let certs = parse_certs(cert_pem)?;
         let key = parse_key(key_pem)?;
         let provider = crypto_provider();
-        let signing_key = provider
-            .key_provider
-            .load_private_key(key)
-            .map_err(|error| anyhow::anyhow!("load private key: {error}"))?;
+        let signing_key =
+            provider.key_provider.load_private_key(key).with_context(|| "load private key")?;
         Ok(Self { key: Arc::new(CertifiedKey::new(certs, signing_key)) })
     }
 }
@@ -223,10 +327,35 @@ impl ResolvesServerCert for SingleCertResolver {
     }
 }
 
+/// Load a certified key from a certificate/key PEM file pair.
+pub(crate) fn certified_key_from_files(
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<Arc<CertifiedKey>> {
+    let cert_pem = std::fs::read_to_string(cert_path)
+        .with_context(|| format!("read certificate {}", cert_path.display()))?;
+    let key_pem = std::fs::read_to_string(key_path)
+        .with_context(|| format!("read private key {}", key_path.display()))?;
+    let certs = parse_certs(&cert_pem)?;
+    let key = parse_key(&key_pem)?;
+    let provider = crypto_provider();
+    let signing_key =
+        provider.key_provider.load_private_key(key).with_context(|| "load private key")?;
+    Ok(Arc::new(CertifiedKey::new(certs, signing_key)))
+}
+
+/// Cached SNI leaf with its cache expiry (slightly before the cert's
+/// `not_after` so near-expiry leaves are reissued).
+struct LeafEntry {
+    certified: Arc<CertifiedKey>,
+    expires_at: SystemTime,
+}
+
 /// On-demand SNI certificate resolver backed by the shared local CA.
 pub(crate) struct DynamicSniResolver {
     ca: LocalCa,
-    cache: std::sync::Mutex<std::collections::HashMap<String, Arc<CertifiedKey>>>,
+    cache: StdMutex<std::collections::HashMap<String, LeafEntry>>,
+    static_certs: std::collections::HashMap<String, Arc<CertifiedKey>>,
 }
 
 impl std::fmt::Debug for DynamicSniResolver {
@@ -236,18 +365,62 @@ impl std::fmt::Debug for DynamicSniResolver {
 }
 
 impl DynamicSniResolver {
-    /// Create a resolver issuing certificates from `ca`.
+    /// Create a resolver that serves real PEM certificates from `certs_dir`
+    /// (when configured) and falls back to on-demand local CA leaves.
     #[must_use]
-    pub(crate) fn new(ca: LocalCa) -> Self {
-        Self { ca, cache: std::sync::Mutex::new(std::collections::HashMap::new()) }
+    pub(crate) fn new_with_certs_dir(ca: LocalCa, certs_dir: Option<&Path>) -> Self {
+        let mut static_certs = std::collections::HashMap::new();
+        if let Some(dir) = certs_dir
+            && let Ok(entries) = std::fs::read_dir(dir)
+        {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                let Some(stem) = file_name.strip_suffix(".crt") else {
+                    continue;
+                };
+                let key_path = dir.join(format!("{stem}.key"));
+                if !key_path.is_file() {
+                    continue;
+                }
+                let host = stem.strip_prefix("_wildcard.").map_or_else(
+                    || stem.to_ascii_lowercase(),
+                    |apex| format!("*.{}", apex.to_ascii_lowercase()),
+                );
+                if let Ok(key) = certified_key_from_files(&path, &key_path) {
+                    static_certs.insert(host, key);
+                }
+            }
+        }
+        Self { ca, cache: StdMutex::new(std::collections::HashMap::new()), static_certs }
+    }
+
+    /// Resolve a concrete hostname: static PEM certs first (exact then
+    /// wildcard), then the on-demand CA cache.
+    pub(crate) fn resolve_name(&self, raw_name: &str) -> Option<Arc<CertifiedKey>> {
+        let name = raw_name.trim_end_matches('.').to_ascii_lowercase();
+        if let Some(found) = self.static_certs.get(&name) {
+            return Some(Arc::clone(found));
+        }
+        for (host, key) in &self.static_certs {
+            if let Some(suffix) = host.strip_prefix("*.")
+                && name.ends_with(&format!(".{suffix}"))
+            {
+                return Some(Arc::clone(key));
+            }
+        }
+        self.certified_key_for(&name)
     }
 
     fn certified_key_for(&self, name: &str) -> Option<Arc<CertifiedKey>> {
         let key = name.to_ascii_lowercase();
         if let Ok(cache) = self.cache.lock()
-            && let Some(found) = cache.get(&key)
+            && let Some(entry) = cache.get(&key)
+            && entry.expires_at > SystemTime::now()
         {
-            return Some(Arc::clone(found));
+            return Some(Arc::clone(&entry.certified));
         }
         let pair = self.ca.issue_leaf(std::slice::from_ref(&key)).ok()?;
         let certs = parse_certs(&pair.cert).ok()?;
@@ -255,8 +428,12 @@ impl DynamicSniResolver {
         let provider = crypto_provider();
         let signing_key = provider.key_provider.load_private_key(private_key).ok()?;
         let certified = Arc::new(CertifiedKey::new(certs, signing_key));
+        let expires_at = leaf_cache_deadline();
         if let Ok(mut cache) = self.cache.lock() {
-            cache.insert(key, Arc::clone(&certified));
+            if cache.len() >= LEAF_CACHE_CAPACITY {
+                cache.clear();
+            }
+            cache.insert(key, LeafEntry { certified: Arc::clone(&certified), expires_at });
         }
         Some(certified)
     }
@@ -265,7 +442,7 @@ impl DynamicSniResolver {
 impl ResolvesServerCert for DynamicSniResolver {
     fn resolve(&self, client_hello: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let name = client_hello.server_name().unwrap_or("rpx.localhost");
-        self.certified_key_for(name).or_else(|| self.certified_key_for("rpx.localhost"))
+        self.resolve_name(name).or_else(|| self.certified_key_for("rpx.localhost"))
     }
 }
 
@@ -292,7 +469,7 @@ pub(crate) fn ssl_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("RPX_SSL_DIR").filter(|value| !value.is_empty()) {
         return PathBuf::from(dir);
     }
-    rpx_core::state::default_ssl_dir()
+    rpx_storage::state::default_ssl_dir()
 }
 
 #[cfg(test)]
@@ -308,8 +485,8 @@ mod tests {
         let certs = parse_certs(&cert).expect("parse certs");
         assert_eq!(certs.len(), 1);
         parse_key(&key).expect("parse key");
-        let (cert2, _) = generate_ca().expect("second");
-        assert_ne!(cert, cert2);
+        let (second_cert, _) = generate_ca().expect("second");
+        assert_ne!(cert, second_cert);
     }
 
     #[test]
@@ -331,7 +508,6 @@ mod tests {
         }
         let second = load_or_create_shared_ca(&ssl, &rpx).expect("load");
         assert_eq!(first.cert_pem(), second.cert_pem());
-        assert_eq!(first.key_pem, second.key_pem);
     }
 
     #[test]
@@ -364,17 +540,14 @@ mod tests {
         std::fs::create_dir_all(key_path.parent().expect("parent")).expect("mkdir");
         std::fs::write(&cert_path, "not a cert").expect("write");
         std::fs::write(&key_path, "not a key").expect("write");
-        let loaded = load_or_create_shared_ca(&ssl, &rpx).expect("loads raw strings");
-        assert_eq!(
-            loaded.issue_leaf(&["app.test".to_owned()]).expect_err("cannot sign").to_string(),
-            "parse CA key"
-        );
+        let error = load_or_create_shared_ca(&ssl, &rpx).expect_err("invalid CA");
+        assert!(error.to_string().contains("parse CA key"));
     }
 
     #[test]
     fn leaf_contains_dns_ip_and_ca_chain_with_fallback() {
         let (cert, key) = generate_ca().expect("ca");
-        let ca = LocalCa { cert_pem: cert.clone(), key_pem: key };
+        let ca = LocalCa::from_pem(cert, &key).expect("ca");
         let pair = ca
             .issue_leaf(&[
                 "app.test".to_owned(),
@@ -405,7 +578,7 @@ mod tests {
     #[test]
     fn single_cert_resolver_loads_key_and_rejects_bad_material() {
         let (cert, key) = generate_ca().expect("ca");
-        let ca = LocalCa { cert_pem: cert.clone(), key_pem: key.clone() };
+        let ca = LocalCa::from_pem(cert, &key).expect("ca");
         let pair = ca.issue_leaf(&["app.test".to_owned()]).expect("leaf");
         SingleCertResolver::new(&pair.cert, &pair.key).expect("valid");
         assert!(SingleCertResolver::new(&pair.cert, "bad").is_err());
@@ -420,11 +593,62 @@ mod tests {
     #[test]
     fn dynamic_sni_resolver_lowercases_and_caches_certificates() {
         let (cert, key) = generate_ca().expect("ca");
-        let resolver = DynamicSniResolver::new(LocalCa { cert_pem: cert, key_pem: key });
+        let resolver = DynamicSniResolver::new_with_certs_dir(
+            LocalCa::from_pem(cert, &key).expect("ca"),
+            None,
+        );
         let first = resolver.certified_key_for("App.Test").expect("key");
         let second = resolver.certified_key_for("app.test").expect("cached");
         assert!(Arc::ptr_eq(&first, &second));
         let fallback = resolver.certified_key_for("bad host").expect("fallback certificate");
         assert!(!Arc::ptr_eq(&first, &fallback));
+    }
+
+    #[test]
+    fn resolver_serves_real_cert_dir_files_before_dynamic_leaves() {
+        let dir = TempDir::new().expect("tempdir");
+        let certs_dir = dir.path().join("certs");
+        std::fs::create_dir_all(&certs_dir).expect("mkdir");
+        let (cert, key) = generate_ca().expect("ca");
+        let ca = LocalCa::from_pem(cert, &key).expect("ca");
+        let exact = ca.issue_leaf(&["app.test".to_owned()]).expect("leaf");
+        let wildcard = ca.issue_leaf(&["*.wild.test".to_owned()]).expect("wildcard");
+        std::fs::write(certs_dir.join("app.test.crt"), &exact.cert).expect("cert");
+        std::fs::write(certs_dir.join("app.test.key"), &exact.key).expect("key");
+        std::fs::write(certs_dir.join("_wildcard.wild.test.crt"), &wildcard.cert)
+            .expect("wild cert");
+        std::fs::write(certs_dir.join("_wildcard.wild.test.key"), &wildcard.key).expect("wild key");
+
+        let resolver = DynamicSniResolver::new_with_certs_dir(ca, Some(&certs_dir));
+        let exact_key = resolver.resolve_name("APP.TEST").expect("exact cert");
+        assert_eq!(
+            exact_key.cert[0].as_ref(),
+            parse_certs(&exact.cert).expect("parse exact")[0].as_ref()
+        );
+        let wild_key = resolver.resolve_name("api.wild.test").expect("wildcard cert");
+        assert_eq!(
+            wild_key.cert[0].as_ref(),
+            parse_certs(&wildcard.cert).expect("parse wild")[0].as_ref()
+        );
+        assert!(resolver.resolve_name("unknown.test").is_some(), "dynamic fallback");
+    }
+
+    #[test]
+    fn ca_file_lock_is_exclusive_and_released_on_drop() {
+        let dir = TempDir::new().expect("tempdir");
+        let ssl_dir = dir.path().to_path_buf();
+        let first = acquire_ca_file_lock(&ssl_dir).expect("first lock");
+        let lock_dir = ssl_dir.join(".ca-init.lock");
+        assert!(lock_dir.is_dir());
+        let waiter_dir = ssl_dir.clone();
+        let waiter = std::thread::spawn(move || {
+            let _lock = acquire_ca_file_lock(&waiter_dir).expect("second lock");
+            std::thread::current().id()
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(!waiter.is_finished(), "second acquirer must wait for the first");
+        drop(first);
+        let _ = waiter.join().expect("waiter thread");
+        assert!(!lock_dir.exists(), "lock directory removed on drop");
     }
 }

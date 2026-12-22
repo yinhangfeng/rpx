@@ -220,12 +220,14 @@ uid/port 须立即唯一命中，多匹配直接失败。
 - 单 selector 启动或访问唤醒时，内部依赖拉起是弱保证：先拉起、不等待依赖 ready，
   依赖失败不阻止依赖方尝试启动；`start --config` 则采用“配置与依赖”中的批次契约。
   依赖方 stop/idle 不连带停止后端；业务连通性由主工作流第 4 步验证。
-- Linux 标准默认 daemon 由用户级 `rpx-daemon.service` 管理，用
-  `systemctl --user status rpx-daemon.service` 核验；`daemon:stop` 只停止、不 disable。
-  macOS/Windows 与显式非默认启动参数走 detach，外部进程管理器用 `daemon:start --foreground`。
-  Linux unit 保存启动时 PATH；CLI 当前 shell 的变量不会自动更新长驻 daemon 或已运行进程的环境。
-- Dashboard 无登录，可能展示完整 env/argv 并执行控制操作，仅在可信网络使用。
-  `X-RPX-Action: 1` 是防跨站表单的约束，不是认证；凭据不写进可分享的配置、报告或日志。
+- 当前 Rust 版 daemon 默认以 detach 后台进程运行（`daemon:stop` 停止，`daemon:restart`
+  重启）；不自动安装 Linux 用户级 `rpx-daemon.service`。需要外部进程管理器时使用
+  `daemon:start --foreground`（systemd 用户单元仅保留模板渲染，未自动启用/安装）。
+  macOS/Windows 同样走 detach。
+- Dashboard 默认只绑定回环地址 `127.0.0.1`；管理台会校验 `Host`（允许 localhost /
+  *.localhost / 回环 IP 以及机器配置 `dashboard.management.allowHosts`），
+  非安全请求还会校验 `Origin`/`Referer`。管理台无登录，可能展示完整 env/argv 并执行
+  控制操作，仅在可信网络使用；凭据不写进可分享的配置、报告或日志。
 
 ## Dashboard
 
@@ -238,15 +240,12 @@ rpx dashboard --json
 `sites --uid <uid> --json` 读取 `publicUrl`，默认面板路径为 `${publicUrl}/__rpx__/`。
 前缀可配置，打开面板本身不唤醒 sleeping 服务；管理入口与业务公开地址分开使用。
 
-Dependencies 默认展示列表和 `+ Add dependency`；每点一次追加独立编辑行，可用
-已注册服务下拉或输入 registry selector。alias 由 `unboundAliases` 给出：只有一个
-未绑 alias 时自动预填，多个时作为候选列表；Bind/Unbind 管理边。
-`config:` 导入仍走 CLI。POST `/deps`（站点）或 `/api/sites/<uid>/deps`（管理控制台）
-都需 `X-RPX-Action: 1`。Bind/Unbind 成功后列表先乐观显示 `applying…` 行，直到下一次轮询
-拿到 daemon 的 DTO；判定仍以 `sites --json` 回读为准。同值重绑返回 `changed: false`。
-
-定义变化时，running/starting 服务会重启并先拉起新依赖；sleeping/failed 服务仅更新
-定义，下次访问或手动 Start 才启动。编辑成功不等于已 ready，也不等于业务已连通。
+当前 Rust 版管理台是精简控制台：展示服务状态表、`/api/status`、`/api/services`
+以及每个服务的 start/stop/restart 动作，并提供 `/ca.crt` 与 `/trust`。旧版的
+Dependencies 依赖编辑面板（Bind/Unbind、`POST /deps`、`/api/sites/<uid>/deps`、
+`X-RPX-Action: 1` 校验头）与项目视图（`projectViews`/`projectOpen`）未移植，
+不要依赖这些端点；依赖关系仍通过配置/`dependsOn` 与 `sites --json` 的
+`dependsOn`/`envResolved` 读取。
 
 ## 按需参考
 
@@ -257,7 +256,7 @@ Dependencies 默认展示列表和 `+ Add dependency`；每点一次追加独立
   [配置说明](https://github.com/yinhangfeng/rpx/blob/rust/docs/config.md)。
 - selector 细节、持久/临时生命周期与静态路由：读
   [服务工作流](https://github.com/yinhangfeng/rpx/blob/rust/docs/usage.md)。
-- systemd 启停/禁用、日志轮转、证书/hosts 与生产 gateway：读
+- systemd 单元模板、日志轮转、证书/hosts 与生产 gateway：读
   [专题入口](https://github.com/yinhangfeng/rpx/blob/rust/README.md)，仅进入本任务分支。
   同号 LAN 模式需 upstream 只绑定 loopback；机器级配置改后须重启 daemon，先确认影响范围。
 - `sites.d` 生产网关与磁盘/协议兼容：分别读

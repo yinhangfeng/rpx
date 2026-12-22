@@ -5,11 +5,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use rpx_core::state::{
-    ControlRequest, ControlResult, DaemonState, control_dir, control_path, daemon_state_path,
-    write_json_atomic,
+    ControlAction, ControlRequest, ControlResult, DaemonState, EphemeralDefinition,
+    ProcessResourceTarget, control_dir, control_path, daemon_state_path,
 };
+use rpx_storage::state::write_json_atomic;
 use serde::Serialize;
-use serde_json::Value;
 
 /// Generate a random 32-char hex request id.
 #[must_use]
@@ -23,15 +23,15 @@ struct FingerprintRequest<'a> {
     version: u32,
     request_id: &'a str,
     daemon_instance_id: &'a str,
-    action: &'a str,
+    action: &'a ControlAction,
     #[serde(skip_serializing_if = "Option::is_none")]
-    target: Option<&'a Value>,
+    target: Option<&'a ProcessResourceTarget>,
     #[serde(skip_serializing_if = "Option::is_none")]
     uid: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     generation: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    definition: Option<&'a Value>,
+    definition: Option<&'a EphemeralDefinition>,
 }
 
 /// Compute the canonical request fingerprint (JSON without `createdAt`).
@@ -54,10 +54,25 @@ pub(crate) fn request_fingerprint(request: &ControlRequest) -> Result<String> {
 }
 
 /// Read the daemon state file.
+///
+/// A missing file is treated as "no daemon" silently; other I/O or JSON
+/// failures are logged as warnings rather than masked.
 pub(crate) fn read_daemon_state(rpx_dir: &Path) -> Option<DaemonState> {
-    std::fs::read_to_string(daemon_state_path(rpx_dir))
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
+    let raw = match std::fs::read_to_string(daemon_state_path(rpx_dir)) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            eprintln!("warning: failed to read daemon state: {error}");
+            return None;
+        }
+    };
+    match serde_json::from_str::<DaemonState>(&raw) {
+        Ok(state) => Some(state),
+        Err(error) => {
+            eprintln!("warning: failed to parse daemon state: {error}");
+            None
+        }
+    }
 }
 
 /// Write a control request into `control.d`.
@@ -67,8 +82,8 @@ pub(crate) fn read_daemon_state(rpx_dir: &Path) -> Option<DaemonState> {
 /// Returns an error when the file cannot be written.
 pub(crate) fn write_control_request(rpx_dir: &Path, request: &ControlRequest) -> Result<()> {
     let path = control_path(rpx_dir, &request.request_id, "request")
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    write_json_atomic(&path, request).map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        .context("resolve control request path")?;
+    write_json_atomic(&path, request).context("write control request")?;
     Ok(())
 }
 
@@ -77,31 +92,29 @@ pub(crate) fn write_control_request(rpx_dir: &Path, request: &ControlRequest) ->
 /// # Errors
 ///
 /// Returns an error on timeout or if the request/result is malformed.
-pub(crate) fn wait_control_result(
+pub(crate) async fn wait_control_result(
     rpx_dir: &Path,
     request: &ControlRequest,
     timeout: Duration,
 ) -> Result<ControlResult> {
     let result_path = control_path(rpx_dir, &request.request_id, "result")
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        .context("resolve control result path")?;
     let deadline = Instant::now() + timeout;
     let expected_fingerprint = request_fingerprint(request)?;
     loop {
         if let Ok(raw) = std::fs::read_to_string(&result_path)
             && let Ok(result) = serde_json::from_str::<ControlResult>(&raw)
+            && result.request_id == request.request_id
+            && result.daemon_instance_id == request.daemon_instance_id
+            && result.action == request.action
+            && result.request_fingerprint == expected_fingerprint
         {
-            if result.request_id == request.request_id
-                && result.daemon_instance_id == request.daemon_instance_id
-                && result.action == request.action
-                && result.request_fingerprint == expected_fingerprint
-            {
-                return Ok(result);
-            }
+            return Ok(result);
         }
         if Instant::now() >= deadline {
             bail!("timed out waiting for daemon result for request {}", request.request_id);
         }
-        std::thread::sleep(Duration::from_millis(25));
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 
@@ -145,8 +158,10 @@ pub(crate) fn quarantine_request(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rpx_core::state::{ControlError, daemon_state_path, write_json_atomic};
+    use rpx_core::state::{ControlError, ControlOutcome, daemon_state_path};
+    use rpx_storage::state::write_json_atomic;
     use serde_json::json;
+    use std::str::FromStr;
     use tempfile::TempDir;
 
     fn request(id: &str, action: &str) -> ControlRequest {
@@ -154,7 +169,8 @@ mod tests {
             version: 2,
             request_id: id.to_owned(),
             daemon_instance_id: "inst".to_owned(),
-            action: action.to_owned(),
+            action: ControlAction::from_str(action)
+                .unwrap_or_else(|_| ControlAction::Other(action.to_owned())),
             target: None,
             uid: Some("u".to_owned()),
             generation: Some(1),
@@ -170,7 +186,8 @@ mod tests {
             daemon_instance_id: request.daemon_instance_id.clone(),
             action: request.action.clone(),
             request_fingerprint: request_fingerprint(request).expect("fingerprint"),
-            outcome: outcome.to_owned(),
+            outcome: ControlOutcome::from_str(outcome)
+                .unwrap_or_else(|_| ControlOutcome::Other(outcome.to_owned())),
             created_at: "result".to_owned(),
             service: None,
             status: None,
@@ -188,7 +205,7 @@ mod tests {
             request_fingerprint(&base).expect("a"),
             request_fingerprint(&changed).expect("b")
         );
-        changed.action = "stop".to_owned();
+        changed.action = ControlAction::Stop;
         assert_ne!(
             request_fingerprint(&base).expect("a"),
             request_fingerprint(&changed).expect("b")
@@ -200,7 +217,11 @@ mod tests {
             request_fingerprint(&changed).expect("b")
         );
         changed = base.clone();
-        changed.target = Some(json!({"kind": "daemon"}));
+        changed.target = Some(ProcessResourceTarget {
+            kind: Some("daemon".to_owned()),
+            uid: None,
+            extra: serde_json::Map::new(),
+        });
         assert!(
             request_fingerprint(&changed)
                 .expect("target")
@@ -243,8 +264,8 @@ mod tests {
         assert!(control_dir(dir.path()).join("req_b.request.json").exists());
     }
 
-    #[test]
-    fn wait_control_result_accepts_matching_result_and_rejects_mismatches() {
+    #[tokio::test]
+    async fn wait_control_result_accepts_matching_result_and_rejects_mismatches() {
         let dir = TempDir::new().expect("tempdir");
         let req = request("req", "start");
         let result_path = control_path(dir.path(), "req", "result").expect("path");
@@ -256,16 +277,18 @@ mod tests {
         let mut wrong_instance = expected.clone();
         wrong_instance.daemon_instance_id = "other".to_owned();
         let mut wrong_action = expected.clone();
-        wrong_action.action = "stop".to_owned();
+        wrong_action.action = ControlAction::Stop;
         for wrong in [wrong_fp, wrong_id, wrong_instance, wrong_action] {
             write_json_atomic(&result_path, &wrong).expect("write");
             let error = wait_control_result(dir.path(), &req, Duration::from_millis(30))
+                .await
                 .expect_err("mismatch");
             assert!(error.to_string().contains("timed out"));
         }
         write_json_atomic(&result_path, &expected).expect("write");
-        let got = wait_control_result(dir.path(), &req, Duration::from_millis(30)).expect("match");
-        assert_eq!(got.outcome, "applied");
+        let got =
+            wait_control_result(dir.path(), &req, Duration::from_millis(30)).await.expect("match");
+        assert_eq!(got.outcome, ControlOutcome::Applied);
         assert_eq!(got.error.expect("error").code, "E");
     }
 

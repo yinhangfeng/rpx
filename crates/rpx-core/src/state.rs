@@ -5,6 +5,7 @@
 //! directions. Rust-only metadata must live in separate sidecar files.
 
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -36,88 +37,12 @@ pub const DAEMON_LOG_FILE: &str = "daemon.log";
 /// Directory for per-site logs.
 pub const SITES_LOG_DIR: &str = "sites";
 
-/// State directory errors.
+/// State path or schema validation errors.
 #[derive(Debug, thiserror::Error)]
 pub enum StateError {
-    /// Filesystem error.
+    /// Invalid path or schema value.
     #[error("state: {0}")]
-    Io(String),
-    /// JSON parse or schema error.
-    #[error("state: {0}")]
-    Json(String),
-}
-
-fn io_error(error: impl std::fmt::Display) -> StateError {
-    StateError::Io(error.to_string())
-}
-
-/// Resolve the default rpx state dir (`$HOME/.stacks/rpx`).
-#[must_use]
-pub fn default_rpx_dir() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map_or_else(|| PathBuf::from("."), PathBuf::from);
-    home.join(RPX_DIR_NAME)
-}
-
-/// Resolve the default shared TLS directory (`$HOME/.stacks/ssl`).
-#[must_use]
-pub fn default_ssl_dir() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map_or_else(|| PathBuf::from("."), PathBuf::from);
-    home.join(SSL_DIR_NAME)
-}
-
-/// Write a file atomically with a pretty JSON payload and trailing newline.
-///
-/// # Errors
-///
-/// Returns an error when the directory or file cannot be written.
-pub fn write_json_atomic<T: Serialize>(target: &Path, value: &T) -> Result<(), StateError> {
-    let payload =
-        serde_json::to_string_pretty(value).map_err(|error| StateError::Json(error.to_string()))?;
-    write_bytes_atomic(target, format!("{payload}\n").as_bytes())
-}
-
-/// Write bytes atomically via a sibling temp file + rename.
-///
-/// # Errors
-///
-/// Returns an error when the directory or temp file cannot be written.
-pub fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), StateError> {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent).map_err(io_error)?;
-    let name = target.file_name().and_then(|name| name.to_str()).unwrap_or("state");
-    let mut suffix = [0u8; 8];
-    let _ = getrandom::fill(&mut suffix);
-    let suffix = u64::from_le_bytes(suffix);
-    let tmp = parent.join(format!(".{name}.{}.{suffix:016x}.tmp", std::process::id()));
-    std::fs::write(&tmp, bytes).map_err(io_error)?;
-    if let Err(error) = std::fs::rename(&tmp, target) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(io_error(error));
-    }
-    Ok(())
-}
-
-/// Read an optional JSON file. Missing file returns `Ok(None)`; malformed JSON
-/// returns an error so callers can choose compatibility behavior.
-///
-/// # Errors
-///
-/// Returns an error on I/O failure or invalid JSON.
-pub fn read_json_optional<T: for<'de> Deserialize<'de>>(
-    target: &Path,
-) -> Result<Option<T>, StateError> {
-    let raw = match std::fs::read_to_string(target) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(io_error(error)),
-    };
-    serde_json::from_str(&raw)
-        .map(Some)
-        .map_err(|error| StateError::Json(format!("{}: {error}", target.display())))
+    Invalid(String),
 }
 
 #[allow(clippy::option_option)]
@@ -306,6 +231,191 @@ pub struct ControlExecution {
     pub created_at: String,
 }
 
+/// Daemon control action name.
+///
+/// Unknown legacy actions are preserved in [`ControlAction::Other`] so older
+/// clients and the unsupported-action path keep working.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlAction {
+    /// Snapshot runtime status.
+    Status,
+    /// Read process resource usage for a target.
+    ProcessResources,
+    /// Reconcile listeners after a status snapshot.
+    StatusReconcile,
+    /// Reconcile listeners.
+    Reconcile,
+    /// Start a service.
+    Start,
+    /// Stop a service.
+    Stop,
+    /// Restart a service.
+    Restart,
+    /// Detach (stop) a service.
+    Detach,
+    /// Create an ephemeral service.
+    CreateEphemeral,
+    /// Unrecognized legacy action preserved verbatim.
+    Other(String),
+}
+
+impl ControlAction {
+    /// Stable JSON spelling (kebab-case).
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Status => "status",
+            Self::ProcessResources => "process-resources",
+            Self::StatusReconcile => "status-reconcile",
+            Self::Reconcile => "reconcile",
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Restart => "restart",
+            Self::Detach => "detach",
+            Self::CreateEphemeral => "create-ephemeral",
+            Self::Other(value) => value,
+        }
+    }
+}
+
+impl FromStr for ControlAction {
+    type Err = String;
+
+    /// Parse from a JSON spelling; unknown values wrap in [`Self::Other`].
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Ok(match value {
+            "status" => Self::Status,
+            "process-resources" => Self::ProcessResources,
+            "status-reconcile" => Self::StatusReconcile,
+            "reconcile" => Self::Reconcile,
+            "start" => Self::Start,
+            "stop" => Self::Stop,
+            "restart" => Self::Restart,
+            "detach" => Self::Detach,
+            "create-ephemeral" => Self::CreateEphemeral,
+            other => Self::Other(other.to_owned()),
+        })
+    }
+}
+
+impl std::fmt::Display for ControlAction {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl Serialize for ControlAction {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ControlAction {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::from_str(&raw).unwrap_or_else(Self::Other))
+    }
+}
+
+/// Control request outcome.
+///
+/// Unknown legacy outcomes are preserved in [`ControlOutcome::Other`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlOutcome {
+    /// Request applied.
+    Applied,
+    /// Request rejected.
+    Rejected,
+    /// Unrecognized legacy outcome preserved verbatim.
+    Other(String),
+}
+
+impl ControlOutcome {
+    /// Stable JSON spelling.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Applied => "applied",
+            Self::Rejected => "rejected",
+            Self::Other(value) => value,
+        }
+    }
+}
+
+impl FromStr for ControlOutcome {
+    type Err = String;
+
+    /// Parse from a JSON spelling; unknown values wrap in [`Self::Other`].
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Ok(match value {
+            "applied" => Self::Applied,
+            "rejected" => Self::Rejected,
+            other => Self::Other(other.to_owned()),
+        })
+    }
+}
+
+impl std::fmt::Display for ControlOutcome {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl Serialize for ControlOutcome {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ControlOutcome {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::from_str(&raw).unwrap_or_else(Self::Other))
+    }
+}
+
+/// Process resource target inside a control request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessResourceTarget {
+    /// Target kind (`daemon` or `service`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Target service uid, when the kind is `service`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
+    /// Unknown fields preserved verbatim.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, Value>,
+}
+
+/// Ephemeral service definition inside a `create-ephemeral` request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct EphemeralDefinition {
+    /// Working directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Command argv.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
+    /// Public hostname.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// Stable service id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Fixed upstream port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_port: Option<u16>,
+    /// Listener config object or `false`; kept as JSON to tolerate partial forms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<Value>,
+    /// Unknown fields preserved verbatim.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, Value>,
+}
+
 /// Daemon control request (`control.d/<id>.request.json`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -317,10 +427,10 @@ pub struct ControlRequest {
     /// Target daemon instance id.
     pub daemon_instance_id: String,
     /// Action name.
-    pub action: String,
+    pub action: ControlAction,
     /// Process resource target, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<Value>,
+    pub target: Option<ProcessResourceTarget>,
     /// Target service uid, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<String>,
@@ -329,7 +439,7 @@ pub struct ControlRequest {
     pub generation: Option<u64>,
     /// Ephemeral service definition, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub definition: Option<Value>,
+    pub definition: Option<EphemeralDefinition>,
     /// ISO timestamp.
     pub created_at: String,
 }
@@ -354,11 +464,11 @@ pub struct ControlResult {
     /// Daemon instance id.
     pub daemon_instance_id: String,
     /// Action name.
-    pub action: String,
+    pub action: ControlAction,
     /// Request fingerprint.
     pub request_fingerprint: String,
     /// `applied` or `rejected`.
-    pub outcome: String,
+    pub outcome: ControlOutcome,
     /// ISO timestamp.
     pub created_at: String,
     /// Optional service view.
@@ -420,7 +530,7 @@ pub fn control_path(rpx_dir: &Path, request_id: &str, suffix: &str) -> Result<Pa
     let valid = !request_id.is_empty()
         && request_id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'));
     if !valid {
-        return Err(StateError::Json(format!("invalid control request id: {request_id:?}")));
+        return Err(StateError::Invalid(format!("invalid control request id: {request_id:?}")));
     }
     Ok(control_dir(rpx_dir).join(format!("{request_id}.{suffix}.json")))
 }
@@ -508,10 +618,10 @@ pub const LOCAL_CA_LEAF_CERT: &str = "rpx-local-host.crt";
 /// Local-host leaf key filename.
 pub const LOCAL_CA_LEAF_KEY: &str = "rpx-local-host.key";
 
-/// Normalize a control result outcome string.
+/// Whether a control result outcome is `applied`.
 #[must_use]
 pub fn outcome_is_applied(result: &ControlResult) -> bool {
-    result.outcome == "applied"
+    result.outcome == ControlOutcome::Applied
 }
 
 #[cfg(test)]
@@ -547,16 +657,6 @@ mod tests {
         let path = control_path(dir, "req-1", "request").expect("path");
         assert_eq!(path, PathBuf::from("/tmp/rpx/control.d/req-1.request.json"));
         assert!(control_path(dir, "../bad", "result").is_err());
-    }
-
-    #[test]
-    fn writes_json_atomically_with_newline() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let target = dir.path().join("nested/state.json");
-        write_json_atomic(&target, &json!({ "version": 1 })).expect("writes");
-        let raw = std::fs::read_to_string(&target).expect("reads");
-        assert!(raw.ends_with('\n'));
-        assert!(raw.contains("\"version\": 1"));
     }
 
     #[test]
@@ -630,42 +730,14 @@ mod tests {
     }
 
     #[test]
-    fn read_json_optional_handles_missing_valid_and_malformed() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let missing =
-            read_json_optional::<DaemonState>(&dir.path().join("missing.json")).expect("missing");
-        assert_eq!(missing, None);
-        let path = dir.path().join("state.json");
-        write_json_atomic(&path, &json!({"a": 1})).expect("write");
-        let present = read_json_optional::<Value>(&path).expect("read").expect("some");
-        assert_eq!(present["a"], 1);
-        std::fs::write(&path, "{bad").expect("write");
-        assert!(read_json_optional::<Value>(&path).is_err());
-    }
-
-    #[test]
-    fn atomic_writes_fail_for_directory_target_without_leaving_temp_files() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let target = dir.path().join("state.json");
-        std::fs::create_dir(&target).expect("dir");
-        assert!(write_json_atomic(&target, &json!({"a": 1})).is_err());
-        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
-            .expect("read dir")
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp"))
-            .collect();
-        assert!(leftovers.is_empty());
-    }
-
-    #[test]
     fn control_result_outcome_and_error_roundtrip() {
         let result = ControlResult {
             version: 2,
             request_id: "req".to_owned(),
             daemon_instance_id: "inst".to_owned(),
-            action: "start".to_owned(),
+            action: ControlAction::Start,
             request_fingerprint: "fp".to_owned(),
-            outcome: "applied".to_owned(),
+            outcome: ControlOutcome::Applied,
             created_at: "now".to_owned(),
             service: None,
             status: None,
@@ -675,10 +747,73 @@ mod tests {
         assert!(outcome_is_applied(&result));
         let value = serde_json::to_value(&result).expect("json");
         assert_eq!(value["requestId"], "req");
+        assert_eq!(value["action"], "start");
+        assert_eq!(value["outcome"], "applied");
         assert_eq!(value["error"]["code"], "E");
         let mut rejected = result;
-        rejected.outcome = "rejected".to_owned();
+        rejected.outcome = ControlOutcome::Rejected;
         assert!(!outcome_is_applied(&rejected));
+    }
+
+    #[test]
+    fn control_actions_and_outcomes_roundtrip_kebab_case_with_unknown_fallback() {
+        let action: ControlAction = serde_json::from_str("\"create-ephemeral\"").expect("action");
+        assert_eq!(action, ControlAction::CreateEphemeral);
+        assert_eq!(serde_json::to_string(&action).expect("serialize"), "\"create-ephemeral\"");
+        let unknown = ControlAction::from_str("bogus-action").expect("unknown action wraps Other");
+        assert_eq!(unknown.as_str(), "bogus-action");
+        let unknown_value = serde_json::to_value(&unknown).expect("serialize");
+        assert_eq!(unknown_value, json!("bogus-action"));
+        let parsed: ControlAction = serde_json::from_value(unknown_value).expect("roundtrip");
+        assert_eq!(parsed, unknown);
+
+        let outcome: ControlOutcome = serde_json::from_str("\"rejected\"").expect("outcome");
+        assert_eq!(outcome, ControlOutcome::Rejected);
+        assert_eq!(serde_json::to_string(&outcome).expect("serialize"), "\"rejected\"");
+        let unknown_outcome =
+            ControlOutcome::from_str("pending").expect("unknown outcome wraps Other");
+        assert_eq!(unknown_outcome.as_str(), "pending");
+    }
+
+    #[test]
+    fn control_target_and_definition_preserve_unknown_fields() {
+        let target: ProcessResourceTarget = serde_json::from_value(json!({
+            "kind": "service",
+            "uid": "abc",
+            "note": "keep me"
+        }))
+        .expect("target");
+        assert_eq!(target.kind.as_deref(), Some("service"));
+        assert_eq!(target.uid.as_deref(), Some("abc"));
+        assert_eq!(target.extra.get("note"), Some(&json!("keep me")));
+        let target_value = serde_json::to_value(&target).expect("serialize");
+        assert_eq!(target_value["note"], "keep me");
+        let parsed_target: ProcessResourceTarget =
+            serde_json::from_value(target_value).expect("roundtrip");
+        assert_eq!(parsed_target, target);
+
+        let definition: EphemeralDefinition = serde_json::from_value(json!({
+            "cwd": "/app",
+            "command": ["npm", "run", "dev"],
+            "to": "app.test",
+            "id": "api",
+            "upstreamPort": 3000,
+            "listen": {"protocol": "http", "port": 4000},
+            "region": "local"
+        }))
+        .expect("definition");
+        assert_eq!(definition.cwd.as_deref(), Some("/app"));
+        assert_eq!(
+            definition.command,
+            Some(vec!["npm".to_owned(), "run".to_owned(), "dev".to_owned()])
+        );
+        assert_eq!(definition.upstream_port, Some(3000));
+        assert_eq!(definition.extra.get("region"), Some(&json!("local")));
+        let definition_value = serde_json::to_value(&definition).expect("serialize");
+        assert_eq!(definition_value["upstreamPort"], 3000);
+        let parsed_definition: EphemeralDefinition =
+            serde_json::from_value(definition_value).expect("roundtrip");
+        assert_eq!(parsed_definition, definition);
     }
 
     #[test]

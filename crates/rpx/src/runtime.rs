@@ -1,23 +1,122 @@
 //! Service process supervisor and runtime state.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
-use rpx_core::registry::{ListenValue, PersistentServiceRecord};
+use rpx_core::machine_config::MachineConfig;
+use rpx_core::registry::{ListenValue, Persistence, PersistentServiceRecord, RecordKind};
 use serde_json::{Value, json};
 use tokio::io::AsyncBufReadExt as _;
+use tokio::io::AsyncWriteExt as _;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
-use crate::registry_store::{now_iso, read_registry_records, write_registry_record};
+use crate::config_loader::{ConfigSource, FsConfigSource};
+use crate::registry_store::{FsRegistryStore, RegistryStore, now_iso};
 use crate::tls::LocalCa;
 
 /// Default start of auto-allocated upstream ports.
 pub(crate) const DEFAULT_PORT_SCAN_START: u16 = 3000;
+
+/// Process launch description consumed by the supervisor seam.
+pub(crate) struct ServiceLaunch {
+    /// Program and arguments.
+    pub command: Vec<String>,
+    /// Working directory.
+    pub cwd: String,
+    /// Fully resolved environment variables.
+    pub env: HashMap<String, String>,
+    /// Service uid.
+    pub uid: String,
+}
+
+/// Process lifecycle seam for managed services.
+pub(crate) trait Supervisor: Send + Sync {
+    /// Spawn a managed service process.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the process cannot be spawned.
+    fn spawn(&self, launch: &ServiceLaunch) -> Result<Child>;
+    /// Terminate a managed process (and its process tree/group).
+    fn terminate<'a>(
+        &'a self,
+        child: &'a mut Child,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+}
+
+/// Default OS process supervisor.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TokioSupervisor;
+
+impl Supervisor for TokioSupervisor {
+    fn spawn(&self, launch: &ServiceLaunch) -> Result<Child> {
+        let command = &launch.command;
+        let mut process = if command.len() == 1 && command[0].contains(' ') {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(&command[0]);
+            cmd
+        } else {
+            let mut cmd = Command::new(&command[0]);
+            cmd.args(&command[1..]);
+            cmd
+        };
+        process
+            .current_dir(&launch.cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(false);
+        for (key, value) in &launch.env {
+            process.env(key, value);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            process.as_std_mut().process_group(0);
+        }
+        process.spawn().with_context(|| {
+            format!("failed to spawn service {} ({})", launch.uid, command.join(" "))
+        })
+    }
+
+    fn terminate<'a>(
+        &'a self,
+        child: &'a mut Child,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            terminate_child(child).await;
+        })
+    }
+}
+
+/// Injectable runtime dependencies.
+pub(crate) struct RuntimeDependencies {
+    /// Registry persistence seam.
+    pub registry: Arc<dyn RegistryStore>,
+    /// Configuration loader seam.
+    pub config: Arc<dyn ConfigSource>,
+    /// Process lifecycle seam.
+    pub supervisor: Arc<dyn Supervisor>,
+}
+
+impl RuntimeDependencies {
+    /// Default filesystem-backed dependencies.
+    #[must_use]
+    pub(crate) fn filesystem(registry_dir: &Path) -> Self {
+        Self {
+            registry: Arc::new(FsRegistryStore::new(registry_dir.to_path_buf())),
+            config: Arc::new(FsConfigSource),
+            supervisor: Arc::new(TokioSupervisor),
+        }
+    }
+}
 
 /// Shared daemon runtime.
 #[allow(dead_code)]
@@ -45,13 +144,41 @@ pub(crate) struct Runtime {
     services: Mutex<HashMap<String, RunningService>>,
     connections: Mutex<HashMap<String, Arc<AtomicU64>>>,
     last_activity: Mutex<HashMap<String, Arc<StdMutex<Instant>>>>,
-    start_gate: Mutex<()>,
+    /// UIDs with an in-flight startup; guards against duplicate spawns.
+    starting: Mutex<HashSet<String>>,
     port_cursor: AtomicUsize,
     round_robin: AtomicUsize,
+    /// Cached registry snapshot, invalidated by directory mtime / short TTL.
+    records_cache: StdMutex<Option<RecordsCache>>,
+    /// Cached machine config, invalidated by `config.json` mtime.
+    machine_config_cache: StdMutex<Option<MachineConfigCache>>,
     /// Shared local CA.
     pub ca: LocalCa,
     /// Daemon log sink.
     pub log: Arc<LogSink>,
+    /// Registry persistence seam.
+    pub(crate) registry: Arc<dyn RegistryStore>,
+    config: Arc<dyn ConfigSource>,
+    supervisor: Arc<dyn Supervisor>,
+}
+
+/// How long a registry snapshot is reused before re-reading the directory.
+const RECORDS_CACHE_TTL: Duration = Duration::from_secs(2);
+
+struct RecordsCache {
+    dir_mtime: Option<SystemTime>,
+    loaded_at: Instant,
+    records: Arc<Vec<PersistentServiceRecord>>,
+}
+
+struct MachineConfigCache {
+    file_mtime: Option<SystemTime>,
+    config: MachineConfig,
+    warned_error: Option<String>,
+}
+
+fn poison_inner<T>(error: PoisonError<T>) -> T {
+    error.into_inner()
 }
 
 #[allow(dead_code)]
@@ -63,14 +190,55 @@ struct RunningService {
     log_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
+/// Public lifecycle state reported for a service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ServiceState {
+    /// Process is running.
+    Running,
+    /// Static route active without a managed process.
+    Active,
+    /// Managed process stopped but the record is retained.
+    Sleeping,
+    /// Not started / no process.
+    Stopped,
+}
+
+impl ServiceState {
+    /// Stable JSON spelling.
+    #[must_use]
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Active => "active",
+            Self::Sleeping => "sleeping",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
+impl std::str::FromStr for ServiceState {
+    type Err = String;
+
+    /// Parse from a JSON spelling; unknown values fall back to `Stopped`.
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Ok(match value {
+            "running" => Self::Running,
+            "active" => Self::Active,
+            "sleeping" => Self::Sleeping,
+            _ => Self::Stopped,
+        })
+    }
+}
+
 /// Public status view for one service.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ServiceStatus {
     /// Service uid.
     pub uid: String,
-    /// Public state (`running`, `sleeping`, `stopped`).
-    pub state: String,
+    /// Public state (`running`, `active`, `sleeping`, `stopped`).
+    pub state: ServiceState,
     /// Process id.
     pub pid: Option<u32>,
     /// Allocated upstream port.
@@ -92,13 +260,14 @@ const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 impl LogSink {
     /// Create a log sink at `path`.
     #[must_use]
+    #[allow(clippy::too_many_arguments, clippy::similar_names)]
     pub(crate) fn new(path: PathBuf) -> Self {
         Self { path, lock: StdMutex::new(()) }
     }
 
     /// Append a line, rotating at 5 MiB.
     pub(crate) fn write_line(&self, line: &str) {
-        let _guard = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(parent) = self.path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -114,9 +283,9 @@ impl LogSink {
             );
             let _ = std::fs::rename(&self.path, self.path.with_extension("log.1"));
         }
-        use std::io::Write as _;
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&self.path)
         {
+            use std::io::Write as _;
             let _ = writeln!(file, "{line}");
         }
     }
@@ -128,17 +297,53 @@ impl Runtime {
     /// # Errors
     ///
     /// Returns an error when the CA cannot be loaded or generated.
+    #[allow(clippy::too_many_arguments, clippy::similar_names)]
     pub(crate) fn new(
         rpx_dir: PathBuf,
         registry_dir: PathBuf,
         ssl_dir: PathBuf,
         hostname: String,
-        http_port: u16,
-        https_port: u16,
+        http_listen_port: u16,
+        https_listen_port: u16,
         listen_port_start: u16,
         startup_timeout_ms: u64,
         verbose: bool,
         on_demand: bool,
+    ) -> Result<Arc<Self>> {
+        let dependencies = RuntimeDependencies::filesystem(&registry_dir);
+        Self::with_dependencies(
+            rpx_dir,
+            registry_dir,
+            ssl_dir,
+            hostname,
+            http_listen_port,
+            https_listen_port,
+            listen_port_start,
+            startup_timeout_ms,
+            verbose,
+            on_demand,
+            dependencies,
+        )
+    }
+
+    /// Create a runtime with injected registry/config/supervisor seams.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the CA cannot be loaded or generated.
+    #[allow(clippy::too_many_arguments, clippy::similar_names)]
+    pub(crate) fn with_dependencies(
+        rpx_dir: PathBuf,
+        registry_dir: PathBuf,
+        ssl_dir: PathBuf,
+        hostname: String,
+        http_listen_port: u16,
+        https_listen_port: u16,
+        listen_port_start: u16,
+        startup_timeout_ms: u64,
+        verbose: bool,
+        on_demand: bool,
+        dependencies: RuntimeDependencies,
     ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&rpx_dir)
             .with_context(|| format!("failed to create {}", rpx_dir.display()))?;
@@ -151,8 +356,8 @@ impl Runtime {
             registry_dir,
             ssl_dir,
             hostname,
-            http_port,
-            https_port,
+            http_port: http_listen_port,
+            https_port: https_listen_port,
             listen_port_start: if listen_port_start == 0 {
                 DEFAULT_PORT_SCAN_START
             } else {
@@ -164,11 +369,16 @@ impl Runtime {
             services: Mutex::new(HashMap::new()),
             connections: Mutex::new(HashMap::new()),
             last_activity: Mutex::new(HashMap::new()),
-            start_gate: Mutex::new(()),
+            starting: Mutex::new(HashSet::new()),
             port_cursor: AtomicUsize::new(0),
             round_robin: AtomicUsize::new(0),
+            records_cache: StdMutex::new(None),
+            machine_config_cache: StdMutex::new(None),
             ca,
             log,
+            registry: dependencies.registry,
+            config: dependencies.config,
+            supervisor: dependencies.supervisor,
         }))
     }
 
@@ -181,13 +391,109 @@ impl Runtime {
         self.log.write_line(&line);
     }
 
-    /// Load registry records.
+    /// Load registry records, cached by registry directory mtime with a short
+    /// TTL so writes from other processes appear promptly.
     ///
     /// # Errors
     ///
-    /// Returns an error when the registry directory cannot be read.
-    pub(crate) fn records(&self) -> Result<Vec<PersistentServiceRecord>> {
-        read_registry_records(&self.registry_dir)
+    /// Returns an error when the registry directory cannot be read (non-NotFound
+    /// I/O or parse failures are propagated rather than masked).
+    pub(crate) fn records(&self) -> Result<Arc<Vec<PersistentServiceRecord>>> {
+        let dir_mtime = match std::fs::metadata(&self.registry_dir) {
+            Ok(meta) => meta.modified().ok(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("failed to read registry directory {}", self.registry_dir.display())
+                });
+            }
+        };
+        {
+            let cache = self.records_cache.lock().unwrap_or_else(poison_inner);
+            if let Some(cached) = &*cache
+                && cached.dir_mtime == dir_mtime
+                && cached.loaded_at.elapsed() < RECORDS_CACHE_TTL
+            {
+                return Ok(Arc::clone(&cached.records));
+            }
+        }
+        let records = Arc::new(self.registry.read_records()?);
+        let mut cache = self.records_cache.lock().unwrap_or_else(poison_inner);
+        *cache = Some(RecordsCache {
+            dir_mtime,
+            loaded_at: Instant::now(),
+            records: Arc::clone(&records),
+        });
+        Ok(records)
+    }
+
+    /// Read registry records, falling back to an empty snapshot with a warning
+    /// when the read fails.
+    fn records_or_default(&self) -> Arc<Vec<PersistentServiceRecord>> {
+        match self.records() {
+            Ok(records) => records,
+            Err(error) => {
+                eprintln!("warning: failed to read registry records: {error}");
+                Arc::new(Vec::new())
+            }
+        }
+    }
+
+    /// Drop the cached registry snapshot so the next read re-scans the disk.
+    fn invalidate_records_cache(&self) {
+        let mut cache = self.records_cache.lock().unwrap_or_else(poison_inner);
+        *cache = None;
+    }
+
+    /// Load the cached machine-level config (`<rpxDir>/config.json`).
+    ///
+    /// A missing file yields defaults; a malformed or unreadable file yields
+    /// defaults after a warning that is repeated only when the error changes.
+    pub(crate) fn machine_config(&self) -> MachineConfig {
+        let file = self.rpx_dir.join("config.json");
+        let file_mtime = std::fs::metadata(&file).and_then(|meta| meta.modified()).ok();
+        {
+            let cache = self.machine_config_cache.lock().unwrap_or_else(poison_inner);
+            if let Some(cached) = &*cache
+                && cached.file_mtime == file_mtime
+            {
+                return cached.config.clone();
+            }
+        }
+        match self.config.load_machine_config(&self.rpx_dir) {
+            Ok(config) => {
+                let mut cache = self.machine_config_cache.lock().unwrap_or_else(poison_inner);
+                *cache = Some(MachineConfigCache {
+                    file_mtime,
+                    config: config.clone(),
+                    warned_error: None,
+                });
+                config
+            }
+            Err(error) => {
+                let message = error.to_string();
+                let warned_before = self
+                    .machine_config_cache
+                    .lock()
+                    .unwrap_or_else(poison_inner)
+                    .as_ref()
+                    .and_then(|cached| cached.warned_error.as_deref())
+                    == Some(message.as_str());
+                if !warned_before {
+                    eprintln!(
+                        "warning: failed to load machine config ({}): {message}; using defaults",
+                        file.display()
+                    );
+                }
+                let mut cache = self.machine_config_cache.lock().unwrap_or_else(poison_inner);
+                *cache = Some(MachineConfigCache {
+                    file_mtime,
+                    config: MachineConfig::default(),
+                    warned_error: Some(message),
+                });
+                MachineConfig::default()
+            }
+        }
     }
 
     /// Next round-robin index.
@@ -224,7 +530,7 @@ impl Runtime {
 
     /// Stop managed services whose idle timeout has elapsed with no activity.
     pub(crate) async fn reap_idle_services(&self) {
-        let records = self.records().unwrap_or_default();
+        let records = self.records_or_default();
         let now = Instant::now();
         let mut candidates = Vec::new();
         {
@@ -274,14 +580,15 @@ impl Runtime {
             }
         }
         for uid in exited {
-            self.update_record_runtime(&uid, None, Some(now_iso())).await;
+            self.forget_service_state(&uid).await;
+            self.update_record_runtime(&uid, None, Some(now_iso()));
             self.log(format!("service {uid} exited; marked sleeping"));
         }
     }
 
     /// List runtime status for every registered service.
     pub(crate) async fn statuses(&self) -> Vec<ServiceStatus> {
-        let records = self.records().unwrap_or_default();
+        let records = self.records_or_default();
         let services = self.services.lock().await;
         let connections = self.connections.lock().await;
         records
@@ -293,21 +600,21 @@ impl Runtime {
                 if let Some(running) = services.get(&record.uid) {
                     ServiceStatus {
                         uid: record.uid.clone(),
-                        state: "running".to_owned(),
+                        state: ServiceState::Running,
                         pid: running.child.id(),
                         port: Some(running.port),
                         active_connections: active,
                         uptime_seconds: running.started_at.elapsed().as_secs(),
                     }
                 } else {
-                    let state = if record.kind == "static" {
-                        "active".to_owned()
-                    } else if record.persistence == "persistent"
+                    let state = if record.kind == RecordKind::Static {
+                        ServiceState::Active
+                    } else if record.persistence == Persistence::Persistent
                         || record.sleeping_since_at.is_some()
                     {
-                        "sleeping".to_owned()
+                        ServiceState::Sleeping
                     } else {
-                        "stopped".to_owned()
+                        ServiceState::Stopped
                     };
                     ServiceStatus {
                         uid: record.uid.clone(),
@@ -328,13 +635,20 @@ impl Runtime {
         let Some(mut running) = running else {
             return Ok(false);
         };
-        terminate_child(&mut running.child).await;
+        self.supervisor.terminate(&mut running.child).await;
         for task in running.log_tasks {
             task.abort();
         }
-        self.update_record_runtime(uid, None, Some(now_iso())).await;
+        self.forget_service_state(uid).await;
+        self.update_record_runtime(uid, None, Some(now_iso()));
         self.log(format!("stopped service {uid}"));
         Ok(true)
+    }
+
+    /// Drop per-uid connection counters and activity timestamps from the maps.
+    async fn forget_service_state(&self, uid: &str) {
+        self.connections.lock().await.remove(uid);
+        self.last_activity.lock().await.remove(uid);
     }
 
     /// Stop every running service.
@@ -345,31 +659,73 @@ impl Runtime {
         }
     }
 
-    async fn update_record_runtime(
+    fn update_record_runtime(
         &self,
         uid: &str,
         pid: Option<u32>,
         sleeping_since_at: Option<String>,
     ) {
-        let records = self.records().unwrap_or_default();
-        let Some(mut record) = records.into_iter().find(|record| record.uid == uid) else {
+        let records = self.records_or_default();
+        let Some(mut record) = records.iter().find(|record| record.uid == uid).cloned() else {
             return;
         };
         record.pid = pid;
         record.sleeping_since_at = sleeping_since_at;
-        let _ = write_registry_record(&self.registry_dir, &record);
+        if self.registry.write_record(&record).is_ok() {
+            self.invalidate_records_cache();
+        }
     }
 
     /// Ensure the record's process is running and return its upstream port.
+    ///
+    /// A short per-uid reservation prevents duplicate spawns of the same
+    /// service; the readiness probe runs outside any held lock so slow starts
+    /// do not serialize other services.
     ///
     /// # Errors
     ///
     /// Returns an error when spawning or readiness waiting fails.
     pub(crate) async fn ensure_started(&self, record: &PersistentServiceRecord) -> Result<u16> {
-        if record.kind == "static" {
+        if record.kind == RecordKind::Static {
             return Ok(record.upstream_port.unwrap_or(0));
         }
-        let _gate = self.start_gate.lock().await;
+        if let Some(port) = self.living_port(&record.uid).await {
+            return Ok(port);
+        }
+        let reserved = {
+            let mut starting = self.starting.lock().await;
+            if starting.contains(&record.uid) {
+                false
+            } else {
+                starting.insert(record.uid.clone());
+                true
+            }
+        };
+        if !reserved {
+            return self.wait_for_inflight_start(&record.uid).await;
+        }
+        let outcome = self.spawn_service(record).await;
+        self.starting.lock().await.remove(&record.uid);
+        outcome
+    }
+
+    /// Wait for another in-flight starter to register the service.
+    async fn wait_for_inflight_start(&self, uid: &str) -> Result<u16> {
+        let timeout = Duration::from_millis(self.startup_timeout_ms.max(1000));
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(port) = self.living_port(uid).await {
+                return Ok(port);
+            }
+            if Instant::now() >= deadline {
+                bail!("service {uid} did not become ready within {}ms", timeout.as_millis());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn spawn_service(&self, record: &PersistentServiceRecord) -> Result<u16> {
         if let Some(port) = self.living_port(&record.uid).await {
             return Ok(port);
         }
@@ -377,7 +733,7 @@ impl Runtime {
         let latest = self
             .records()
             .ok()
-            .and_then(|records| records.into_iter().find(|item| item.uid == record.uid))
+            .and_then(|records| records.iter().find(|item| item.uid == record.uid).cloned())
             .unwrap_or_else(|| record.clone());
         let Some(command) = latest.command.as_ref().filter(|command| !command.is_empty()) else {
             bail!("service {} has no command", latest.uid);
@@ -389,37 +745,22 @@ impl Runtime {
             bail!("service {} cwd does not exist: {cwd}", latest.uid);
         }
         let port = self.allocate_port(latest.upstream_port).await?;
-        let mut process = if command.len() == 1 && command[0].contains(' ') {
-            let mut cmd = Command::new("sh");
-            cmd.arg("-c").arg(&command[0]);
-            cmd
-        } else {
-            let mut cmd = Command::new(&command[0]);
-            cmd.args(&command[1..]);
-            cmd
-        };
-        process
-            .current_dir(cwd)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .env("PORT", port.to_string())
-            .env("RPX_PORT", port.to_string())
-            .env("RPX_SERVICE_UID", &latest.uid)
-            .kill_on_drop(false);
-        if let Some(env) = &latest.env {
-            for (key, value) in env {
-                process.env(key, render_env_template(value, &latest));
+        let mut env = HashMap::new();
+        env.insert("PORT".to_owned(), port.to_string());
+        env.insert("RPX_PORT".to_owned(), port.to_string());
+        env.insert("RPX_SERVICE_UID".to_owned(), latest.uid.clone());
+        if let Some(extra) = &latest.env {
+            for (key, value) in extra {
+                env.insert(key.clone(), render_env_template(value, &latest, port));
             }
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt as _;
-            process.as_std_mut().process_group(0);
-        }
-        let mut child = process.spawn().with_context(|| {
-            format!("failed to spawn service {} ({})", latest.uid, command.join(" "))
-        })?;
+        let launch = ServiceLaunch {
+            command: command.clone(),
+            cwd: cwd.to_owned(),
+            env,
+            uid: latest.uid.clone(),
+        };
+        let mut child = self.supervisor.spawn(&launch)?;
         let pid = child.id();
         let site_log = self.rpx_dir.join("sites").join(format!("{}.log", latest.uid));
         if let Some(parent) = site_log.parent() {
@@ -458,7 +799,7 @@ impl Runtime {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         if !ready {
-            terminate_child(&mut child).await;
+            self.supervisor.terminate(&mut child).await;
             for task in &log_tasks {
                 task.abort();
             }
@@ -487,24 +828,29 @@ impl Runtime {
             let mut connections = self.connections.lock().await;
             connections.insert(latest.uid.clone(), active);
         }
-        self.update_record_runtime(&latest.uid, pid, None).await;
+        self.update_record_runtime(&latest.uid, pid, None);
         self.log(format!("started service {} pid={pid:?} port={port}", latest.uid));
         Ok(port)
     }
 
     async fn living_port(&self, uid: &str) -> Option<u16> {
-        let mut services = self.services.lock().await;
-        if let Some(running) = services.get_mut(uid) {
-            match running.child.try_wait() {
-                Ok(Some(_)) => {
-                    services.remove(uid);
-                    None
-                }
-                _ => Some(running.port),
+        let dead = {
+            let mut services = self.services.lock().await;
+            match services.get_mut(uid) {
+                Some(running) => match running.child.try_wait() {
+                    Ok(Some(_)) => {
+                        services.remove(uid);
+                        true
+                    }
+                    _ => return Some(running.port),
+                },
+                None => return None,
             }
-        } else {
-            None
+        };
+        if dead {
+            self.forget_service_state(uid).await;
         }
+        None
     }
 
     /// Resolve upstream port for a record, starting managed processes if needed.
@@ -512,7 +858,7 @@ impl Runtime {
         if let Some(port) = record.upstream_port {
             return Ok(port);
         }
-        if record.kind == "managed" {
+        if record.kind == RecordKind::Managed {
             return self.ensure_started(record).await;
         }
         let Some(from) = record.from.as_deref() else {
@@ -529,7 +875,8 @@ impl Runtime {
         let start = self.listen_port_start;
         for attempt in 0..200u16 {
             let offset = self.port_cursor.fetch_add(1, Ordering::Relaxed);
-            let candidate = start.saturating_add((offset % 200) as u16).saturating_add(attempt);
+            let slot = u16::try_from(offset % 200).unwrap_or(0);
+            let candidate = start.saturating_add(slot).saturating_add(attempt);
             let port = if candidate < 1024 { DEFAULT_PORT_SCAN_START } else { candidate };
             if tokio::net::TcpListener::bind(("127.0.0.1", port)).await.is_ok() {
                 return Ok(port);
@@ -541,16 +888,16 @@ impl Runtime {
     }
 }
 
-fn render_env_template(value: &str, record: &PersistentServiceRecord) -> String {
+fn render_env_template(
+    value: &str,
+    record: &PersistentServiceRecord,
+    allocated_port: u16,
+) -> String {
     let mut out = value.to_owned();
-    if let Some(port) = record.upstream_port {
-        out = out
-            .replace("${upstreamPort}", &port.to_string())
-            .replace("{{upstreamPort}}", &port.to_string());
-    }
-    if let Some(uid) = Some(record.uid.as_str()) {
-        out = out.replace("${uid}", uid).replace("{{uid}}", uid);
-    }
+    out = out
+        .replace("${upstreamPort}", &allocated_port.to_string())
+        .replace("{{upstreamPort}}", &allocated_port.to_string());
+    out = out.replace("${uid}", &record.uid).replace("{{uid}}", &record.uid);
     if let Some(cwd) = record.cwd.as_deref() {
         out = out.replace("${cwd}", cwd).replace("{{cwd}}", cwd);
     }
@@ -588,7 +935,6 @@ fn spawn_log_reader(
                     if let Some(parent) = path.parent() {
                         let _ = tokio::fs::create_dir_all(parent).await;
                     }
-                    use tokio::io::AsyncWriteExt as _;
                     if let Ok(mut file) =
                         tokio::fs::OpenOptions::new().create(true).append(true).open(&path).await
                     {
@@ -612,6 +958,9 @@ pub(crate) fn tail_file(path: &Path, lines: usize) -> String {
 }
 
 /// Terminate a child process group gracefully then forcefully.
+///
+/// On Unix the whole process group is signaled; on Windows `taskkill /T /F`
+/// tears down the entire process tree before waiting for the handle.
 pub(crate) async fn terminate_child(child: &mut Child) {
     if let Ok(Some(_)) = child.try_wait() {
         return;
@@ -622,6 +971,15 @@ pub(crate) async fn terminate_child(child: &mut Child) {
         let _ = std::process::Command::new("kill")
             .arg("-TERM")
             .arg(format!("-{pid}"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    if let Some(pid) = pid {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID"])
+            .arg(pid.to_string())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
@@ -666,7 +1024,7 @@ pub(crate) fn service_json(
     if let Some(status) = status
         && let Some(object) = value.as_object_mut()
     {
-        object.insert("state".to_owned(), Value::String(status.state.clone()));
+        object.insert("state".to_owned(), Value::String(status.state.as_str().to_owned()));
         object.insert("pid".to_owned(), status.pid.map_or(Value::Null, |pid| json!(pid)));
         object.insert("activeConnections".to_owned(), json!(status.active_connections));
         if let Some(port) = status.port {
@@ -691,7 +1049,9 @@ pub(crate) fn record_listener(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rpx_core::registry::PersistentServiceRecord;
+    use crate::registry_store::write_registry_record;
+    use rpx_core::registry::{ListenerProtocol, PersistentServiceRecord};
+    use std::str::FromStr;
     use tempfile::TempDir;
 
     fn record(uid: &str, kind: &str, persistence: &str) -> PersistentServiceRecord {
@@ -701,14 +1061,20 @@ mod tests {
             vec!["true".to_owned()],
             "test".to_owned(),
         );
-        record.kind = kind.to_owned();
-        record.persistence = persistence.to_owned();
+        record.kind =
+            RecordKind::from_str(kind).unwrap_or_else(|_| RecordKind::Other(kind.to_owned()));
+        record.persistence = Persistence::from_str(persistence)
+            .unwrap_or_else(|_| Persistence::Other(persistence.to_owned()));
         record
     }
 
     fn runtime(dir: &TempDir) -> Arc<Runtime> {
-        static NEXT_PORT: AtomicUsize = AtomicUsize::new(40000);
-        let start_port = u16::try_from(NEXT_PORT.fetch_add(20, Ordering::Relaxed)).expect("port");
+        // Each test process gets a PID-derived 40-port slot so nextest's
+        // process-per-test parallelism cannot hand two tests the same port.
+        static NEXT_PORT: AtomicUsize = AtomicUsize::new(0);
+        let pid_slot = 40000u16 + u16::try_from(std::process::id() % 500).expect("slot") * 40;
+        let start_port =
+            pid_slot + u16::try_from(NEXT_PORT.fetch_add(20, Ordering::Relaxed)).expect("offset");
         let root = dir.path();
         Runtime::new(
             root.join("rpx"),
@@ -766,19 +1132,18 @@ mod tests {
         let mut record = record("u", "managed", "persistent");
         record.upstream_port = Some(4567);
         record.cwd = Some("/srv/app".to_owned());
+        // The freshly allocated port wins over any stored `upstream_port`.
         assert_eq!(
             render_env_template(
                 "p=${upstreamPort} q={{upstreamPort}} u=${uid} v={{uid}} c=${cwd} d={{cwd}} x=${unknown}",
-                &record
+                &record,
+                8080
             ),
-            "p=4567 q=4567 u=u v=u c=/srv/app d=/srv/app x=${unknown}"
+            "p=8080 q=8080 u=u v=u c=/srv/app d=/srv/app x=${unknown}"
         );
         record.upstream_port = None;
         record.cwd = None;
-        assert_eq!(
-            render_env_template("${upstreamPort} ${cwd}", &record),
-            "${upstreamPort} ${cwd}"
-        );
+        assert_eq!(render_env_template("${upstreamPort} ${cwd}", &record, 8080), "8080 ${cwd}");
     }
 
     #[test]
@@ -800,7 +1165,7 @@ mod tests {
         assert!(base.get("state").is_none());
         let status = ServiceStatus {
             uid: "uid".to_owned(),
-            state: "running".to_owned(),
+            state: ServiceState::Running,
             pid: Some(42),
             port: Some(3100),
             active_connections: 2,
@@ -813,7 +1178,7 @@ mod tests {
         assert_eq!(merged["resolvedPort"], 3100);
         let sleeping = ServiceStatus {
             uid: "uid".to_owned(),
-            state: "sleeping".to_owned(),
+            state: ServiceState::Sleeping,
             pid: None,
             port: None,
             active_connections: 0,
@@ -836,7 +1201,7 @@ mod tests {
         assert_eq!(runtime.next_round_robin(3), 0);
         let mut record = record("uid", "managed", "persistent");
         record.listen = Some(ListenValue::Listener(rpx_core::registry::ListenerConfig {
-            protocol: Some("http".to_owned()),
+            protocol: Some(ListenerProtocol::Http),
             address: Some("127.0.0.1".to_owned()),
             resolved_address: Some("127.0.0.1".to_owned()),
             resolved_port: Some(9001),
@@ -881,11 +1246,10 @@ mod tests {
         }
         let statuses = runtime.statuses().await;
         assert_eq!(statuses.len(), 3);
-        let state =
-            |uid: &str| statuses.iter().find(|s| s.uid == uid).expect("status").state.clone();
-        assert_eq!(state("00000000000000000000000000000001"), "active");
-        assert_eq!(state("00000000000000000000000000000002"), "sleeping");
-        assert_eq!(state("00000000000000000000000000000003"), "stopped");
+        let state = |uid: &str| statuses.iter().find(|s| s.uid == uid).expect("status").state;
+        assert_eq!(state("00000000000000000000000000000001"), ServiceState::Active);
+        assert_eq!(state("00000000000000000000000000000002"), ServiceState::Sleeping);
+        assert_eq!(state("00000000000000000000000000000003"), ServiceState::Stopped);
     }
 
     #[tokio::test]
@@ -962,14 +1326,15 @@ mod tests {
         assert_eq!(runtime.upstream_port(&record).await.expect("port"), port);
         let status =
             runtime.statuses().await.into_iter().find(|s| s.uid == web_uid).expect("status");
-        assert_eq!(status.state, "running");
+        assert_eq!(status.state, ServiceState::Running);
         assert_eq!(status.port, Some(port));
         assert!(status.pid.is_some());
         let record_on_disk = runtime
             .records()
             .expect("records")
-            .into_iter()
+            .iter()
             .find(|r| r.uid == web_uid)
+            .cloned()
             .expect("rec");
         assert!(record_on_disk.pid.is_some());
         assert!(runtime.stop_service(&web_uid).await.expect("stop"));
@@ -977,8 +1342,9 @@ mod tests {
         let record_on_disk = runtime
             .records()
             .expect("records")
-            .into_iter()
+            .iter()
             .find(|r| r.uid == web_uid)
+            .cloned()
             .expect("rec");
         assert!(record_on_disk.pid.is_none());
         assert!(record_on_disk.sleeping_since_at.is_some());
@@ -1000,13 +1366,14 @@ mod tests {
         runtime.reap_idle_services().await;
         assert_eq!(
             runtime.statuses().await.into_iter().find(|s| s.uid == idle_uid).expect("status").state,
-            "sleeping"
+            ServiceState::Sleeping
         );
         let record = runtime
             .records()
             .expect("records")
-            .into_iter()
+            .iter()
             .find(|r| r.uid == idle_uid)
+            .cloned()
             .expect("rec");
         assert!(record.sleeping_since_at.is_some());
 
@@ -1027,7 +1394,7 @@ mod tests {
         record.upstream_port = Some(9001);
         assert_eq!(runtime.upstream_port(&record).await.expect("fixed"), 9001);
         record.upstream_port = None;
-        record.kind = "proxy".to_owned();
+        record.kind = RecordKind::Other("proxy".to_owned());
         record.from = Some("http://127.0.0.1:9002/path".to_owned());
         assert_eq!(runtime.upstream_port(&record).await.expect("from"), 9002);
         record.from = Some("bad".to_owned());
@@ -1035,7 +1402,74 @@ mod tests {
         record.from = None;
         assert!(runtime.upstream_port(&record).await.is_err());
         let mut static_record = record.clone();
-        static_record.kind = "static".to_owned();
+        static_record.kind = RecordKind::Static;
         static_record.upstream_port = None;
+    }
+
+    #[test]
+    fn runtime_uses_injected_registry_config_and_supervisor_seams() {
+        use crate::config_loader::LoadedProjectConfig;
+
+        struct FakeRegistry;
+        impl RegistryStore for FakeRegistry {
+            fn read_records(&self) -> Result<Vec<PersistentServiceRecord>> {
+                Ok(Vec::new())
+            }
+            fn write_record(&self, _record: &PersistentServiceRecord) -> Result<()> {
+                Ok(())
+            }
+            fn remove_record(&self, _uid: &str) -> Result<bool> {
+                Ok(false)
+            }
+        }
+        struct FakeConfig;
+        impl ConfigSource for FakeConfig {
+            fn load_machine_config(&self, _rpx_dir: &Path) -> Result<MachineConfig> {
+                let mut config = MachineConfig::default();
+                config.daemon.http_port = 45678;
+                Ok(config)
+            }
+            fn discover_project_config(&self, _cwd: &Path) -> Result<PathBuf> {
+                bail!("unused discover")
+            }
+            fn load_project_config(&self, _path: &Path) -> Result<LoadedProjectConfig> {
+                bail!("unused load")
+            }
+        }
+        struct FakeSupervisor;
+        impl Supervisor for FakeSupervisor {
+            fn spawn(&self, _launch: &ServiceLaunch) -> Result<Child> {
+                bail!("unexpected spawn")
+            }
+            fn terminate<'a>(
+                &'a self,
+                _child: &'a mut Child,
+            ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+                Box::pin(async {})
+            }
+        }
+
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path();
+        let runtime = Runtime::with_dependencies(
+            root.join("rpx"),
+            root.join("registry"),
+            root.join("ssl"),
+            "127.0.0.1".to_owned(),
+            0,
+            0,
+            41000,
+            500,
+            false,
+            false,
+            RuntimeDependencies {
+                registry: Arc::new(FakeRegistry),
+                config: Arc::new(FakeConfig),
+                supervisor: Arc::new(FakeSupervisor),
+            },
+        )
+        .expect("runtime");
+        assert_eq!(runtime.machine_config().daemon.http_port, 45678);
+        assert!(runtime.records().expect("records").is_empty());
     }
 }

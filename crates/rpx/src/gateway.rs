@@ -3,28 +3,36 @@
 
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
-use base64::Engine as _;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt as _, Full, combinators::BoxBody};
+use http_body_util::{Full, Limited, combinators::BoxBody};
 use hyper::body::Incoming;
 use hyper::client::conn::http1 as client_http1;
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use rpx_core::registry::{AuthConfig, PathRewriteConfig, RedirectConfig, StaticConfig};
 use serde_json::Value;
-use sha1::Digest as _;
 use tokio::net::TcpListener;
-use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_rustls::TlsAcceptor;
 
-use crate::proxy::{BoxError, full_body, text_response};
-use crate::tls::LocalCa;
+use crate::http_util::{
+    BoxError, DefaultUpstreamConnector, RedirectMode, UpstreamConnector, auth_challenge,
+    bounded_idle_body, check_basic_auth, connect_timeout, full_body, gateway_static_candidates,
+    has_hidden_static_segment, host_header, insert_forwarded_headers, insert_static_headers,
+    is_forwarded_address_header, is_hop_by_hop, is_websocket_upgrade, is_ws_special_header,
+    max_body_size, parse_upstream_origin, redirect_parts, relay_tunnel, request_timeout,
+    response_body_idle_timeout, safe_static_relative, static_base_dir, text_response,
+    tls_handshake_timeout, upstream_candidates,
+};
+use crate::tls::{LocalCa, certified_key_from_files, leaf_cache_deadline};
 
 /// Default fragment directory.
 pub(crate) const DEFAULT_GATEWAY_SITES_DIR: &str = "/etc/rpx/sites.d";
@@ -41,12 +49,12 @@ struct GatewayRoute {
     to: String,
     path: String,
     from: Value,
-    r#static: Option<Value>,
-    redirect: Option<Value>,
-    auth: Option<Value>,
+    r#static: Option<StaticConfig>,
+    redirect: Option<RedirectConfig>,
+    auth: Option<AuthConfig>,
     clean_urls: bool,
     change_origin: bool,
-    path_rewrites: Option<Vec<Value>>,
+    path_rewrites: Option<Vec<PathRewriteConfig>>,
 }
 
 #[derive(Debug, Clone)]
@@ -105,15 +113,23 @@ fn fragment_route(object: &serde_json::Map<String, Value>, file: &str) -> Option
         to,
         path,
         from: object.get("from").cloned().unwrap_or(Value::Null),
-        r#static: object.get("static").cloned(),
-        redirect: object.get("redirect").cloned(),
-        auth: object.get("auth").cloned(),
+        r#static: object.get("static").and_then(|value| serde_json::from_value(value.clone()).ok()),
+        redirect: object
+            .get("redirect")
+            .and_then(|value| serde_json::from_value(value.clone()).ok()),
+        auth: object.get("auth").and_then(|value| serde_json::from_value(value.clone()).ok()),
         clean_urls: object.get("cleanUrls").and_then(Value::as_bool).unwrap_or(false),
         change_origin: object.get("changeOrigin").and_then(Value::as_bool).unwrap_or(false),
-        path_rewrites: object.get("pathRewrites").and_then(Value::as_array).cloned(),
+        path_rewrites: object.get("pathRewrites").and_then(Value::as_array).map(|items| {
+            items
+                .iter()
+                .filter_map(|item| serde_json::from_value(item.clone()).ok())
+                .collect::<Vec<_>>()
+        }),
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn load_snapshot(sites_dir: &Path, fallback_certs_dir: &Path) -> Result<GatewaySnapshot> {
     let mut files: Vec<PathBuf> = match std::fs::read_dir(sites_dir) {
         Ok(entries) => entries
@@ -172,13 +188,13 @@ fn load_snapshot(sites_dir: &Path, fallback_certs_dir: &Path) -> Result<GatewayS
                     continue;
                 };
                 let target_key = format!("{}|{}", route.to, route.path);
-                if let Some(id) = &route.id {
-                    if let Some(first) = seen_ids.get(id) {
-                        eprintln!(
-                            "[rpx gateway] duplicate route {id} in {display} ignored; first declared by {first}"
-                        );
-                        continue;
-                    }
+                if let Some(id) = &route.id
+                    && let Some(first) = seen_ids.get(id)
+                {
+                    eprintln!(
+                        "[rpx gateway] duplicate route {id} in {display} ignored; first declared by {first}"
+                    );
+                    continue;
                 }
                 if let Some(first) = seen_targets.get(&target_key) {
                     eprintln!(
@@ -256,7 +272,7 @@ fn load_snapshot(sites_dir: &Path, fallback_certs_dir: &Path) -> Result<GatewayS
             acme_webroot = Some(PathBuf::from(webroot));
         }
         if let Some(og) = fragment.get("originGuard").and_then(Value::as_object) {
-            let header = og.get("header").and_then(Value::as_str).map(str::trim).unwrap_or("");
+            let header = og.get("header").and_then(Value::as_str).map_or("", str::trim);
             let value = og.get("value").and_then(Value::as_str).unwrap_or("");
             if !header.is_empty()
                 && !value.is_empty()
@@ -330,10 +346,19 @@ fn load_snapshot(sites_dir: &Path, fallback_certs_dir: &Path) -> Result<GatewayS
     })
 }
 
+/// Cached on-demand leaf with its expiry deadline.
+struct CachedLeaf {
+    key: Arc<rustls::sign::CertifiedKey>,
+    expires_at: SystemTime,
+}
+
+/// Maximum number of on-demand leaves retained by the gateway resolver.
+const ISSUED_LEAF_CAPACITY: usize = 1024;
+
 /// Shared TLS resolver with static cert files plus on-demand local CA certificates.
 struct GatewayTls {
     certs: RwLock<HashMap<String, Arc<rustls::sign::CertifiedKey>>>,
-    issued: Mutex<HashMap<String, Arc<rustls::sign::CertifiedKey>>>,
+    issued: Mutex<HashMap<String, CachedLeaf>>,
     route_hosts: RwLock<HashSet<String>>,
     allowed_suffixes: RwLock<Vec<String>>,
     ca: LocalCa,
@@ -412,11 +437,12 @@ impl GatewayTls {
         }
         if let Ok(issued) = self.issued.lock()
             && let Some(found) = issued.get(&name)
+            && found.expires_at > SystemTime::now()
         {
-            return Some(Arc::clone(found));
+            return Some(Arc::clone(&found.key));
         }
-        let allowed = self.allowed_suffixes.read().map(|list| list.clone()).unwrap_or_default();
-        let routed = self.route_hosts.read().map(|hosts| hosts.contains(&name)).unwrap_or(false);
+        let allowed = self.allowed_suffixes.read().map_or_else(|_| Vec::new(), |list| list.clone());
+        let routed = self.route_hosts.read().is_ok_and(|hosts| hosts.contains(&name));
         let suffix_allowed = allowed.iter().any(|suffix| {
             let suffix = suffix.trim_start_matches('.').to_ascii_lowercase();
             name == suffix || name.ends_with(&format!(".{suffix}"))
@@ -431,7 +457,13 @@ impl GatewayTls {
         let signing_key = provider.key_provider.load_private_key(key).ok()?;
         let certified = Arc::new(rustls::sign::CertifiedKey::new(certs, signing_key));
         if let Ok(mut cache) = self.issued.lock() {
-            cache.insert(name, Arc::clone(&certified));
+            if cache.len() >= ISSUED_LEAF_CAPACITY {
+                cache.clear();
+            }
+            cache.insert(
+                name,
+                CachedLeaf { key: Arc::clone(&certified), expires_at: leaf_cache_deadline() },
+            );
         }
         Some(certified)
     }
@@ -446,28 +478,11 @@ impl rustls::server::ResolvesServerCert for GatewayTls {
     }
 }
 
-fn certified_key_from_files(
-    cert_path: &Path,
-    key_path: &Path,
-) -> Result<Arc<rustls::sign::CertifiedKey>> {
-    let cert_pem = std::fs::read_to_string(cert_path)
-        .with_context(|| format!("read certificate {}", cert_path.display()))?;
-    let key_pem = std::fs::read_to_string(key_path)
-        .with_context(|| format!("read private key {}", key_path.display()))?;
-    let certs = crate::tls::parse_certs(&cert_pem)?;
-    let key = crate::tls::parse_key(&key_pem)?;
-    let provider = crate::tls::crypto_provider();
-    let signing_key = provider
-        .key_provider
-        .load_private_key(key)
-        .map_err(|error| anyhow::anyhow!("load private key: {error}"))?;
-    Ok(Arc::new(rustls::sign::CertifiedKey::new(certs, signing_key)))
-}
-
 struct GatewayState {
-    routes: Mutex<Vec<GatewayRoute>>,
-    meta: RwLock<GatewayMeta>,
+    routes: RwLock<Arc<Vec<GatewayRoute>>>,
+    meta: RwLock<Arc<GatewayMeta>>,
     tls: Arc<GatewayTls>,
+    connector: Arc<dyn UpstreamConnector>,
     round_robin: AtomicUsize,
     https_port: u16,
     https_enabled: bool,
@@ -483,15 +498,15 @@ impl GatewayState {
                     snapshot.allowed_suffixes.clone(),
                     &snapshot.routes,
                 );
-                if let Ok(mut routes) = self.routes.lock() {
+                if let Ok(mut routes) = self.routes.write() {
                     let changed = routes.len() != snapshot.routes.len();
-                    *routes = snapshot.routes;
+                    *routes = Arc::new(snapshot.routes);
                     if changed && self.verbose {
                         eprintln!("[rpx gateway] routes now {} entries", routes.len());
                     }
                 }
                 if let Ok(mut meta) = self.meta.write() {
-                    *meta = snapshot.meta;
+                    *meta = Arc::new(snapshot.meta);
                 }
             }
             Err(error) => {
@@ -500,12 +515,12 @@ impl GatewayState {
         }
     }
 
-    fn current_routes(&self) -> Vec<GatewayRoute> {
-        self.routes.lock().map(|routes| routes.clone()).unwrap_or_default()
+    fn current_routes(&self) -> Arc<Vec<GatewayRoute>> {
+        self.routes.read().map(|routes| Arc::clone(&routes)).unwrap_or_default()
     }
 
-    fn current_meta(&self) -> GatewayMeta {
-        self.meta.read().map(|meta| meta.clone()).unwrap_or_default()
+    fn current_meta(&self) -> Arc<GatewayMeta> {
+        self.meta.read().map(|meta| Arc::clone(&meta)).unwrap_or_default()
     }
 }
 
@@ -514,6 +529,7 @@ impl GatewayState {
 /// # Errors
 ///
 /// Returns an error when binding fails or no listener is enabled.
+#[allow(clippy::similar_names)]
 pub(crate) fn run_gateway_command(
     sites_dir: Option<PathBuf>,
     certs_dir: Option<PathBuf>,
@@ -538,9 +554,10 @@ pub(crate) fn run_gateway_command(
             bail!("no gateway listener enabled");
         }
         let state = Arc::new(GatewayState {
-            routes: Mutex::new(Vec::new()),
-            meta: RwLock::new(GatewayMeta::default()),
+            routes: RwLock::new(Arc::new(Vec::new())),
+            meta: RwLock::new(Arc::new(GatewayMeta::default())),
             tls: Arc::clone(&tls),
+            connector: Arc::new(DefaultUpstreamConnector),
             round_robin: AtomicUsize::new(0),
             https_port,
             https_enabled,
@@ -615,7 +632,7 @@ async fn wait_for_shutdown() {
 
 async fn serve_gateway_http(listener: TcpListener, state: Arc<GatewayState>) {
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
+        let Ok((stream, peer)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(50)).await;
             continue;
         };
@@ -624,9 +641,12 @@ async fn serve_gateway_http(listener: TcpListener, state: Arc<GatewayState>) {
             let io = TokioIo::new(stream);
             let service = service_fn(move |request| {
                 let state = Arc::clone(&state);
-                async move { Ok::<_, Infallible>(handle_gateway_request(request, state, false).await) }
+                async move {
+                    Ok::<_, Infallible>(handle_gateway_request(request, state, peer, false).await)
+                }
             });
-            let _ = server_http1::Builder::new().serve_connection(io, service).await;
+            let _ =
+                server_http1::Builder::new().serve_connection(io, service).with_upgrades().await;
         });
     }
 }
@@ -637,22 +657,27 @@ async fn serve_gateway_https(
     acceptor: TlsAcceptor,
 ) {
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
+        let Ok((stream, peer)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(50)).await;
             continue;
         };
         let state = Arc::clone(&state);
         let acceptor = acceptor.clone();
         tokio::spawn(async move {
-            let Ok(tls_stream) = acceptor.accept(stream).await else {
+            let Ok(Ok(tls_stream)) =
+                tokio::time::timeout(tls_handshake_timeout(), acceptor.accept(stream)).await
+            else {
                 return;
             };
             let io = TokioIo::new(tls_stream);
             let service = service_fn(move |request| {
                 let state = Arc::clone(&state);
-                async move { Ok::<_, Infallible>(handle_gateway_request(request, state, true).await) }
+                async move {
+                    Ok::<_, Infallible>(handle_gateway_request(request, state, peer, true).await)
+                }
             });
-            let _ = server_http1::Builder::new().serve_connection(io, service).await;
+            let _ =
+                server_http1::Builder::new().serve_connection(io, service).with_upgrades().await;
         });
     }
 }
@@ -660,6 +685,7 @@ async fn serve_gateway_https(
 async fn handle_gateway_request(
     request: Request<Incoming>,
     state: Arc<GatewayState>,
+    peer: SocketAddr,
     is_https: bool,
 ) -> Response<GatewayBody> {
     let host = request
@@ -740,9 +766,7 @@ async fn handle_gateway_request(
     {
         let mut response =
             text_response(StatusCode::UNAUTHORIZED, "Authentication required\n".to_owned());
-        response
-            .headers_mut()
-            .insert(http::header::WWW_AUTHENTICATE, crate::proxy::auth_challenge(auth));
+        response.headers_mut().insert(http::header::WWW_AUTHENTICATE, auth_challenge(auth));
         return response;
     }
     if let Some(redirect) = &route.redirect {
@@ -759,7 +783,10 @@ async fn handle_gateway_request(
         )
         .await;
     }
-    proxy_gateway_upstream(request, route, &state, is_https).await
+    if is_websocket_upgrade(&request) {
+        return proxy_gateway_websocket(request, route, &state, peer, is_https).await;
+    }
+    proxy_gateway_upstream(request, route, &state, peer, is_https).await
 }
 
 async fn serve_acme_challenge(
@@ -782,74 +809,14 @@ async fn serve_acme_challenge(
     response
 }
 
-fn gateway_redirect(redirect: &Value, uri: &http::Uri) -> Response<GatewayBody> {
-    let target = redirect
-        .as_str()
-        .or_else(|| redirect.get("to").and_then(Value::as_str))
-        .or_else(|| redirect.get("target").and_then(Value::as_str))
-        .unwrap_or("/");
-    let status = redirect.get("status").and_then(Value::as_u64).unwrap_or(301) as u16;
-    let preserve = redirect.get("preservePath").and_then(Value::as_bool).unwrap_or(true);
-    let location = if target.starts_with('/') {
-        target.to_owned()
-    } else {
-        let mut base =
-            if target.contains("://") { target.to_owned() } else { format!("https://{target}") };
-        if preserve {
-            base = format!(
-                "{}{}{}",
-                base.trim_end_matches('/'),
-                uri.path(),
-                uri.query().map(|query| format!("?{query}")).unwrap_or_default()
-            );
-        }
-        base
-    };
+fn gateway_redirect(redirect: &RedirectConfig, uri: &http::Uri) -> Response<GatewayBody> {
+    let (status, location) = redirect_parts(redirect, uri, RedirectMode::Gateway);
     let mut response = Response::new(full_body(Bytes::new()));
-    *response.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::MOVED_PERMANENTLY);
+    *response.status_mut() = status;
     if let Ok(value) = HeaderValue::from_str(&location) {
         response.headers_mut().insert(http::header::LOCATION, value);
     }
     response
-}
-
-fn percent_decode_path(path: &str) -> Option<String> {
-    let bytes = path.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            if index + 2 >= bytes.len() {
-                return None;
-            }
-            let hi = (bytes[index + 1] as char).to_digit(16)?;
-            let lo = (bytes[index + 2] as char).to_digit(16)?;
-            out.push((hi * 16 + lo) as u8);
-            index += 3;
-        } else {
-            out.push(bytes[index]);
-            index += 1;
-        }
-    }
-    let decoded = String::from_utf8(out).ok()?;
-    if decoded.bytes().any(|byte| byte == 0 || byte == b'\\' || byte < 0x20 || byte == 0x7f) {
-        return None;
-    }
-    Some(decoded)
-}
-
-fn clean_static_relative(decoded: &str) -> String {
-    let mut segments: Vec<&str> = Vec::new();
-    for segment in decoded.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." => {
-                segments.pop();
-            }
-            other => segments.push(other),
-        }
-    }
-    segments.join("/")
 }
 
 fn clean_url_location(mount: &str, rel: &str, query: Option<&str>) -> String {
@@ -877,7 +844,7 @@ fn clean_url_location(mount: &str, rel: &str, query: Option<&str>) -> String {
 }
 
 async fn gateway_static(
-    cfg: &Value,
+    cfg: &StaticConfig,
     request_path: &str,
     mount_path: &str,
     clean_urls: bool,
@@ -891,17 +858,17 @@ async fn gateway_static(
         return response;
     }
     let (dir, spa, max_age, flat, dotfiles_allow) = match cfg {
-        Value::String(dir) => (dir.clone(), false, 0u64, false, false),
-        value => (
-            value.get("dir").and_then(Value::as_str).unwrap_or(".").to_owned(),
-            value.get("spa").and_then(Value::as_bool).unwrap_or(false),
-            value.get("maxAge").and_then(Value::as_u64).unwrap_or(0),
-            value.get("pathRewriteStyle").and_then(Value::as_str) == Some("flat"),
-            value.get("dotfiles").and_then(Value::as_str) == Some("allow"),
+        StaticConfig::Dir(dir) => (dir.clone(), false, 0u64, false, false),
+        StaticConfig::Options(options) => (
+            options.dir.clone().unwrap_or_else(|| ".".to_owned()),
+            options.spa.unwrap_or(false),
+            options.max_age.unwrap_or(0),
+            options.path_rewrite_style.as_deref() == Some("flat"),
+            options.dotfiles.as_deref() == Some("allow"),
         ),
     };
-    let base = Path::new(&dir);
-    let Ok(base_real) = tokio::fs::canonicalize(base).await else {
+    let base = static_base_dir(&dir, None);
+    let Ok(base_real) = tokio::fs::canonicalize(&base).await else {
         return text_response(StatusCode::NOT_FOUND, "not found\n".to_owned());
     };
     let mount = if mount_path.is_empty() { "/" } else { mount_path };
@@ -916,12 +883,11 @@ async fn gateway_static(
     } else {
         return text_response(StatusCode::NOT_FOUND, "not found\n".to_owned());
     };
-    let Some(decoded) = percent_decode_path(trimmed_request) else {
+    let Some(rel_path) = safe_static_relative(trimmed_request) else {
         return text_response(StatusCode::FORBIDDEN, "forbidden\n".to_owned());
     };
-    let rel = clean_static_relative(&decoded);
-    let hidden = rel.split('/').any(|segment| segment.starts_with('.') && segment != ".well-known");
-    if hidden && !dotfiles_allow {
+    let rel = rel_path.to_string_lossy().into_owned();
+    if has_hidden_static_segment(&rel_path) && !dotfiles_allow {
         return text_response(StatusCode::FORBIDDEN, "forbidden\n".to_owned());
     }
     let ext = Path::new(&rel)
@@ -937,32 +903,26 @@ async fn gateway_static(
         }
         return response;
     }
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if rel.is_empty() || trimmed_request.ends_with('/') {
-        candidates.push(PathBuf::from(&rel).join("index.html"));
-    } else if !ext.is_empty() {
-        candidates.push(PathBuf::from(&rel));
-    } else if flat {
-        candidates.push(PathBuf::from(format!("{rel}.html")));
-    } else {
-        candidates.push(PathBuf::from(&rel).join("index.html"));
-    }
-    if spa {
-        candidates.push(PathBuf::from("index.html"));
-    }
+    let candidates = gateway_static_candidates(crate::http_util::GatewayStaticLookup {
+        rel: &rel,
+        trailing_slash: trimmed_request.ends_with('/'),
+        has_extension: !ext.is_empty(),
+        spa,
+        flat,
+    });
     let mut chosen: Option<(PathBuf, std::fs::Metadata)> = None;
     for candidate in candidates {
         let full = base.join(&candidate);
-        let Ok(real) = tokio::fs::canonicalize(&full).await else {
+        let Ok(canonical) = tokio::fs::canonicalize(&full).await else {
             continue;
         };
-        if !real.starts_with(&base_real) {
+        if !canonical.starts_with(&base_real) {
             return text_response(StatusCode::FORBIDDEN, "forbidden\n".to_owned());
         }
-        if let Ok(meta) = tokio::fs::metadata(&real).await
+        if let Ok(meta) = tokio::fs::metadata(&canonical).await
             && meta.is_file()
         {
-            chosen = Some((real, meta));
+            chosen = Some((canonical, meta));
             break;
         }
     }
@@ -977,33 +937,25 @@ async fn gateway_static(
     } else {
         Bytes::from(bytes)
     }));
-    let mime = mime_guess::from_path(&file).first_or_octet_stream();
-    if let Ok(value) = HeaderValue::from_str(mime.as_ref()) {
-        response.headers_mut().insert(http::header::CONTENT_TYPE, value);
-    }
-    if max_age > 0
-        && let Ok(value) = HeaderValue::from_str(&format!("public, max-age={max_age}"))
-    {
-        response.headers_mut().insert(http::header::CACHE_CONTROL, value);
-    }
+    insert_static_headers(response.headers_mut(), &file, max_age);
     response
 }
 
-async fn proxy_gateway_upstream(
-    mut request: Request<Incoming>,
+/// Resolve the upstream origin and rewritten target path for a gateway route.
+fn select_gateway_upstream(
     route: &GatewayRoute,
+    request: &Request<Incoming>,
     state: &GatewayState,
-    is_https: bool,
-) -> Response<GatewayBody> {
+) -> Option<(String, String)> {
     let mut upstream = None;
     let mut strip_prefix = None;
     if let Some(rewrites) = &route.path_rewrites {
         let path = request.uri().path();
         for rewrite in rewrites {
-            let from = rewrite.get("from").and_then(Value::as_str).unwrap_or("");
-            let to = rewrite.get("to").and_then(Value::as_str).unwrap_or("");
+            let from = rewrite.from.as_deref().unwrap_or("");
+            let to = rewrite.to.as_deref().unwrap_or("");
             if !to.is_empty() && (path == from || path.starts_with(&format!("{from}/"))) {
-                if rewrite.get("stripPrefix").and_then(Value::as_bool) == Some(true) {
+                if rewrite.strip_prefix == Some(true) {
                     strip_prefix = Some(from.to_owned());
                 }
                 upstream = Some(to.to_owned());
@@ -1012,50 +964,14 @@ async fn proxy_gateway_upstream(
         }
     }
     let upstream = upstream.or_else(|| {
-        let candidates: Vec<String> = match &route.from {
-            Value::String(value) => vec![value.clone()],
-            Value::Array(items) => items
-                .iter()
-                .filter_map(|item| {
-                    item.as_str()
-                        .map(str::to_owned)
-                        .or_else(|| item.get("url").and_then(Value::as_str).map(str::to_owned))
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
+        let candidates = upstream_candidates(&route.from);
         if candidates.is_empty() {
             None
         } else {
             let index = state.round_robin.fetch_add(1, Ordering::Relaxed) % candidates.len();
             Some(candidates[index].clone())
         }
-    });
-    let Some(upstream) = upstream else {
-        return text_response(
-            StatusCode::BAD_GATEWAY,
-            "rpx gateway: route has no upstream\n".to_owned(),
-        );
-    };
-    let (scheme, host, port) = if let Ok(url) = url::Url::parse(&upstream) {
-        (
-            url.scheme().to_ascii_lowercase(),
-            url.host_str().unwrap_or("127.0.0.1").to_owned(),
-            url.port_or_known_default().unwrap_or(80),
-        )
-    } else if let Some((host, port)) = upstream.rsplit_once(':') {
-        ("http".to_owned(), host.to_owned(), port.parse::<u16>().unwrap_or(80))
-    } else {
-        ("http".to_owned(), upstream.clone(), 80)
-    };
-    let Ok(stream) = tokio::net::TcpStream::connect((host.as_str(), port)).await else {
-        return text_response(
-            StatusCode::BAD_GATEWAY,
-            format!("rpx gateway: cannot connect upstream {host}:{port}\n"),
-        );
-    };
-    let body =
-        request.body_mut().collect().await.map_or_else(|_| Bytes::new(), |body| body.to_bytes());
+    })?;
     let mut path = request.uri().path().to_owned();
     if let Some(prefix) = strip_prefix
         && let Some(rest) = path.strip_prefix(&prefix)
@@ -1065,216 +981,291 @@ async fn proxy_gateway_upstream(
             path.insert(0, '/');
         }
     }
+    Some((upstream, path))
+}
+
+/// Split an upstream authority/URL into scheme, host and port.
+fn parse_gateway_upstream(upstream: &str) -> (String, String, u16) {
+    if let Ok(parsed) = parse_upstream_origin(upstream) {
+        return parsed;
+    }
+    if let Some((host, _port)) = upstream.rsplit_once(':') {
+        ("http".to_owned(), host.to_owned(), 80)
+    } else {
+        ("http".to_owned(), upstream.to_owned(), 80)
+    }
+}
+
+fn oversized_request(request: &Request<Incoming>) -> bool {
+    request
+        .headers()
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok())
+        .is_some_and(|length| length > max_body_size())
+}
+
+/// Copy upstream response headers into a gateway response, stripping hop-by-hop
+/// headers (and optionally `Content-Length`).
+fn build_gateway_response(
+    response: Response<Incoming>,
+    strip_content_length: bool,
+) -> Response<GatewayBody> {
+    let (parts, incoming) = response.into_parts();
+    let mut result = Response::builder().status(parts.status);
+    if let Some(result_headers) = result.headers_mut() {
+        for (name, value) in &parts.headers {
+            let skip = is_hop_by_hop(name)
+                || (strip_content_length && name == http::header::CONTENT_LENGTH);
+            if !skip {
+                result_headers.append(name.clone(), value.clone());
+            }
+        }
+    }
+    let body = bounded_idle_body(incoming, max_body_size(), response_body_idle_timeout());
+    result
+        .body(body)
+        .unwrap_or_else(|_| text_response(StatusCode::BAD_GATEWAY, "bad response\n".to_owned()))
+}
+
+async fn proxy_gateway_upstream(
+    request: Request<Incoming>,
+    route: &GatewayRoute,
+    state: &GatewayState,
+    peer: SocketAddr,
+    is_https: bool,
+) -> Response<GatewayBody> {
+    if oversized_request(&request) {
+        return text_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "rpx gateway: request body exceeds configured limit\n".to_owned(),
+        );
+    }
+    let Some((upstream, target_path)) = select_gateway_upstream(route, &request, state) else {
+        return text_response(
+            StatusCode::BAD_GATEWAY,
+            "rpx gateway: route has no upstream\n".to_owned(),
+        );
+    };
+    let (scheme, host, port) = parse_gateway_upstream(&upstream);
     let query = request.uri().query().map(|query| format!("?{query}")).unwrap_or_default();
-    let target = format!("{path}{query}");
-    let mut builder = Request::builder().method(request.method().clone()).uri(&target);
+    let target = format!("{target_path}{query}");
+
+    let connector = Arc::clone(&state.connector);
+    let io = match tokio::time::timeout(
+        connect_timeout(),
+        connector.connect(host.clone(), port, scheme == "https", host.clone()),
+    )
+    .await
+    {
+        Ok(Ok(io)) => io,
+        Ok(Err(_)) => {
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                format!("rpx gateway: cannot connect upstream {host}:{port}\n"),
+            );
+        }
+        Err(_) => {
+            return text_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                "rpx gateway: upstream connect timed out\n".to_owned(),
+            );
+        }
+    };
+    let Ok((mut sender, connection)) = client_http1::Builder::new().handshake(io).await else {
+        return text_response(
+            StatusCode::BAD_GATEWAY,
+            "rpx gateway: upstream handshake failed\n".to_owned(),
+        );
+    };
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+
+    let (parts, incoming_body) = request.into_parts();
+    let mut builder = Request::builder().method(parts.method).uri(&target);
     if let Some(headers) = builder.headers_mut() {
-        for (name, value) in request.headers() {
-            if is_hop_by_hop(&name)
+        for (name, value) in &parts.headers {
+            if is_hop_by_hop(name)
                 || name == http::header::HOST
                 || name == http::header::CONTENT_LENGTH
+                || is_forwarded_address_header(name)
             {
                 continue;
             }
             headers.append(name.clone(), value.clone());
         }
-        let host_header = if route.change_origin {
+        let host_value = if route.change_origin {
             if port == 80 && scheme == "http" { host.clone() } else { format!("{host}:{port}") }
         } else {
-            request
-                .headers()
-                .get(http::header::HOST)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or(&host)
-                .to_owned()
+            host_header(&parts.headers)
         };
-        if let Ok(value) = HeaderValue::from_str(&host_header) {
+        if let Ok(value) = HeaderValue::from_str(&host_value) {
             headers.insert(http::header::HOST, value);
         }
-        headers.insert(
-            HeaderName::from_static("x-forwarded-proto"),
-            HeaderValue::from_static(if is_https { "https" } else { "http" }),
-        );
+        insert_forwarded_headers(headers, &host_header(&parts.headers), peer, is_https);
     }
-    let Ok(outbound) = builder.body(Full::new(body)) else {
+    let limited_request = Limited::new(incoming_body, max_body_size());
+    let Ok(outbound) = builder.body(limited_request) else {
         return text_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "invalid upstream request\n".to_owned(),
         );
     };
-    let response = if scheme == "https" {
-        let mut roots = rustls::RootCertStore::empty();
-        let certs = rustls_native_certs::load_native_certs();
-        for cert in certs.certs {
-            let _ = roots.add(cert);
-        }
-        let Ok(builder) =
-            rustls::ClientConfig::builder_with_provider(crate::tls::crypto_provider())
-                .with_safe_default_protocol_versions()
-        else {
-            return text_response(
-                StatusCode::BAD_GATEWAY,
-                "rpx gateway: TLS config error\n".to_owned(),
-            );
-        };
-        let config = builder.with_root_certificates(roots).with_no_client_auth();
-        let connector = TlsConnector::from(Arc::new(config));
-        let server_name = match rustls::pki_types::ServerName::try_from(host.clone()) {
-            Ok(name) => name,
+    let response =
+        match tokio::time::timeout(request_timeout(), sender.send_request(outbound)).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(_)) => {
+                return text_response(
+                    StatusCode::BAD_GATEWAY,
+                    format!("rpx gateway: upstream error: cannot reach {host}:{port}\n"),
+                );
+            }
             Err(_) => {
                 return text_response(
-                    StatusCode::BAD_GATEWAY,
-                    "rpx gateway: invalid upstream TLS server name\n".to_owned(),
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "rpx gateway: upstream response timed out\n".to_owned(),
                 );
             }
         };
-        let Ok(tls_stream) = connector.connect(server_name, stream).await else {
+    build_gateway_response(response, true)
+}
+
+#[allow(clippy::too_many_lines)]
+async fn proxy_gateway_websocket(
+    mut request: Request<Incoming>,
+    route: &GatewayRoute,
+    state: &GatewayState,
+    peer: SocketAddr,
+    is_https: bool,
+) -> Response<GatewayBody> {
+    let client_upgrade = hyper::upgrade::on(&mut request);
+    let Some((upstream, target_path)) = select_gateway_upstream(route, &request, state) else {
+        return text_response(
+            StatusCode::BAD_GATEWAY,
+            "rpx gateway: route has no upstream\n".to_owned(),
+        );
+    };
+    let (scheme, host, port) = parse_gateway_upstream(&upstream);
+    let query = request.uri().query().map(|query| format!("?{query}")).unwrap_or_default();
+    let target = format!("{target_path}{query}");
+
+    let connector = Arc::clone(&state.connector);
+    let io = match tokio::time::timeout(
+        connect_timeout(),
+        connector.connect(host.clone(), port, scheme == "https", host.clone()),
+    )
+    .await
+    {
+        Ok(Ok(io)) => io,
+        Ok(Err(_)) => {
             return text_response(
                 StatusCode::BAD_GATEWAY,
-                "rpx gateway: upstream TLS handshake failed\n".to_owned(),
+                format!("rpx gateway: cannot connect upstream {host}:{port}\n"),
             );
-        };
-        let Ok((mut sender, connection)) =
-            client_http1::Builder::new().handshake(TokioIo::new(tls_stream)).await
-        else {
-            return text_response(
-                StatusCode::BAD_GATEWAY,
-                "rpx gateway: upstream handshake failed\n".to_owned(),
-            );
-        };
-        tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        match sender.send_request(outbound).await {
-            Ok(response) => response,
-            Err(error) => {
-                return text_response(
-                    StatusCode::BAD_GATEWAY,
-                    format!("rpx gateway: upstream error: {error}\n"),
-                );
-            }
         }
-    } else {
-        let Ok((mut sender, connection)) =
-            client_http1::Builder::new().handshake(TokioIo::new(stream)).await
-        else {
+        Err(_) => {
             return text_response(
-                StatusCode::BAD_GATEWAY,
-                "rpx gateway: upstream handshake failed\n".to_owned(),
+                StatusCode::GATEWAY_TIMEOUT,
+                "rpx gateway: upstream connect timed out\n".to_owned(),
             );
-        };
-        tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        match sender.send_request(outbound).await {
-            Ok(response) => response,
-            Err(error) => {
-                return text_response(
-                    StatusCode::BAD_GATEWAY,
-                    format!("rpx gateway: upstream error: {error}\n"),
-                );
-            }
         }
     };
-    let status = response.status();
-    let headers: HeaderMap = response.headers().clone();
-    let body =
-        response.into_body().collect().await.map_or_else(|_| Bytes::new(), |body| body.to_bytes());
-    let mut result = Response::builder().status(status);
-    if let Some(result_headers) = result.headers_mut() {
-        for (name, value) in headers {
-            if let Some(name) = name
-                && !is_hop_by_hop(&name)
-                && name != http::header::CONTENT_LENGTH
-            {
-                result_headers.append(name, value);
+    let Ok((mut sender, connection)) = client_http1::Builder::new().handshake(io).await else {
+        return text_response(
+            StatusCode::BAD_GATEWAY,
+            "rpx gateway: upstream ws handshake failed\n".to_owned(),
+        );
+    };
+    tokio::spawn(async move {
+        let _ = connection.with_upgrades().await;
+    });
+
+    let mut builder = Request::builder().method(request.method().clone()).uri(&target);
+    if let Some(headers) = builder.headers_mut() {
+        for (name, value) in request.headers() {
+            if name == http::header::HOST || is_forwarded_address_header(name) {
+                continue;
             }
+            headers.append(name.clone(), value.clone());
+        }
+        headers.insert(
+            http::header::HOST,
+            HeaderValue::from_str(&format!("{host}:{port}"))
+                .unwrap_or_else(|_| HeaderValue::from_static("localhost")),
+        );
+        insert_forwarded_headers(headers, &host_header(request.headers()), peer, is_https);
+    }
+    let Ok(outbound) = builder.body(Full::<Bytes>::new(Bytes::new())) else {
+        return text_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "invalid upstream ws request\n".to_owned(),
+        );
+    };
+    let mut response =
+        match tokio::time::timeout(request_timeout(), sender.send_request(outbound)).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(_)) => {
+                return text_response(
+                    StatusCode::BAD_GATEWAY,
+                    format!("rpx gateway: upstream ws error: cannot reach {host}:{port}\n"),
+                );
+            }
+            Err(_) => {
+                return text_response(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "rpx gateway: upstream ws response timed out\n".to_owned(),
+                );
+            }
+        };
+    if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+        return build_gateway_response(response, false);
+    }
+    let upstream_upgrade = hyper::upgrade::on(&mut response);
+    let mut response_headers = HeaderMap::new();
+    for (name, value) in response.headers() {
+        if !is_hop_by_hop(name) || is_ws_special_header(name) {
+            response_headers.insert(name.clone(), value.clone());
         }
     }
-    result
-        .body(full_body(body))
-        .unwrap_or_else(|_| text_response(StatusCode::BAD_GATEWAY, "bad response\n".to_owned()))
+    let mut out = Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
+    if let Some(out_headers) = out.headers_mut() {
+        *out_headers = response_headers;
+    }
+    let out = out.body(full_body(Bytes::new())).unwrap_or_else(|_| {
+        text_response(StatusCode::BAD_GATEWAY, "invalid upstream response\n".to_owned())
+    });
+    tokio::spawn(async move {
+        let (Ok(client_io), Ok(upstream_io)) = (client_upgrade.await, upstream_upgrade.await)
+        else {
+            return;
+        };
+        let (client_r, client_w) = tokio::io::split(TokioIo::new(client_io));
+        let (up_r, up_w) = tokio::io::split(TokioIo::new(upstream_io));
+        let a = tokio::spawn(relay_tunnel(client_r, up_w));
+        let b = tokio::spawn(relay_tunnel(up_r, client_w));
+        let _ = a.await;
+        let _ = b.await;
+    });
+    out
 }
 
-fn is_hop_by_hop(name: &HeaderName) -> bool {
-    name == http::header::CONNECTION
-        || name == http::header::PROXY_AUTHENTICATE
-        || name == http::header::PROXY_AUTHORIZATION
-        || name == http::header::TE
-        || name == http::header::TRAILER
-        || name == http::header::TRANSFER_ENCODING
-        || name == http::header::UPGRADE
-        || name.as_str() == "keep-alive"
-}
-
-fn check_gateway_auth(auth: &Value, request: &Request<Incoming>) -> bool {
+fn check_gateway_auth(auth: &AuthConfig, request: &Request<Incoming>) -> bool {
     check_gateway_auth_headers(auth, request.headers())
 }
 
-fn check_gateway_auth_headers(auth: &Value, headers: &HeaderMap) -> bool {
-    let mut users: HashMap<String, String> = HashMap::new();
-    if let (Some(username), Some(password)) =
-        (auth.get("username").and_then(Value::as_str), auth.get("password").and_then(Value::as_str))
-    {
-        users.insert(username.to_owned(), password.to_owned());
-    }
-    if let Some(items) = auth.get("users").and_then(Value::as_array) {
-        for item in items {
-            if let (Some(username), Some(password)) = (
-                item.get("username").and_then(Value::as_str),
-                item.get("password").and_then(Value::as_str),
-            ) {
-                users.insert(username.to_owned(), password.to_owned());
-            }
-        }
-    }
-    if let Some(file) = auth.get("htpasswdFile").and_then(Value::as_str)
-        && let Ok(content) = std::fs::read_to_string(file)
-    {
-        for line in content.lines() {
-            if let Some((username, hash)) = line.trim().split_once(':') {
-                users.insert(username.to_owned(), format!("htpasswd:{hash}"));
-            }
-        }
-    }
-    if users.is_empty() {
-        return true;
-    }
-    let Some(header) =
-        headers.get(http::header::AUTHORIZATION).and_then(|value| value.to_str().ok())
-    else {
-        return false;
-    };
-    let Some(encoded) = header.strip_prefix("Basic ") else {
-        return false;
-    };
-    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded.trim()) else {
-        return false;
-    };
-    let Ok(decoded) = String::from_utf8(decoded) else {
-        return false;
-    };
-    let Some((username, password)) = decoded.split_once(':') else {
-        return false;
-    };
-    let Some(stored) = users.get(username) else {
-        return false;
-    };
-    if let Some(hash) = stored.strip_prefix("htpasswd:") {
-        if let Some(sha) = hash.strip_prefix("{SHA}") {
-            return base64::engine::general_purpose::STANDARD
-                .encode(sha1::Sha1::digest(password.as_bytes()))
-                == sha;
-        }
-        return hash == password;
-    }
-    stored == password
+fn check_gateway_auth_headers(auth: &AuthConfig, headers: &HeaderMap) -> bool {
+    check_basic_auth(auth, headers, None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
     use serde_json::json;
+
+    use crate::http_util::decode_static_path;
+    use sha1::Digest as _;
     use tempfile::TempDir;
 
     fn write(path: &Path, content: &str) {
@@ -1315,7 +1306,9 @@ mod tests {
         assert_eq!(route.path, "/api");
         assert_eq!(route.id.as_deref(), Some("web"));
         assert_eq!(route.from, json!("http://127.0.0.1:3000"));
-        assert_eq!(route.r#static, Some(json!({"dir": "dist"})));
+        let static_cfg: StaticConfig =
+            serde_json::from_value(json!({"dir": "dist"})).expect("static");
+        assert_eq!(route.r#static, Some(static_cfg));
         assert!(route.clean_urls);
         assert!(route.change_origin);
         assert_eq!(route.path_rewrites.expect("rewrites").len(), 1);
@@ -1494,44 +1487,57 @@ mod tests {
     #[test]
     fn gateway_redirects_handle_relative_external_preserve_and_bad_status() {
         let uri: http::Uri = "/old?q=1".parse().expect("uri");
-        let response = gateway_redirect(&json!("/login"), &uri);
+        let login: RedirectConfig = serde_json::from_value(json!("/login")).expect("redirect");
+        let response = gateway_redirect(&login, &uri);
         assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
         assert_eq!(response.headers()[http::header::LOCATION], "/login");
 
-        let response = gateway_redirect(&json!({"to": "example.test", "status": 302}), &uri);
+        let object: RedirectConfig =
+            serde_json::from_value(json!({"to": "example.test", "status": 302})).expect("redirect");
+        let response = gateway_redirect(&object, &uri);
         assert_eq!(response.status(), StatusCode::FOUND);
         assert_eq!(response.headers()[http::header::LOCATION], "https://example.test/old?q=1");
 
-        let response = gateway_redirect(
-            &json!({"target": "https://other.test/", "preservePath": false}),
-            &uri,
-        );
+        let legacy: RedirectConfig =
+            serde_json::from_value(json!({"target": "https://other.test/", "preservePath": false}))
+                .expect("redirect");
+        let response = gateway_redirect(&legacy, &uri);
         assert_eq!(response.headers()[http::header::LOCATION], "https://other.test/");
 
-        let response = gateway_redirect(&json!({"to": "/root"}), &uri);
+        let root: RedirectConfig =
+            serde_json::from_value(json!({"to": "/root"})).expect("redirect");
+        let response = gateway_redirect(&root, &uri);
         assert_eq!(response.headers()[http::header::LOCATION], "/root");
 
-        let response = gateway_redirect(&json!({"to": "example.test", "status": 1000}), &uri);
+        let bad_status: RedirectConfig =
+            serde_json::from_value(json!({"to": "example.test", "status": 1000}))
+                .expect("redirect");
+        let response = gateway_redirect(&bad_status, &uri);
         assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
         assert_eq!(response.headers()[http::header::LOCATION], "https://example.test/old?q=1");
 
-        let response = gateway_redirect(&json!({}), &uri);
+        let empty: RedirectConfig = serde_json::from_value(json!({})).expect("redirect");
+        let response = gateway_redirect(&empty, &uri);
         assert_eq!(response.headers()[http::header::LOCATION], "/");
     }
 
     #[test]
     fn path_and_url_helpers_sanitize_inputs() {
-        assert_eq!(percent_decode_path("/a%20b").as_deref(), Some("/a b"));
-        assert_eq!(percent_decode_path("/%E4%B8%AD").as_deref(), Some("/中"));
-        assert_eq!(percent_decode_path("/a%00b"), None);
-        assert_eq!(percent_decode_path("/a%0Ab"), None);
-        assert_eq!(percent_decode_path("/a%5Cb"), None);
-        assert_eq!(percent_decode_path("/a%zz"), None);
-        assert_eq!(percent_decode_path("/a%2"), None);
-        assert_eq!(percent_decode_path("/a%FF"), None);
-        assert_eq!(clean_static_relative("/a//b/./c/../d"), "a/b/d");
-        assert_eq!(clean_static_relative("/../a"), "a");
-        assert_eq!(clean_static_relative("/"), "");
+        assert_eq!(decode_static_path("/a%20b").as_deref(), Some("/a b"));
+        assert_eq!(decode_static_path("/%E4%B8%AD").as_deref(), Some("/中"));
+        assert_eq!(decode_static_path("/a%00b"), None);
+        assert_eq!(decode_static_path("/a%0Ab"), None);
+        assert_eq!(decode_static_path("/a%5Cb"), None);
+        assert_eq!(decode_static_path("/a%zz"), None);
+        assert_eq!(decode_static_path("/a%2"), None);
+        assert_eq!(decode_static_path("/a%FF"), None);
+        assert_eq!(
+            safe_static_relative("/a//b/./c/../d"),
+            None,
+            "traversal is rejected rather than normalized"
+        );
+        assert_eq!(safe_static_relative("/../a"), None);
+        assert_eq!(safe_static_relative("/"), Some(PathBuf::new()));
         assert_eq!(clean_url_location("", "index.html", None), "/");
         assert_eq!(clean_url_location("/app", "about.html", Some("x=1")), "/app/about?x=1");
         assert_eq!(clean_url_location("/app/", "docs/index.html", None), "/app/docs/");
@@ -1546,12 +1552,13 @@ mod tests {
         let hash = base64::engine::general_purpose::STANDARD.encode(sha1::Sha1::digest(b"secret"));
         let htpasswd = dir.path().join("users.htpasswd");
         write(&htpasswd, &format!("sha:{{SHA}}{hash}\nplain:pass\n"));
-        let auth = json!({
+        let auth: AuthConfig = serde_json::from_value(json!({
             "username": "inline",
             "password": "inlinepass",
             "users": [{"username": "team", "password": "teampass"}],
             "htpasswdFile": htpasswd.to_string_lossy()
-        });
+        }))
+        .expect("auth");
         let encode = |raw: &str| base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
         let check = |raw: &str| {
             let mut headers = HeaderMap::new();
@@ -1568,7 +1575,8 @@ mod tests {
         assert!(!check("sha:wrong"));
         assert!(!check("missing:pass"));
         assert!(!check_gateway_auth_headers(&auth, &HeaderMap::new()));
-        assert!(check_gateway_auth_headers(&json!({}), &HeaderMap::new()));
+        let empty: AuthConfig = serde_json::from_value(json!({})).expect("auth");
+        assert!(check_gateway_auth_headers(&empty, &HeaderMap::new()));
         assert!(!check_gateway_auth_headers(&auth, &{
             let mut headers = HeaderMap::new();
             headers.insert(http::header::AUTHORIZATION, HeaderValue::from_static("Bearer x"));

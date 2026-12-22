@@ -42,6 +42,10 @@
 - 保留路径 `/__rpx__` 不通过 gateway 暴露；
 - `productionCerts.certsDir` 按 `<domain>.crt/.key`、`_wildcard.<apex>.crt/.key` 发现证书；
   未找到真实证书但域名匹配路由或 `allowedSuffixes` 时，使用本地 CA 动态签发（开发/内网用途）；
+- 支持 WebSocket 透传（含 101 响应头过滤）、请求/响应体流式转发与大小上限，响应体逐帧空闲超时由 `RPX_RESPONSE_BODY_TIMEOUT` 控制（默认 60s），入站 TLS 握手超时由 `RPX_TLS_HANDSHAKE_TIMEOUT` 控制（默认 10s）
+  （`RPX_MAX_REQUEST_BODY_SIZE`，默认 100MB，超限返回 413）、以及上游超时
+  （`RPX_UPSTREAM_TIMEOUT` 毫秒，默认连接 10s / 请求 60s，超时返回 504）；
+- 转发时附带 `X-Forwarded-For` / `X-Real-IP` / `X-Forwarded-Host` / `X-Forwarded-Proto`；
 - fragment 每 2 秒自动刷新，支持优雅退出（SIGINT/SIGTERM）。
 
 命令行：

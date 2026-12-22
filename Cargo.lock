@@ -939,6 +939,7 @@ dependencies = [
  "mime_guess",
  "rcgen",
  "rpx-core",
+ "rpx-storage",
  "rustls",
  "rustls-native-certs",
  "serde",
@@ -957,6 +958,17 @@ name = "rpx-core"
 version = "0.14.0-rust.0"
 dependencies = [
  "getrandom 0.4.4",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rpx-storage"
+version = "0.14.0-rust.0"
+dependencies = [
+ "getrandom 0.4.4",
+ "rpx-core",
  "serde",
  "serde_json",
  "tempfile",

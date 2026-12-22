@@ -1,23 +1,28 @@
 //! Daemon lifecycle, control-plane requests, dedicated listeners and dashboard.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::config_loader::{ConfigSource, FsConfigSource};
 use anyhow::{Context, Result, bail};
 use http::{Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use rpx_core::machine_config::{DashboardConfig, ManagementSetting, load_machine_config};
-use rpx_core::registry::{ListenValue, PersistentServiceRecord};
+use rpx_core::machine_config::{DashboardConfig, ManagementSetting};
+use rpx_core::registry::{ListenValue, ListenerProtocol, Persistence, PersistentServiceRecord};
 use rpx_core::state::{
-    ClusterSni, ControlExecution, ControlRequest, ControlResult, DaemonState, DashboardPublication,
-    EphemeralClaims, PublishedCa, PublishedManagement, cluster_sni_path, control_path,
-    daemon_state_path, dashboard_path, ephemeral_claims_path, write_json_atomic,
+    ClusterSni, ControlAction, ControlExecution, ControlOutcome, ControlRequest, ControlResult,
+    DaemonState, DashboardPublication, EphemeralClaims, EphemeralDefinition, PublishedCa,
+    PublishedManagement, cluster_sni_path, control_path, daemon_state_path, dashboard_path,
+    ephemeral_claims_path,
 };
+use rpx_storage::state::write_json_atomic;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -26,10 +31,7 @@ use crate::proxy::{
     ProxyContext, RespBody, RouteMode, full_body, html_response, json_response, serve_http,
     serve_https, serve_https_with_config, text_response,
 };
-use crate::registry_store::{
-    default_rpx_dir, is_pid_alive, now_iso, registry_dir_for, remove_registry_record,
-    write_registry_record,
-};
+use crate::registry_store::{default_rpx_dir, is_pid_alive, now_iso, registry_dir_for};
 use crate::runtime::{Runtime, service_json, terminate_child};
 use crate::tls::{DynamicSniResolver, server_config_with_resolver};
 
@@ -90,6 +92,77 @@ pub(crate) fn read_daemon_pid(rpx_dir: &Path) -> Option<u32> {
 #[must_use]
 pub(crate) fn is_daemon_running(rpx_dir: &Path) -> bool {
     read_daemon_pid(rpx_dir).is_some_and(is_pid_alive)
+}
+
+/// Acquire the `daemon.pid` single-instance lock atomically (`O_EXCL`).
+///
+/// If the file already exists, its owner pid is checked: a live owner means
+/// another daemon is running and starts an error; a dead (or unreadable)
+/// owner is treated as stale and the lock is retried once.
+///
+/// # Errors
+///
+/// Returns an error when the lock cannot be created or another live daemon
+/// owns it.
+pub(crate) fn acquire_daemon_pid_file(rpx_dir: &Path) -> Result<u32> {
+    use std::fs::OpenOptions;
+    let path = rpx_dir.join("daemon.pid");
+    let pid = std::process::id();
+    let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            match read_daemon_pid(rpx_dir) {
+                Some(owner) if is_pid_alive(owner) => {
+                    bail!("rpx daemon already running (pid {owner})");
+                }
+                _ => {
+                    let _ = std::fs::remove_file(&path);
+                    OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)
+                        .with_context(|| format!("failed to create {}", path.display()))?
+                }
+            }
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to open {}", path.display()));
+        }
+    };
+    file.write_all(format!("{pid}\n").as_bytes())
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    Ok(pid)
+}
+
+/// Guard that removes the `daemon.pid` file on drop, but only when it still
+/// belongs to the process that created it.
+struct DaemonPidGuard {
+    path: PathBuf,
+    owner_pid: u32,
+    released: bool,
+}
+
+impl DaemonPidGuard {
+    /// Mark the lock as intentionally released; the drop guard no longer
+    /// removes the file.
+    fn release(&mut self) {
+        self.released = true;
+    }
+}
+
+impl Drop for DaemonPidGuard {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        let still_owner = std::fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u32>().ok())
+            .is_some_and(|pid| pid == self.owner_pid);
+        if still_owner {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 /// Wait for `daemon.state.json` with a matching pid and return it.
@@ -261,6 +334,8 @@ struct DaemonInner {
     dashboard: DashboardConfig,
     instance_id: String,
     shared_ports: Vec<u16>,
+    /// Wire-compatible `Some(port) / Some(null) / null` shared gateway state.
+    #[allow(clippy::option_option)]
     shared_gateway_port: Option<Option<u16>>,
     listeners: StdMutex<HashMap<String, ActiveListener>>,
     listener_errors: StdMutex<HashMap<String, String>>,
@@ -273,22 +348,26 @@ struct DaemonInner {
 /// # Errors
 ///
 /// Returns an error when setup/binding fails fatally.
+#[allow(clippy::too_many_lines, clippy::similar_names)]
 pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
     let (rpx_dir, registry_dir) = resolve_dirs(&options);
     std::fs::create_dir_all(&rpx_dir)?;
     std::fs::create_dir_all(&registry_dir)?;
-    let machine = match load_machine_config(&rpx_dir) {
+    let machine = match FsConfigSource.load_machine_config(&rpx_dir) {
         Ok(config) => config,
         Err(error) => bail!("{error}"),
     };
+    let pid = acquire_daemon_pid_file(&rpx_dir)?;
+    let mut pid_guard =
+        DaemonPidGuard { path: rpx_dir.join("daemon.pid"), owner_pid: pid, released: false };
     let daemon_cfg = machine.daemon.clone();
     let dashboard_cfg = if std::env::var("RPX_DISABLE_DASHBOARD").as_deref() == Ok("1") {
         DashboardConfig::Disabled
     } else {
         machine.dashboard.clone()
     };
-    let http_port = options.http_port.unwrap_or(daemon_cfg.http_port);
-    let https_port = options.https_port.unwrap_or(daemon_cfg.https_port);
+    let shared_http_port = options.http_port.unwrap_or(daemon_cfg.http_port);
+    let shared_https_port = options.https_port.unwrap_or(daemon_cfg.https_port);
     let hostname = options.hostname.clone().unwrap_or_else(|| "0.0.0.0".to_owned());
     let listen_port_start = options
         .listen_port_start
@@ -302,62 +381,69 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
         registry_dir.clone(),
         ssl_dir.clone(),
         hostname.clone(),
-        http_port,
-        https_port,
+        shared_http_port,
+        shared_https_port,
         listen_port_start,
         daemon_cfg.startup_timeout_ms,
         options.verbose,
         on_demand,
     )?;
-    let ctx = Arc::new(ProxyContext { runtime: Arc::clone(&runtime), ssl_dir: ssl_dir.clone() });
+    let ctx = Arc::new(ProxyContext {
+        runtime: Arc::clone(&runtime),
+        ssl_dir: ssl_dir.clone(),
+        connector: Arc::new(crate::http_util::DefaultUpstreamConnector),
+    });
     let instance_id = rpx_core::registry::generate_service_uid();
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
 
     // Shared gateway listeners.
     let mut shared_ports = Vec::new();
     let mut shared_gateway_port: Option<Option<u16>> = Some(None);
-    if https_port > 0 {
-        match TcpListener::bind((hostname.as_str(), https_port)).await {
+    if shared_https_port > 0 {
+        match TcpListener::bind((hostname.as_str(), shared_https_port)).await {
             Ok(listener) => {
-                let resolver = Arc::new(DynamicSniResolver::new(runtime.ca.clone()));
+                let resolver = Arc::new(DynamicSniResolver::new_with_certs_dir(
+                    runtime.ca.clone(),
+                    options.certs_dir.as_deref(),
+                ));
                 match server_config_with_resolver(resolver) {
                     Ok(config) => {
                         let ctx_clone = Arc::clone(&ctx);
                         tokio::spawn(async move {
                             let _ = serve_https_with_config(listener, ctx_clone, RouteMode::SharedHost, config).await;
                         });
-                        shared_ports.push(https_port);
-                        shared_gateway_port = Some(Some(https_port));
-                        runtime.log(format!("shared HTTPS gateway listening on {hostname}:{https_port}"));
+                        shared_ports.push(shared_https_port);
+                        shared_gateway_port = Some(Some(shared_https_port));
+                        runtime.log(format!("shared HTTPS gateway listening on {hostname}:{shared_https_port}"));
                     }
                     Err(error) => runtime.log(format!("warning: failed TLS setup for shared HTTPS: {error}")),
                 }
             }
             Err(error) => runtime.log(format!(
-                "warning: could not bind shared HTTPS on :{https_port} ({error}); dedicated listeners are unaffected"
+                "warning: could not bind shared HTTPS on :{shared_https_port} ({error}); dedicated listeners are unaffected"
             )),
         }
     }
-    if http_port > 0 {
-        match TcpListener::bind((hostname.as_str(), http_port)).await {
+    if shared_http_port > 0 {
+        match TcpListener::bind((hostname.as_str(), shared_http_port)).await {
             Ok(listener) => {
                 let ctx_clone = Arc::clone(&ctx);
-                let mode = if https_port > 0 {
-                    RouteMode::RedirectHttps { port: https_port }
+                let mode = if shared_https_port > 0 {
+                    RouteMode::RedirectHttps { port: shared_https_port }
                 } else {
                     RouteMode::SharedHost
                 };
                 tokio::spawn(async move {
                     let _ = serve_http(listener, ctx_clone, mode).await;
                 });
-                shared_ports.push(http_port);
+                shared_ports.push(shared_http_port);
                 if shared_gateway_port.is_none() || shared_gateway_port == Some(None) {
-                    shared_gateway_port = Some(Some(http_port));
+                    shared_gateway_port = Some(Some(shared_http_port));
                 }
-                runtime.log(format!("shared HTTP gateway listening on {hostname}:{http_port}"));
+                runtime.log(format!("shared HTTP gateway listening on {hostname}:{shared_http_port}"));
             }
             Err(error) => runtime.log(format!(
-                "warning: could not bind shared HTTP on :{http_port} ({error}); dedicated listeners are unaffected"
+                "warning: could not bind shared HTTP on :{shared_http_port} ({error}); dedicated listeners are unaffected"
             )),
         }
     }
@@ -381,8 +467,9 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
                 dashboard_urls.clone_from(&urls);
                 let runtime_clone = Arc::clone(&runtime);
                 let site_path = dashboard_options.site_path.clone();
+                let allow_hosts = management.allow_hosts.clone().unwrap_or_default();
                 let task = tokio::spawn(async move {
-                    serve_dashboard(listener, runtime_clone, site_path).await;
+                    serve_dashboard(listener, runtime_clone, site_path, allow_hosts).await;
                 });
                 dashboard_task = Some(task);
                 let publication = DashboardPublication {
@@ -410,9 +497,8 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
         }
     }
 
-    // pid, state, ephemeral claims, cluster SNI compatibility files.
-    let pid = std::process::id();
-    std::fs::write(rpx_dir.join("daemon.pid"), format!("{pid}\n"))?;
+    // state, ephemeral claims, cluster SNI compatibility files. The pid file
+    // was already acquired atomically above; `pid_guard` cleans it on failure.
     let state = DaemonState {
         instance_id: instance_id.clone(),
         pid,
@@ -499,14 +585,15 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
     inner.runtime.stop_all().await;
     // Remove ephemeral records owned by this daemon.
     if let Ok(records) = inner.runtime.records() {
-        for record in records {
-            if record.persistence == "ephemeral" {
-                let _ = remove_registry_record(&inner.runtime.registry_dir, &record.uid);
+        for record in records.iter() {
+            if record.persistence == Persistence::Ephemeral {
+                let _ = inner.runtime.registry.remove_record(&record.uid);
             }
         }
     }
     reconcile_hosts(&inner.runtime, false);
     let _ = std::fs::remove_file(rpx_dir.join("daemon.pid"));
+    pid_guard.release();
     let _ = std::fs::remove_file(daemon_state_path(&rpx_dir));
     let _ = std::fs::remove_file(dashboard_path(&rpx_dir));
     let _ = std::fs::remove_file(ephemeral_claims_path(&rpx_dir));
@@ -573,6 +660,117 @@ fn detect_lan_ip() -> Option<String> {
     socket.local_addr().ok().map(|addr| addr.ip().to_string())
 }
 
+/// Name of the atomic takeover marker created inside a stale cross-process lock.
+const HOSTS_TAKEOVER_DIR_NAME: &str = ".takeover";
+
+/// Cross-process advisory lock guarding the shared `/etc/hosts` rewrite.
+struct HostsFileLock {
+    dir: PathBuf,
+    owner_pid: u32,
+}
+
+/// Acquire the hosts rewrite lock, taking over a stale owner after checking
+/// its pid. The lock directory lives in the system temp dir.
+fn acquire_hosts_lock(timeout: Duration) -> Result<HostsFileLock> {
+    let lock_dir = std::env::temp_dir().join("rpx-hosts.lock");
+    let owner_path = lock_dir.join("owner.pid");
+    let takeover_path = lock_dir.join(HOSTS_TAKEOVER_DIR_NAME);
+    let deadline = Instant::now() + timeout;
+    loop {
+        match std::fs::create_dir(&lock_dir) {
+            Ok(()) => {
+                let pid = std::process::id();
+                let mut file =
+                    std::fs::File::create(&owner_path).context("create hosts lock owner file")?;
+                file.write_all(format!("{pid}\n").as_bytes())
+                    .context("write hosts lock owner pid")?;
+                return Ok(HostsFileLock { dir: lock_dir, owner_pid: pid });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let owner = std::fs::read_to_string(&owner_path)
+                    .ok()
+                    .and_then(|raw| raw.trim().parse::<u32>().ok());
+                let stale = owner.is_none_or(|pid| !is_pid_alive(pid));
+                if stale {
+                    match std::fs::create_dir(&takeover_path) {
+                        Ok(()) => {
+                            let still_stale = std::fs::read_to_string(&owner_path)
+                                .ok()
+                                .and_then(|raw| raw.trim().parse::<u32>().ok())
+                                .is_none_or(|pid| !is_pid_alive(pid));
+                            if still_stale {
+                                let _ = std::fs::remove_dir_all(&lock_dir);
+                            } else {
+                                let _ = std::fs::remove_dir_all(&takeover_path);
+                            }
+                            continue;
+                        }
+                        Err(takeover_err)
+                            if takeover_err.kind() == std::io::ErrorKind::AlreadyExists =>
+                        {
+                            std::thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+                        Err(takeover_err)
+                            if takeover_err.kind() == std::io::ErrorKind::NotFound =>
+                        {
+                            continue;
+                        }
+                        Err(takeover_err) => {
+                            return Err(takeover_err).context("claim hosts lock takeover marker");
+                        }
+                    }
+                }
+                if Instant::now() >= deadline {
+                    bail!("timed out waiting for hosts lock {}", lock_dir.display());
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => return Err(error).context("acquire hosts lock"),
+        }
+    }
+}
+
+impl Drop for HostsFileLock {
+    fn drop(&mut self) {
+        let owner_path = self.dir.join("owner.pid");
+        let still_owner = std::fs::read_to_string(&owner_path)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u32>().ok())
+            .is_some_and(|pid| pid == self.owner_pid);
+        if still_owner {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+/// Write `content` to `path` via a same-directory temporary file followed by an
+/// atomic rename, preserving the original file permissions. The original file
+/// is never truncated before the new content is in place.
+fn atomic_write_hosts(path: &Path, content: &str) -> Result<()> {
+    let parent = path.parent().context("hosts file has no parent directory")?;
+    let existing_mode = std::fs::metadata(path).ok().map(|metadata| metadata.permissions());
+    let tmp = parent.join(format!(".hosts.rpx-tmp-{}", std::process::id()));
+    let result: Result<()> = (|| {
+        let mut file = std::fs::File::create(&tmp).context("create temporary hosts file")?;
+        file.write_all(content.as_bytes()).context("write temporary hosts file")?;
+        let _ = file.sync_all();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = existing_mode.as_ref().map_or(0o644, |perms| perms.mode() & 0o777);
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))
+                .context("set temporary hosts file permissions")?;
+        }
+        std::fs::rename(&tmp, path).context("rename temporary hosts file into place")?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 fn reconcile_hosts(runtime: &Runtime, _startup: bool) {
     let Ok(records) = runtime.records() else {
         return;
@@ -589,20 +787,36 @@ fn reconcile_hosts(runtime: &Runtime, _startup: bool) {
     let pid_alive = |pid: u32| is_pid_alive(pid);
     let desired =
         rpx_core::hosts::apply_rpx_hosts(&content, &hosts, std::process::id(), &pid_alive);
-    if desired != content {
-        if let Ok(mut file) = std::fs::OpenOptions::new().write(true).truncate(true).open(path) {
-            use std::io::Write as _;
-            if file.write_all(desired.as_bytes()).is_ok() {
-                runtime.log("updated /etc/hosts for rpx host routes");
-            }
+    if desired == content {
+        return;
+    }
+    let _lock = match acquire_hosts_lock(Duration::from_secs(5)) {
+        Ok(lock) => lock,
+        Err(error) => {
+            runtime.log(format!("warning: could not acquire hosts lock: {error}"));
+            return;
         }
+    };
+    // Re-read and recompute under the lock so concurrent edits to `/etc/hosts`
+    // are not clobbered by the snapshot taken before locking.
+    let Ok(latest) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let desired = rpx_core::hosts::apply_rpx_hosts(&latest, &hosts, std::process::id(), &pid_alive);
+    if desired == latest {
+        return;
+    }
+    match atomic_write_hosts(path, &desired) {
+        Ok(()) => runtime.log("updated /etc/hosts for rpx host routes"),
+        Err(error) => runtime.log(format!("warning: failed to update /etc/hosts: {error}")),
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn reconcile_listeners(inner: &Arc<DaemonInner>) {
     let records = inner.runtime.records().unwrap_or_default();
     let mut desired_keys: HashSet<String> = HashSet::new();
-    for record in &records {
+    for record in records.iter() {
         let Some(listen_cfg) = (match &record.listen {
             Some(ListenValue::Listener(listener)) => Some(listener),
             _ => None,
@@ -610,12 +824,12 @@ async fn reconcile_listeners(inner: &Arc<DaemonInner>) {
             continue;
         };
         desired_keys.insert(record.uid.clone());
-        let protocol = listen_cfg.protocol.clone().unwrap_or_else(|| "https".to_owned());
-        if protocol != "http" && protocol != "https" {
+        let protocol = listen_cfg.protocol.clone().unwrap_or(ListenerProtocol::Https);
+        if !matches!(protocol, ListenerProtocol::Http | ListenerProtocol::Https) {
             record_listener_error(
                 inner,
                 &record.uid,
-                format!("invalid listener protocol {protocol:?}"),
+                format!("invalid listener protocol {:?}", protocol.as_str()),
             );
             continue;
         }
@@ -625,16 +839,13 @@ async fn reconcile_listeners(inner: &Arc<DaemonInner>) {
             .or_else(|| listen_cfg.address.clone())
             .filter(|value| value != "auto")
             .unwrap_or_else(|| "127.0.0.1".to_owned());
-        let port = match listen_port_for(inner, record, listen_cfg).await {
-            Some(port) => port,
-            None => {
-                record_listener_error(
-                    inner,
-                    &record.uid,
-                    "unable to allocate dedicated listener port".to_owned(),
-                );
-                continue;
-            }
+        let Some(port) = listen_port_for(inner, record, listen_cfg).await else {
+            record_listener_error(
+                inner,
+                &record.uid,
+                "unable to allocate dedicated listener port".to_owned(),
+            );
+            continue;
         };
         // Persist resolved listener target for disk compatibility and selectors.
         if listen_cfg.resolved_address.as_deref() != Some(address.as_str())
@@ -646,7 +857,7 @@ async fn reconcile_listeners(inner: &Arc<DaemonInner>) {
             let listeners =
                 inner.listeners.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             listeners.get(&record.uid).is_some_and(|active| {
-                active.protocol == protocol
+                active.protocol == protocol.as_str()
                     && active.address == address
                     && active.port == port
                     && !active.task.is_finished()
@@ -669,7 +880,7 @@ async fn reconcile_listeners(inner: &Arc<DaemonInner>) {
                 record_listener_error(
                     inner,
                     &record.uid,
-                    format!("bind {protocol}://{address}:{port}: {error}"),
+                    format!("bind {}://{address}:{port}: {error}", protocol.as_str()),
                 );
                 continue;
             }
@@ -677,7 +888,7 @@ async fn reconcile_listeners(inner: &Arc<DaemonInner>) {
         let mode = RouteMode::Dedicated { uid: record.uid.clone() };
         let ctx = Arc::clone(&inner.ctx);
         let uid = record.uid.clone();
-        let task = if protocol == "http" {
+        let task = if protocol == ListenerProtocol::Http {
             tokio::spawn(async move {
                 let _ = serve_http(listener, ctx, mode).await;
             })
@@ -706,7 +917,12 @@ async fn reconcile_listeners(inner: &Arc<DaemonInner>) {
                 inner.listeners.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             listeners.insert(
                 record.uid.clone(),
-                ActiveListener { protocol: protocol.clone(), address: address.clone(), port, task },
+                ActiveListener {
+                    protocol: protocol.as_str().to_owned(),
+                    address: address.clone(),
+                    port,
+                    task,
+                },
             );
         }
         inner
@@ -714,7 +930,7 @@ async fn reconcile_listeners(inner: &Arc<DaemonInner>) {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&record.uid);
-        inner.runtime.log(format!("listener {protocol}://{address}:{port} → {uid}"));
+        inner.runtime.log(format!("listener {}://{address}:{port} → {uid}", protocol.as_str()));
     }
     // Remove listeners for deleted/changed records.
     {
@@ -807,7 +1023,7 @@ fn persist_resolved_listener(
         listen_cfg.resolved_address = Some(address.to_owned());
         listen_cfg.resolved_port = Some(port);
     }
-    let _ = write_registry_record(&inner.runtime.registry_dir, &updated);
+    let _ = inner.runtime.registry.write_record(&updated);
 }
 
 fn record_listener_error(inner: &Arc<DaemonInner>, uid: &str, message: String) {
@@ -819,19 +1035,66 @@ fn record_listener_error(inner: &Arc<DaemonInner>, uid: &str, message: String) {
     }
 }
 
+/// Maximum age of an execution marker before it is considered stale, even if
+/// it references the current daemon instance.
+const CONTROL_EXECUTION_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Whether an existing execution marker belongs to an in-flight request of the
+/// current daemon, or is stale and safe to reclaim.
+enum ExecutionState {
+    /// Still being processed by this daemon; leave it for this round.
+    InFlight,
+    /// Left by a previous instance, a crashed process, or past the timeout;
+    /// the marker should be cleared and the request reprocessed.
+    Stale,
+}
+
+/// Parse the age of an execution marker from its RFC 3339 timestamp.
+fn execution_age(created_at: &str) -> Option<Duration> {
+    let parsed =
+        time::OffsetDateTime::parse(created_at, &time::format_description::well_known::Rfc3339)
+            .ok()?;
+    let now = time::OffsetDateTime::now_utc();
+    let age = now.unix_timestamp().saturating_sub(parsed.unix_timestamp());
+    let age = u64::try_from(age).unwrap_or(0);
+    Some(Duration::from_secs(age))
+}
+
+/// Classify an execution marker file tolerating old or partially-written files.
+fn classify_execution(
+    execution_path: &Path,
+    instance_id: &str,
+    request_id: &str,
+) -> ExecutionState {
+    let Ok(raw) = std::fs::read_to_string(execution_path) else {
+        return ExecutionState::Stale;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+        return ExecutionState::Stale;
+    };
+    let request = value.get("request");
+    let exec_instance =
+        request.and_then(|entry| entry.get("daemonInstanceId")).and_then(Value::as_str);
+    let exec_request = request.and_then(|entry| entry.get("requestId")).and_then(Value::as_str);
+    if exec_instance != Some(instance_id) || exec_request != Some(request_id) {
+        return ExecutionState::Stale;
+    }
+    let created_at = value.get("createdAt").and_then(Value::as_str);
+    match created_at.and_then(execution_age) {
+        Some(age) if age <= CONTROL_EXECUTION_TIMEOUT => ExecutionState::InFlight,
+        _ => ExecutionState::Stale,
+    }
+}
+
 async fn process_control_requests(inner: &Arc<DaemonInner>) {
     let rpx_dir = &inner.runtime.rpx_dir;
     for path in pending_request_files(rpx_dir) {
-        let raw = match std::fs::read_to_string(&path) {
-            Ok(raw) => raw,
-            Err(_) => continue,
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
         };
-        let request: ControlRequest = match serde_json::from_str(&raw) {
-            Ok(request) => request,
-            Err(_) => {
-                quarantine_request(&path);
-                continue;
-            }
+        let Ok(request) = serde_json::from_str::<ControlRequest>(&raw) else {
+            quarantine_request(&path);
+            continue;
         };
         if request.version != 2 {
             quarantine_request(&path);
@@ -842,16 +1105,15 @@ async fn process_control_requests(inner: &Arc<DaemonInner>) {
             let _ = std::fs::remove_file(&path);
             continue;
         }
-        let execution_path = match control_path(rpx_dir, &request.request_id, "execution") {
-            Ok(path) => path,
-            Err(_) => {
-                quarantine_request(&path);
-                continue;
-            }
-        };
-        if execution_path.exists() {
-            let _ = std::fs::remove_file(&path);
+        let Ok(execution_path) = control_path(rpx_dir, &request.request_id, "execution") else {
+            quarantine_request(&path);
             continue;
+        };
+        match classify_execution(&execution_path, &inner.instance_id, &request.request_id) {
+            ExecutionState::InFlight => continue,
+            ExecutionState::Stale => {
+                let _ = std::fs::remove_file(&execution_path);
+            }
         }
         let execution = ControlExecution {
             version: 1,
@@ -871,18 +1133,19 @@ async fn process_control_requests(inner: &Arc<DaemonInner>) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_control_request(
     inner: &Arc<DaemonInner>,
     request: &ControlRequest,
 ) -> ControlResult {
     let fingerprint = request_fingerprint(request).unwrap_or_default();
-    let base = |outcome: &str| ControlResult {
+    let base = |outcome: ControlOutcome| ControlResult {
         version: 2,
         request_id: request.request_id.clone(),
         daemon_instance_id: request.daemon_instance_id.clone(),
         action: request.action.clone(),
         request_fingerprint: fingerprint.clone(),
-        outcome: outcome.to_owned(),
+        outcome,
         created_at: now_iso(),
         service: None,
         status: None,
@@ -890,43 +1153,45 @@ async fn handle_control_request(
         error: None,
     };
     let reject = |code: &str, message: String| {
-        let mut result = base("rejected");
+        let mut result = base(ControlOutcome::Rejected);
         result.error = Some(rpx_core::state::ControlError { code: code.to_owned(), message });
         result
     };
-    match request.action.as_str() {
-        "status" => {
-            let mut result = base("applied");
+    match &request.action {
+        ControlAction::Status => {
+            let mut result = base(ControlOutcome::Applied);
             result.status = Some(build_runtime_status(inner).await);
             result
         }
-        "process-resources" => {
+        ControlAction::ProcessResources => {
             let target = request.target.as_ref();
-            let uid = target.and_then(|target| target.get("uid")).and_then(Value::as_str);
-            let pid =
-                if target.and_then(|t| t.get("kind")).and_then(Value::as_str) == Some("daemon") {
-                    Some(std::process::id())
-                } else if let Some(uid) = uid {
-                    let records = inner.runtime.records().unwrap_or_default();
-                    records.iter().find(|record| record.uid == uid).and_then(|record| record.pid)
-                } else {
-                    None
-                };
+            let uid = target.and_then(|target| target.uid.as_deref());
+            let pid = if target.and_then(|t| t.kind.as_deref()) == Some("daemon") {
+                Some(std::process::id())
+            } else if let Some(uid) = uid {
+                let records = inner.runtime.records().unwrap_or_default();
+                records.iter().find(|record| record.uid == uid).and_then(|record| record.pid)
+            } else {
+                None
+            };
             let Some(pid) = pid else {
                 return reject(
                     "target-unavailable",
                     "process resource target is unavailable".to_owned(),
                 );
             };
-            let mut result = base("applied");
+            let mut result = base(ControlOutcome::Applied);
             result.resource = Some(process_resource_dto(pid));
             result
         }
-        "status-reconcile" | "reconcile" => {
+        ControlAction::StatusReconcile | ControlAction::Reconcile => {
             reconcile_listeners(inner).await;
-            base("applied")
+            base(ControlOutcome::Applied)
         }
-        "start" | "stop" | "restart" | "detach" => {
+        ControlAction::Start
+        | ControlAction::Stop
+        | ControlAction::Restart
+        | ControlAction::Detach => {
             let Some(uid) = request.uid.as_deref() else {
                 return reject("invalid-request", "lifecycle request requires uid".to_owned());
             };
@@ -945,21 +1210,28 @@ async fn handle_control_request(
                     ),
                 );
             }
-            let outcome: Result<()> = match request.action.as_str() {
-                "start" => inner.runtime.ensure_started(&record).await.map(|_| ()),
-                "stop" | "detach" => inner.runtime.stop_service(uid).await.map(|_| ()),
-                "restart" => match inner.runtime.stop_service(uid).await {
+            let outcome: Result<()> = match request.action {
+                ControlAction::Start => inner.runtime.ensure_started(&record).await.map(|_| ()),
+                ControlAction::Stop | ControlAction::Detach => {
+                    inner.runtime.stop_service(uid).await.map(|_| ())
+                }
+                ControlAction::Restart => match inner.runtime.stop_service(uid).await {
                     Ok(_) => inner.runtime.ensure_started(&record).await.map(|_| ()),
                     Err(error) => Err(error),
                 },
-                _ => Ok(()),
+                ControlAction::Status
+                | ControlAction::ProcessResources
+                | ControlAction::StatusReconcile
+                | ControlAction::Reconcile
+                | ControlAction::CreateEphemeral
+                | ControlAction::Other(_) => Ok(()),
             };
             match outcome {
                 Ok(()) => {
-                    if matches!(request.action.as_str(), "start" | "restart") {
+                    if matches!(request.action, ControlAction::Start | ControlAction::Restart) {
                         reconcile_listeners(inner).await;
                     }
-                    let mut result = base("applied");
+                    let mut result = base(ControlOutcome::Applied);
                     let records = inner.runtime.records().unwrap_or_default();
                     if let Some(updated) = records.iter().find(|item| item.uid == uid) {
                         let statuses = inner.runtime.statuses().await;
@@ -971,7 +1243,7 @@ async fn handle_control_request(
                 Err(error) => reject("lifecycle-failed", error.to_string()),
             }
         }
-        "create-ephemeral" => {
+        ControlAction::CreateEphemeral => {
             let Some(definition) = request.definition.as_ref() else {
                 return reject(
                     "invalid-request",
@@ -980,7 +1252,7 @@ async fn handle_control_request(
             };
             match create_ephemeral_record(inner, definition).await {
                 Ok(record) => {
-                    let mut result = base("applied");
+                    let mut result = base(ControlOutcome::Applied);
                     let statuses = inner.runtime.statuses().await;
                     let status = statuses.iter().find(|status| status.uid == record.uid);
                     result.service = Some(service_json(&record, status));
@@ -989,47 +1261,123 @@ async fn handle_control_request(
                 Err(error) => reject("ephemeral-failed", error.to_string()),
             }
         }
-        other => reject("unsupported-action", format!("unsupported control action {other:?}")),
+        ControlAction::Other(other) => {
+            reject("unsupported-action", format!("unsupported control action {other:?}"))
+        }
     }
 }
 
 async fn create_ephemeral_record(
     inner: &Arc<DaemonInner>,
-    definition: &Value,
+    definition: &EphemeralDefinition,
 ) -> Result<PersistentServiceRecord> {
     let uid = rpx_core::registry::generate_service_uid();
-    let cwd = definition
-        .get("cwd")
-        .and_then(Value::as_str)
-        .context("definition.cwd is required")?
-        .to_owned();
-    let command: Vec<String> = definition
-        .get("command")
-        .and_then(Value::as_array)
-        .map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect())
-        .unwrap_or_default();
+    let cwd = definition.cwd.clone().context("definition.cwd is required")?;
+    let command = definition.command.clone().unwrap_or_default();
     if command.is_empty() {
         bail!("definition.command is required");
     }
     let mut record = PersistentServiceRecord::new_managed(uid, cwd, command, now_iso());
-    "ephemeral".clone_into(&mut record.persistence);
-    if let Some(to) = definition.get("to").and_then(Value::as_str) {
-        record.to = Some(to.to_owned());
+    record.persistence = Persistence::Ephemeral;
+    if let Some(to) = definition.to.clone() {
+        record.to = Some(to);
     }
-    if let Some(id) = definition.get("id").and_then(Value::as_str) {
-        record.id = Some(id.to_owned());
+    if let Some(id) = definition.id.clone() {
+        record.id = Some(id);
     }
-    if let Some(port) =
-        definition.get("upstreamPort").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok())
-    {
-        record.upstream_port = Some(port);
+    record.upstream_port = definition.upstream_port;
+    if let Some(listen) = definition.listen.clone() {
+        record.listen = serde_json::from_value(listen).ok();
     }
-    if let Some(listen) = definition.get("listen") {
-        record.listen = serde_json::from_value(listen.clone()).ok();
-    }
-    write_registry_record(&inner.runtime.registry_dir, &record)?;
+    inner.runtime.registry.write_record(&record)?;
     inner.runtime.ensure_started(&record).await?;
     Ok(record)
+}
+
+/// Linux user-space HZ used to convert scheduler jiffies into wall time.
+const CLK_TCK: u32 = 100;
+
+/// Last CPU jiffies and sample instant per sampled pid, for two-sample CPU
+/// percentage accounting.
+static CPU_SAMPLES: OnceLock<StdMutex<HashMap<u32, (u64, Instant)>>> = OnceLock::new();
+
+/// Read the child pids listed in `/proc/<pid>/children` on Linux.
+#[cfg(target_os = "linux")]
+fn proc_children(pid: u32) -> Vec<u32> {
+    std::fs::read_to_string(format!("/proc/{pid}/children"))
+        .ok()
+        .map(|raw| raw.split_whitespace().filter_map(|token| token.parse::<u32>().ok()).collect())
+        .unwrap_or_default()
+}
+
+/// Count the root pid plus its recursive descendants on Linux; falls back to a
+/// single process when `/proc` is unavailable.
+fn descendant_count(root: u32) -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut queue = VecDeque::from(proc_children(root));
+        while let Some(pid) = queue.pop_front() {
+            if !seen.insert(pid) {
+                continue;
+            }
+            queue.extend(proc_children(pid));
+        }
+        1 + seen.len()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        1
+    }
+}
+
+/// Read cumulative utime + stime jiffies from `/proc/<pid>/stat` on Linux.
+#[cfg(target_os = "linux")]
+fn proc_cpu_jiffies(pid: u32) -> Option<u64> {
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = raw.rsplit_once(')')?.1.trim_start();
+    let fields: Vec<&str> = after_comm.split_whitespace().collect();
+    let utime = fields.get(11)?.parse::<u64>().ok()?;
+    let stime = fields.get(12)?.parse::<u64>().ok()?;
+    Some(utime + stime)
+}
+
+/// Pure CPU percent calculation from two jiffies samples and the elapsed wall
+/// time between them.
+fn cpu_percent_from_samples(prev_jiffies: u64, now_jiffies: u64, elapsed: Duration) -> f64 {
+    let elapsed_secs = elapsed.as_secs_f64();
+    if elapsed_secs <= f64::EPSILON {
+        return 0.0;
+    }
+    let delta_jiffies = now_jiffies.saturating_sub(prev_jiffies);
+    let delta = u32::try_from(delta_jiffies).unwrap_or(u32::MAX);
+    f64::from(delta) / f64::from(CLK_TCK) / elapsed_secs * 100.0
+}
+
+/// Sample CPU percent for a pid: the first sample records the baseline and
+/// reports 0.0; later samples compare against the cached previous sample.
+fn cpu_percent(pid: u32) -> f64 {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(jiffies) = proc_cpu_jiffies(pid) else {
+            return 0.0;
+        };
+        let samples = CPU_SAMPLES.get_or_init(|| StdMutex::new(HashMap::new()));
+        let mut guard = samples.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        match guard.insert(pid, (jiffies, now)) {
+            Some((prev_jiffies, prev_time)) => cpu_percent_from_samples(
+                prev_jiffies,
+                jiffies,
+                now.saturating_duration_since(prev_time),
+            ),
+            None => 0.0,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0.0
+    }
 }
 
 fn process_resource_dto(pid: u32) -> Value {
@@ -1046,12 +1394,12 @@ fn process_resource_dto(pid: u32) -> Value {
         .unwrap_or(0);
     let sampled_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_millis() as u64);
+        .map_or(0, |duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX));
     json!({
         "rootPid": pid,
-        "cpuPercent": 0.0,
+        "cpuPercent": cpu_percent(pid),
         "rssBytes": rss_bytes,
-        "processCount": 1,
+        "processCount": descendant_count(pid),
         "sampledAt": sampled_at,
         "sampleWindowMs": 100,
     })
@@ -1077,7 +1425,12 @@ async fn build_runtime_status(inner: &Arc<DaemonInner>) -> Value {
     })
 }
 
-async fn serve_dashboard(listener: TcpListener, runtime: Arc<Runtime>, site_path: String) {
+async fn serve_dashboard(
+    listener: TcpListener,
+    runtime: Arc<Runtime>,
+    site_path: String,
+    allow_hosts: Vec<String>,
+) {
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1085,14 +1438,17 @@ async fn serve_dashboard(listener: TcpListener, runtime: Arc<Runtime>, site_path
         };
         let runtime = Arc::clone(&runtime);
         let site_path = site_path.clone();
+        let allow_hosts = allow_hosts.clone();
         tokio::spawn(async move {
             let io = TokioIo::new(stream);
             let service = service_fn(move |request| {
                 let runtime = Arc::clone(&runtime);
                 let site_path = site_path.clone();
+                let allow_hosts = allow_hosts.clone();
                 async move {
                     Ok::<_, std::convert::Infallible>(
-                        dashboard_route(request, Arc::clone(&runtime), &site_path).await,
+                        dashboard_route(request, Arc::clone(&runtime), &site_path, &allow_hosts)
+                            .await,
                     )
                 }
             });
@@ -1101,11 +1457,92 @@ async fn serve_dashboard(listener: TcpListener, runtime: Arc<Runtime>, site_path
     }
 }
 
+/// Normalize a raw `Host` / `Origin` host: strip brackets, port, trailing dot
+/// and lowercase for comparison.
+fn normalize_host(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(&trimmed).to_owned();
+    }
+    // Bare IPv6 literals contain several colons; only split off a port when a
+    // single colon separates a numeric tail.
+    let colon_count = trimmed.chars().filter(|c| *c == ':').count();
+    if colon_count > 1 {
+        return trimmed;
+    }
+    trimmed
+        .rsplit_once(':')
+        .filter(|(_, port)| port.chars().all(|c| c.is_ascii_digit()))
+        .map(|(host, _)| host.to_owned())
+        .unwrap_or(trimmed)
+}
+
+/// Whether a request host is permitted to reach the dashboard: loopback names
+/// and addresses, plus any explicitly configured `allow_hosts` entry.
+fn host_is_allowed(host: &str, allow_hosts: &[String]) -> bool {
+    let host = normalize_host(host);
+    if host.is_empty() {
+        return false;
+    }
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    allow_hosts.iter().any(|allowed| allowed.eq_ignore_ascii_case(&host))
+}
+
+/// Extract the host portion of an Origin/Referer URL. Relative referrers and
+/// unparsable values yield `None`.
+fn origin_host(origin: &str) -> Option<String> {
+    url::Url::parse(origin).ok()?.host_str().map(str::to_owned)
+}
+
+/// Dashboard anti-DNS-rebinding / CSRF guard applied to every request,
+/// including `/ca.crt` and `/trust`. Returns a `403` response when the request
+/// is rejected.
+fn dashboard_guard(
+    request: &Request<Incoming>,
+    allow_hosts: &[String],
+) -> Option<Response<RespBody>> {
+    let host = request.headers().get(http::header::HOST).and_then(|value| value.to_str().ok());
+    // A plain local client (raw TCP / curl) may omit the Host header; browsers
+    // always send one, so a present-but-invalid Host is what we reject.
+    let host_ok = host.is_none_or(|host| host_is_allowed(host, allow_hosts));
+    if !host_ok {
+        return Some(text_response(StatusCode::FORBIDDEN, "forbidden: invalid Host\n".to_owned()));
+    }
+    if !request.method().is_safe() {
+        let origin = request
+            .headers()
+            .get(http::header::ORIGIN)
+            .or_else(|| request.headers().get(http::header::REFERER))
+            .and_then(|value| value.to_str().ok());
+        if let Some(origin) = origin {
+            let origin_ok =
+                origin_host(origin).is_some_and(|host| host_is_allowed(&host, allow_hosts));
+            if !origin_ok {
+                return Some(text_response(
+                    StatusCode::FORBIDDEN,
+                    "forbidden: invalid Origin\n".to_owned(),
+                ));
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_lines)]
 async fn dashboard_route(
     request: Request<Incoming>,
     runtime: Arc<Runtime>,
     site_path: &str,
+    allow_hosts: &[String],
 ) -> Response<RespBody> {
+    if let Some(forbidden) = dashboard_guard(&request, allow_hosts) {
+        return forbidden;
+    }
     let method = request.method().clone();
     let raw_path = request.uri().path().to_owned();
     let path = raw_path
@@ -1117,7 +1554,6 @@ async fn dashboard_route(
         (Method::GET, "/") => {
             let statuses = runtime.statuses().await;
             let records = runtime.records().unwrap_or_default();
-            use std::fmt::Write as _;
             let rows = records.iter().fold(String::new(), |mut output, record| {
                 let status = statuses.iter().find(|status| status.uid == record.uid);
                 let state = status.map_or("stopped", |status| status.state.as_str());
@@ -1223,7 +1659,7 @@ async fn _terminate(child: &mut tokio::process::Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rpx_core::state::write_json_atomic;
+    use rpx_storage::state::write_json_atomic;
     use tempfile::TempDir;
 
     #[test]
@@ -1342,5 +1778,75 @@ mod tests {
         assert!(result.forced);
         let _ = child.wait().await;
         assert!(!is_pid_alive(pid));
+    }
+
+    #[test]
+    fn dashboard_host_guard_allows_loopback_and_configured_hosts() {
+        let allowed = ["console.test".to_owned()];
+        let allowed_cases = [
+            "localhost",
+            "LOCALHOST",
+            "localhost.",
+            "app.localhost",
+            "127.0.0.1",
+            "127.0.0.1:7777",
+            "::1",
+            "[::1]",
+            "[::1]:7777",
+            "console.test",
+            "Console.Test",
+        ];
+        for host in allowed_cases {
+            assert!(host_is_allowed(host, &allowed), "expected allowed: {host}");
+        }
+        let rejected = ["evil.com", "127.evil.com", "8.8.8.8", "console.test.evil.com", ""];
+        for host in rejected {
+            assert!(!host_is_allowed(host, &allowed), "expected rejected: {host}");
+        }
+    }
+
+    #[test]
+    fn cpu_percent_from_samples_converts_jiffies_to_percent() {
+        // 100 jiffies over one second at 100 HZ equals one full CPU (100%).
+        let percent = cpu_percent_from_samples(0, 100, Duration::from_secs(1));
+        assert!((percent - 100.0).abs() < f64::EPSILON);
+        assert_eq!(cpu_percent_from_samples(100, 100, Duration::from_secs(1)), 0.0);
+        assert_eq!(cpu_percent_from_samples(0, 50, Duration::from_secs(0)), 0.0);
+    }
+
+    #[test]
+    fn execution_classification_accepts_current_rejects_stale_and_old() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("exec.execution.json");
+        let mk = |instance: &str, request: &str, created: &str| {
+            json!({
+                "version": 1,
+                "phase": "claimed",
+                "createdAt": created,
+                "request": {
+                    "version": 2,
+                    "requestId": request,
+                    "daemonInstanceId": instance,
+                    "action": "status",
+                    "createdAt": "2026-01-01T00:00:00.000Z"
+                }
+            })
+        };
+        let now = now_iso();
+        std::fs::write(&path, mk("inst", "req-1", &now).to_string()).expect("write");
+        assert!(matches!(classify_execution(&path, "inst", "req-1"), ExecutionState::InFlight));
+
+        std::fs::write(&path, mk("other", "req-1", &now).to_string()).expect("write");
+        assert!(matches!(classify_execution(&path, "inst", "req-1"), ExecutionState::Stale));
+
+        std::fs::write(&path, mk("inst", "req-2", &now).to_string()).expect("write");
+        assert!(matches!(classify_execution(&path, "inst", "req-1"), ExecutionState::Stale));
+
+        std::fs::write(&path, mk("inst", "req-1", "2000-01-01T00:00:00.000Z").to_string())
+            .expect("write");
+        assert!(matches!(classify_execution(&path, "inst", "req-1"), ExecutionState::Stale));
+
+        std::fs::write(&path, "{bad").expect("write");
+        assert!(matches!(classify_execution(&path, "inst", "req-1"), ExecutionState::Stale));
     }
 }

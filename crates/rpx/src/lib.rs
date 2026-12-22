@@ -1,0 +1,12 @@
+//! rpx library crate: CLI commands, daemon, proxy/gateway and configuration helpers.
+
+pub mod cli;
+pub mod config_loader;
+pub mod control;
+pub mod daemon;
+pub mod gateway;
+pub mod http_util;
+pub mod proxy;
+pub mod registry_store;
+pub mod runtime;
+pub mod tls;
