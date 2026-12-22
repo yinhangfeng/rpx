@@ -49,7 +49,7 @@ sites:
 
 `<rpxDir>/config.json`（默认 `~/.stacks/rpx/config.json`）支持 daemon 与 dashboard 设置。
 
-`daemon.onDemand` 是可选的对象（不是布尔值），用于开启旧版按根目录约定发现项目的兼容模式：
+`daemon.onDemand` 是可选的对象（不是布尔值），按旧版机器配置 schema 保留兼容解析；当前 daemon 的按需休眠由服务的 `idleTimeout` 控制：
 
 ```json
 {

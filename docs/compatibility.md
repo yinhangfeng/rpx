@@ -4,7 +4,7 @@
 
 | 状态 | 位置 | 说明 |
 | --- | --- | --- |
-| Registry 记录 | `~/.stacks/rpx/registry.json` / `services/*.json` | 保留 camelCase 字段；读取旧字段，写入同样 schema |
+| Registry 记录 | `<rpxDir>/registry.d/<uid>.json`（默认 `~/.stacks/rpx/registry.d/`） | 保留 camelCase 字段；读取旧字段，写入同样 schema；锁为同目录 `.registry.lock` |
 | Registry 锁 | `<registryDir>/.registry.lock/owner.pid` | 与旧版相同的锁目录与 PID 文件 |
 | Daemon 状态 | `<rpxDir>/daemon.state.json`、`daemon.pid` | 字段兼容，Rust 元数据放 sidecar |
 | Control 协议 | `<rpxDir>/control.d/<id>.request.json` / `.result.json` | v2 请求/结果格式；支持 status/start/stop/restart/detach/reconcile/process-resources 等 |
