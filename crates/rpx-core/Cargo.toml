@@ -11,6 +11,10 @@ description = "Pure configuration, routing and disk-format logic for rpx"
 workspace = true
 
 [dependencies]
+getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
