@@ -6,6 +6,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use rpx_core::state::{canonical_ca_dir, root_ca_cert_path, root_ca_key_path};
 use rustls::ServerConfig;
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::ResolvesServerCert;
 use rustls::sign::CertifiedKey;
@@ -173,8 +174,7 @@ impl LocalCa {
 
 /// Parse PEM certificates.
 pub(crate) fn parse_certs(pem: &str) -> Result<Vec<CertificateDer<'static>>> {
-    let mut reader = std::io::BufReader::new(pem.as_bytes());
-    let certs: Vec<_> = rustls_pemfile::certs(&mut reader)
+    let certs: Vec<_> = CertificateDer::pem_slice_iter(pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .context("parse PEM certificates")?;
     if certs.is_empty() {
@@ -185,10 +185,7 @@ pub(crate) fn parse_certs(pem: &str) -> Result<Vec<CertificateDer<'static>>> {
 
 /// Parse a PEM private key.
 pub(crate) fn parse_key(pem: &str) -> Result<PrivateKeyDer<'static>> {
-    let mut reader = std::io::BufReader::new(pem.as_bytes());
-    rustls_pemfile::private_key(&mut reader)
-        .context("parse PEM private key")?
-        .ok_or_else(|| anyhow::anyhow!("private key PEM contained no key"))
+    PrivateKeyDer::from_pem_slice(pem.as_bytes()).context("parse PEM private key")
 }
 
 /// Basic resolver that always returns one certified key (dev listeners).

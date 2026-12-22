@@ -1,5 +1,5 @@
 [files]
-extend-exclude = ["target", "docs/PRD.md"]
+extend-exclude = ["target", "docs/PRD.md", "CHANGELOG.md"]
 
 [default]
 locale = "en"
