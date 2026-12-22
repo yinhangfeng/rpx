@@ -20,3 +20,5 @@ storage
 .env
 /pantry
 pantry
+
+/target
