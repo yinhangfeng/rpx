@@ -120,29 +120,38 @@ fn register_managed_service_validates_inputs_and_records_fields() {
     assert_eq!(value["verb"], "register");
     assert_eq!(value["action"], "registered");
     assert_eq!(value["id"], "web");
-    assert_eq!(value["publicUrl"], "https://app.test");
+    // `--skip-spawn` never asks the runtime, so there is no live projection:
+    // the baseline publishes null url/state rather than guessing from config.
+    assert_eq!(value["publicUrl"], Value::Null);
     assert_eq!(value["localUrl"], Value::Null);
-    assert_eq!(value["state"], "sleeping");
+    assert_eq!(value["state"], Value::Null);
     assert_eq!(value["skipSpawn"], true);
     let uid = value["uid"].as_str().expect("uid").to_owned();
 
-    // Deep record fields are read back from the persisted registry via `sites`.
+    // The `sites` projection carries only the 18 published keys; the rest is
+    // read back from the persisted record.
     let sites = env.run_json(&["sites", "--json"]);
     let service = sites.as_array().expect("array").first().expect("row").clone();
+    assert_eq!(service["uid"], uid);
     assert_eq!(service["id"], "web");
     assert_eq!(service["to"], "app.test");
-    assert_eq!(service["serviceType"], "api");
-    assert_eq!(service["env"]["A"], "1");
-    assert_eq!(service["env"]["B"], "x=y");
     assert_eq!(service["idleTimeoutMs"], 5000);
-    assert_eq!(service["checkCwdOnIdle"], true);
-    assert_eq!(service["generation"], 1);
     assert_eq!(service["kind"], "managed");
     assert_eq!(service["persistence"], "persistent");
-    assert_eq!(service["command"], serde_json::json!(["node", "server.js"]));
     assert_eq!(service["dependsOnSelector"][0]["alias"], "api");
     assert_eq!(service["dependsOnSelector"][0]["selector"], "id:api");
-    assert_eq!(service["uid"], uid);
+    for dropped in ["env", "serviceType", "command", "generation", "from"] {
+        assert!(service.get(dropped).is_none(), "projection must drop {dropped}: {service}");
+    }
+
+    let record = env.record(&uid);
+    assert_eq!(record["serviceType"], "api");
+    assert_eq!(record["env"]["A"], "1");
+    assert_eq!(record["env"]["B"], "x=y");
+    assert_eq!(record["checkCwdOnIdle"], true);
+    assert_eq!(record["generation"], 1);
+    assert_eq!(record["command"], serde_json::json!(["node", "server.js"]));
+    assert_eq!(record["to"], "app.test");
 
     for args in [
         vec!["register", "--skip-spawn", "--service-type", "bad", "--", "true"],
@@ -179,7 +188,8 @@ fn register_force_and_conflicts_update_generation_and_unregister_removes() {
     let uid = first["uid"].as_str().expect("uid").to_owned();
     let sites = env.run_json(&["sites", "--json"]);
     let first_row = sites.as_array().expect("array").first().expect("row").clone();
-    assert_eq!(first_row["generation"], 1);
+    assert_eq!(env.record(&uid)["generation"], 1);
+    assert_eq!(first_row["uid"], uid.as_str());
     let error = env.run_fail(&[
         "register",
         "--skip-spawn",
@@ -209,8 +219,10 @@ fn register_force_and_conflicts_update_generation_and_unregister_removes() {
     let sites = env.run_json(&["sites", "--json"]);
     let updated_row = sites.as_array().expect("array").first().expect("row").clone();
     assert_eq!(updated_row["uid"], uid);
-    assert_eq!(updated_row["generation"], 2);
-    assert_eq!(updated_row["command"], serde_json::json!(["sleep", "20"]));
+    // `generation`/`command` are registry fields, not part of the projection.
+    let record = env.record(&uid);
+    assert_eq!(record["generation"], 2);
+    assert_eq!(record["command"], serde_json::json!(["sleep", "20"]));
 
     let sites = env.run_json(&["sites", "--json"]);
     assert_eq!(sites.as_array().expect("array").len(), 1);
@@ -245,14 +257,18 @@ fn register_static_from_and_listener_options() {
         "--clean-urls",
         "--change-origin",
     ]);
-    assert_eq!(output["state"], "active");
+    // Without a live runtime there is no public URL to publish.
+    assert_eq!(output["state"], Value::Null);
+    assert_eq!(output["publicUrl"], Value::Null);
     let sites = env.run_json(&["sites", "--json"]);
     let service = sites.as_array().expect("array").first().expect("row");
     assert_eq!(service["kind"], "static");
-    assert_eq!(service["from"], "http://127.0.0.1:9000");
-    assert_eq!(service["cleanUrls"], true);
-    assert_eq!(service["changeOrigin"], true);
     assert_eq!(service["to"], "static.test");
+    assert_eq!(service["upstream"], Value::Null, "upstream needs a live runtime");
+    let record = env.record(service["uid"].as_str().expect("uid"));
+    assert_eq!(record["from"], "http://127.0.0.1:9000");
+    assert_eq!(record["cleanUrls"], true);
+    assert_eq!(record["changeOrigin"], true);
     let error = env.run_fail(&[
         "register",
         "--skip-spawn",
@@ -309,7 +325,8 @@ fn register_config_batch_selects_refs_and_updates_existing_records() {
         .iter()
         .find(|row| row["cwd"].as_str().is_some_and(|cwd| cwd.ends_with("/a")))
         .expect("a");
-    assert_eq!(a["command"], serde_json::json!(["sh", "-c", "echo a"]));
+    let a_record = env.record(a["uid"].as_str().expect("uid"));
+    assert_eq!(a_record["command"], serde_json::json!(["sh", "-c", "echo a"]));
     assert_eq!(a["dependsOnSelector"][0]["selector"], "ref:b");
     let conflict = env.run_fail(&[
         "register",
@@ -336,7 +353,10 @@ fn register_config_batch_selects_refs_and_updates_existing_records() {
     let all_sites = env.run_json(&["sites", "--json"]);
     let all = all_sites.as_array().expect("all");
     assert_eq!(all.len(), 2, "no duplicates on re-register");
-    assert!(all.iter().all(|row| row["generation"] == 2), "{all_sites}");
+    for row in all {
+        let record = env.record(row["uid"].as_str().expect("uid"));
+        assert_eq!(record["generation"], 2, "{row}");
+    }
 }
 
 #[test]
@@ -366,9 +386,9 @@ fn register_config_cli_overlay_only_targets_explicit_ref() {
     let sites = sites.as_array().expect("sites");
     let web = sites.iter().find(|service| service["id"] == "web-id").expect("web");
     let db = sites.iter().find(|service| service["id"] == "db-id").expect("db");
-    assert_eq!(web["env"]["EXTRA"], "1");
+    assert_eq!(env.record(web["uid"].as_str().expect("uid"))["env"]["EXTRA"], "1");
     assert!(
-        db["env"].get("EXTRA").is_none(),
+        env.record(db["uid"].as_str().expect("uid"))["env"].get("EXTRA").is_none(),
         "CLI env must not leak into transitive local-ref dependencies: {db}"
     );
     let error = env.run_fail(&[
@@ -530,7 +550,11 @@ fn config_batch_expands_cross_file_refs_and_projects_dependency_env() {
     assert_eq!(web["dependsOn"].as_array().expect("dependsOn").len(), 1, "{web}");
     assert_eq!(web["dependsOn"][0]["alias"], "db");
     assert_eq!(web["dependsOn"][0]["uid"], db["uid"]);
-    assert_eq!(web["dependsOn"][0]["state"], "sleeping");
+    // `dependsOn` edges are resolved against the runtime view: a target that
+    // exists but is not running publishes null, and only a missing target is
+    // reported as `pending`.
+    assert_eq!(web["dependsOn"][0]["state"], Value::Null);
+    let web_record = env.record(web["uid"].as_str().expect("uid"));
     assert_eq!(web["envResolved"]["injected"]["DB_URL"], "http://127.0.0.1:3999");
     assert!(
         web["envResolved"]["unset"]
@@ -538,7 +562,7 @@ fn config_batch_expands_cross_file_refs_and_projects_dependency_env() {
             .expect("unset")
             .iter()
             .any(|key| key == "OPTIONAL_NOTE"),
-        "{web}"
+        "{web_record}"
     );
 
     let error = env.run_fail(&[

@@ -13,4 +13,5 @@ mod port_discovery;
 pub mod proxy;
 pub mod registry_store;
 pub mod runtime;
+mod systemd_status;
 pub mod tls;

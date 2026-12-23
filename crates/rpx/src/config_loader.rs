@@ -191,8 +191,9 @@ pub(crate) fn load_project_config(path: &Path) -> Result<LoadedProjectConfig> {
         bail!("config file not found: {}", path.display());
     }
     let value = parse_config_value(path)?;
-    let config = parse_project_config(&value)
-        .with_context(|| format!("invalid project config in {}", path.display()))?;
+    // The baseline surfaces the validator message verbatim; the path is already
+    // in the message that identifies the config the caller asked about.
+    let config = parse_project_config(&value)?;
     let cwd_base = path.parent().unwrap_or_else(|| Path::new("."));
     let realpath = |target: &Path| {
         std::fs::canonicalize(target)

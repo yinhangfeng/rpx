@@ -45,6 +45,14 @@ impl TempEnv {
         self.rpx_dir().join("registry.d")
     }
 
+    /// The persisted record, which keeps the fields the `sites` projection drops.
+    pub fn record(&self, uid: &str) -> serde_json::Value {
+        let path = self.registry_dir().join(format!("{uid}.json"));
+        let raw =
+            std::fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+        serde_json::from_slice(&raw).expect("record json")
+    }
+
     pub fn ssl_dir(&self) -> PathBuf {
         self.root().join("ssl")
     }

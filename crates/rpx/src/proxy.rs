@@ -277,8 +277,9 @@ async fn handle_request(
     // the baseline starting splash (or the boot-mode dashboard panel) instead of
     // hanging until the child is ready. API services keep the synchronous
     // wait-for-ready contract.
+    // A fixed `upstreamPort` only removes discovery; the boot still happens on
+    // demand, so it must not bypass the starting placeholder (RUNTIME-07).
     if record.kind == rpx_core::registry::RecordKind::Managed
-        && record.upstream_port.is_none()
         && record.service_type != Some(rpx_core::registry::ServiceType::Api)
     {
         let statuses = ctx.runtime.statuses().await;

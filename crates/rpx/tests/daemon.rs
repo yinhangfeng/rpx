@@ -147,6 +147,28 @@ fn control_exchange(
     result
 }
 
+/// Waits for a live `sites` row and returns its pid.
+fn wait_service_pid(env: &TempEnv, uid: &str) -> u64 {
+    let mut found = 0;
+    assert!(
+        wait_until(Duration::from_secs(8), || {
+            let sites = env.run_json(&["sites", "--json"]);
+            let pid = sites
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["uid"] == uid))
+                .filter(|row| row["state"] == "running")
+                .and_then(|row| row["pid"].as_u64());
+            if let Some(pid) = pid {
+                found = pid;
+                return true;
+            }
+            false
+        }),
+        "service {uid} never reported running"
+    );
+    found
+}
+
 #[test]
 fn daemon_lifecycle_dashboard_proxy_logs_ps_and_restart() {
     let env = TempEnv::new();
@@ -245,8 +267,11 @@ fn daemon_lifecycle_dashboard_proxy_logs_ps_and_restart() {
 
     let started = env.run_json(&["start", "--id", "web", "--json"]);
     assert_eq!(started["ok"], true);
-    assert_eq!(started["state"], "running");
-    let running_pid = started["pid"].as_u64().expect("service pid");
+    // `start` echoes the state it saw before the control request, like the
+    // baseline's manage path; the live state is only in `sites`.
+    assert_eq!(started["state"], "sleeping", "{started}");
+    assert_eq!(started["pid"], Value::Null, "{started}");
+    let running_pid = wait_service_pid(&env, &web_uid);
     assert!(running_pid > 0);
     assert!(wait_port(listen_port, Duration::from_secs(3)));
     let proxied = get(listen_port, "/");
@@ -256,7 +281,9 @@ fn daemon_lifecycle_dashboard_proxy_logs_ps_and_restart() {
     let running_sites = env.run_json(&["sites", "--running", "--json"]);
     assert_eq!(running_sites.as_array().expect("running").len(), 1);
     assert_eq!(running_sites[0]["uid"], web_uid);
-    assert_eq!(running_sites[0]["localUrl"], format!("http://127.0.0.1:{listen_port}"));
+    assert_eq!(running_sites[0]["publicUrl"], format!("http://127.0.0.1:{listen_port}"));
+    // A loopback bind is already its own local URL, so nothing is published twice.
+    assert_eq!(running_sites[0]["localUrl"], Value::Null);
 
     let daemon_ps = env.run_json(&["ps", "--json"]);
     assert_eq!(daemon_ps["rootPid"], pid);
@@ -276,11 +303,12 @@ fn daemon_lifecycle_dashboard_proxy_logs_ps_and_restart() {
     assert!(String::from_utf8_lossy(&logs.stdout).contains("GET /"));
 
     let stopped = env.run_json(&["stop", "--id", "web", "--json"]);
-    assert_eq!(stopped["state"], "sleeping");
-    assert_eq!(stopped["pid"], Value::Null);
+    // Manage verbs echo the pre-action view, exactly like the baseline.
+    assert_eq!(stopped["state"], "running", "{stopped}");
+    assert_eq!(stopped["pid"].as_u64(), Some(running_pid), "{stopped}");
     let restarted = env.run_json(&["restart", "--id", "web", "--json"]);
-    assert_eq!(restarted["state"], "running");
-    let restarted_pid = restarted["pid"].as_u64().expect("pid");
+    assert_eq!(restarted["ok"], true, "{restarted}");
+    let restarted_pid = wait_service_pid(&env, &web_uid);
     assert!(restarted_pid > 0 && restarted_pid != running_pid);
     assert!(wait_until(Duration::from_secs(3), || get(listen_port, "/").status == 200));
 
@@ -350,10 +378,12 @@ fn max_auto_start_cap_returns_503_until_a_service_stops() {
             "127.0.0.1",
             "--listen-port",
             &listen_port.to_string(),
+            "--upstream-port",
+            &free_port().to_string(),
             "--",
             "sh",
             "-c",
-            "python3 -m http.server \"$RPX_PORT\" --bind 127.0.0.1",
+            "python3 -m http.server \"$PORT\" --bind 127.0.0.1",
         ]);
         services.push((record["uid"].as_str().expect("uid").to_owned(), listen_port));
     }
@@ -377,7 +407,16 @@ fn max_auto_start_cap_returns_503_until_a_service_stops() {
     assert!(refused.text().contains("auto-start paused"));
 
     let stopped = env.run_json(&["stop", "--id", "app-0", "--json"]);
-    assert_eq!(stopped["state"], "sleeping");
+    // `stop` echoes the state it saw before the control request.
+    assert_eq!(stopped["state"], "running", "{stopped}");
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            env.run_json(&["sites", "--json"]).as_array().is_some_and(|rows| {
+                rows.iter().any(|row| row["id"] == "app-0" && row["state"] == "sleeping")
+            })
+        }),
+        "app-0 should be sleeping after stop"
+    );
     assert!(wait_until(Duration::from_secs(8), || get(services[2].1, "/").status == 200));
     env.run_ok(&["daemon:stop"]);
 }
@@ -415,7 +454,8 @@ fn daemon_idle_sleep_status_and_dashboard_json_offline_fallback() {
     assert!(wait_port(dashboard_port, Duration::from_secs(5)));
 
     let started = env.run_json(&["start", "--id", "idle", "--json"]);
-    assert_eq!(started["state"], "running");
+    assert_eq!(started["state"], "sleeping", "{started}");
+
     let slept = wait_until(Duration::from_secs(6), || {
         let sites = env.run_json(&["sites", "--json"]);
         sites
@@ -851,7 +891,9 @@ fn daemon_dedicated_static_auth_dashboard_panel_and_https_listener() {
 
     let inspect = env.run_json(&["inspect", "--id", "static-site", "--json"]);
     assert_eq!(inspect["services"][0]["uid"], http_uid);
-    assert_eq!(inspect["services"][0]["localUrl"], format!("http://127.0.0.1:{http_port}"));
+    assert_eq!(inspect["services"][0]["publicUrl"], format!("http://127.0.0.1:{http_port}"));
+    // A listener already bound to loopback is its own URL; nothing to repeat.
+    assert_eq!(inspect["services"][0]["localUrl"], Value::Null);
     env.run_ok(&["daemon:stop"]);
 }
 
@@ -1348,6 +1390,8 @@ fn default_auto_dashboard_serves_http_https_and_auto_listener_loopback_alias() {
         "auto",
         "--listen-port-start",
         &listener_start,
+        "--upstream-port",
+        &free_port().to_string(),
         "--",
         "sh",
         "-c",
@@ -1553,9 +1597,15 @@ fn config_start_resolves_auto_listener_dependency_before_rendering_env() {
     let web_dir = env.root().join("web");
     std::fs::create_dir_all(&api_dir).expect("api dir");
     std::fs::create_dir_all(&web_dir).expect("web dir");
+    // Both sites pin their upstream port: only a fixed port is exported as
+    // `PORT`, exactly like the baseline's route `portEnv` handling.
+    let api_upstream = free_port();
+    let web_upstream = free_port();
     std::fs::write(
         env.root().join("batch.yaml"),
-        "sites:\n  - ref: api\n    id: api-id\n    cwd: ./api\n    command: 'python3 -m http.server \"$PORT\" --bind 127.0.0.1'\n    listen:\n      protocol: http\n      address: 127.0.0.1\n      port: auto\n  - ref: web\n    id: web-id\n    cwd: ./web\n    command: 'printf \"%s\" \"$API_URL\" > child-env.txt; exec python3 -m http.server \"$PORT\" --bind 127.0.0.1'\n    dependsOn: [ref:api]\n    env:\n      API_URL: \"${api.url}\"\n",
+        format!(
+            "sites:\n  - ref: api\n    id: api-id\n    cwd: ./api\n    upstreamPort: {api_upstream}\n    command: 'python3 -m http.server \"$PORT\" --bind 127.0.0.1'\n    listen:\n      protocol: http\n      address: 127.0.0.1\n      port: auto\n  - ref: web\n    id: web-id\n    cwd: ./web\n    upstreamPort: {web_upstream}\n    command: 'printf \"%s\" \"$API_URL\" > child-env.txt; exec python3 -m http.server \"$PORT\" --bind 127.0.0.1'\n    dependsOn: [ref:api]\n    env:\n      API_URL: \"${{api.url}}\"\n"
+        ),
     )
     .expect("config");
     let output = env.run_ok(&[
@@ -1623,6 +1673,8 @@ fn auto_listener_reallocates_stale_persisted_port_on_restart() {
         "127.0.0.1",
         "--listen-port-start",
         &listener_start_text,
+        "--upstream-port",
+        &free_port().to_string(),
         "--",
         "python3",
         "-m",
@@ -1755,7 +1807,15 @@ fn dependency_templates_inject_url_and_remove_inherited_optional_variable() {
     let _cleanup = DaemonCleanup { env: &env };
 
     let started = env.run_json(&["start", "--id", "web", "--json"]);
-    assert_eq!(started["state"], "running", "{started}");
+    assert_eq!(started["state"], "sleeping", "{started}");
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            env.run_json(&["sites", "--json"]).as_array().is_some_and(|rows| {
+                rows.iter().any(|row| row["id"] == "web" && row["state"] == "running")
+            })
+        }),
+        "web should reach running"
+    );
     let sites = env.run_json(&["sites", "--json"]);
     let web_service =
         sites.as_array().expect("sites").iter().find(|row| row["id"] == "web").expect("web row");

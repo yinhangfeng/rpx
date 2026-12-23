@@ -1027,12 +1027,35 @@ impl Runtime {
             bail!("service {} cwd does not exist: {cwd}", latest.uid);
         }
         let fixed_upstream = latest.upstream_port;
-        let injected_port = self.allocate_port(fixed_upstream).await?;
+        let self_registers = latest.self_registers.unwrap_or(false);
+        let routes = record_route_plan(&latest);
+        // The baseline only guesses the upstream from the process tree when the
+        // definition comes from the registry, pins no port, does not register
+        // its own routes, and describes exactly one route.
+        let discovers_upstream = fixed_upstream.is_none() && !self_registers && routes.len() == 1;
+        let mut ports: Vec<(String, u16)> = Vec::new();
+        if !self_registers && !discovers_upstream {
+            for route in &routes {
+                if ports.iter().any(|(name, _)| *name == route.port_env) {
+                    continue;
+                }
+                let port = match fixed_upstream {
+                    Some(port) => port,
+                    None => self.pick_port(route.default_port).await?,
+                };
+                ports.push((route.port_env.clone(), port));
+            }
+        }
+        let injected_port = ports.first().map(|(_, port)| *port);
         let records = self.records_or_default();
         let mut env = HashMap::new();
-        env.insert("PORT".to_owned(), injected_port.to_string());
-        env.insert("RPX_PORT".to_owned(), injected_port.to_string());
-        env.insert("RPX_SERVICE_UID".to_owned(), latest.uid.clone());
+        for (name, port) in &ports {
+            env.insert(name.clone(), port.to_string());
+        }
+        let host =
+            latest.to.clone().or_else(|| latest.id.clone()).unwrap_or_else(|| latest.uid.clone());
+        env.insert("RPX_SITE_HOST".to_owned(), host.clone());
+        env.insert("RPX_SITE_URL".to_owned(), format!("https://{host}"));
         let mut unset_env = Vec::new();
         if let Some(extra) = &latest.env {
             let mut pre_rendered = BTreeMap::new();
@@ -1072,9 +1095,7 @@ impl Runtime {
         let deadline = Instant::now() + timeout;
         // Registry-launched commands often choose their own fixed port (Vite
         // defaults to 5173 and ignores PORT). Discover the real HTTP listener
-        // from the process tree while still injecting PORT/RPX_PORT for
-        // commands that honor it.
-        let discovers_upstream = fixed_upstream.is_none() && crate::port_discovery::supported();
+        // from the process tree instead of trusting the port we handed out.
         let mut ready_port: Option<u16> = None;
         let mut discovery_failure: Option<String> = None;
         let mut last_discovery_error: Option<String> = None;
@@ -1096,7 +1117,7 @@ impl Runtime {
                     break;
                 };
                 match crate::port_discovery::discover_child_http_ports(child_pid).await {
-                    Ok(ports) => match select_discovered_port(&ports, injected_port) {
+                    Ok(ports) => match select_discovered_port(&ports) {
                         Ok(Some(port)) => {
                             ready_port = Some(port);
                             break;
@@ -1111,8 +1132,10 @@ impl Runtime {
                         last_discovery_error = Some(error.to_string());
                     }
                 }
-            } else if tokio::net::TcpStream::connect(("127.0.0.1", injected_port)).await.is_ok() {
-                ready_port = Some(injected_port);
+            } else if let Some(injected) = injected_port
+                && tokio::net::TcpStream::connect(("127.0.0.1", injected)).await.is_ok()
+            {
+                ready_port = Some(injected);
                 break;
             }
             if Instant::now() >= deadline {
@@ -1127,27 +1150,22 @@ impl Runtime {
             }
             let tail = tail_file(&site_log, 20);
             let tail = if tail.is_empty() { String::new() } else { format!(":\n{tail}") };
+            let _ = tail;
             if let Some(error) = discovery_failure {
-                bail!("service {} upstream discovery failed: {error}{tail}", latest.uid);
+                bail!("upstream discovery failed: {error}");
             }
             if discovers_upstream {
+                let seconds = timeout.as_millis().div_ceil(1000);
                 let detail =
                     last_discovery_error.map_or_else(String::new, |error| format!(" ({error})"));
-                bail!(
-                    "service {} did not discover an HTTP listener within {}ms{detail}{tail}",
-                    latest.uid,
-                    timeout.as_millis()
-                );
+                bail!("did not discover an HTTP listener within {seconds}s{detail}");
             }
-            bail!(
-                "service {} did not listen on port {injected_port} within {}ms{tail}",
-                latest.uid,
-                timeout.as_millis()
-            );
+            let injected = injected_port.map_or_else(|| "none".to_owned(), |port| port.to_string());
+            bail!("did not listen on port {injected} within {}ms", timeout.as_millis());
         };
-        if port != injected_port {
+        if injected_port.is_some_and(|injected| port != injected) {
             self.log(format!(
-                "service {} discovered upstream port {port} (injected {injected_port})",
+                "service {} discovered upstream port {port} (injected {injected_port:?})",
                 latest.uid
             ));
         }
@@ -1219,36 +1237,58 @@ impl Runtime {
             .ok_or_else(|| anyhow::anyhow!("invalid upstream address {from:?}"))
     }
 
-    async fn allocate_port(&self, fixed: Option<u16>) -> Result<u16> {
-        if let Some(port) = fixed {
-            return Ok(port);
-        }
-        let start = self.listen_port_start;
-        for attempt in 0..200u16 {
-            let offset = self.port_cursor.fetch_add(1, Ordering::Relaxed);
-            let slot = u16::try_from(offset % 200).unwrap_or(0);
-            let candidate = start.saturating_add(slot).saturating_add(attempt);
-            let port = if candidate < 1024 { DEFAULT_PORT_SCAN_START } else { candidate };
-            if tokio::net::TcpListener::bind(("127.0.0.1", port)).await.is_ok() {
-                return Ok(port);
+    /// Scan upward from a route's `defaultPort` for a bindable port, the way
+    /// the baseline's `pickPort` does before it hands a port to a child.
+    async fn pick_port(&self, base: u16) -> Result<u16> {
+        let base = if base < 1024 { 3000 } else { base };
+        for offset in 0..200u16 {
+            let Some(candidate) = base.checked_add(offset) else {
+                break;
+            };
+            if tokio::net::TcpListener::bind(("127.0.0.1", candidate)).await.is_ok() {
+                return Ok(candidate);
             }
         }
-        // Fallback: OS-assigned ephemeral port probe.
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         Ok(listener.local_addr()?.port())
     }
 }
 
+/// One route template reduced to what spawning needs: the env name its port is
+/// exported as and the port to start scanning from.
+#[derive(Debug, Clone)]
+struct RoutePortPlan {
+    port_env: String,
+    default_port: u16,
+}
+
+fn record_route_plan(record: &PersistentServiceRecord) -> Vec<RoutePortPlan> {
+    let fallback = record.upstream_port.unwrap_or(3000);
+    match record.routes.as_deref() {
+        Some(routes) if !routes.is_empty() => routes
+            .iter()
+            .map(|route| RoutePortPlan {
+                port_env: route.get("portEnv").and_then(Value::as_str).unwrap_or("PORT").to_owned(),
+                default_port: route
+                    .get("defaultPort")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| u16::try_from(value).ok())
+                    .unwrap_or(fallback),
+            })
+            .collect(),
+        _ => vec![RoutePortPlan { port_env: "PORT".to_owned(), default_port: fallback }],
+    }
+}
+
 /// Pick the upstream port from child HTTP listeners.
 ///
-/// A single listener is authoritative. If several HTTP listeners are exposed
-/// and one is the injected `PORT`, prefer it; otherwise surface an actionable
-/// error instead of guessing, matching the TS supervisor.
-fn select_discovered_port(ports: &[u16], injected_port: u16) -> Result<Option<u16>> {
+/// A single listener is authoritative; several listeners are ambiguous even if
+/// one of them happens to be the port we injected, so the baseline asks for an
+/// explicit `--upstream-port` instead of guessing.
+fn select_discovered_port(ports: &[u16]) -> Result<Option<u16>> {
     match ports {
         [] => Ok(None),
         [only] => Ok(Some(*only)),
-        many if many.contains(&injected_port) => Ok(Some(injected_port)),
         many => {
             let list = many.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
             bail!("multiple HTTP ports found ({list}); provide --upstream-port")
@@ -1259,12 +1299,14 @@ fn select_discovered_port(ports: &[u16], injected_port: u16) -> Result<Option<u1
 fn render_env_template(
     value: &str,
     record: &PersistentServiceRecord,
-    allocated_port: u16,
+    allocated_port: Option<u16>,
 ) -> String {
     let mut out = value.to_owned();
-    out = out
-        .replace("${upstreamPort}", &allocated_port.to_string())
-        .replace("{{upstreamPort}}", &allocated_port.to_string());
+    if let Some(port) = allocated_port {
+        out = out
+            .replace("${upstreamPort}", &port.to_string())
+            .replace("{{upstreamPort}}", &port.to_string());
+    }
     out = out.replace("${uid}", &record.uid).replace("{{uid}}", &record.uid);
     if let Some(cwd) = record.cwd.as_deref() {
         out = out.replace("${cwd}", cwd).replace("{{cwd}}", cwd);
@@ -1673,13 +1715,18 @@ mod tests {
             render_env_template(
                 "p=${upstreamPort} q={{upstreamPort}} u=${uid} v={{uid}} c=${cwd} d={{cwd}} x=${unknown}",
                 &record,
-                8080
+                Some(8080)
             ),
             "p=8080 q=8080 u=u v=u c=/srv/app d=/srv/app x=${unknown}"
         );
         record.upstream_port = None;
         record.cwd = None;
-        assert_eq!(render_env_template("${upstreamPort} ${cwd}", &record, 8080), "8080 ${cwd}");
+        // Without an allocated port the token stays untouched rather than
+        // silently becoming 0.
+        assert_eq!(
+            render_env_template("${upstreamPort} ${cwd}", &record, None),
+            "${upstreamPort} ${cwd}"
+        );
     }
 
     #[test]
@@ -1849,11 +1896,14 @@ mod tests {
     }
 
     #[test]
-    fn select_discovered_port_prefers_injected_and_rejects_ambiguous_lists() {
-        assert_eq!(select_discovered_port(&[], 3000).expect("none"), None);
-        assert_eq!(select_discovered_port(&[5173], 3000).expect("single"), Some(5173));
-        assert_eq!(select_discovered_port(&[3000, 5173], 3000).expect("preferred"), Some(3000));
-        let error = select_discovered_port(&[5173, 5174], 3000).expect_err("ambiguous");
+    fn select_discovered_port_takes_a_single_listener_and_rejects_ambiguous_lists() {
+        assert_eq!(select_discovered_port(&[]).expect("none"), None);
+        assert_eq!(select_discovered_port(&[5173]).expect("single"), Some(5173));
+        // A list of listeners is ambiguous even when one of them is the port we
+        // handed to the child: the baseline asks for --upstream-port instead.
+        let error = select_discovered_port(&[3000, 5173]).expect_err("ambiguous");
+        assert!(error.to_string().contains("multiple HTTP ports found (3000, 5173)"));
+        let error = select_discovered_port(&[5173, 5174]).expect_err("ambiguous");
         assert!(error.to_string().contains("multiple HTTP ports found (5173, 5174)"));
     }
 
@@ -1886,11 +1936,16 @@ mod tests {
         let web_uid = "a".repeat(32);
         let mut record = record(&web_uid, "managed", "persistent");
         record.cwd = Some(dir.path().to_string_lossy().into_owned());
-        record.command =
-            Some(vec!["python3 -m http.server \"$RPX_PORT\" --bind 127.0.0.1".to_owned()]);
+        // A fixed upstream port is the only case where the child is told which
+        // port to use; the discovered path leaves the choice to the child.
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let fixed_port = reserved.local_addr().expect("addr").port();
+        drop(reserved);
+        record.upstream_port = Some(fixed_port);
+        record.command = Some(vec!["python3 -m http.server \"$PORT\" --bind 127.0.0.1".to_owned()]);
         write_registry_record(&runtime.registry_dir, &record).expect("write");
         let port = runtime.ensure_started(&record).await.expect("start");
-        assert!(port >= 1024);
+        assert_eq!(port, fixed_port);
         assert_eq!(runtime.ensure_started(&record).await.expect("reuse"), port);
         assert_eq!(runtime.upstream_port(&record).await.expect("port"), port);
         let status =
@@ -1926,8 +1981,10 @@ mod tests {
         let idle_uid = "b".repeat(32);
         let mut record = record(&idle_uid, "managed", "persistent");
         record.cwd = Some(dir.path().to_string_lossy().into_owned());
-        record.command =
-            Some(vec!["python3 -m http.server \"$RPX_PORT\" --bind 127.0.0.1".to_owned()]);
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        record.upstream_port = Some(reserved.local_addr().expect("addr").port());
+        drop(reserved);
+        record.command = Some(vec!["python3 -m http.server \"$PORT\" --bind 127.0.0.1".to_owned()]);
         record.idle_timeout_ms = Some(40);
         write_registry_record(&runtime.registry_dir, &record).expect("write");
         runtime.ensure_started(&record).await.expect("start");

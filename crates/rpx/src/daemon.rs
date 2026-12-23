@@ -1574,7 +1574,7 @@ async fn handle_control_request(
                     }
                     result
                 }
-                Err(error) => reject("lifecycle-failed", error.to_string()),
+                Err(error) => reject("service-operation-failed", error.to_string()),
             }
         }
         ControlAction::CreateEphemeral => {

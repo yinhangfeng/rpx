@@ -1624,13 +1624,26 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
                     .or_else(|| plan.written.iter().find(|record| record.uid == *uid).cloned());
                 if let Some(record) = record {
                     let action = if verb == "start" { "started" } else { "registered" };
-                    rows.push(command_json_row(
-                        verb,
-                        Some(action),
-                        &record,
-                        statuses.iter().find(|status| status.uid == record.uid),
-                        args.skip_spawn.then_some(true),
-                    ));
+                    let status = statuses.iter().find(|status| status.uid == record.uid);
+                    let (public_url, local_url) =
+                        if status.is_some() { view_urls(&record) } else { (None, None) };
+                    rows.push(
+                        CommandRow {
+                            verb,
+                            ok: true,
+                            action: Some(action),
+                            record: Some(&record),
+                            changed: None,
+                            public_url,
+                            local_url,
+                            skip_spawn: args.skip_spawn,
+                            state: status.map(|status| status.state.as_str()),
+                            pid: status.and_then(|status| status.pid),
+                            code: None,
+                            message: None,
+                        }
+                        .render(),
+                    );
                     output_records.push(record);
                 }
             } else if let Some(service) = ephemeral_services.get(&index) {
@@ -1649,11 +1662,14 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
         return Ok(());
     }
     let records = read_registry_records(&registry_dir)?;
+    // Only an explicit uid identifies the record being redefined: the baseline
+    // mints a fresh uid for anything else, so a repeated `--id`/`--to` is a
+    // claim conflict (resolved with `--force`) rather than a silent update.
     let selector_token = args
         .selector
         .as_deref()
-        .or(args.common.uid.as_deref())
-        .or_else(|| args.command.is_empty().then_some(args.common.id.as_deref()).flatten());
+        .filter(|token| rpx_core::registry::is_service_uid(token))
+        .or(args.common.uid.as_deref());
     let existing = if let Some(token) = selector_token {
         if args.force || args.command.is_empty() {
             records
@@ -1668,10 +1684,13 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
     };
 
     if args.command.is_empty() && args.from.is_none() {
-        let Some(existing) = existing else {
-            bail!("missing command; pass the service command after `--`");
-        };
-        if verb == "start" {
+        // `start <selector>` runs an existing definition; `register` without a
+        // definition has nothing to write.
+        if verb != "start" {
+            bail!("register requires a command after -- or --config");
+        }
+        let existing = resolve_selector(&records, args.selector.as_deref(), &args.common)?;
+        {
             let mut extra = Vec::new();
             if let Some(dir) = &args.common.rpx_dir {
                 extra.extend(["--rpx-dir".to_owned(), dir.to_string_lossy().into_owned()]);
@@ -1685,34 +1704,39 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
             if existing.to.is_some() {
                 ensure_shared_gateway_available(&state)?;
             }
+            // The baseline emits the state it saw *before* the control request.
+            let before = live_statuses(&rpx_dir);
             let request =
                 make_control(&state, "start", Some(&existing.uid), Some(existing.generation));
             let timeout = Duration::from_millis(state.startup_timeout_ms.unwrap_or(120_000) + 5000);
             let _ = send_control(&rpx_dir, &state, &request, timeout)?;
-            let statuses = live_statuses(&rpx_dir);
             let updated = read_registry_records(&registry_dir)
                 .ok()
                 .and_then(|records| records.into_iter().find(|record| record.uid == existing.uid))
                 .unwrap_or_else(|| existing.clone());
             if args.json {
-                let action = if verb == "start" { "started" } else { "registered" };
-                let row = command_json_row(
+                let status = before.iter().find(|status| status.uid == existing.uid);
+                let (public_url, local_url) =
+                    if status.is_some() { view_urls(&updated) } else { (None, None) };
+                let row = CommandRow {
                     verb,
-                    Some(action),
-                    &updated,
-                    statuses.iter().find(|status| status.uid == updated.uid),
-                    None,
-                );
+                    ok: true,
+                    action: Some("started"),
+                    record: Some(&updated),
+                    changed: None,
+                    public_url,
+                    local_url,
+                    skip_spawn: false,
+                    state: status.map(|status| status.state.as_str()),
+                    pid: status.and_then(|status| status.pid),
+                    code: None,
+                    message: None,
+                }
+                .render();
                 println!("{}", serde_json::to_string_pretty(&row)?);
             } else {
                 print_record_summary(&updated, true);
             }
-        } else if args.json {
-            let action = if verb == "register" { "registered" } else { "started" };
-            let row = command_json_row(verb, Some(action), &existing, None, None);
-            println!("{}", serde_json::to_string_pretty(&row)?);
-        } else {
-            print_record_summary(&existing, false);
         }
         return Ok(());
     }
@@ -1770,10 +1794,11 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
     record.command = if args.command.is_empty() { None } else { Some(args.command.clone()) };
     record.id = id;
     record.to = to;
-    record.service_type = Some(
+    // Static registrations carry no service type in the baseline.
+    record.service_type = args.from.is_none().then(|| {
         ServiceType::from_str(&service_type)
-            .unwrap_or_else(|_| ServiceType::Other(service_type.clone())),
-    );
+            .unwrap_or_else(|_| ServiceType::Other(service_type.clone()))
+    });
     record.env = env_map;
     record.idle_timeout_ms = Some(idle_timeout_ms);
     record.check_cwd_on_idle = check_cwd_on_idle;
@@ -1788,6 +1813,9 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
     if let Some(from) = &args.from {
         record.from = Some(from.clone());
         record.kind = RecordKind::Static;
+        record.cwd = None;
+        record.cwd_key = CwdKeyValue::Unset;
+        record.idle_timeout_ms = None;
     }
     record.listen = listen;
     record.pid = None;
@@ -1810,6 +1838,25 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
                 conflict_idx = Some(index);
                 break;
             }
+            if args.json {
+                let mut row = serde_json::Map::new();
+                row.insert("ok".to_owned(), json!(false));
+                row.insert("verb".to_owned(), json!(verb));
+                row.insert("uid".to_owned(), Value::Null);
+                row.insert("id".to_owned(), record.id.clone().map_or(Value::Null, Value::String));
+                row.insert("publicUrl".to_owned(), Value::Null);
+                row.insert("localUrl".to_owned(), Value::Null);
+                row.insert("state".to_owned(), Value::Null);
+                row.insert("pid".to_owned(), Value::Null);
+                if args.skip_spawn {
+                    row.insert("skipSpawn".to_owned(), json!(true));
+                }
+                row.insert("changedFields".to_owned(), Value::Null);
+                row.insert("code".to_owned(), json!("claim_conflict"));
+                row.insert("message".to_owned(), json!("claim_conflict"));
+                println!("{}", serde_json::to_string_pretty(&Value::Object(row))?);
+                std::process::exit(1);
+            }
             bail!(
                 "service conflicts with existing registration {} (id={:?}, to={:?}); pass --force to update it",
                 candidate.uid,
@@ -1818,6 +1865,9 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
             );
         }
     }
+    // The record this definition replaces (if any), so the reported change set
+    // is relative to the definition it overwrites.
+    let mut previous = existing.clone();
     if let Some(index) = existing_idx {
         record.generation = current_records[index].generation + 1;
         record.created_at.clone_from(&current_records[index].created_at);
@@ -1825,6 +1875,7 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
         record.uid.clone_from(&current_records[index].uid);
         record.generation = current_records[index].generation + 1;
         record.created_at.clone_from(&current_records[index].created_at);
+        previous = Some(current_records[index].clone());
     } else {
         record.generation = 1;
         record.created_at = now_iso();
@@ -1884,14 +1935,28 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
     }
     if args.json {
         let action = if verb == "register" { "registered" } else { "started" };
-        let skip_spawn = args.skip_spawn.then_some(true);
-        let row = command_json_row(
+        let status = output_statuses.iter().find(|status| status.uid == output_record.uid);
+        let (public_url, local_url) = if args.skip_spawn {
+            (None, None)
+        } else {
+            let (public_url, local_url) = view_urls(&output_record);
+            (public_url, if status.is_some() { local_url } else { None })
+        };
+        let row = CommandRow {
             verb,
-            Some(action),
-            &output_record,
-            output_statuses.iter().find(|status| status.uid == output_record.uid),
-            skip_spawn,
-        );
+            ok: true,
+            action: Some(action),
+            record: Some(&output_record),
+            changed: Some(changed_fields(previous.as_ref(), &output_record)),
+            public_url,
+            local_url,
+            skip_spawn: args.skip_spawn,
+            state: status.map(|status| status.state.as_str()),
+            pid: status.and_then(|status| status.pid),
+            code: None,
+            message: None,
+        }
+        .render();
         println!("{}", serde_json::to_string_pretty(&row)?);
     } else {
         print_record_summary(&output_record, verb == "start");
@@ -1927,92 +1992,338 @@ fn print_record_summary(record: &PersistentServiceRecord, started: bool) {
     println!("{state} {uid}  {}  →  {target}", record.cwd.as_deref().unwrap_or("-"));
 }
 
-fn service_to_row(
+/// Why the live runtime projection is missing, or `None` when it is available.
+fn runtime_unavailable(rpx_dir: &Path) -> Option<String> {
+    let live =
+        read_daemon_state(rpx_dir).is_some_and(|state| state.on_demand && is_pid_alive(state.pid));
+    (!live).then(|| "daemon is offline or does not support service status".to_owned())
+}
+
+/// The baseline warns on stderr instead of dropping ephemeral services silently.
+fn warn_runtime_unavailable(rpx_dir: &Path) {
+    if let Some(reason) = runtime_unavailable(rpx_dir) {
+        eprintln!("warning: runtime unavailable; ephemeral services omitted ({reason})");
+    }
+}
+
+fn listener_protocol(listener: &ListenerConfig) -> &str {
+    listener.protocol.as_ref().map_or("https", ListenerProtocol::as_str)
+}
+
+/// `publicUrl`/`localUrl` for a service view, following the baseline rules:
+/// a hostname wins, a loopback listener has no separate local URL, and a
+/// wildcard bind advertises `localhost`.
+fn view_urls(record: &PersistentServiceRecord) -> (Option<String>, Option<String>) {
+    if let Some(host) = record.to.as_deref().filter(|host| !host.is_empty()) {
+        return (Some(format!("https://{host}")), None);
+    }
+    let Some(ListenValue::Listener(listener)) = &record.listen else {
+        return (None, None);
+    };
+    let public = match (listener.resolved_address.as_deref(), listener.resolved_port) {
+        (Some(address), Some(port)) if !address.is_empty() => {
+            Some(format!("{}://{address}:{port}", listener_protocol(listener)))
+        }
+        _ => None,
+    };
+    let local = local_url(listener);
+    (public, local)
+}
+
+fn local_url(listener: &ListenerConfig) -> Option<String> {
+    if matches!(&listener.port, Some(Value::String(value)) if value == "upstream") {
+        return None;
+    }
+    let address = listener.resolved_address.as_deref().filter(|value| !value.is_empty())?;
+    let port = listener.resolved_port?;
+    if crate::net::is_loopback_bind(address) {
+        return None;
+    }
+    if let Some(local) = listener.local_address.as_deref().filter(|value| !value.is_empty()) {
+        return Some(if local == "::1" {
+            format!("http://[::1]:{port}")
+        } else {
+            format!("http://localhost:{port}")
+        });
+    }
+    if crate::net::is_wildcard_bind(address) {
+        return Some(format!("{}://localhost:{port}", listener_protocol(listener)));
+    }
+    None
+}
+
+/// Dependency edges resolved against the same snapshot, so a caller can see
+/// which checkout an alias points at and whether that target still exists.
+fn dependency_edges(
+    record: &PersistentServiceRecord,
+    records: &[PersistentServiceRecord],
+    statuses: &[runtime::ServiceStatus],
+) -> Value {
+    let Some(edges) = record.depends_on.as_deref() else {
+        return Value::Null;
+    };
+    let rows: Vec<Value> = edges
+        .iter()
+        .filter_map(|edge| {
+            let uid = edge.get("uid")?.as_str()?;
+            let target = records.iter().find(|item| item.uid == uid);
+            let state = match target {
+                None => json!("pending"),
+                Some(target) => statuses
+                    .iter()
+                    .find(|status| status.uid == target.uid)
+                    .map_or(Value::Null, |status| {
+                        let value = status.state.as_str();
+                        json!(if value == "ready" { "running" } else { value })
+                    }),
+            };
+            Some(json!({
+                "alias": edge.get("alias").cloned().unwrap_or(Value::Null),
+                "uid": uid,
+                "state": state,
+                "cwd": target.and_then(|target| target.cwd.clone()).map_or(Value::Null, Value::String),
+                "cwdKey": target
+                    .and_then(|target| serde_json::to_value(&target.cwd_key).ok())
+                    .unwrap_or(Value::Null),
+            }))
+        })
+        .collect();
+    if rows.is_empty() { Value::Null } else { Value::Array(rows) }
+}
+
+/// `listen` with the runtime-resolved fields stripped, for a service that has no
+/// live projection.
+fn projected_listen(record: &PersistentServiceRecord, live: bool) -> Value {
+    match &record.listen {
+        None => Value::Null,
+        Some(ListenValue::Disabled(disabled)) => json!(disabled),
+        Some(ListenValue::Listener(listener)) => {
+            let mut value = serde_json::to_value(listener).unwrap_or(Value::Null);
+            if !live && let Some(object) = value.as_object_mut() {
+                object.remove("resolvedAddress");
+                object.remove("resolvedPort");
+                object.remove("localAddress");
+            }
+            value
+        }
+    }
+}
+
+/// One `sites --json` row: the durable record plus the daemon projection, with
+/// the same field semantics as the baseline's `serviceRows`.
+fn service_row(
     record: &PersistentServiceRecord,
     status: Option<&runtime::ServiceStatus>,
     records: &[PersistentServiceRecord],
+    statuses: &[runtime::ServiceStatus],
 ) -> Value {
-    let mut value = serde_json::to_value(record).unwrap_or_else(|_| json!({}));
-    if let Some(object) = value.as_object_mut() {
-        let state = status.map_or_else(
-            || {
-                if record.kind == RecordKind::Static {
-                    "active"
-                } else if record.persistence == Persistence::Ephemeral {
-                    "stopped"
-                } else {
-                    "sleeping"
-                }
-            },
-            |status| status.state.as_str(),
-        );
-        object.insert("state".to_owned(), Value::String(state.to_owned()));
-        object.insert(
-            "pid".to_owned(),
-            status.and_then(|s| s.pid).map_or(Value::Null, |pid| json!(pid)),
-        );
-        object.insert(
-            "activeConnections".to_owned(),
-            json!(status.map_or(0, |status| status.active_connections)),
-        );
-        let (public_url, local_url) = runtime::record_urls(record);
-        object.insert("publicUrl".to_owned(), public_url.map_or(Value::Null, Value::String));
-        object.insert("localUrl".to_owned(), local_url.map_or(Value::Null, Value::String));
-        object.insert("dependsOn".to_owned(), runtime::dependency_projection(record, records));
-        object.insert(
-            "envResolved".to_owned(),
-            if records.is_empty() {
-                Value::Null
-            } else {
-                crate::dependency::project_dependency_env(record, records).unwrap_or(Value::Null)
-            },
-        );
-    }
-    value
-}
-
-/// Flat `CommandJson` row for a single-service command (`start`/`register`/
-/// `stop`/`restart`/`unregister`), matching the TS baseline envelope.
-fn command_json_row(
-    verb: &str,
-    action: Option<&str>,
-    record: &PersistentServiceRecord,
-    status: Option<&runtime::ServiceStatus>,
-    skip_spawn: Option<bool>,
-) -> Value {
-    let (public_url, local_url) = runtime::record_urls(record);
-    let state = status.map_or_else(
-        || {
-            if record.kind == RecordKind::Static {
-                "active"
-            } else if record.persistence == Persistence::Ephemeral {
-                "stopped"
-            } else {
-                "sleeping"
-            }
+    let live = status.is_some();
+    let (public_url, local_url) = if live { view_urls(record) } else { (None, None) };
+    let state = status.map_or(Value::Null, |status| {
+        let value = status.state.as_str();
+        json!(if value == "ready" { "running" } else { value })
+    });
+    json!({
+        "uid": record.uid,
+        "id": record.id.clone().map_or(Value::Null, Value::String),
+        "cwdKey": serde_json::to_value(&record.cwd_key).unwrap_or(Value::Null),
+        "kind": record.kind,
+        "persistence": record.persistence,
+        "state": state,
+        "cwd": record.cwd.clone().map_or(Value::Null, Value::String),
+        "to": record.to.clone().map_or(Value::Null, Value::String),
+        "listen": projected_listen(record, live),
+        "dependsOn": dependency_edges(record, records, statuses),
+        "dependsOnSelector": record.depends_on_selector.clone().map_or(Value::Null, Value::Array),
+        "envResolved": if records.is_empty() {
+            Value::Null
+        } else {
+            crate::dependency::project_dependency_env(record, records).unwrap_or(Value::Null)
         },
-        |status| status.state.as_str(),
-    );
-    let pid = status.and_then(|status| status.pid);
-    let mut row = serde_json::Map::new();
-    row.insert("ok".to_owned(), json!(true));
-    row.insert("verb".to_owned(), json!(verb));
-    if let Some(action) = action {
-        row.insert("action".to_owned(), json!(action));
-    }
-    row.insert("uid".to_owned(), json!(record.uid));
-    row.insert("id".to_owned(), record.id.clone().map_or(Value::Null, Value::String));
-    row.insert("publicUrl".to_owned(), public_url.map_or(Value::Null, Value::String));
-    row.insert("localUrl".to_owned(), local_url.map_or(Value::Null, Value::String));
-    row.insert("state".to_owned(), json!(state));
-    row.insert("pid".to_owned(), pid.map_or(Value::Null, |pid| json!(pid)));
-    if let Some(skip) = skip_spawn {
-        row.insert("skipSpawn".to_owned(), json!(skip));
-    }
-    Value::Object(row)
+        "upstream": if live { record.from.clone().map_or(Value::Null, Value::String) } else { Value::Null },
+        "publicUrl": public_url.map_or(Value::Null, Value::String),
+        "localUrl": local_url.map_or(Value::Null, Value::String),
+        "pid": if live {
+            status.and_then(|status| status.pid).or(record.pid).map_or(Value::Null, |pid| json!(pid))
+        } else {
+            Value::Null
+        },
+        "idleTimeoutMs": record.idle_timeout_ms.map_or(Value::Null, |value| json!(value)),
+        "activeConnections": status.map_or(Value::Null, |status| json!(status.active_connections)),
+    })
 }
 
-/// Flat `CommandJson` row for a rejected definition or managed action.
+/// The stable per-service record of the inspect contract: a subset of the
+/// `sites --json` row so both commands can never disagree.
+fn inspect_row(row: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for key in [
+        "uid",
+        "id",
+        "cwd",
+        "cwdKey",
+        "kind",
+        "persistence",
+        "state",
+        "to",
+        "publicUrl",
+        "localUrl",
+        "pid",
+        "idleTimeoutMs",
+        "activeConnections",
+    ] {
+        out.insert(key.to_owned(), row.get(key).cloned().unwrap_or(Value::Null));
+    }
+    Value::Object(out)
+}
+
+/// Fields the baseline diffs to decide whether a definition changed.
+const CHANGED_FIELDS: [&str; 25] = [
+    "kind",
+    "serviceType",
+    "id",
+    "to",
+    "from",
+    "path",
+    "pathRewrites",
+    "cleanUrls",
+    "changeOrigin",
+    "imgx",
+    "static",
+    "auth",
+    "loadBalancer",
+    "cwd",
+    "cwdKey",
+    "command",
+    "env",
+    "idleTimeoutMs",
+    "checkCwdOnIdle",
+    "upstreamPort",
+    "routes",
+    "selfRegisters",
+    "listen",
+    "dependsOn",
+    "dependsOnSelector",
+];
+
+/// One comparable definition field, with the baseline's normalization applied:
+/// `from` is meaningless for managed records, `listen` drops the resolved
+/// runtime fields, and dependency edges compare as sets.
+fn comparable_field(record: &PersistentServiceRecord, field: &str) -> Option<Value> {
+    let serialized = serde_json::to_value(record).ok()?;
+    let mut value = serialized.get(field)?.clone();
+    match field {
+        "from" if record.kind == RecordKind::Managed => return None,
+        "listen" => {
+            if let Some(object) = value.as_object_mut() {
+                object.remove("resolvedAddress");
+                object.remove("resolvedPort");
+                object.remove("localAddress");
+            }
+        }
+        "dependsOn" => {
+            if let Some(edges) = value.as_array_mut() {
+                edges.sort_by_key(|edge| {
+                    (
+                        edge.get("uid").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                        edge.get("alias").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                    )
+                });
+            }
+        }
+        "dependsOnSelector" => {
+            if let Some(selectors) = value.as_array_mut() {
+                selectors.sort_by_key(|entry| {
+                    (
+                        entry
+                            .get("selector")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        entry.get("alias").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                    )
+                });
+            }
+        }
+        _ => {}
+    }
+    Some(value)
+}
+
+/// Definition fields that differ from `previous`. A missing key reads as
+/// "unset", so a fresh definition reports exactly the fields it populated.
+fn changed_fields(
+    previous: Option<&PersistentServiceRecord>,
+    current: &PersistentServiceRecord,
+) -> Vec<String> {
+    CHANGED_FIELDS
+        .iter()
+        .filter(|field| {
+            comparable_field(current, field)
+                != previous.and_then(|record| comparable_field(record, field))
+        })
+        .map(|field| (*field).to_owned())
+        .collect()
+}
+
+/// The `CommandJson` envelope the baseline prints for start/register/stop/
+/// restart/unregister, in both its success and in-band failure shapes.
+struct CommandRow<'a> {
+    verb: &'a str,
+    ok: bool,
+    action: Option<&'a str>,
+    record: Option<&'a PersistentServiceRecord>,
+    /// `changedFields` exists only on definition rows; manage rows omit it.
+    changed: Option<Vec<String>>,
+    public_url: Option<String>,
+    local_url: Option<String>,
+    /// Only emitted when true, matching the baseline's `opts.skipSpawn || undefined`.
+    skip_spawn: bool,
+    state: Option<&'a str>,
+    pid: Option<u32>,
+    code: Option<&'a str>,
+    message: Option<&'a str>,
+}
+
+impl CommandRow<'_> {
+    fn render(&self) -> Value {
+        let mut row = serde_json::Map::new();
+        row.insert("ok".to_owned(), json!(self.ok));
+        row.insert("verb".to_owned(), json!(self.verb));
+        if let Some(action) = self.action {
+            row.insert("action".to_owned(), json!(action));
+        }
+        row.insert("uid".to_owned(), self.record.map_or(Value::Null, |record| json!(record.uid)));
+        row.insert(
+            "id".to_owned(),
+            self.record.and_then(|record| record.id.clone()).map_or(Value::Null, Value::String),
+        );
+        row.insert(
+            "publicUrl".to_owned(),
+            self.public_url.clone().map_or(Value::Null, Value::String),
+        );
+        row.insert(
+            "localUrl".to_owned(),
+            self.local_url.clone().map_or(Value::Null, Value::String),
+        );
+        row.insert("state".to_owned(), self.state.map_or(Value::Null, |state| json!(state)));
+        row.insert("pid".to_owned(), self.pid.map_or(Value::Null, |pid| json!(pid)));
+        if self.skip_spawn {
+            row.insert("skipSpawn".to_owned(), json!(true));
+        }
+        if let Some(fields) = &self.changed {
+            row.insert("changedFields".to_owned(), json!(fields));
+        }
+        row.insert("code".to_owned(), self.code.map_or(Value::Null, |code| json!(code)));
+        if let Some(message) = self.message {
+            row.insert("message".to_owned(), json!(message));
+        }
+        Value::Object(row)
+    }
+}
+
+/// The pre-dispatch failure envelope: the baseline prints it from its top-level
+/// handler before any service row exists.
 fn failed_command_row(verb: &str, uid: Option<&str>, code: Option<&str>, message: &str) -> Value {
     let mut row = serde_json::Map::new();
     row.insert("ok".to_owned(), json!(false));
@@ -2062,10 +2373,12 @@ fn resolve_selector(
     bail!("a service selector is required (uid, id, hostname, port, cwd, or positional token)")
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_manage(verb: &str, args: &ManageArgs) -> Result<()> {
     let (rpx_dir, registry_dir) =
         paths_for(args.common.rpx_dir.as_ref(), args.common.registry_dir.as_ref());
     let records = read_registry_records(&registry_dir)?;
+    warn_runtime_unavailable(&rpx_dir);
     let record = resolve_selector(&records, args.selector.as_deref(), &args.common)?;
     match verb {
         "unregister" => {
@@ -2105,7 +2418,21 @@ fn run_manage(verb: &str, args: &ManageArgs) -> Result<()> {
             remove_registry_record(&registry_dir, &record.uid)?;
             drop(lock);
             if args.json {
-                let row = command_json_row(verb, Some("unregistered"), &record, None, None);
+                let row = CommandRow {
+                    verb,
+                    ok: true,
+                    action: Some("unregistered"),
+                    record: Some(&record),
+                    changed: None,
+                    public_url: None,
+                    local_url: None,
+                    skip_spawn: false,
+                    state: None,
+                    pid: None,
+                    code: None,
+                    message: None,
+                }
+                .render();
                 println!("{}", serde_json::to_string_pretty(&row)?);
             } else {
                 println!("unregistered {}", service_label(&record));
@@ -2121,10 +2448,10 @@ fn run_manage(verb: &str, args: &ManageArgs) -> Result<()> {
                     "daemon does not support service control; restart it with `rpx daemon:stop && rpx daemon:start`"
                 );
             }
+            let before = live_statuses(&rpx_dir);
             let request = make_control(&state, verb, Some(&record.uid), Some(record.generation));
             let timeout = Duration::from_millis(state.startup_timeout_ms.unwrap_or(120_000) + 5000);
             let _ = send_control(&rpx_dir, &state, &request, timeout)?;
-            let statuses = live_statuses(&rpx_dir);
             let current_records =
                 read_registry_records(&registry_dir).unwrap_or_else(|_| records.clone());
             let updated = current_records
@@ -2134,13 +2461,24 @@ fn run_manage(verb: &str, args: &ManageArgs) -> Result<()> {
                 .unwrap_or_else(|| record.clone());
             if args.json {
                 let action = if verb == "stop" { "stopped" } else { "restarted" };
-                let row = command_json_row(
+                let status = before.iter().find(|status| status.uid == record.uid);
+                let (public_url, local_url) =
+                    if status.is_some() { view_urls(&updated) } else { (None, None) };
+                let row = CommandRow {
                     verb,
-                    Some(action),
-                    &updated,
-                    statuses.iter().find(|status| status.uid == updated.uid),
-                    None,
-                );
+                    ok: true,
+                    action: Some(action),
+                    record: Some(&updated),
+                    changed: None,
+                    public_url,
+                    local_url,
+                    skip_spawn: false,
+                    state: status.map(|status| status.state.as_str()),
+                    pid: status.and_then(|status| status.pid),
+                    code: None,
+                    message: None,
+                }
+                .render();
                 println!("{}", serde_json::to_string_pretty(&row)?);
             } else {
                 let verb_word = if verb == "stop" { "stopped" } else { "restarted" };
@@ -2274,6 +2612,7 @@ fn run_sites(args: &SitesArgs) -> Result<()> {
     }
     let records = read_registry_records(&registry_dir)?;
     let statuses = live_statuses(&rpx_dir);
+    warn_runtime_unavailable(&rpx_dir);
     let selected = if args.selector.is_some()
         || args.common.uid.is_some()
         || args.common.id.is_some()
@@ -2288,13 +2627,16 @@ fn run_sites(args: &SitesArgs) -> Result<()> {
     };
     let list: Vec<&PersistentServiceRecord> =
         selected.as_ref().map_or_else(|| records.iter().collect(), |selected| vec![selected]);
+    let mut list = list;
+    list.sort_by(|left, right| left.uid.cmp(&right.uid));
     let rows: Vec<Value> = list
         .iter()
         .map(|record| {
-            service_to_row(
+            service_row(
                 record,
                 statuses.iter().find(|status| status.uid == record.uid),
                 &records,
+                &statuses,
             )
         })
         .filter(|row| {
@@ -2335,7 +2677,6 @@ fn run_sites(args: &SitesArgs) -> Result<()> {
 fn daemon_status_snapshot(rpx_dir: &Path, registry_dir: &Path) -> Value {
     let pid = read_daemon_pid(rpx_dir);
     let running = pid.is_some_and(is_pid_alive);
-    let state = read_daemon_state(rpx_dir);
     let entries: Vec<Value> = read_registry_records(registry_dir)
         .unwrap_or_default()
         .into_iter()
@@ -2351,7 +2692,7 @@ fn daemon_status_snapshot(rpx_dir: &Path, registry_dir: &Path) -> Value {
         "pidFile": rpx_dir.join("daemon.pid"),
         "rpxDir": rpx_dir,
         "registryDir": registry_dir,
-        "state": state,
+        "service": crate::systemd_status::read_user_daemon_status(),
         "entries": entries,
     })
 }
@@ -2371,16 +2712,19 @@ fn run_inspect(args: &InspectArgs) -> Result<()> {
     } else {
         Some("daemon is offline or does not support service status".to_owned())
     };
+    warn_runtime_unavailable(&rpx_dir);
     let statuses = live_statuses(&rpx_dir);
     let all_services: Vec<Value> = records
         .iter()
         .map(|record| {
-            service_to_row(
+            service_row(
                 record,
                 statuses.iter().find(|status| status.uid == record.uid),
                 &records,
+                &statuses,
             )
         })
+        .map(|row| inspect_row(&row))
         .collect();
     let selected =
         if args.selector.is_some() || args.common.uid.is_some() || args.common.id.is_some() {
@@ -2399,7 +2743,7 @@ fn run_inspect(args: &InspectArgs) -> Result<()> {
     report.insert("schemaVersion".to_owned(), json!(1));
     report.insert(
         "daemon".to_owned(),
-        json!({ "running": running, "pid": if running { pid } else { None }, "state": state }),
+        json!({ "running": running, "pid": if running { pid } else { None } }),
     );
     report.insert("services".to_owned(), json!(services));
     if let Some(unavailable) = unavailable {
@@ -3073,12 +3417,15 @@ mod tests {
             resolved_port: Some(8123),
             local_address: None,
         }));
-        let row = service_to_row(&record, None, std::slice::from_ref(&record));
-        assert_eq!(row["state"], "sleeping");
-        assert_eq!(row["pid"], Value::Null);
-        assert_eq!(row["activeConnections"], 0);
-        assert_eq!(row["publicUrl"], "https://app.test");
-        assert_eq!(row["localUrl"], Value::Null);
+        let rows = service_row(&record, None, std::slice::from_ref(&record), &[]);
+        // No live projection: the baseline publishes null instead of a guess.
+        assert_eq!(rows["state"], Value::Null);
+        assert_eq!(rows["pid"], Value::Null);
+        assert_eq!(rows["activeConnections"], Value::Null);
+        assert_eq!(rows["publicUrl"], Value::Null);
+        assert_eq!(rows["localUrl"], Value::Null);
+        // Without a runtime the resolved listener fields are withheld.
+        assert!(rows["listen"].get("resolvedPort").is_none());
         let status = runtime::ServiceStatus {
             uid: record.uid.clone(),
             state: runtime::ServiceState::Running,
@@ -3088,23 +3435,32 @@ mod tests {
             uptime_seconds: 10,
             error: None,
         };
-        let row = service_to_row(&record, Some(&status), std::slice::from_ref(&record));
-        assert_eq!(row["state"], "running");
-        assert_eq!(row["pid"], 4321);
-        assert_eq!(row["activeConnections"], 2);
+        let live = service_row(
+            &record,
+            Some(&status),
+            std::slice::from_ref(&record),
+            std::slice::from_ref(&status),
+        );
+        assert_eq!(live["state"], "running");
+        assert_eq!(live["pid"], 4321);
+        assert_eq!(live["activeConnections"], 2);
+        assert_eq!(live["publicUrl"], "https://app.test");
+        assert_eq!(live["localUrl"], Value::Null, "a hostname has no loopback URL");
 
-        let mut static_record = record.clone();
-        static_record.kind = RecordKind::Static;
-        assert_eq!(
-            service_to_row(&static_record, None, std::slice::from_ref(&static_record))["state"],
-            "active"
-        );
-        let mut ephemeral = record.clone();
-        ephemeral.persistence = Persistence::Ephemeral;
-        assert_eq!(
-            service_to_row(&ephemeral, None, std::slice::from_ref(&ephemeral))["state"],
-            "stopped"
-        );
+        // A live loopback listener still exposes no separate local URL.
+        let mut loopback = record.clone();
+        loopback.to = None;
+        let lone = service_row(&loopback, Some(&status), std::slice::from_ref(&loopback), &[]);
+        assert_eq!(lone["publicUrl"], "http://127.0.0.1:8123");
+        assert_eq!(lone["localUrl"], Value::Null);
+
+        // A wildcard bind advertises localhost, which a browser can open.
+        let mut wildcard = loopback.clone();
+        if let Some(ListenValue::Listener(listener)) = wildcard.listen.as_mut() {
+            listener.resolved_address = Some("0.0.0.0".to_owned());
+        }
+        let opened = service_row(&wildcard, Some(&status), std::slice::from_ref(&wildcard), &[]);
+        assert_eq!(opened["localUrl"], "http://localhost:8123");
     }
 
     #[test]

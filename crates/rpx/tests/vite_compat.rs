@@ -156,7 +156,9 @@ fn fixed_port_vite_like_dev_server_is_reachable_and_restartable() {
         &upstream_text,
     ]);
     assert_eq!(started["ok"], true, "{started}");
-    assert_eq!(started["localUrl"], format!("https://127.0.0.1:{listener_port}"));
+    assert_eq!(started["publicUrl"], format!("https://127.0.0.1:{listener_port}"), "{started}");
+    // The dedicated listener binds loopback, so there is no second local URL.
+    assert_eq!(started["localUrl"], Value::Null, "{started}");
     let uid = started["uid"].as_str().expect("uid").to_owned();
 
     let status = dashboard_status(dashboard_port, "vite-like");
@@ -179,10 +181,12 @@ fn fixed_port_vite_like_dev_server_is_reachable_and_restartable() {
     assert!(client.text().contains("fixed-port-token"));
 
     let stopped = env.run_json(&["stop", "vite-like", "--json"]);
-    assert_eq!(stopped["state"], "sleeping", "{stopped}");
+    // Manage verbs echo the pre-action view, like the baseline.
+    assert_eq!(stopped["state"], "running", "{stopped}");
     let restarted = env.run_json(&["restart", "vite-like", "--json"]);
     assert_eq!(restarted["ok"], true, "{restarted}");
-    assert_eq!(restarted["localUrl"], format!("https://127.0.0.1:{listener_port}"));
+    assert_eq!(restarted["publicUrl"], format!("https://127.0.0.1:{listener_port}"), "{restarted}");
+    assert_eq!(restarted["localUrl"], Value::Null, "{restarted}");
     let status = dashboard_status(dashboard_port, "vite-like");
     assert_eq!(status["state"], "running", "{status}");
     assert_eq!(status["resolvedPort"], json!(upstream_port), "{status}");

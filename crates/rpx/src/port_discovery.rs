@@ -1,6 +1,6 @@
 //! Discover HTTP listener ports owned by a managed service process tree.
 //!
-//! Most development servers either honor `PORT`/`RPX_PORT` or bind a fixed
+//! Most development servers either honor the route `portEnv` value or bind a fixed
 //! default port (Vite defaults to `5173`). The runtime injects a port for the
 //! former, then discovers the actual listening HTTP port for the latter instead
 //! of waiting forever on the injected port.
@@ -15,11 +15,6 @@ use tokio::net::TcpStream;
 
 /// Per-port HTTP liveness probe timeout.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
-
-/// Whether automatic upstream port discovery is supported on this platform.
-pub(crate) const fn supported() -> bool {
-    cfg!(any(target_os = "linux", target_os = "macos"))
-}
 
 /// Discover live HTTP listener ports owned by `root_pid` or its descendants.
 ///
