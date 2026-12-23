@@ -57,7 +57,12 @@ async fn probe_http(port: u16) -> bool {
     let Ok(Ok(mut stream)) = connect.await else {
         return false;
     };
-    let request = format!("GET / HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    // HTTP/1.1 with an explicit `close`: the baseline probes with `fetch`, so it
+    // speaks 1.1. A managed server logs the request line, and those logs are part
+    // of the panel — `HTTP/1.0` there is a visible difference.
+    let request = format!(
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAccept: */*\r\n\r\n"
+    );
     let write = tokio::time::timeout(PROBE_TIMEOUT, stream.write_all(request.as_bytes()));
     if !matches!(write.await, Ok(Ok(()))) {
         return false;

@@ -71,6 +71,11 @@ export function diffStyles(baseline, candidate, { label = 'styles' } = {}) {
   for (const selector of [...selectors].sort()) {
     const left = baseline?.[selector]
     const right = candidate?.[selector]
+    // Absent on both sides is agreement, not a difference: a selector that
+    // only exists in one lifecycle state (the boot banner) is legitimately
+    // missing everywhere else.
+    if (!left && !right)
+      continue
     if (!left || !right) {
       differences.push({ selector, property: '<missing>', baseline: left ? 'present' : 'missing', candidate: right ? 'present' : 'missing' })
       continue

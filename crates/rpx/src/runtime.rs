@@ -154,6 +154,13 @@ pub(crate) struct Runtime {
     last_activity: Mutex<HashMap<String, Arc<StdMutex<Instant>>>>,
     /// UIDs with an in-flight startup; guards against duplicate spawns.
     starting: Mutex<HashSet<String>>,
+    /// Pids of children that were spawned but have not reached ready yet.
+    ///
+    /// The baseline's supervisor tracks a site from the moment it spawns, so a
+    /// `starting` site already reports a pid and the panel can sample its
+    /// resources. `services` only holds published entries, so this fills the
+    /// window between spawn and ready.
+    spawning_pids: Mutex<HashMap<String, u32>>,
     /// Last failed on-demand boot per uid, cleared by a successful start.
     boot_failures: Mutex<HashMap<String, String>>,
     port_cursor: AtomicUsize,
@@ -166,6 +173,13 @@ pub(crate) struct Runtime {
     machine_config_cache: StdMutex<Option<MachineConfigCache>>,
     /// Shared local CA.
     pub ca: LocalCa,
+    /// URLs the dashboard management listener is reachable on, in baseline
+    /// order (`localhost` first for loopback binds).
+    ///
+    /// The site panel links Home to the console, and the link depends on how the
+    /// panel was reached: a loopback panel points at the `localhost` console URL
+    /// so the browser never touches the dev CA, a LAN panel keeps the LAN URL.
+    management_urls: StdMutex<Vec<String>>,
     /// Daemon log sink.
     pub log: Arc<LogSink>,
     /// Registry persistence seam.
@@ -444,18 +458,60 @@ impl Runtime {
             connections: Mutex::new(HashMap::new()),
             last_activity: Mutex::new(HashMap::new()),
             starting: Mutex::new(HashSet::new()),
+            spawning_pids: Mutex::new(HashMap::new()),
             boot_failures: Mutex::new(HashMap::new()),
             dependency_edits: Mutex::new(()),
             port_cursor: AtomicUsize::new(0),
             round_robin: AtomicUsize::new(0),
             records_cache: StdMutex::new(None),
             machine_config_cache: StdMutex::new(None),
+            management_urls: StdMutex::new(Vec::new()),
             ca,
             log,
             registry: dependencies.registry,
             config: dependencies.config,
             supervisor: dependencies.supervisor,
         }))
+    }
+
+    /// Pid for a service, including one that is still starting.
+    ///
+    /// A published service reports its pid from `services`; a site that has been
+    /// spawned but is not ready yet only exists in `spawning_pids`. The panel
+    /// samples resources through this so a `starting` site shows a live sample
+    /// instead of `-` (the baseline's supervisor tracks the entry from spawn).
+    pub(crate) async fn live_pid(&self, uid: &str) -> Option<u32> {
+        if let Some(running) = self.services.lock().await.get(uid) {
+            return running.child.id();
+        }
+        self.spawning_pids.lock().await.get(uid).copied()
+    }
+
+    /// Record the management listener's URLs once it is bound.
+    pub(crate) fn set_management_urls(&self, urls: Vec<String>) {
+        *self.management_urls.lock().unwrap_or_else(PoisonError::into_inner) = urls;
+    }
+
+    /// Management listener URLs in baseline order.
+    #[must_use]
+    pub(crate) fn management_urls(&self) -> Vec<String> {
+        self.management_urls.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The console URL a panel reached over `host` should link back to.
+    ///
+    /// Mirrors the baseline: a loopback panel links to the `localhost` console
+    /// URL when the listener has one, otherwise to the first URL; falls back to
+    /// the first URL for any other host.
+    #[must_use]
+    pub(crate) fn management_url_for(&self, host: &str) -> Option<String> {
+        let urls = self.management_urls();
+        let local = || urls.iter().find(|url| url.starts_with("http://localhost:")).cloned();
+        if crate::net::is_loopback_bind(host) {
+            local().or_else(|| urls.first().cloned())
+        } else {
+            urls.first().cloned()
+        }
     }
 
     /// Log a daemon message with UTC timestamp.
@@ -1132,16 +1188,19 @@ impl Runtime {
         };
         let mut child = self.supervisor.spawn(&launch)?;
         let pid = child.id();
+        if let Some(pid) = pid {
+            self.spawning_pids.lock().await.insert(latest.uid.clone(), pid);
+        }
         let site_log = self.rpx_dir.join("sites").join(format!("{}.log", latest.uid));
         if let Some(parent) = site_log.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         let mut log_tasks = Vec::new();
         if let Some(stdout) = child.stdout.take() {
-            log_tasks.push(spawn_log_reader(stdout, site_log.clone(), "out"));
+            log_tasks.push(spawn_log_reader(stdout, site_log.clone()));
         }
         if let Some(stderr) = child.stderr.take() {
-            log_tasks.push(spawn_log_reader(stderr, site_log.clone(), "err"));
+            log_tasks.push(spawn_log_reader(stderr, site_log.clone()));
         }
         let active = Arc::new(AtomicU64::new(0));
         let timeout = Duration::from_millis(self.startup_timeout_ms.max(1000));
@@ -1154,10 +1213,15 @@ impl Runtime {
         let mut last_discovery_error: Option<String> = None;
         loop {
             if let Ok(Some(status)) = child.try_wait() {
-                let tail = tail_file(&site_log, 20);
-                for task in &log_tasks {
-                    task.abort();
+                self.spawning_pids.lock().await.remove(&latest.uid);
+                // Drain the pipes before reading the log: the child is gone, so
+                // the readers hit EOF and flush what it wrote. Aborting them here
+                // would leave `sites/<uid>.log` empty, and the panel's Logs region
+                // (which replays that file) would show nothing for a crash.
+                for task in log_tasks.drain(..) {
+                    let _ = tokio::time::timeout(Duration::from_millis(1_000), task).await;
                 }
+                let tail = tail_file(&site_log, 20);
                 // Baseline wording: the browser/API client sees this text.
                 let _ = tail;
                 let code = match status.code() {
@@ -1200,8 +1264,9 @@ impl Runtime {
         }
         let Some(port) = ready_port else {
             self.supervisor.terminate(&mut child).await;
-            for task in &log_tasks {
-                task.abort();
+            self.spawning_pids.lock().await.remove(&latest.uid);
+            for task in log_tasks.drain(..) {
+                let _ = tokio::time::timeout(Duration::from_millis(1_000), task).await;
             }
             let tail = tail_file(&site_log, 20);
             let tail = if tail.is_empty() { String::new() } else { format!(":\n{tail}") };
@@ -1231,6 +1296,7 @@ impl Runtime {
                 latest.uid
             ));
         }
+        self.spawning_pids.lock().await.remove(&latest.uid);
         {
             let mut services = self.services.lock().await;
             services.insert(
@@ -1408,10 +1474,15 @@ fn parse_upstream_port(from: &str) -> Option<u16> {
     authority.rsplit_once(':')?.1.parse::<u16>().ok()
 }
 
+/// Copy a managed process stream into its site log.
+///
+/// The baseline hands the child the log file descriptor itself, so the file
+/// holds the process's own bytes — no `[out]`/`[err]` prefixes, no framing. The
+/// panel's Logs region renders that file verbatim, so a prefix here is a visible
+/// difference on every crashed service.
 fn spawn_log_reader(
     stream: impl tokio::io::AsyncRead + Unpin + Send + 'static,
     path: PathBuf,
-    kind: &'static str,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut reader = tokio::io::BufReader::new(stream);
@@ -1427,7 +1498,7 @@ fn spawn_log_reader(
                     if let Ok(mut file) =
                         tokio::fs::OpenOptions::new().create(true).append(true).open(&path).await
                     {
-                        let _ = file.write_all(format!("[{kind}] {line}").as_bytes()).await;
+                        let _ = file.write_all(line.as_bytes()).await;
                     }
                 }
             }

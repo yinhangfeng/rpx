@@ -489,7 +489,7 @@ async fn site_panel_response(
     }
     let rest = if path == site_path { "/" } else { &path[site_path.len()..] };
     let response = match rest {
-        "/" => dashboard_response(&ctx.runtime, record, records, site_path).await,
+        "/" => dashboard_response(&ctx.runtime, request, record, records, site_path).await,
         "/api.json" => dashboard_json_response(&ctx.runtime, record, records).await,
         "/status.json" if request.method() == http::Method::GET => {
             site_status_json_response(&ctx.runtime, record, records).await
@@ -1024,9 +1024,19 @@ async fn site_status_json_response(
 }
 
 async fn site_resources_response(runtime: &Arc<Runtime>, uid: &str) -> Response<RespBody> {
-    let statuses = runtime.statuses().await;
-    let Some(pid) = statuses.iter().find(|status| status.uid == uid).and_then(|status| status.pid)
-    else {
+    // A starting site has no published status yet, but it does have a pid: the
+    // baseline samples the supervisor entry, so the panel's Resources line is
+    // filled from the moment the child exists.
+    let pid = match runtime.live_pid(uid).await {
+        Some(pid) => Some(pid),
+        None => runtime
+            .statuses()
+            .await
+            .iter()
+            .find(|status| status.uid == uid)
+            .and_then(|status| status.pid),
+    };
+    let Some(pid) = pid else {
         return json_panel(
             StatusCode::CONFLICT,
             &json!({"code": "target-unavailable", "error": "service has no live process"}),
@@ -1219,8 +1229,14 @@ fn read_log_tail(ctx: &ProxyContext, record: &PersistentServiceRecord) -> String
     lines.join("\n")
 }
 
+/// Strip the port and any trailing dot from a `Host` header value.
+fn host_without_port(value: &str) -> String {
+    value.split(':').next().unwrap_or(value).trim_end_matches('.').to_ascii_lowercase()
+}
+
 async fn dashboard_response(
     runtime: &Arc<Runtime>,
+    request: &Request<Incoming>,
     record: &PersistentServiceRecord,
     records: &[PersistentServiceRecord],
     site_path: &str,
@@ -1231,14 +1247,32 @@ async fn dashboard_response(
         statuses.iter().find(|status| status.uid == record.uid),
         records,
     );
-    let bootstrap = json!({ "status": dto });
+    // The baseline inlines exactly these three keys, in this order, so the
+    // header's Home link and version span paint before the first poll.
+    let host = request
+        .headers()
+        .get(http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(host_without_port)
+        .unwrap_or_default();
+    let management_url = runtime.management_url_for(&host);
+    let daemon_version = env!("CARGO_PKG_VERSION");
+    let mut bootstrap = json!({
+        "status": dto,
+        "daemonVersion": daemon_version,
+    });
+    if let Some(url) = management_url.as_deref()
+        && let Some(object) = bootstrap.as_object_mut()
+    {
+        object.insert("managementUrl".to_owned(), json!(url));
+    }
     let mut page = crate::dashboard::render_dashboard_html(crate::dashboard::RenderOptions {
         scope: "site",
         bootstrap,
         site_path,
         boot: false,
-        management_url: None,
-        daemon_version: Some(env!("CARGO_PKG_VERSION")),
+        management_url: management_url.as_deref(),
+        daemon_version: Some(daemon_version),
     });
     // Compatibility marker for the legacy panel probe: the per-site panel used
     // to render `rpx · <uid>` in its title. Kept as an invisible comment so old

@@ -898,6 +898,9 @@ async fn start_management_listener(
         &local_ips,
     );
     (*state.management_urls.lock().unwrap_or_else(PoisonError::into_inner)).clone_from(&urls);
+    // The site panel links Home to the console, so the runtime needs the same
+    // URLs the trust page renders.
+    runtime.set_management_urls(urls.clone());
     Ok(ManagementStarted {
         tasks,
         urls,

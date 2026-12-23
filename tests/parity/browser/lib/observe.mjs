@@ -14,7 +14,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 
-import { NEUTRALIZERS, maskBootstrap, maskScript, maskText } from './mask.mjs'
+import { DROP_LINE_PATTERNS, NEUTRALIZERS, maskBootstrap, maskScript, maskText } from './mask.mjs'
 
 /**
  * Rewrite volatile values in the live DOM before anything is observed.
@@ -25,13 +25,30 @@ import { NEUTRALIZERS, maskBootstrap, maskScript, maskText } from './mask.mjs'
  * Script and style bodies are left alone — a different app script must fail.
  */
 export async function neutralize(page) {
-  await page.evaluate((rules) => {
+  await page.evaluate(({ rules, dropLines }) => {
+    const dropLine = dropLines.map(pattern => new RegExp(pattern))
     const compiled = rules.map(rule => ({ ...rule, regex: new RegExp(rule.pattern, rule.flags) }))
     const mask = (match, rule) => {
       if (rule.how === 'literal')
         return rule.value
       if (rule.how === 'digits')
         return match.replace(/\d/g, '0')
+      // `fill`: every character becomes the rule's value, width preserved. For
+      // values whose glyphs differ (a hex uid: `a` is narrower than `4`) zeroing
+      // the digits would still move pixels.
+      if (rule.how === 'fill')
+        return rule.value.repeat(match.length / rule.value.length)
+      // `zeroPad`: zero every digit and pad the integer run to a fixed width.
+      // A live memory sample is a different number on each side (and on each
+      // run), so its *width* is noise while its unit is signal.
+      if (rule.how === 'zeroPad')
+        return match.replace(/\d+(\.\d+)?/, (run) => {
+          const dot = run.indexOf('.')
+          const whole = dot < 0 ? run : run.slice(0, dot)
+          const width = Math.max(whole.length, rule.value)
+          const padded = '0'.repeat(width)
+          return dot < 0 ? padded : `${padded}.${'0'.repeat(run.length - dot - 1)}`
+        })
       // `address`: keep the four groups and the port, zero every digit.
       const colon = match.lastIndexOf(':')
       return `000.000.000.000:${'0'.repeat(match.length - colon - 1)}`
@@ -46,12 +63,14 @@ export async function neutralize(page) {
     }
     for (const node of nodes) {
       let text = node.nodeValue ?? ''
+      if (text.includes('\n') && dropLine.some(regex => regex.test(text)))
+        text = text.split('\n').filter(line => !dropLine.some(regex => regex.test(line))).join('\n')
       for (const rule of compiled)
         text = text.replace(rule.regex, match => mask(match, rule))
       if (text !== node.nodeValue)
         node.nodeValue = text
     }
-  }, NEUTRALIZERS)
+  }, { rules: NEUTRALIZERS, dropLines: DROP_LINE_PATTERNS })
 }
 
 /** Properties compared for every selector a spec names. */

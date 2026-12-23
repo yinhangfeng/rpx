@@ -409,15 +409,25 @@ pub(crate) fn is_pid_alive(pid: u32) -> bool {
 
 /// Current UTC timestamp in ISO-8601 millisecond form.
 #[must_use]
+/// `new Date().toISOString()` shape: UTC, millisecond precision, `Z` suffix.
+///
+/// RFC 3339 renders whatever sub-second digits the clock carries, so a record
+/// written here would say `.620444744Z` where the baseline says `.620Z`. These
+/// strings are compared as text in the registry, echoed by `/status.json` and
+/// printed by the panel, so the precision is part of the contract.
 pub(crate) fn now_iso() -> String {
-    time::OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_else(|_| {
-            let millis = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |duration| duration.as_millis());
-            format!("{millis}ms")
-        })
+    static FORMAT: std::sync::LazyLock<Vec<time::format_description::BorrowedFormatItem<'static>>> =
+        std::sync::LazyLock::new(|| {
+            time::format_description::parse_borrowed::<2>(
+                "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z",
+            )
+            .unwrap_or_default()
+        });
+    time::OffsetDateTime::now_utc().format(&FORMAT).unwrap_or_else(|_| {
+        let millis =
+            SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |duration| duration.as_millis());
+        format!("{millis}ms")
+    })
 }
 
 #[cfg(test)]

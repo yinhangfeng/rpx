@@ -27,6 +27,18 @@ const RULES = [
   [/\b\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?\b/g, '<TIMESTAMP>'],
   // Human durations: `3s`, `1.2s`, `850ms`, `2m`, `1h`, `4d`.
   [/\b\d+(?:\.\d+)?\s?(?:ms|s|m|h|d)\b/g, '<DURATION>'],
+  // `sleepingSinceAt` is DIV-002: the baseline only clears it on the daemon's
+  // publish path, the Rust port also clears it when a record's runtime is
+  // updated, so the same scenario can show the field on one side only. The
+  // field is dropped here (registered in `divergences.json`) rather than letting
+  // one lifecycle difference fail every panel comparison.
+  [/,\s*"sleepingSinceAt":\s*"[^"]*"/g, ''],
+  // The same field inside an HTML attribute, where the quotes arrive escaped;
+  // this single rule covers the plain and the escaped spelling.
+  [/,\\*"?sleepingSinceAt\\*"?\s*:\s*\\*"[^"\\]*\\*"/g, ''],
+  // Request lines a managed server prints (`[24/Dec/2026 00:00:16]`): the
+  // method, path and status are signal, the instant is not.
+  [/\[\d{1,2}\/[A-Za-z]{3}\/\d{4} \d{2}:\d{2}:\d{2}\]/g, '[<TIMESTAMP>]'],
   // A sandbox path, alone or inside an attribute value / a compacted cell.
   [/[^"'\s]*\/target\/parity\/(?:browser\/)?work\/[^"'\s]*/g, '<WORK>'],
   // `createdAt` is rendered with `toLocaleString()`: `12/23/2026, 0:00:52 PM`.
@@ -92,11 +104,15 @@ export const NEUTRALIZERS = [
   { pattern: '\\d{4}-\\d{2}-\\d{2}T[\\d:.]+Z', flags: 'g', how: 'digits' },
   // Human durations (`12s`, `850ms`, `3m`).
   { pattern: '\\b\\d+(?:\\.\\d+)?(?:ms|s|m|h|d)\\b', flags: 'g', how: 'digits' },
-  // 32-hex service uids, and the 8-character shorthand the console links with.
-  { pattern: '\\b[0-9a-f]{32}\\b', flags: 'g', how: 'digits' },
+  // 32-hex service uids: every glyph is replaced, because the letters are as
+  // visible as the digits (`a` and `4` do not share a width in a proportional
+  // font) and the Registration block prints the whole value.
+  { pattern: '\\b[0-9a-f]{32}\\b', flags: 'g', how: 'fill', value: '0' },
   // Live resource sample: `CPU 0.0% · RSS 17.6 MiB · 1 processes`.
-  { pattern: 'CPU \\d+(?:\\.\\d+)?%', flags: 'g', how: 'digits' },
-  { pattern: 'RSS \\d+(?:\\.\\d+)? (?:[KMGT]i?B|B)', flags: 'g', how: 'digits' },
+  // The sample itself is live: each side samples its own process at its own
+  // instant, so the *number* can never be equal, only the unit and the shape.
+  { pattern: 'CPU \\d+(?:\\.\\d+)?%', flags: 'g', how: 'zeroPad', value: 1 },
+  { pattern: 'RSS \\d+(?:\\.\\d+)? (?:[KMGT]i?B|B)', flags: 'g', how: 'zeroPad', value: 2 },
   { pattern: '\\b\\d+ processes?\\b', flags: 'g', how: 'digits' },
   // The shared gateway port list in `<n> services · <port>`: keep the count,
   // which is real signal, and zero the ports, which are allocated per run.
@@ -107,6 +123,16 @@ export const NEUTRALIZERS = [
   // A sandbox path embeds the side (`.../ts/home/...` vs `.../rust/home/...`).
   { pattern: '[^"\\s]*/target/parity/(?:browser/)?work/[^"\\s]*', flags: 'g', how: 'literal', value: '<WORK>' },
 ]
+
+/**
+ * Whole lines to drop from the page before it is observed.
+ *
+ * `sleepingSinceAt` is DIV-002: the two ports keep the field for different
+ * lengths of time, so the panel's JSON dump has one line more or less. Masking
+ * the value is not enough — a missing line shifts every line below it, which is
+ * a pixel difference, not a text one.
+ */
+export const DROP_LINE_PATTERNS = [/"sleepingSinceAt":/]
 
 /**
  * Masks applied to an inline script body.
@@ -122,6 +148,8 @@ const SCRIPT_RULES = [
   [/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, '<INSTANCE>'],
   [/\b[0-9a-f]{32}\b/g, '<UID>'],
   [/"version":"[^"]*"/g, '"version":"<VERSION>"'],
+  // The site panel bootstrap inlines the daemon version for its header span.
+  [/"daemonVersion":"[^"]*"/g, '"daemonVersion":"<VERSION>"'],
   [/"pid":\d+/g, '"pid":<PID>'],
   [/"uptimeMs":\d+/g, '"uptimeMs":<MS>'],
   // `http://localhost:45116` in the bootstrap's management URLs.

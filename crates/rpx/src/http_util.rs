@@ -1086,10 +1086,16 @@ pub(crate) fn sse_log_response(log_path: PathBuf, tail_lines: usize) -> Response
                 if let Ok(content) = tokio::fs::read(&log_path).await {
                     offset = u64::try_from(content.len()).unwrap_or(0);
                     let text = String::from_utf8_lossy(&content);
-                    let all: Vec<&str> = text.lines().collect();
+                    // The baseline splits the raw tail on `\n` and emits every
+                    // segment, so a file ending in a newline produces one last
+                    // empty frame. That empty frame is a real `<span>` in the
+                    // panel's log region, so `lines()` (which drops it) is a
+                    // structural difference on every crashed service.
+                    let all: Vec<&str> = text.split_inclusive('\n').collect();
                     let start = all.len().saturating_sub(tail_lines);
-                    for line in &all[start..] {
-                        if tx.send(send_line(line)).await.is_err() {
+                    let tail: String = all[start..].concat();
+                    for segment in tail.split('\n') {
+                        if tx.send(send_line(segment)).await.is_err() {
                             return;
                         }
                     }
@@ -1109,8 +1115,9 @@ pub(crate) fn sse_log_response(log_path: PathBuf, tail_lines: usize) -> Response
                         if file.read_to_end(&mut chunk).await.is_ok() {
                             offset = len;
                             let text = String::from_utf8_lossy(&chunk);
-                            for line in text.lines() {
-                                if tx.send(send_line(line)).await.is_err() {
+                            // Raw chunk, split the same way as the initial tail.
+                            for segment in text.split('\n') {
+                                if tx.send(send_line(segment)).await.is_err() {
                                     return;
                                 }
                             }

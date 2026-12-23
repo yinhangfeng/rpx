@@ -572,6 +572,52 @@ pub(crate) fn render_auto_start_paused_page(
 /// `capabilities` the same way it does against the TS baseline.
 #[must_use]
 #[allow(clippy::too_many_lines)] // one field per baseline `buildSiteStatus` line
+/// Record keys in the order the baseline's in-memory entry lists them.
+///
+/// `serde_json` writes a struct in declaration order, which is the *on-disk*
+/// order and not the baseline's: the panel's Registration block and its
+/// `data-sig` are `JSON.stringify` of that object, so a different key order is a
+/// different signature and a visibly different dump. Keys outside this list keep
+/// their relative order after the listed ones.
+const RECORD_KEY_ORDER: &[&str] = &[
+    "id",
+    "cwd",
+    "command",
+    "serviceType",
+    "idleTimeoutMs",
+    "listen",
+    "uid",
+    "kind",
+    "persistence",
+    "generation",
+    "createdAt",
+    "sleepingSinceAt",
+    // Runtime fields the baseline appends when a site is published.
+    "pid",
+    "from",
+    "pathRewrites",
+];
+
+/// Serialize the record with the baseline's key order.
+fn ordered_registration(record: &PersistentServiceRecord) -> Value {
+    let value = serde_json::to_value(record).unwrap_or_else(|_| serde_json::json!({}));
+    let Value::Object(fields) = value else {
+        return value;
+    };
+    let mut ordered = serde_json::Map::with_capacity(fields.len());
+    for key in RECORD_KEY_ORDER {
+        if let Some(value) = fields.get(*key) {
+            ordered.insert((*key).to_owned(), value.clone());
+        }
+    }
+    for (key, value) in fields {
+        if !RECORD_KEY_ORDER.contains(&key.as_str()) {
+            ordered.insert(key, value);
+        }
+    }
+    Value::Object(ordered)
+}
+
 pub(crate) fn site_dto(
     record: &PersistentServiceRecord,
     status: Option<&ServiceStatus>,
@@ -649,8 +695,7 @@ pub(crate) fn site_dto(
         object.insert("relationships".to_owned(), relationships);
     }
     if record.persistence == Persistence::Persistent {
-        let mut registration =
-            serde_json::to_value(record).unwrap_or_else(|_| serde_json::json!({}));
+        let mut registration = ordered_registration(record);
         if let Some(map) = registration.as_object_mut() {
             map.remove("source");
             // The baseline keeps `pathRewrites` in its in-memory entry (defaulted

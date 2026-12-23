@@ -83,3 +83,20 @@ parity-self-check:
 # 矩阵通过率报告（已知差异不阻断，输出 JSON + 表格）
 parity-report:
     cargo run -q -p rpx-parity -- --report-only
+
+# ---------------------------------------------------------------------------
+# 浏览器级对齐（Phase 2）：Playwright 同 fixture 渲染 TS 与 Rust，比较 DOM /
+# computed style / 截图像素。golden 只由 TS 侧生成。
+# ---------------------------------------------------------------------------
+
+# 首次安装：npm 依赖 + Chromium（浏览器二进制不进仓库）
+parity-browser-install:
+    cd tests/parity/browser && npm ci && npx playwright install chromium
+
+# 跑浏览器差分（golden 由 TS 侧提交，Rust 只能对比）
+parity-browser:
+    cd tests/parity/browser && npx playwright test
+
+# 从 TS 基线重生成浏览器 golden（只允许 TS 侧写）
+parity-browser-update:
+    cd tests/parity/browser && RPX_PARITY_BROWSER_UPDATE=1 npx playwright test
