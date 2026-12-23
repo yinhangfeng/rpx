@@ -902,6 +902,22 @@ impl Runtime {
         }
     }
 
+    /// Stamp `sleepingSinceAt` on every managed definition that has none.
+    ///
+    /// The TS daemon does this once at startup when on-demand is enabled
+    /// (`daemon.ts:798-802`): a definition that has never run still counts as
+    /// sleeping from now, which is what makes idle-definition reaping and the
+    /// console's "sleeping since" view agree with the baseline.
+    pub(crate) fn stamp_sleeping_since_for_managed(&self, now: &str) {
+        let records = self.records_or_default();
+        for record in records.iter() {
+            if record.kind != RecordKind::Managed || record.sleeping_since_at.is_some() {
+                continue;
+            }
+            self.update_record_runtime(&record.uid, record.pid, Some(now.to_owned()));
+        }
+    }
+
     fn update_record_runtime(
         &self,
         uid: &str,
@@ -1232,6 +1248,16 @@ impl Runtime {
         {
             let mut connections = self.connections.lock().await;
             connections.insert(latest.uid.clone(), active);
+        }
+        // `idleMs` / `activity.lastAccess` count from the last request *or the
+        // start*, whichever is later (TS `site-supervisor` seeds its activity
+        // stamp when the process comes up). Without this seed a service that has
+        // not been proxied yet reports `0` instead of "just started".
+        {
+            let mut activity = self.last_activity.lock().await;
+            activity
+                .entry(latest.uid.clone())
+                .or_insert_with(|| Arc::new(StdMutex::new(Instant::now())));
         }
         // The baseline's `publishRuntime` folds the live child back into the
         // durable record: `from` becomes the loopback upstream and `pid` the live

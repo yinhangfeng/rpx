@@ -559,6 +559,13 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
     let gateway_available = !shared_ports.is_empty();
 
     runtime.log(format!("rpx daemon started pid={pid} instance={instance_id}"));
+    if on_demand {
+        // Definitions that were written while no daemon was running carry no
+        // sleep timestamp yet; stamp them before the first reconcile so the
+        // console and the idle reaper see the same "sleeping since" the
+        // baseline would publish (TS `daemon.ts:798`).
+        runtime.stamp_sleeping_since_for_managed(&now_iso());
+    }
     reconcile_hosts(&runtime, true, gateway_available);
 
     let mut control_tick = tokio::time::interval(Duration::from_millis(50));
@@ -2280,24 +2287,13 @@ async fn dashboard_route(
     };
     match (method.clone(), path) {
         (Method::GET, "/") => {
+            // The bootstrap embeds the *whole* global status envelope: the page
+            // paints `services`, the shared-port list and the resource slot from
+            // it before its first poll, so a narrower object renders an empty
+            // `#global-status-meta` until the clock advances (TS parity).
             let statuses = runtime.statuses().await;
             let records = runtime.records().unwrap_or_default();
-            let services: Vec<Value> = records
-                .iter()
-                .map(|record| {
-                    crate::dashboard::site_dto(
-                        record,
-                        statuses.iter().find(|status| status.uid == record.uid),
-                        &records,
-                    )
-                })
-                .collect();
-            let bootstrap = json!({
-                "status": {
-                    "services": services,
-                    "daemon": { "version": env!("CARGO_PKG_VERSION") },
-                }
-            });
+            let bootstrap = json!({ "status": global_status(&statuses, &records) });
             let page = crate::dashboard::render_dashboard_html(crate::dashboard::RenderOptions {
                 scope: "global",
                 bootstrap,

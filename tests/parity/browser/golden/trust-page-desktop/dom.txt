@@ -5,7 +5,7 @@
     <title>
       #12 chars
     <style>
-      #8201 chars
+      #<N> chars
   <body>
     <main.detail>
       <h1>

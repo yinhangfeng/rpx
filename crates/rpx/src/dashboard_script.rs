@@ -162,7 +162,7 @@ pub(crate) const DASHBOARD_APP_SCRIPT: &str = r#"
   // The loopback URL only makes sense for a browser on this machine: a phone on
   // the LAN would open its own localhost. Match the panel's own origin.
   function prefersLocalHost() {
-    var host = String(location.hostname || '').toLowerCase().replace(/\.$/, '')
+    var host = String(location.hostname || '').toLowerCase().replace(/.$/, '')
     return host === 'localhost' || host.slice(-10) === '.localhost' || host === '0.0.0.0'
       || host === '::1' || host === '[::1]' || host.indexOf('127.') === 0
   }
@@ -509,7 +509,7 @@ pub(crate) const DASHBOARD_APP_SCRIPT: &str = r#"
     if (!dependencyEditable(s)) return ''
     return '<div class="deps-editors-head">'
       + '<button type="button" data-dep-add>+ Add dependency</button>'
-      + '<p class="deps-hint">The alias is what <code>' + '\${alias.url}' + '</code> in this service env refers to.</p>'
+      + '<p class="deps-hint">The alias is what <code>' + '${alias.url}' + '</code> in this service env refers to.</p>'
       + '</div>'
       + '<div data-dep-rows></div>'
       + '<div class="result" data-dep-result role="status" aria-live="polite"></div>'
@@ -575,11 +575,11 @@ pub(crate) const DASHBOARD_APP_SCRIPT: &str = r#"
     node.className = isError ? 'error result' : 'result'
     node.textContent = text
     if (depResultTimer) { clearTimeout(depResultTimer); depResultTimer = 0 }
-    if (text && text !== '\u2026' && !isError)
+    if (text && text !== '…' && !isError)
       depResultTimer = setTimeout(function () { node.textContent = ''; depResultTimer = 0 }, 2000)
   }
   function postDependency(uid, alias, selector, result, applied, failed) {
-    showResult(result, '\u2026')
+    showResult(result, '…')
     fetch(depsUrl(uid), {
       method: 'POST',
       headers: { 'X-RPX-Action': '1', 'content-type': 'application/json' },
@@ -863,7 +863,7 @@ pub(crate) const DASHBOARD_APP_SCRIPT: &str = r#"
     source.onmessage = function (event) {
       var atBottom = region.scrollTop + region.clientHeight >= region.scrollHeight - 4
       var span = document.createElement('span')
-      span.textContent = event.data.endsWith('\\n') ? event.data : event.data + '\\n'
+      span.textContent = event.data.endsWith('\n') ? event.data : event.data + '\n'
       region.appendChild(span)
       lines += 1
       if (lines > MAX_LOG_LINES && region.firstChild) region.removeChild(region.firstChild)
@@ -1042,3 +1042,29 @@ pub(crate) const DASHBOARD_APP_SCRIPT: &str = r#"
   document.addEventListener('visibilitychange', scheduleResourcePoll)
 })()
 "#;
+
+    /// The script is embedded verbatim from the TS baseline, so the two sides
+    /// ship byte-identical behaviour. A single extra escape (`\u2026` for `…`,
+    /// `\\n` for `\n`) changes what the browser executes — the log tail stops
+    /// splitting lines — and no page-level assertion would say why.
+    #[test]
+    fn app_script_uses_baseline_escapes() {
+        for expected in [
+            r#"replace(/.$/, '')"#,
+            "text !== '…'",
+            "showResult(result, '…')",
+            r"endsWith('\n') ? event.data : event.data + '\n'",
+            "'${alias.url}'",
+        ] {
+            assert!(
+                DASHBOARD_APP_SCRIPT.contains(expected),
+                "embedded script lost the baseline spelling: {expected}"
+            );
+        }
+        for over_escaped in [r"\u2026", r"\${", r"'\\n'", r"replace(/\.$/, ''"] {
+            assert!(
+                !DASHBOARD_APP_SCRIPT.contains(over_escaped),
+                "embedded script carries an extra escape: {over_escaped}"
+            );
+        }
+    }

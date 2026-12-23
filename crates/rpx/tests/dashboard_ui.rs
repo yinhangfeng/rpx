@@ -22,7 +22,7 @@ mod common;
 use std::time::Duration;
 
 use common::{TempEnv, free_port, http_request, wait_port};
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn write_machine_config(env: &TempEnv, dashboard_port: u16) {
     std::fs::create_dir_all(env.rpx_dir()).expect("rpx dir");
@@ -129,6 +129,24 @@ fn global_dashboard_panel_matches_baseline_structure_and_contract() {
     assert!(body.contains("id=\"services-table\""));
     assert!(body.contains("id=\"services-body\""));
     assert!(body.contains("window.__RPX__ = "));
+    // The bootstrap must carry the *whole* global status envelope: the page
+    // paints `#global-status-meta` and the resource slot from it before its
+    // first poll, so a narrower object renders an empty port list (TS parity).
+    let bootstrap = body
+        .split_once("window.__RPX__ = ")
+        .and_then(|(_, rest)| rest.split_once("</script>"))
+        .map(|(json, _)| json.trim())
+        .expect("bootstrap payload");
+    let bootstrap: Value = serde_json::from_str(bootstrap).expect("bootstrap json");
+    assert_eq!(bootstrap["status"]["dashboard"]["sitePath"], json!("/__rpx__"));
+    // The key has to be present even when this daemon runs without a shared
+    // gateway (`httpPort: 0`): the page reads it unconditionally.
+    assert!(
+        bootstrap["status"]["sharedPorts"].is_array(),
+        "bootstrap status must publish `sharedPorts`: {}",
+        bootstrap["status"]
+    );
+    assert!(bootstrap["status"]["daemon"]["instanceId"].is_string());
     // The panel ships its own CSS/JS; no external script or stylesheet fetch.
     assert!(!body.contains("<script src=\"http"));
     assert!(!body.contains("<link rel=\"stylesheet\""));

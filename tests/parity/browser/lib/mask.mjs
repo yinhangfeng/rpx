@@ -27,9 +27,16 @@ const RULES = [
   [/\b\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?\b/g, '<TIMESTAMP>'],
   // Human durations: `3s`, `1.2s`, `850ms`, `2m`, `1h`, `4d`.
   [/\b\d+(?:\.\d+)?\s?(?:ms|s|m|h|d)\b/g, '<DURATION>'],
+  // A sandbox path, alone or inside an attribute value / a compacted cell.
+  [/[^"'\s]*\/target\/parity\/(?:browser\/)?work\/[^"'\s]*/g, '<WORK>'],
+  // `createdAt` is rendered with `toLocaleString()`: `12/23/2026, 0:00:52 PM`.
+  [/\b\d{1,2}\/\d{1,2}\/\d{4}, \d{1,2}:\d{2}:\d{2} (?:AM|PM)\b/g, '<TIMESTAMP>'],
   // Package version in the header banner.
   [/@vuact\/rpx@\d+\.\d+\.\d+(?:-[\w.]+)?/g, '@vuact/rpx@<VERSION>'],
   [/\bv\d+\.\d+\.\d+(?:-[\w.]+)?\b/g, 'v<VERSION>'],
+  // Any remaining long digit run is a live value: a pid, an allocated port, a
+  // sample counter. Specific rules above keep the ones whose shape is signal.
+  [/\b\d{4,}\b/g, '<N>'],
 ]
 
 /** Mask a URL, keeping the path so a wrong route still fails the comparison. */
@@ -78,6 +85,9 @@ export const NEUTRALIZERS = [
   // leaks into the *pixels* (the trust page prints the console URL), so it has
   // to be neutralised in the DOM rather than only masked in the text.
   { pattern: '(?:[\\w-]+\\.)*[\\w-]+:\\d{2,5}\\b', flags: 'g', how: 'digits' },
+  // `toLocaleString()` output in a table cell: shape and width must match, the
+  // value is the registration instant and differs by a second between sides.
+  { pattern: '\\b\\d{1,2}/\\d{1,2}/\\d{4}, \\d{1,2}:\\d{2}:\\d{2} (?:AM|PM)\\b', flags: 'g', how: 'digits' },
   // ISO timestamps keep their shape, digits become zeroes.
   { pattern: '\\d{4}-\\d{2}-\\d{2}T[\\d:.]+Z', flags: 'g', how: 'digits' },
   // Human durations (`12s`, `850ms`, `3m`).
@@ -91,6 +101,9 @@ export const NEUTRALIZERS = [
   // The shared gateway port list in `<n> services · <port>`: keep the count,
   // which is real signal, and zero the ports, which are allocated per run.
   { pattern: '(?<=\\d+ services? · )\\d+(?:, \\d+)*', flags: 'g', how: 'digits' },
+  // Live long numbers in a cell (pid, allocated port): zeroed last so the shape
+  // and width survive while the value stops being a difference between runs.
+  { pattern: '\\b\\d{4,}\\b', flags: 'g', how: 'digits' },
   // A sandbox path embeds the side (`.../ts/home/...` vs `.../rust/home/...`).
   { pattern: '[^"\\s]*/target/parity/(?:browser/)?work/[^"\\s]*', flags: 'g', how: 'literal', value: '<WORK>' },
 ]
@@ -107,14 +120,43 @@ export const NEUTRALIZERS = [
 const SCRIPT_RULES = [
   [/[^"'\s]*\/target\/parity\/(?:browser\/)?work\/[^"'\s]*/g, '<WORK>'],
   [/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/g, '<INSTANCE>'],
+  [/\b[0-9a-f]{32}\b/g, '<UID>'],
   [/"version":"[^"]*"/g, '"version":"<VERSION>"'],
   [/"pid":\d+/g, '"pid":<PID>'],
   [/"uptimeMs":\d+/g, '"uptimeMs":<MS>'],
   // `http://localhost:45116` in the bootstrap's management URLs.
   [/(?:[\w-]+\.)*[\w-]+:\d{2,5}\b/g, match => match.replace(/:\d{2,5}$/, m => m.replace(/\d/g, '0'))],
+  // Volatile millisecond counters: age of the last request, its wall-clock.
+  [/"idleMs":\d+/g, '"idleMs":<MS>'],
+  [/"lastAccess":\d+/g, '"lastAccess":<MS>'],
+  // `sleepingSinceAt` presence depends on which path woke the service (CLI wake
+  // vs daemon-side publish); the instant itself is already masked, the field is
+  // dropped here and tracked as DIV-002 instead of papered over per scenario.
+  [/,"sleepingSinceAt":"[^"]*"/g, ''],
+  // `\\u2026` is fine in a string; this keeps the rule list together.
   [/"sharedPorts":\[[^\]]*\]/g, match => `"sharedPorts":[${'0'.repeat((match.match(/\d/g) ?? []).length)}]`],
   [/\b\d{4}-\d{2}-\d{2}T[\d:.]+Z\b/g, '<TIMESTAMP>'],
 ]
+
+/**
+ * Masks for the bootstrap JSON only.
+ *
+ * The payload is *data*, so a long digit run in it is a port or a byte count;
+ * the app script next to it keeps its own numbers (a changed constant there is
+ * a real difference, and `maskScript` must not erase it).
+ */
+const BOOTSTRAP_RULES = [
+  ...SCRIPT_RULES,
+  [/\b\d{4,}\b/g, '<N>'],
+]
+
+/** Mask the bootstrap JSON: `maskScript` plus the data-only rules. */
+export function maskBootstrap(text, extra = []) {
+  let out = String(text)
+  for (const [pattern, replacement] of [...extra, ...BOOTSTRAP_RULES])
+    out = out.replace(pattern, replacement)
+  return out
+}
 
 /** Mask a script body: same idea as `maskText`, different rule set. */
 export function maskScript(text, extra = []) {

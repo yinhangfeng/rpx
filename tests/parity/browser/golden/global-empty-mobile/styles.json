@@ -41,7 +41,7 @@
       "width": 390,
       "height": 844
     },
-    "text": "rpx dashboard rpx v<VERSION> · 0 services · 00000 · CPU 0.0% · RSS 00.0 MiB · 0 processes 证书安装说明 Services ID Host Public URL CWD Kind Upstream / port PID Uptime Idle HTTP/WS Registered Actions"
+    "text": "rpx dashboard rpx v<VERSION> · 0 services · <N> · CPU 0.0% · RSS 00.0 MiB · 0 processes 证书安装说明 Services ID Host Public URL CWD Kind Upstream / port PID Uptime Idle HTTP/WS Registered Actions"
   },
   "h1": {
     "style": {
@@ -129,7 +129,7 @@
       "width": 350,
       "height": 39
     },
-    "text": "rpx v<VERSION> · 0 services · 00000 · CPU 0.0% · RSS 00.0 MiB · 0 processes 证书安装说明"
+    "text": "rpx v<VERSION> · 0 services · <N> · CPU 0.0% · RSS 00.0 MiB · 0 processes 证书安装说明"
   },
   "#global-daemon-version": {
     "style": {
@@ -217,7 +217,7 @@
       "width": 107,
       "height": 18
     },
-    "text": "0 services · 00000"
+    "text": "0 services · <N>"
   },
   "#global-resources": {
     "style": {

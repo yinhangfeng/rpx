@@ -14,7 +14,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 
-import { NEUTRALIZERS, maskScript, maskText } from './mask.mjs'
+import { NEUTRALIZERS, maskBootstrap, maskScript, maskText } from './mask.mjs'
 
 /**
  * Rewrite volatile values in the live DOM before anything is observed.
@@ -101,10 +101,13 @@ export const STYLE_PROPERTIES = [
  */
 /** Marks a digest line whose payload is a script body (masked differently). */
 const SCRIPT_MARK = '<script:text> '
+/** Marks the digest line that carries the bootstrap JSON. */
+const BOOTSTRAP_MARK = '<bootstrap:text> '
 
 export async function domDigest(page, { masks = [] } = {}) {
-  const raw = await page.evaluate((scriptMark) => {
+  const raw = await page.evaluate(({ scriptMark, bootstrapMark }) => {
     const SCRIPT_MARK = scriptMark
+    const BOOTSTRAP_MARK = bootstrapMark
     const lines = []
     const walk = (element, depth) => {
       const pad = '  '.repeat(depth)
@@ -132,7 +135,7 @@ export async function domDigest(page, { masks = [] } = {}) {
                 return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]))
               return value
             }
-            lines.push(`${pad}  ${SCRIPT_MARK}${JSON.stringify(canonical(JSON.parse(boot[1])))}`)
+            lines.push(`${pad}  ${BOOTSTRAP_MARK}${JSON.stringify(canonical(JSON.parse(boot[1])))}`)
             return
           }
           catch {
@@ -165,12 +168,17 @@ export async function domDigest(page, { masks = [] } = {}) {
     if (document.documentElement)
       walk(document.documentElement, 0)
     return lines.join('\n')
-  }, SCRIPT_MARK)
+  }, { scriptMark: SCRIPT_MARK, bootstrapMark: BOOTSTRAP_MARK })
   return raw
     .split('\n')
-    .map(line => (line.includes(SCRIPT_MARK)
-      ? line.slice(0, line.indexOf(SCRIPT_MARK) + SCRIPT_MARK.length) + maskScript(line.slice(line.indexOf(SCRIPT_MARK) + SCRIPT_MARK.length), masks)
-      : maskText(line, masks)))
+    .map((line) => {
+      for (const [marker, mask] of [[BOOTSTRAP_MARK, maskBootstrap], [SCRIPT_MARK, maskScript]]) {
+        const at = line.indexOf(marker)
+        if (at >= 0)
+          return line.slice(0, at + marker.length) + mask(line.slice(at + marker.length), masks)
+      }
+      return maskText(line, masks)
+    })
     .join('\n')
 }
 

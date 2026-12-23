@@ -156,6 +156,14 @@ export class Sandbox {
     killProcessesMentioning(root)
     rmSync(root, { recursive: true, force: true })
     const sandbox = new Sandbox(side, root)
+    // The project directory is shared across sides on purpose: it is the value
+    // the console prints (`cwd`), and a per-side path would make every row a
+    // difference for a reason that has nothing to do with the two daemons.
+    sandbox.project = join(workRoot, 'project', label)
+    // The TS side always runs first, so it owns the wipe: a stale file from an
+    // earlier run must not be served by this run's upstream.
+    if (side === 'ts')
+      rmSync(sandbox.project, { recursive: true, force: true })
     sandbox.dashboardPort = ports.dashboardPort ?? null
     sandbox.httpPort = ports.httpPort ?? null
     sandbox.listenPortStart = ports.listenPortStart ?? null

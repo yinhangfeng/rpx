@@ -8,6 +8,15 @@
       "reason": "The baseline throws a TypeError while rendering the failure row for an unknown selector (`undefined is not an object (evaluating 'service.uid')`), so the only way to match it byte for byte would be to print a JavaScript engine message from Rust. Rust reports `no service matches selector \"<token>\"` instead: same exit code, same envelope, actionable text. Recorded as a deliberate divergence until the baseline is fixed upstream.",
       "owner": "phase-1",
       "test": "crates/parity/cases/cli.toml::cli-unregister-unknown"
+    },
+    {
+      "id": "DIV-002",
+      "matrix": "DASH-01",
+      "case": "dashboard-global-service-running",
+      "title": "`sleepingSinceAt` survives a CLI wake in the baseline only",
+      "reason": "The baseline clears `sleepingSinceAt` when the *daemon* publishes a running service (`daemon.ts:1541` updatePersistentRuntime) but not when the service is woken through `rpx start`, so the same record shows the field present (TS) and absent (Rust, which clears it in `runtime.rs` `update_record_runtime`). Both daemons agree on the field's meaning; only the clearing path differs. The browser harness masks the field so the rest of the row is still compared, and this entry records the difference instead of hiding it.",
+      "owner": "phase-2",
+      "test": "tests/parity/browser/specs/dashboard-global.spec.mjs::registered service, running"
     }
   ]
 }
