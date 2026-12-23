@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.14.0-alpha.1
+
+### 修复
+
+- 恢复默认 daemon 管理台 `7777` 访问：默认 host `auto`，同端口同时提供 HTTPS 与 loopback 明文 HTTP，端口占用时顺序回退，并允许本机接口 IP 的 Host。
+- 修复专用 listener `auto` 的 LAN 绑定与同端口 loopback HTTP 别名、record URL 投影及 daemon 写入 registry 后的 Runtime 缓存同步。
+- 补齐依赖选择器、`${alias.helper}` 环境模板与可选变量清理、`envResolved`/`dependsOn` 投影、跨文件 `config:<path>#<ref>` 导入、事务回滚与拓扑启动。
+- 修复后台 daemon 脱离终端进程组，以及无 shared gateway 时误写 `/etc/hosts` 的问题。
+- 新增默认配置下真实 daemon/listener 端到端回归测试，同步配置与兼容性文档。
+
+[Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.14.0-alpha.0...v0.14.0-alpha.1)
+
 ## v0.14.0-alpha.0
 
 ### Rust 全量重写

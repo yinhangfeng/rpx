@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 getrandom.workspace = true
-rpx-core = { path = "../rpx-core", version = "0.14.0-alpha.0" }
+rpx-core = { path = "../rpx-core", version = "0.14.0-alpha.1" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

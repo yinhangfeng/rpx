@@ -1,6 +1,6 @@
 {
   "name": "@vuact/rpx",
-  "version": "0.14.0-alpha.0",
+  "version": "0.14.0-alpha.1",
   "description": "rpx — local reverse proxy, HTTPS CA, on-demand daemon and development gateway (Rust).",
   "license": "MIT",
   "repository": {
@@ -17,9 +17,9 @@
     "node": ">=18"
   },
   "optionalDependencies": {
-    "@vuact/rpx-darwin-arm64": "0.14.0-alpha.0",
-    "@vuact/rpx-darwin-x64": "0.14.0-alpha.0",
-    "@vuact/rpx-linux-arm64": "0.14.0-alpha.0",
-    "@vuact/rpx-linux-x64": "0.14.0-alpha.0"
+    "@vuact/rpx-darwin-arm64": "0.14.0-alpha.1",
+    "@vuact/rpx-darwin-x64": "0.14.0-alpha.1",
+    "@vuact/rpx-linux-arm64": "0.14.0-alpha.1",
+    "@vuact/rpx-linux-x64": "0.14.0-alpha.1"
   }
 }

@@ -31,8 +31,8 @@ hyper.workspace = true
 hyper-util.workspace = true
 mime_guess.workspace = true
 rcgen.workspace = true
-rpx-core = { path = "../rpx-core", version = "0.14.0-alpha.0" }
-rpx-storage = { path = "../rpx-storage", version = "0.14.0-alpha.0" }
+rpx-core = { path = "../rpx-core", version = "0.14.0-alpha.1" }
+rpx-storage = { path = "../rpx-storage", version = "0.14.0-alpha.1" }
 rustls.workspace = true
 rustls-native-certs.workspace = true
 serde.workspace = true
