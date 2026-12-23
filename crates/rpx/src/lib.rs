@@ -8,6 +8,7 @@ pub mod dependency;
 pub mod gateway;
 pub mod http_util;
 pub mod net;
+mod port_discovery;
 pub mod proxy;
 pub mod registry_store;
 pub mod runtime;

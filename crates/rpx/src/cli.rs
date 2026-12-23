@@ -1087,7 +1087,7 @@ struct ConfigBatchPlan {
     written: Vec<PersistentServiceRecord>,
 }
 
-fn assert_config_dependency_acyclic(records: &[PersistentServiceRecord]) -> Result<()> {
+pub(crate) fn assert_config_dependency_acyclic(records: &[PersistentServiceRecord]) -> Result<()> {
     fn visit(
         uid: &str,
         records: &[PersistentServiceRecord],
@@ -2253,6 +2253,7 @@ fn live_statuses(rpx_dir: &Path) -> Vec<runtime::ServiceStatus> {
                     .and_then(Value::as_u64)
                     .unwrap_or(0),
                 uptime_seconds: 0,
+                error: service.get("error").and_then(Value::as_str).map(str::to_owned),
             })
         })
         .collect()
@@ -3085,6 +3086,7 @@ mod tests {
             port: Some(8123),
             active_connections: 2,
             uptime_seconds: 10,
+            error: None,
         };
         let row = service_to_row(&record, Some(&status), std::slice::from_ref(&record));
         assert_eq!(row["state"], "running");

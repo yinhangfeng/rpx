@@ -154,8 +154,12 @@ pub(crate) struct Runtime {
     last_activity: Mutex<HashMap<String, Arc<StdMutex<Instant>>>>,
     /// UIDs with an in-flight startup; guards against duplicate spawns.
     starting: Mutex<HashSet<String>>,
+    /// Last failed on-demand boot per uid, cleared by a successful start.
+    boot_failures: Mutex<HashMap<String, String>>,
     port_cursor: AtomicUsize,
     round_robin: AtomicUsize,
+    /// Serializes dashboard dependency edits (TS registry transaction seam).
+    dependency_edits: Mutex<()>,
     /// Cached registry snapshot, invalidated by directory mtime / short TTL.
     records_cache: StdMutex<Option<RecordsCache>>,
     /// Cached machine config, invalidated by `config.json` mtime.
@@ -208,6 +212,10 @@ pub(crate) enum ServiceState {
     Active,
     /// Managed process stopped but the record is retained.
     Sleeping,
+    /// Managed process is currently booting on demand.
+    Starting,
+    /// Managed process failed to boot on demand.
+    Failed,
     /// Not started / no process.
     Stopped,
 }
@@ -220,6 +228,8 @@ impl ServiceState {
             Self::Running => "running",
             Self::Active => "active",
             Self::Sleeping => "sleeping",
+            Self::Starting => "starting",
+            Self::Failed => "failed",
             Self::Stopped => "stopped",
         }
     }
@@ -234,6 +244,8 @@ impl std::str::FromStr for ServiceState {
             "running" => Self::Running,
             "active" => Self::Active,
             "sleeping" => Self::Sleeping,
+            "starting" => Self::Starting,
+            "failed" => Self::Failed,
             _ => Self::Stopped,
         })
     }
@@ -300,6 +312,9 @@ pub(crate) struct ServiceStatus {
     pub active_connections: u64,
     /// Uptime seconds.
     pub uptime_seconds: u64,
+    /// Last boot failure message, when state is `failed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Append-only log sink with 3-generation 5 MiB rotation.
@@ -423,6 +438,8 @@ impl Runtime {
             connections: Mutex::new(HashMap::new()),
             last_activity: Mutex::new(HashMap::new()),
             starting: Mutex::new(HashSet::new()),
+            boot_failures: Mutex::new(HashMap::new()),
+            dependency_edits: Mutex::new(()),
             port_cursor: AtomicUsize::new(0),
             round_robin: AtomicUsize::new(0),
             records_cache: StdMutex::new(None),
@@ -496,6 +513,18 @@ impl Runtime {
     fn invalidate_records_cache(&self) {
         let mut cache = self.records_cache.lock().unwrap_or_else(poison_inner);
         *cache = None;
+    }
+
+    /// Serialize dashboard dependency edits so concurrent POSTs do not lose
+    /// updates or bump the generation twice from the same snapshot.
+    pub(crate) async fn lock_dependency_edits(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.dependency_edits.lock().await
+    }
+
+    /// Read the registry directly from disk, bypassing the short-lived snapshot
+    /// cache so a transactional dashboard edit always sees its own prior write.
+    pub(crate) fn fresh_records(&self) -> Result<Vec<PersistentServiceRecord>> {
+        self.registry.read_records()
     }
 
     /// Persist a registry record and invalidate the in-memory snapshot.
@@ -741,6 +770,8 @@ impl Runtime {
     /// List runtime status for every registered service.
     pub(crate) async fn statuses(&self) -> Vec<ServiceStatus> {
         let records = self.records_or_default();
+        let starting = self.starting.lock().await.clone();
+        let failures = self.boot_failures.lock().await.clone();
         let services = self.services.lock().await;
         let connections = self.connections.lock().await;
         records
@@ -757,6 +788,27 @@ impl Runtime {
                         port: Some(running.port),
                         active_connections: active,
                         uptime_seconds: running.started_at.elapsed().as_secs(),
+                        error: None,
+                    }
+                } else if starting.contains(&record.uid) {
+                    ServiceStatus {
+                        uid: record.uid.clone(),
+                        state: ServiceState::Starting,
+                        pid: None,
+                        port: None,
+                        active_connections: active,
+                        uptime_seconds: 0,
+                        error: None,
+                    }
+                } else if let Some(error) = failures.get(&record.uid) {
+                    ServiceStatus {
+                        uid: record.uid.clone(),
+                        state: ServiceState::Failed,
+                        pid: None,
+                        port: None,
+                        active_connections: active,
+                        uptime_seconds: 0,
+                        error: Some(error.clone()),
                     }
                 } else {
                     let state = if record.kind == RecordKind::Static {
@@ -775,6 +827,7 @@ impl Runtime {
                         port: None,
                         active_connections: active,
                         uptime_seconds: 0,
+                        error: None,
                     }
                 }
             })
@@ -792,6 +845,7 @@ impl Runtime {
             task.abort();
         }
         self.forget_service_state(uid).await;
+        self.clear_boot_failure(uid).await;
         self.update_record_runtime(uid, None, Some(now_iso()));
         self.log(format!("stopped service {uid}"));
         Ok(true)
@@ -861,6 +915,7 @@ impl Runtime {
         }
         let outcome = self.spawn_service(record).await;
         self.starting.lock().await.remove(&record.uid);
+        self.finish_boot_attempt(&record.uid, &outcome).await;
         outcome
     }
 
@@ -890,6 +945,7 @@ impl Runtime {
         }
         let outcome = self.spawn_service_core(record).await;
         self.starting.lock().await.remove(&record.uid);
+        self.finish_boot_attempt(&record.uid, &outcome).await;
         outcome
     }
 
@@ -916,6 +972,23 @@ impl Runtime {
             });
         }
         self.spawn_service_core(record).await
+    }
+
+    async fn finish_boot_attempt(&self, uid: &str, outcome: &Result<u16>) {
+        let mut failures = self.boot_failures.lock().await;
+        match outcome {
+            Ok(_) => {
+                failures.remove(uid);
+            }
+            Err(error) => {
+                failures.insert(uid.to_owned(), error.to_string());
+            }
+        }
+    }
+
+    /// Clear a recorded boot failure (used before retrying a failed site).
+    pub(crate) async fn clear_boot_failure(&self, uid: &str) {
+        self.boot_failures.lock().await.remove(uid);
     }
 
     /// Wait for another in-flight starter to register the service.
@@ -953,17 +1026,19 @@ impl Runtime {
         if !Path::new(cwd).is_dir() {
             bail!("service {} cwd does not exist: {cwd}", latest.uid);
         }
-        let port = self.allocate_port(latest.upstream_port).await?;
+        let fixed_upstream = latest.upstream_port;
+        let injected_port = self.allocate_port(fixed_upstream).await?;
         let records = self.records_or_default();
         let mut env = HashMap::new();
-        env.insert("PORT".to_owned(), port.to_string());
-        env.insert("RPX_PORT".to_owned(), port.to_string());
+        env.insert("PORT".to_owned(), injected_port.to_string());
+        env.insert("RPX_PORT".to_owned(), injected_port.to_string());
         env.insert("RPX_SERVICE_UID".to_owned(), latest.uid.clone());
         let mut unset_env = Vec::new();
         if let Some(extra) = &latest.env {
             let mut pre_rendered = BTreeMap::new();
             for (key, value) in extra {
-                pre_rendered.insert(key.clone(), render_env_template(value, &latest, port));
+                pre_rendered
+                    .insert(key.clone(), render_env_template(value, &latest, injected_port));
             }
             let rendered =
                 crate::dependency::render_dependency_env(&latest, &records, &pre_rendered)?;
@@ -995,7 +1070,14 @@ impl Runtime {
         let active = Arc::new(AtomicU64::new(0));
         let timeout = Duration::from_millis(self.startup_timeout_ms.max(1000));
         let deadline = Instant::now() + timeout;
-        let mut ready = false;
+        // Registry-launched commands often choose their own fixed port (Vite
+        // defaults to 5173 and ignores PORT). Discover the real HTTP listener
+        // from the process tree while still injecting PORT/RPX_PORT for
+        // commands that honor it.
+        let discovers_upstream = fixed_upstream.is_none() && crate::port_discovery::supported();
+        let mut ready_port: Option<u16> = None;
+        let mut discovery_failure: Option<String> = None;
+        let mut last_discovery_error: Option<String> = None;
         loop {
             if let Ok(Some(status)) = child.try_wait() {
                 let tail = tail_file(&site_log, 20);
@@ -1008,8 +1090,29 @@ impl Runtime {
                     if tail.is_empty() { String::new() } else { format!(":\n{tail}") }
                 );
             }
-            if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-                ready = true;
+            if discovers_upstream {
+                let Some(child_pid) = pid else {
+                    discovery_failure = Some("spawned process has no pid".to_owned());
+                    break;
+                };
+                match crate::port_discovery::discover_child_http_ports(child_pid).await {
+                    Ok(ports) => match select_discovered_port(&ports, injected_port) {
+                        Ok(Some(port)) => {
+                            ready_port = Some(port);
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            discovery_failure = Some(error.to_string());
+                            break;
+                        }
+                    },
+                    Err(error) => {
+                        last_discovery_error = Some(error.to_string());
+                    }
+                }
+            } else if tokio::net::TcpStream::connect(("127.0.0.1", injected_port)).await.is_ok() {
+                ready_port = Some(injected_port);
                 break;
             }
             if Instant::now() >= deadline {
@@ -1017,18 +1120,36 @@ impl Runtime {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        if !ready {
+        let Some(port) = ready_port else {
             self.supervisor.terminate(&mut child).await;
             for task in &log_tasks {
                 task.abort();
             }
             let tail = tail_file(&site_log, 20);
+            let tail = if tail.is_empty() { String::new() } else { format!(":\n{tail}") };
+            if let Some(error) = discovery_failure {
+                bail!("service {} upstream discovery failed: {error}{tail}", latest.uid);
+            }
+            if discovers_upstream {
+                let detail =
+                    last_discovery_error.map_or_else(String::new, |error| format!(" ({error})"));
+                bail!(
+                    "service {} did not discover an HTTP listener within {}ms{detail}{tail}",
+                    latest.uid,
+                    timeout.as_millis()
+                );
+            }
             bail!(
-                "service {} did not listen on port {port} within {}ms{}",
+                "service {} did not listen on port {injected_port} within {}ms{tail}",
                 latest.uid,
-                timeout.as_millis(),
-                if tail.is_empty() { String::new() } else { format!(":\n{tail}") }
+                timeout.as_millis()
             );
+        };
+        if port != injected_port {
+            self.log(format!(
+                "service {} discovered upstream port {port} (injected {injected_port})",
+                latest.uid
+            ));
         }
         {
             let mut services = self.services.lock().await;
@@ -1115,6 +1236,23 @@ impl Runtime {
         // Fallback: OS-assigned ephemeral port probe.
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         Ok(listener.local_addr()?.port())
+    }
+}
+
+/// Pick the upstream port from child HTTP listeners.
+///
+/// A single listener is authoritative. If several HTTP listeners are exposed
+/// and one is the injected `PORT`, prefer it; otherwise surface an actionable
+/// error instead of guessing, matching the TS supervisor.
+fn select_discovered_port(ports: &[u16], injected_port: u16) -> Result<Option<u16>> {
+    match ports {
+        [] => Ok(None),
+        [only] => Ok(Some(*only)),
+        many if many.contains(&injected_port) => Ok(Some(injected_port)),
+        many => {
+            let list = many.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
+            bail!("multiple HTTP ports found ({list}); provide --upstream-port")
+        }
     }
 }
 
@@ -1423,6 +1561,9 @@ pub(crate) fn service_json_with_records(
             if let Some(port) = status.port {
                 object.insert("resolvedPort".to_owned(), json!(port));
             }
+            if let Some(error) = &status.error {
+                object.insert("error".to_owned(), Value::String(error.clone()));
+            }
         }
     }
     value
@@ -1565,6 +1706,7 @@ mod tests {
             port: Some(3100),
             active_connections: 2,
             uptime_seconds: 9,
+            error: None,
         };
         let merged = service_json(&record, Some(&status));
         assert_eq!(merged["state"], "running");
@@ -1578,6 +1720,7 @@ mod tests {
             port: None,
             active_connections: 0,
             uptime_seconds: 0,
+            error: None,
         };
         let merged = service_json(&record, Some(&sleeping));
         assert!(merged["pid"].is_null());
@@ -1703,6 +1846,37 @@ mod tests {
             tail = tail_file(&runtime.rpx_dir.join("sites").join("early.log"), 20);
         }
         assert!(tail.contains("boom"), "tail was {tail:?}");
+    }
+
+    #[test]
+    fn select_discovered_port_prefers_injected_and_rejects_ambiguous_lists() {
+        assert_eq!(select_discovered_port(&[], 3000).expect("none"), None);
+        assert_eq!(select_discovered_port(&[5173], 3000).expect("single"), Some(5173));
+        assert_eq!(select_discovered_port(&[3000, 5173], 3000).expect("preferred"), Some(3000));
+        let error = select_discovered_port(&[5173, 5174], 3000).expect_err("ambiguous");
+        assert!(error.to_string().contains("multiple HTTP ports found (5173, 5174)"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn ensure_started_discovers_fixed_child_port_when_port_env_is_ignored() {
+        let dir = TempDir::new().expect("tempdir");
+        let runtime = runtime(&dir);
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let child_port = reserved.local_addr().expect("addr").port();
+        drop(reserved);
+        let uid = "f".repeat(32);
+        let mut record = record(&uid, "managed", "persistent");
+        record.cwd = Some(dir.path().to_string_lossy().into_owned());
+        record.command =
+            Some(vec![format!("python3 -m http.server {child_port} --bind 127.0.0.1")]);
+        write_registry_record(&runtime.registry_dir, &record).expect("write");
+        let port = runtime.ensure_started(&record).await.expect("start");
+        assert_eq!(port, child_port);
+        assert_ne!(port, runtime.listen_port_start);
+        let status = runtime.statuses().await.into_iter().find(|s| s.uid == uid).expect("status");
+        assert_eq!(status.port, Some(child_port));
+        assert!(runtime.stop_service(&uid).await.expect("stop"));
     }
 
     #[tokio::test]
