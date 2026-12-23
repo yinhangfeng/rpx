@@ -14,26 +14,7 @@
       "step": "2.wait_http",
       "kind": "wait_http",
       "status": 200,
-      "headers": [
-        [
-          "cache-control",
-          "no-store"
-        ],
-        [
-          "connection",
-          "close"
-        ],
-        [
-          "content-length",
-          "396"
-        ],
-        [
-          "content-type",
-          "application/json; charset=utf-8"
-        ]
-      ],
-      "body": "{\"daemon\":{\"instanceId\":\"<UUID>\",\"version\":\"<VERSION>\",\"pid\":<PID>,\"hostname\":\"127.0.0.1\",<DURATION>,\"rpxDir\":\"<RPX_DIR>\"},\"services\":[],\"listeners\":[],\"sharedPorts\":[],\"dashboard\":{\"sitePath\":\"/__rpx__\",\"management\":{\"urls\":[\"http://localhost:<PORT_DASHBOARD>\"]},\"ca\":{\"url\":\"/ca.crt\"},\"tailLines\":20}}",
-      "body_is_json": true
+      "body_is_json": false
     },
     {
       "step": "trust",
@@ -72,10 +53,6 @@
         [
           "connection",
           "close"
-        ],
-        [
-          "content-length",
-          "1379"
         ],
         [
           "content-type",

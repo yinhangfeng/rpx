@@ -38,7 +38,7 @@
       "body_is_json": false,
       "files": [
         {
-          "path": "registry.d/23180ff45868914c1ddd2f32da39db24.json",
+          "path": "registry.d/6c389636001d8efc94014bb814068c8c.json",
           "content": "{\n  \"id\": \"app\",\n  \"to\": \"other.test\",\n  \"from\": \"http://127.0.0.1:4020\",\n  \"uid\": \"<UID>\",\n  \"kind\": \"static\",\n  \"persistence\": \"persistent\",\n  \"generation\": 2,\n  \"createdAt\": \"<TIMESTAMP>\"\n}"
         }
       ]

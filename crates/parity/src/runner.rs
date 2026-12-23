@@ -364,6 +364,13 @@ fn run_http(
     } else {
         String::new()
     };
+    // Without the body there is nothing to justify a byte-count header, and
+    // random payloads (CA certificates) would otherwise look like drift.
+    let headers = if spec.include_body {
+        response.headers
+    } else {
+        response.headers.into_iter().filter(|(name, _)| name != "content-length").collect()
+    };
     let body_text = normalizer.text(&text);
     let body_text = if is_json { canonical_json(&body_text) } else { body_text };
     let _ = sandbox;
@@ -374,7 +381,7 @@ fn run_http(
         stdout: String::new(),
         stderr: String::new(),
         status: Some(response.status),
-        headers: response.headers,
+        headers,
         body: body_text,
         body_is_json: is_json,
         files: Vec::new(),
@@ -393,13 +400,9 @@ fn run_wait_http(
     loop {
         match http_request(&url, "GET", &BTreeMap::new(), None) {
             Ok(response) => {
-                let text = String::from_utf8_lossy(&response.body);
-                let is_json = response.headers.iter().any(|(name, value)| {
-                    name == "content-type" && value.contains("application/json")
-                });
-                let body_text = normalizer.text(&text);
-                let body_text = if is_json { canonical_json(&body_text) } else { body_text };
-                let _ = sandbox;
+                // A readiness probe: the body is asserted by a dedicated `http`
+                // step, so one case cannot fail twice for the same contract.
+                let _ = (sandbox, normalizer);
                 return Ok(Observation {
                     step: label.to_owned(),
                     kind: "wait_http".to_owned(),
@@ -407,9 +410,9 @@ fn run_wait_http(
                     stdout: String::new(),
                     stderr: String::new(),
                     status: Some(response.status),
-                    headers: response.headers,
-                    body: body_text,
-                    body_is_json: is_json,
+                    headers: Vec::new(),
+                    body: String::new(),
+                    body_is_json: false,
                     files: Vec::new(),
                 });
             }

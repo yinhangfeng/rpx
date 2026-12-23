@@ -46,7 +46,9 @@ daemon 与服务进程。
 
 - CLI stdout 若是 JSON 会按结构比较（键顺序不敏感，字段集合敏感）；
 - HTTP 响应比较状态码、全部（排序后的）响应头与 body，JSON body 同样结构化；
-- 证书、随机密钥等载荷可用 `include_body = false` 排除；
+- 证书、随机密钥等载荷可用 `include_body = false` 排除，此时不比较 `content-length`；
+- `wait_http` 只做就绪探测（只比较状态码），正文断言交给专门的 `http` 步骤，
+  避免一个契约差异在多处重复计数；
 - 连接被拒绝时可用 `allow_connect_error = true` 记为 `<NO_CONNECTION: refused>`，
   这样“某侧根本没监听”也是可比较的结论，而不是用例报错。
 
