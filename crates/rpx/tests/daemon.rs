@@ -1296,6 +1296,7 @@ fn shared_gateway_routes_by_hostname() {
     ]);
 
     let shared_http = free_port();
+    let listen_start = free_port().to_string();
     let output = env.run_ok(&[
         "daemon:start",
         "--http-port",
@@ -1304,6 +1305,8 @@ fn shared_gateway_routes_by_hostname() {
         "0",
         "--hostname",
         "127.0.0.1",
+        "--listen-port-start",
+        &listen_start,
     ]);
     assert!(String::from_utf8_lossy(&output.stdout).contains("rpx daemon started"));
     let _cleanup = DaemonCleanup { env: &env };
@@ -1367,6 +1370,8 @@ fn default_auto_dashboard_serves_http_https_and_auto_listener_loopback_alias() {
         "0",
         "--hostname",
         "127.0.0.1",
+        "--listen-port-start",
+        &listener_start,
     ]);
     assert!(String::from_utf8_lossy(&output.stdout).contains("rpx daemon started"));
     let _cleanup = DaemonCleanup { env: &env };
@@ -1444,8 +1449,10 @@ fn default_auto_dashboard_serves_http_https_and_auto_listener_loopback_alias() {
     }
 
     let started = env.run_json(&["start", "--id", "web", "--json"]);
-    let local_url = started["localUrl"].as_str().expect("localUrl");
-    let public_url = started["publicUrl"].as_str().expect("publicUrl");
+    let local_url =
+        started["localUrl"].as_str().unwrap_or_else(|| panic!("start output: {started}"));
+    let public_url =
+        started["publicUrl"].as_str().unwrap_or_else(|| panic!("start output: {started}"));
     assert!(local_url.starts_with("http://localhost:"), "{local_url}");
     assert!(public_url.starts_with("https://"), "{public_url}");
     let registered_sites = env.run_json(&["sites", "--json"]);
@@ -1494,6 +1501,7 @@ fn default_auto_dashboard_certificate_covers_allow_hosts() {
         .to_string(),
     )
     .expect("config");
+    let listen_start = free_port().to_string();
     let output = env.run_ok(&[
         "daemon:start",
         "--http-port",
@@ -1502,6 +1510,8 @@ fn default_auto_dashboard_certificate_covers_allow_hosts() {
         "0",
         "--hostname",
         "127.0.0.1",
+        "--listen-port-start",
+        &listen_start,
     ]);
     assert!(String::from_utf8_lossy(&output.stdout).contains("rpx daemon started"));
     let _cleanup = DaemonCleanup { env: &env };
@@ -1724,10 +1734,21 @@ fn dependency_templates_inject_url_and_remove_inherited_optional_variable() {
         &web_command,
     ]);
 
+    let listen_start = free_port().to_string();
     let output = env
         .command()
         .env("DROP_ME", "leaked")
-        .args(["daemon:start", "--http-port", "0", "--https-port", "0", "--hostname", "127.0.0.1"])
+        .args([
+            "daemon:start",
+            "--http-port",
+            "0",
+            "--https-port",
+            "0",
+            "--hostname",
+            "127.0.0.1",
+            "--listen-port-start",
+            &listen_start,
+        ])
         .output()
         .expect("daemon start");
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));

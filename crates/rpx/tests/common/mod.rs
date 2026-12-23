@@ -105,12 +105,20 @@ impl TempEnv {
 pub fn free_port() -> u16 {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    // Each test binary process owns a disjoint 80-port slice keyed by pid,
-    // below the Linux ephemeral range to avoid racing unrelated clients.
-    let base = 15_000usize + (std::process::id() as usize % 120) * 80;
-    for _ in 0..80 {
+    // Each test process owns a disjoint 16-port slice below the Linux
+    // ephemeral range. The pid slot is a permutation modulo the available
+    // slices so consecutive nextest worker pids (not just pid % 120) spread
+    // across the range instead of colliding when hundreds of tests run in
+    // parallel.
+    const BASE: usize = 15_000;
+    const END: usize = 32_000;
+    const SLOT: usize = 16;
+    const SLOTS: usize = (END - BASE) / SLOT;
+    let pid_slot = (std::process::id() as usize).wrapping_mul(431) % SLOTS;
+    let base = BASE + pid_slot * SLOT;
+    for _ in 0..SLOT {
         let offset = NEXT.fetch_add(1, Ordering::Relaxed);
-        if offset >= 80 {
+        if offset >= SLOT {
             break;
         }
         let port = u16::try_from(base + offset).expect("port");
