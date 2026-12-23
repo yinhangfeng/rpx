@@ -1,7 +1,6 @@
 //! Daemon lifecycle, control-plane requests, dedicated listeners and dashboard.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError};
@@ -10,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::config_loader::{ConfigSource, FsConfigSource};
 use anyhow::{Context, Result, bail};
 use http::{Method, Request, Response, StatusCode};
+use http_body_util::BodyExt as _;
 use hyper::body::Incoming;
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
@@ -1775,7 +1775,7 @@ async fn build_runtime_status(inner: &Arc<DaemonInner>) -> Value {
     let services: Vec<Value> = records
         .iter()
         .map(|record| {
-            service_json_with_records(
+            crate::dashboard::site_dto(
                 record,
                 statuses.iter().find(|status| status.uid == record.uid),
                 &records,
@@ -1919,41 +1919,6 @@ fn host_is_allowed(host: &str, listen_host: &str, allow_hosts: &[String]) -> boo
     allow_hosts.iter().any(|allowed| allowed.eq_ignore_ascii_case(&host))
 }
 
-/// Escape the five HTML-significant characters for safe HTML text/attribute
-/// interpolation. Mirrors the TS `escapeHtml` helper.
-fn escape_html(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for c in value.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-/// Escape a value for interpolation inside a JS single-quoted string literal.
-/// The surrounding HTML attribute must still be HTML-escaped.
-fn escape_js(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for c in value.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '\'' => out.push_str("\\'"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
 /// Extract the host portion of an Origin/Referer URL. Relative referrers and
 /// unparsable values yield `None`.
 fn origin_host(origin: &str) -> Option<String> {
@@ -2003,6 +1968,196 @@ fn not_found_json(message: &str) -> Response<RespBody> {
 /// `x-rpx-action` header required by mutating dashboard actions (TS `ACTION_HEADER`).
 const ACTION_HEADER: &str = "x-rpx-action";
 
+fn strip_dependency_alias(mut edges: Vec<Value>, alias: &str) -> Vec<Value> {
+    edges.retain(|edge| edge.get("alias").and_then(Value::as_str) != Some(alias));
+    edges
+}
+
+fn dependency_edges_equal(
+    record: &PersistentServiceRecord,
+    depends_on: &[Value],
+    depends_on_selector: &[Value],
+) -> bool {
+    fn normalize(values: impl Iterator<Item = String>) -> Vec<String> {
+        let mut values: Vec<String> = values.collect();
+        values.sort();
+        values.dedup();
+        values
+    }
+    fn key(edge: &Value, field: &str) -> Option<String> {
+        let value = edge.get(field).and_then(Value::as_str)?;
+        let alias = edge.get("alias").and_then(Value::as_str).unwrap_or("");
+        Some(format!("{value}\u{0}{alias}"))
+    }
+    let existing_edges =
+        normalize(record.depends_on.iter().flatten().filter_map(|edge| key(edge, "uid")));
+    let next_edges = normalize(depends_on.iter().filter_map(|edge| key(edge, "uid")));
+    let existing_selectors = normalize(
+        record.depends_on_selector.iter().flatten().filter_map(|edge| key(edge, "selector")),
+    );
+    let next_selectors =
+        normalize(depends_on_selector.iter().filter_map(|edge| key(edge, "selector")));
+    existing_edges == next_edges && existing_selectors == next_selectors
+}
+
+#[allow(clippy::too_many_lines)]
+async fn apply_dashboard_dependency(
+    runtime: &Arc<Runtime>,
+    uid: &str,
+    alias_input: &str,
+    selector_input: &str,
+) -> Result<bool, (StatusCode, String)> {
+    use crate::dependency::{
+        SelectorKind, SelectorResolution, is_valid_alias, normalize_dependency_value,
+        parse_dependency_value, resolve_dependency_selector, serialize_selector,
+    };
+
+    let alias = alias_input.trim();
+    if !is_valid_alias(alias) || alias == "dep" {
+        return Err((StatusCode::BAD_REQUEST, "invalid dependency alias".to_owned()));
+    }
+    let selector = selector_input.trim();
+    let parsed = if selector.is_empty() {
+        None
+    } else {
+        let raw = format!("{alias}={selector}");
+        let parsed = parse_dependency_value(&raw)
+            .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+        match parsed.selector {
+            SelectorKind::Config { .. } => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "config: imports are registered with the CLI; bind a cwd:/id:/host: selector here"
+                        .to_owned(),
+                ));
+            }
+            SelectorKind::Ref(_) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "config dependency must be resolved by the config batch planner".to_owned(),
+                ));
+            }
+            _ => {}
+        }
+        Some(parsed)
+    };
+
+    let _edit = runtime.lock_dependency_edits().await;
+    let records = runtime
+        .fresh_records()
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let Some(original) = records.iter().find(|record| record.uid == uid) else {
+        return Err((StatusCode::NOT_FOUND, "unknown service".to_owned()));
+    };
+    if !original.is_persistent_managed() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "only persistent managed services accept dependencies".to_owned(),
+        ));
+    }
+
+    let mut depends_on =
+        strip_dependency_alias(original.depends_on.clone().unwrap_or_default(), alias);
+    let mut depends_on_selector =
+        strip_dependency_alias(original.depends_on_selector.clone().unwrap_or_default(), alias);
+
+    if parsed.is_some() {
+        let base = original.cwd.as_deref().map_or_else(|| runtime.rpx_dir.clone(), PathBuf::from);
+        let normalized = normalize_dependency_value(&format!("{alias}={selector}"), &base)
+            .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+        let others: Vec<PersistentServiceRecord> =
+            records.iter().filter(|record| record.uid != uid).cloned().collect();
+        let selector_text = serialize_selector(&normalized.selector);
+        match resolve_dependency_selector(&others, &normalized.selector) {
+            SelectorResolution::Match(target) => {
+                depends_on.push(json!({ "uid": target.uid, "alias": alias }));
+            }
+            SelectorResolution::Ambiguous(_) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("dependency selector {selector_text:?} matches multiple services"),
+                ));
+            }
+            SelectorResolution::NotFound => match &normalized.selector {
+                SelectorKind::Uid(_) | SelectorKind::Port(_) => {
+                    let kind = if matches!(normalized.selector, SelectorKind::Uid(_)) {
+                        "uid"
+                    } else {
+                        "port"
+                    };
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "dependency selector {selector_text:?} could not be resolved ({kind} selectors must reference an existing service)"
+                        ),
+                    ));
+                }
+                _ => {
+                    depends_on_selector.push(json!({ "selector": selector_text, "alias": alias }));
+                }
+            },
+        }
+    }
+
+    if dependency_edges_equal(original, &depends_on, &depends_on_selector) {
+        return Ok(false);
+    }
+
+    let mut prospective = original.clone();
+    prospective.depends_on = Some(depends_on);
+    prospective.depends_on_selector = Some(depends_on_selector);
+    let mut candidates = records.clone();
+    if let Some(slot) = candidates.iter_mut().find(|record| record.uid == uid) {
+        *slot = prospective.clone();
+    }
+    crate::cli::assert_config_dependency_acyclic(&candidates)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+    prospective.generation = original.generation.saturating_add(1);
+    runtime
+        .write_record(&prospective)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    Ok(true)
+}
+
+/// Handle `POST …/deps` for either the global console (`/api/sites/<uid>/deps`)
+/// or a site-scoped panel, matching TS `handleDependencyPost` and
+/// `setDashboardDependency` (including the `x-rpx-action: 1` CSRF header).
+pub(crate) async fn dependency_post_response(
+    request: Request<Incoming>,
+    runtime: &Arc<Runtime>,
+    uid: &str,
+) -> Response<RespBody> {
+    if request.method() != Method::POST {
+        return json_response(StatusCode::METHOD_NOT_ALLOWED, &json!({ "error": "POST required" }));
+    }
+    let action_header = request.headers().get(ACTION_HEADER).and_then(|value| value.to_str().ok());
+    if action_header != Some("1") {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            &json!({ "error": format!("missing {ACTION_HEADER} header") }),
+        );
+    }
+    let body = match request.into_body().collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(error) => {
+            return json_response(StatusCode::BAD_REQUEST, &json!({ "error": error.to_string() }));
+        }
+    };
+    if body.len() > 256 * 1024 {
+        return json_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &json!({ "error": "request body too large" }),
+        );
+    }
+    let input: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let alias = input.get("alias").and_then(Value::as_str).unwrap_or("");
+    let selector = input.get("selector").and_then(Value::as_str).unwrap_or("");
+    match apply_dashboard_dependency(runtime, uid, alias, selector).await {
+        Ok(changed) => json_response(StatusCode::OK, &json!({ "ok": true, "changed": changed })),
+        Err((status, error)) => json_response(status, &json!({ "error": error })),
+    }
+}
+
 /// Run a TS-compat `/api/sites/<uid>/action/<verb>` lifecycle action, mapping
 /// status codes and error bodies per `dashboard-server.ts:530-543`.
 async fn site_action_response(
@@ -2046,31 +2201,6 @@ async fn site_action_response(
     }
 }
 
-/// Render the TS-style trust page: CA download link plus the published
-/// management console URLs, all safely HTML-escaped.
-fn render_trust_page(ca_url: &str, management_urls: &[String]) -> String {
-    let urls_html = if management_urls.is_empty() {
-        String::new()
-    } else {
-        let links = management_urls
-            .iter()
-            .map(|url| {
-                format!(
-                    "<p class=\"meta\">Console: <a href=\"{}\">{}</a></p>",
-                    escape_html(url),
-                    escape_html(url)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        format!("<div>{links}</div>")
-    };
-    let ca_url_html = escape_html(ca_url);
-    format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Trust rpx CA</title></head><body><main><h1>Trust the rpx local CA</h1>{urls_html}<p>Download the certificate: <a href=\"{ca_url_html}\">{ca_url_html}</a></p><h2>macOS</h2><p>Open the file in Keychain Access, double-click the rpx certificate, expand Trust, set \"When using this certificate\" to Always Trust.</p><h2>Linux</h2><p>On Debian/Ubuntu: copy to <code>/usr/local/share/ca-certificates/</code> and run <code>sudo update-ca-certificates</code>.</p><h2>Windows</h2><p><code>certutil -addstore -user Root rpx.crt</code>, or double-click the file and install into the Trusted Root Certification Authorities store.</p></main></body></html>"
-    )
-}
-
 #[allow(clippy::too_many_lines)]
 async fn dashboard_route(
     request: Request<Incoming>,
@@ -2096,7 +2226,7 @@ async fn dashboard_route(
         let services: Vec<Value> = records
             .iter()
             .map(|record| {
-                service_json_with_records(
+                crate::dashboard::site_dto(
                     record,
                     statuses.iter().find(|status| status.uid == record.uid),
                     records,
@@ -2109,46 +2239,30 @@ async fn dashboard_route(
         (Method::GET, "/") => {
             let statuses = runtime.statuses().await;
             let records = runtime.records().unwrap_or_default();
-            let rows = records.iter().fold(String::new(), |mut output, record| {
-                let status = statuses.iter().find(|status| status.uid == record.uid);
-                let state = status.map_or("stopped", |status| status.state.as_str());
-                let pid = status.and_then(|status| status.pid).map_or_else(|| "-".to_owned(), |pid| pid.to_string());
-                let host = record.to.as_deref().unwrap_or("-");
-                let uid = &record.uid;
-                let (public_url, local_url) = crate::runtime::record_urls(record);
-                let primary_url = local_url.clone().or_else(|| public_url.clone());
-                let url_cell = primary_url.as_ref().map_or_else(
-                    || "-".to_owned(),
-                    |url| {
-                        let url = escape_html(url);
-                        format!("<a href=\"{url}\" target=\"_blank\" rel=\"noreferrer\">{url}</a>")
-                    },
-                );
-                // Every dynamic value is HTML-escaped; the uid interpolated into
-                // the JS `onclick` literal is additionally JS-escaped before the
-                // attribute is HTML-escaped, preventing attribute/script injection.
-                let uid_html = escape_html(uid);
-                let host_html = escape_html(host);
-                let state_html = escape_html(state);
-                let pid_html = escape_html(&pid);
-                let onclick = |verb: &str| -> String {
-                    // JS-escape the uid for the single-quoted literal, then
-                    // HTML-escape the whole attribute value.
-                    let inner = format!("act('{}','{verb}')", escape_js(uid));
-                    escape_html(&inner)
-                };
-                let _ = write!(
-                    output,
-                    "<tr><td><code>{uid_html}</code></td><td>{host_html}</td><td>{url_cell}</td><td>{state_html}</td><td>{pid_html}</td><td><button onclick=\"{}\">Start</button> <button onclick=\"{}\">Stop</button> <button onclick=\"{}\">Restart</button></td></tr>",
-                    onclick("start"),
-                    onclick("stop"),
-                    onclick("restart")
-                );
-                output
+            let services: Vec<Value> = records
+                .iter()
+                .map(|record| {
+                    crate::dashboard::site_dto(
+                        record,
+                        statuses.iter().find(|status| status.uid == record.uid),
+                        &records,
+                    )
+                })
+                .collect();
+            let bootstrap = json!({
+                "status": {
+                    "services": services,
+                    "daemon": { "version": env!("CARGO_PKG_VERSION") },
+                }
             });
-            let page = format!(
-                "<!doctype html><html><head><meta charset=\"utf-8\"><title>rpx dashboard</title><style>body{{font-family:system-ui;margin:2rem;background:#0b1020;color:#e6edf3}}a{{color:#7cc4ff}}table{{border-collapse:collapse;width:100%}}td,th{{border-bottom:1px solid #30363d;padding:.5rem;text-align:left}}button{{margin-right:.25rem}}</style></head><body><h1>rpx dashboard</h1><p><a href=\"/ca.crt\">Download CA certificate</a> · <a href=\"/trust\">Trust instructions</a> · <a href=\"/api/status\">Status JSON</a></p><table><thead><tr><th>uid</th><th>host</th><th>url</th><th>state</th><th>pid</th><th>actions</th></tr></thead><tbody>{rows}</tbody></table><script>async function act(uid, action){{ await fetch('/api/services/'+uid+'/'+action,{{method:'POST'}}); location.reload() }}</script></body></html>"
-            );
+            let page = crate::dashboard::render_dashboard_html(crate::dashboard::RenderOptions {
+                scope: "global",
+                bootstrap,
+                site_path: &state.site_path,
+                boot: false,
+                management_url: None,
+                daemon_version: None,
+            });
             html_response(StatusCode::OK, page)
         }
         (Method::GET, "/api/status" | "/status.json") => {
@@ -2162,7 +2276,7 @@ async fn dashboard_route(
             let services: Vec<Value> = records
                 .iter()
                 .map(|record| {
-                    service_json_with_records(
+                    crate::dashboard::site_dto(
                         record,
                         statuses.iter().find(|status| status.uid == record.uid),
                         &records,
@@ -2190,7 +2304,7 @@ async fn dashboard_route(
             match tail {
                 "status.json" if method == Method::GET => {
                     let statuses = runtime.statuses().await;
-                    let dto = service_json_with_records(
+                    let dto = crate::dashboard::site_dto(
                         &record,
                         statuses.iter().find(|status| status.uid == uid),
                         &records,
@@ -2225,12 +2339,7 @@ async fn dashboard_route(
                     let log_path = runtime.rpx_dir.join("sites").join(format!("{uid}.log"));
                     crate::http_util::sse_log_response(log_path, tail_lines)
                 }
-                // Dependency editing is not exposed on this standalone listener;
-                // TS returns 405 when the embedder omits `setDependency`.
-                "deps" => json_response(
-                    StatusCode::METHOD_NOT_ALLOWED,
-                    &json!({ "error": "dependency editing unavailable in this mode" }),
-                ),
+                "deps" => dependency_post_response(request, &runtime, uid).await,
                 _ => match tail.strip_prefix("action/") {
                     Some(verb) => {
                         site_action_response(&request, &daemon, &runtime, &record, verb).await
@@ -2287,7 +2396,10 @@ async fn dashboard_route(
         (Method::GET, "/trust") => {
             let management_urls =
                 state.management_urls.lock().unwrap_or_else(PoisonError::into_inner).clone();
-            html_response(StatusCode::OK, render_trust_page("/ca.crt", &management_urls))
+            html_response(
+                StatusCode::OK,
+                crate::dashboard::render_trust_page("/ca.crt", &management_urls),
+            )
         }
         _ => text_response(StatusCode::NOT_FOUND, "not found\n".to_owned()),
     }
@@ -2476,20 +2588,6 @@ mod tests {
     }
 
     #[test]
-    fn escape_html_escapes_quotes_angle_brackets_and_ampersand() {
-        assert_eq!(escape_html("a&b<c>d\"e'f"), "a&amp;b&lt;c&gt;d&quot;e&#39;f");
-        assert_eq!(escape_html("plain"), "plain");
-    }
-
-    #[test]
-    fn escape_js_escapes_quotes_backslash_and_control_chars() {
-        assert_eq!(escape_js("it's"), "it\\'s");
-        assert_eq!(escape_js("say \"hi\""), "say \\\"hi\\\"");
-        assert_eq!(escape_js("a\\b"), "a\\\\b");
-        assert_eq!(escape_js("line1\nline2"), "line1\\nline2");
-    }
-
-    #[test]
     fn local_ip_cache_ttl_freshness_expires_after_window() {
         let at = Instant::now();
         let ttl = Duration::from_secs(30);
@@ -2509,7 +2607,7 @@ mod tests {
 
     #[test]
     fn trust_page_escapes_console_urls_and_ca_link() {
-        let page = render_trust_page(
+        let page = crate::dashboard::render_trust_page(
             "/ca.crt",
             &["https://console.test/<script>alert(1)</script>".to_owned()],
         );

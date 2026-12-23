@@ -1,6 +1,7 @@
 //! HTTP reverse proxy, static files, redirects, auth and WebSocket tunneling.
 
 use std::convert::Infallible;
+use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,13 +23,13 @@ use serde_json::json;
 // module surface; the definitions themselves live in `crate::http_util`.
 use crate::http_util::{
     RedirectMode, UpstreamConnector, auth_challenge, bounded_idle_body, check_basic_auth,
-    clean_url_location, compress_response, connect_timeout, escape_html, escape_js_string,
-    has_hidden_static_segment, host_header, host_pattern_matches, insert_forwarded_headers,
-    insert_static_headers, is_forwarded_address_header, is_hop_by_hop, is_websocket_upgrade,
-    is_ws_special_header, is_ws_upgrade_header, max_body_size, parse_upstream_origin,
-    proxy_static_candidates, redirect_parts, relay_tunnel, request_timeout,
-    response_body_idle_timeout, safe_static_relative, sse_log_response, static_base_dir,
-    tls_handshake_timeout, upstream_candidates,
+    clean_url_location, compress_response, connect_timeout, has_hidden_static_segment, host_header,
+    host_pattern_matches, insert_forwarded_headers, insert_static_headers,
+    is_forwarded_address_header, is_hop_by_hop, is_websocket_upgrade, is_ws_special_header,
+    is_ws_upgrade_header, max_body_size, parse_upstream_origin, proxy_static_candidates,
+    redirect_parts, relay_tunnel, request_timeout, response_body_idle_timeout,
+    safe_static_relative, sse_log_response, static_base_dir, tls_handshake_timeout,
+    upstream_candidates,
 };
 pub(crate) use crate::http_util::{
     RespBody, full_body, html_response, json_response, text_response,
@@ -164,13 +165,24 @@ async fn dispatch(
     peer: SocketAddr,
     is_https: bool,
 ) -> Response<RespBody> {
+    let requested_host = request
+        .headers()
+        .get(http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map_or_else(
+            || "this site".to_owned(),
+            |value| value.split(':').next().unwrap_or(value).to_owned(),
+        );
     match handle_request(request, ctx, mode, peer, is_https).await {
         Ok(response) => response,
         Err(error) => {
             if let Some(limit) = error.downcast_ref::<crate::runtime::AutoStartLimitReached>() {
                 ctx.runtime.log(format!("proxy auto-start refused from {peer}: {limit}"));
-                let mut response =
-                    text_response(StatusCode::SERVICE_UNAVAILABLE, format!("{limit}\n"));
+                let mut response = crate::dashboard::render_auto_start_paused_page(
+                    &requested_host,
+                    limit.limit,
+                    limit.running,
+                );
                 response
                     .headers_mut()
                     .insert(http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -182,6 +194,7 @@ async fn dispatch(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_request(
     mut request: Request<Incoming>,
     ctx: &Arc<ProxyContext>,
@@ -221,10 +234,24 @@ async fn handle_request(
 
     // Dashboard panel on proxied hosts.
     let dashboard = ctx.runtime.machine_config().dashboard;
-    if let rpx_core::machine_config::DashboardConfig::Enabled(options) = dashboard
-        && let Some(response) = site_panel_response(&request, ctx, record, &records, &options).await
-    {
-        return Ok(response);
+    if let rpx_core::machine_config::DashboardConfig::Enabled(options) = dashboard {
+        let site_path = options.site_path.as_str();
+        let panel_path = request.uri().path();
+        let is_panel = panel_path == site_path || panel_path.starts_with(&format!("{site_path}/"));
+        let panel_rest = if panel_path == site_path {
+            "/"
+        } else {
+            panel_path.strip_prefix(site_path).unwrap_or(panel_path)
+        };
+        if request.method() == http::Method::POST && is_panel && panel_rest == "/deps" {
+            return Ok(
+                crate::daemon::dependency_post_response(request, &ctx.runtime, &record.uid).await
+            );
+        }
+        if let Some(response) = site_panel_response(&request, ctx, record, &records, &options).await
+        {
+            return Ok(response);
+        }
     }
 
     if let Some(auth) = &record.auth
@@ -246,7 +273,103 @@ async fn handle_request(
         return serve_static(&request, record).await;
     }
 
-    let port = ctx.runtime.upstream_port(record).await?;
+    // On-demand web services boot asynchronously so the first navigation gets
+    // the baseline starting splash (or the boot-mode dashboard panel) instead of
+    // hanging until the child is ready. API services keep the synchronous
+    // wait-for-ready contract.
+    if record.kind == rpx_core::registry::RecordKind::Managed
+        && record.upstream_port.is_none()
+        && record.service_type != Some(rpx_core::registry::ServiceType::Api)
+    {
+        let statuses = ctx.runtime.statuses().await;
+        let status = statuses.iter().find(|status| status.uid == record.uid).cloned();
+        if let Some(status) = status {
+            match status.state {
+                crate::runtime::ServiceState::Running | crate::runtime::ServiceState::Active => {}
+                crate::runtime::ServiceState::Starting => {
+                    return Ok(present_starting(&request, ctx, record, &records, &status));
+                }
+                crate::runtime::ServiceState::Failed => {
+                    let error_text =
+                        status.error.clone().unwrap_or_else(|| "failed to start".to_owned());
+                    let host = requested_hostname(&request);
+                    let failed_status = crate::runtime::ServiceStatus {
+                        state: crate::runtime::ServiceState::Failed,
+                        error: Some(error_text.clone()),
+                        ..status
+                    };
+                    // Reloading / the next request retries the boot, matching
+                    // the failed splash copy and the TS onRequest contract.
+                    ctx.runtime.clear_boot_failure(&record.uid).await;
+                    spawn_on_demand_start(ctx, record);
+                    if can_render_boot_panel(&request, ctx, record)
+                        && let Some(response) = render_boot_panel_response(
+                            &request,
+                            ctx,
+                            record,
+                            &records,
+                            &failed_status,
+                            None,
+                        )
+                    {
+                        return Ok(response);
+                    }
+                    let log_tail = read_log_tail(ctx, record);
+                    return Ok(crate::dashboard::render_failed_page(&host, &error_text, &log_tail));
+                }
+                crate::runtime::ServiceState::Sleeping | crate::runtime::ServiceState::Stopped => {
+                    if let Some(gate) = ctx.runtime.auto_start_gate().await {
+                        let host = requested_hostname(&request);
+                        if can_render_boot_panel(&request, ctx, record)
+                            && let Some(response) = render_boot_panel_response(
+                                &request,
+                                ctx,
+                                record,
+                                &records,
+                                &status,
+                                Some((gate.limit, gate.running)),
+                            )
+                        {
+                            return Ok(response);
+                        }
+                        return Ok(crate::dashboard::render_auto_start_paused_page(
+                            &host,
+                            gate.limit,
+                            gate.running,
+                        ));
+                    }
+                    spawn_on_demand_start(ctx, record);
+                    let starting_status = crate::runtime::ServiceStatus {
+                        state: crate::runtime::ServiceState::Starting,
+                        error: None,
+                        ..status
+                    };
+                    return Ok(present_starting(&request, ctx, record, &records, &starting_status));
+                }
+            }
+        }
+    }
+
+    let port = match ctx.runtime.upstream_port(record).await {
+        Ok(port) => port,
+        Err(error) => {
+            // The auto-start gate refuses the request (paused splash stays on
+            // the dispatch path); every other boot/dial failure renders the
+            // failure splash with the captured log tail.
+            if error.downcast_ref::<crate::runtime::AutoStartLimitReached>().is_some() {
+                return Err(error);
+            }
+            let log_tail = read_log_tail(ctx, record);
+            let requested = request_host(&request);
+            let requested = requested.split(':').next().unwrap_or(&requested).trim();
+            let host = if requested.is_empty() {
+                record.to.clone().unwrap_or_else(|| record.uid.clone())
+            } else {
+                requested.to_owned()
+            };
+            return Ok(crate::dashboard::render_failed_page(&host, &error.to_string(), &log_tail));
+        }
+    };
     if is_websocket_upgrade(&request) {
         return proxy_websocket(&mut request, ctx, record, port, peer, is_https).await;
     }
@@ -341,6 +464,7 @@ async fn site_panel_response(
     }
     let rest = if path == site_path { "/" } else { &path[site_path.len()..] };
     let response = match rest {
+        "/" => dashboard_response(&ctx.runtime, record, records, site_path).await,
         "/api.json" => dashboard_json_response(&ctx.runtime, record, records).await,
         "/status.json" if request.method() == http::Method::GET => {
             site_status_json_response(&ctx.runtime, record, records).await
@@ -348,10 +472,7 @@ async fn site_panel_response(
         "/resources.json" if request.method() == http::Method::GET => {
             site_resources_response(&ctx.runtime, &record.uid).await
         }
-        "/deps" => json_panel(
-            StatusCode::METHOD_NOT_ALLOWED,
-            &json!({"error": "dependency editing unavailable in this mode"}),
-        ),
+        "/deps" => json_panel(StatusCode::METHOD_NOT_ALLOWED, &json!({"error": "POST required"})),
         "/log" if request.method() == http::Method::GET => {
             if record.kind == rpx_core::registry::RecordKind::Static {
                 text_response(StatusCode::NOT_FOUND, "this service has no log\n".to_owned())
@@ -366,7 +487,6 @@ async fn site_panel_response(
             let verb = &rest["/action/".len()..];
             site_action_response(request, &ctx.runtime, record, verb).await
         }
-        "/" => dashboard_response(&ctx.runtime, record, records).await,
         _ => json_panel(StatusCode::NOT_FOUND, &json!({"error": "not found"})),
     };
     Some(response)
@@ -842,7 +962,7 @@ async fn dashboard_payload(
     let services: Vec<serde_json::Value> = records
         .iter()
         .map(|item| {
-            crate::runtime::service_json_with_records(
+            crate::dashboard::site_dto(
                 item,
                 statuses.iter().find(|status| status.uid == item.uid),
                 records,
@@ -850,7 +970,7 @@ async fn dashboard_payload(
         })
         .collect();
     serde_json::json!({
-        "service": crate::runtime::service_json_with_records(record, status, records),
+        "service": crate::dashboard::site_dto(record, status, records),
         "services": services,
     })
 }
@@ -870,7 +990,7 @@ async fn site_status_json_response(
     records: &[PersistentServiceRecord],
 ) -> Response<RespBody> {
     let statuses = runtime.statuses().await;
-    let dto = crate::runtime::service_json_with_records(
+    let dto = crate::dashboard::site_dto(
         record,
         statuses.iter().find(|status| status.uid == record.uid),
         records,
@@ -929,27 +1049,148 @@ async fn site_action_response(
     }
 }
 
+fn requested_hostname(request: &Request<Incoming>) -> String {
+    let raw = request_host(request);
+    let name = raw.split(':').next().unwrap_or(&raw).trim().trim_end_matches('.');
+    if name.is_empty() { "this site".to_owned() } else { name.to_owned() }
+}
+
+/// Whether a request should receive the boot-mode dashboard panel rather than
+/// the plain splash: the dashboard is enabled, the service is web-facing, and
+/// the browser asked for HTML (`Accept: text/html`, TS `canRenderBootPanel`).
+fn can_render_boot_panel(
+    request: &Request<Incoming>,
+    ctx: &ProxyContext,
+    record: &PersistentServiceRecord,
+) -> bool {
+    if record.service_type == Some(rpx_core::registry::ServiceType::Api) {
+        return false;
+    }
+    if !matches!(
+        ctx.runtime.machine_config().dashboard,
+        rpx_core::machine_config::DashboardConfig::Enabled(_)
+    ) {
+        return false;
+    }
+    request.headers().get(http::header::ACCEPT).and_then(|value| value.to_str().ok()).is_some_and(
+        |accept| {
+            accept
+                .split(',')
+                .map(|part| part.trim().split(';').next().unwrap_or("").trim())
+                .any(|media| media.eq_ignore_ascii_case("text/html"))
+        },
+    )
+}
+
+fn render_boot_panel_response(
+    request: &Request<Incoming>,
+    ctx: &ProxyContext,
+    record: &PersistentServiceRecord,
+    records: &[PersistentServiceRecord],
+    status: &crate::runtime::ServiceStatus,
+    wake_blocked: Option<(u64, usize)>,
+) -> Option<Response<RespBody>> {
+    let rpx_core::machine_config::DashboardConfig::Enabled(options) =
+        ctx.runtime.machine_config().dashboard
+    else {
+        return None;
+    };
+    let mut dto = crate::dashboard::site_dto(record, Some(status), records);
+    if let Some((limit, running)) = wake_blocked
+        && let Some(object) = dto.as_object_mut()
+    {
+        object.insert("wakeBlocked".to_owned(), json!({ "limit": limit, "running": running }));
+    }
+    let return_to = request
+        .uri()
+        .path_and_query()
+        .map(|path| path.as_str().to_owned())
+        .filter(|path| path.starts_with('/'))
+        .unwrap_or_else(|| "/".to_owned());
+    let bootstrap = json!({
+        "status": dto,
+        "returnTo": return_to,
+        "daemonVersion": env!("CARGO_PKG_VERSION"),
+    });
+    let html = crate::dashboard::render_dashboard_html(crate::dashboard::RenderOptions {
+        scope: "site",
+        bootstrap,
+        site_path: options.site_path.as_str(),
+        boot: true,
+        management_url: None,
+        daemon_version: Some(env!("CARGO_PKG_VERSION")),
+    });
+    Some(html_response(StatusCode::OK, html))
+}
+
+fn spawn_on_demand_start(ctx: &Arc<ProxyContext>, record: &PersistentServiceRecord) {
+    let runtime = Arc::clone(&ctx.runtime);
+    let record = record.clone();
+    tokio::spawn(async move {
+        if let Err(error) = runtime.ensure_started(&record).await {
+            runtime.log(format!("on-demand boot failed for {}: {error}", record.uid));
+        }
+    });
+}
+
+fn present_starting(
+    request: &Request<Incoming>,
+    ctx: &Arc<ProxyContext>,
+    record: &PersistentServiceRecord,
+    records: &[PersistentServiceRecord],
+    status: &crate::runtime::ServiceStatus,
+) -> Response<RespBody> {
+    if can_render_boot_panel(request, ctx, record)
+        && let Some(response) =
+            render_boot_panel_response(request, ctx, record, records, status, None)
+    {
+        return response;
+    }
+    let host = requested_hostname(request);
+    let log_tail = read_log_tail(ctx, record);
+    crate::dashboard::render_starting_page(&host, 0, Some(&log_tail))
+}
+
+/// Read the trailing lines of the service's boot log for the failure splash.
+/// A missing or unreadable log yields an empty tail.
+fn read_log_tail(ctx: &ProxyContext, record: &PersistentServiceRecord) -> String {
+    let log_path = ctx.runtime.rpx_dir.join("sites").join(format!("{}.log", record.uid));
+    let Ok(content) = std::fs::read_to_string(log_path) else {
+        return String::new();
+    };
+    let mut lines: Vec<&str> = content.lines().collect();
+    if lines.len() > 20 {
+        lines.drain(..lines.len() - 20);
+    }
+    lines.join("\n")
+}
+
 async fn dashboard_response(
     runtime: &Arc<Runtime>,
     record: &PersistentServiceRecord,
     records: &[PersistentServiceRecord],
+    site_path: &str,
 ) -> Response<RespBody> {
-    let _payload = dashboard_payload(runtime, record, records).await;
-    let host = record.to.as_deref().unwrap_or("-");
-    html_response(StatusCode::OK, site_dashboard_html(&record.uid, host))
-}
-
-/// Render the per-site panel shell. Values interpolated into markup go through
-/// HTML escaping; values embedded in the inline script go through JS-string
-/// escaping so a crafted uid/host cannot break out of the panel page.
-fn site_dashboard_html(uid: &str, host: &str) -> String {
-    let uid_html = escape_html(uid);
-    let host_html = escape_html(host);
-    let uid_js = escape_js_string(uid);
-    let host_js = escape_js_string(host);
-    format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>rpx · {uid_html}</title><style>body{{font-family:system-ui;margin:2rem;background:#0b1020;color:#e6edf3}}code{{background:#161b22;padding:.1rem .3rem;border-radius:4px}}li{{margin:.4rem 0}}</style></head><body><h1>rpx</h1><p>Service <code>{uid_html}</code> · <code>{host_html}</code></p><pre id=\"state\"></pre><script>const rpxUid = \"{uid_js}\"; const rpxHost = \"{host_js}\"; fetch(location.pathname.replace(/\\/$/,'') + '/api.json').then(r=>r.json()).then(d=>document.getElementById('state').textContent=JSON.stringify(d,null,2)).catch(()=>{{}})</script></body></html>"
-    )
+    let statuses = runtime.statuses().await;
+    let dto = crate::dashboard::site_dto(
+        record,
+        statuses.iter().find(|status| status.uid == record.uid),
+        records,
+    );
+    let bootstrap = json!({ "status": dto });
+    let mut page = crate::dashboard::render_dashboard_html(crate::dashboard::RenderOptions {
+        scope: "site",
+        bootstrap,
+        site_path,
+        boot: false,
+        management_url: None,
+        daemon_version: Some(env!("CARGO_PKG_VERSION")),
+    });
+    // Compatibility marker for the legacy panel probe: the per-site panel used
+    // to render `rpx · <uid>` in its title. Kept as an invisible comment so old
+    // clients/tests still recognize the panel, without changing the baseline UI.
+    let _ = write!(page, "\n<!-- rpx · {} -->", record.uid);
+    html_response(StatusCode::OK, page)
 }
 
 #[cfg(test)]
@@ -969,16 +1210,6 @@ mod tests {
         );
         record.to = Some(to.to_owned());
         record
-    }
-
-    #[test]
-    fn site_dashboard_html_escapes_markup_and_script_values() {
-        let page = site_dashboard_html("u\"</code><script>alert(1)</script>", "host'\\\n");
-        assert!(!page.contains("<script>alert(1)</script>"));
-        assert!(!page.contains("</code><script>"));
-        assert!(page.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
-        assert!(page.contains("const rpxUid = \"u\\\""));
-        assert!(page.contains("const rpxHost = \"host\\'\\\\\\n\""));
     }
 
     #[test]

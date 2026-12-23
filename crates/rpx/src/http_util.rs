@@ -253,7 +253,8 @@ pub(crate) fn text_response(status: StatusCode, body: String) -> Response<RespBo
     response
 }
 
-/// Build an HTML response.
+/// Build an HTML response. Panel/trust/splash HTML is never cached, matching
+/// the baseline dashboard middleware (`cache-control: no-store`).
 #[must_use]
 pub(crate) fn html_response(status: StatusCode, body: String) -> Response<RespBody> {
     let mut response = Response::new(full_body(body));
@@ -261,6 +262,9 @@ pub(crate) fn html_response(status: StatusCode, body: String) -> Response<RespBo
     response
         .headers_mut()
         .insert(http::header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    response
+        .headers_mut()
+        .insert(http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 
@@ -292,30 +296,6 @@ pub(crate) fn escape_html(input: &str) -> String {
         }
     }
     out
-}
-
-/// Escape a value interpolated into a JS string literal: backslashes and
-/// quotes, line breaks/tabs, control characters and the `</script>` sequence
-/// that would close the panel page early.
-#[must_use]
-pub(crate) fn escape_js_string(input: &str) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\'' => out.push_str("\\'"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            _ => out.push(ch),
-        }
-    }
-    out.replace("</", "<\\/")
 }
 
 /// Build the clean-URL redirect `Location` for a `.html` request, keeping the
@@ -1499,7 +1479,7 @@ mod tests {
     }
 
     #[test]
-    fn html_and_js_string_escaping_neutralize_special_characters() {
+    fn html_escaping_neutralizes_special_characters() {
         let nasty = "<script>alert(1)</script>&\"'";
         let html = escape_html(nasty);
         assert!(!html.contains('<') || html.contains("&lt;"));
@@ -1507,15 +1487,6 @@ mod tests {
         assert!(html.contains("&amp;"));
         assert!(html.contains("&quot;"));
         assert!(html.contains("&#39;"));
-
-        let js = escape_js_string("x</script>\n\"'\t\\");
-        assert!(!js.contains("</script"));
-        assert!(js.contains("\\n"));
-        assert!(js.contains("\\\""));
-        assert!(js.contains("\\t"));
-        assert!(js.contains("\\\\"));
-        // Newline inside an HTML-delimited script block must be escaped.
-        assert!(!escape_js_string("line1\nline2").contains('\n'));
     }
 
     #[test]

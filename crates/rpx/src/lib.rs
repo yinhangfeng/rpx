@@ -4,6 +4,7 @@ pub mod cli;
 pub mod config_loader;
 pub mod control;
 pub mod daemon;
+pub mod dashboard;
 pub mod dependency;
 pub mod gateway;
 pub mod http_util;
