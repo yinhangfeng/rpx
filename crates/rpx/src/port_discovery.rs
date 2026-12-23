@@ -72,9 +72,24 @@ async fn probe_http(port: u16) -> bool {
 
 /// All listening TCP ports owned by the process tree rooted at `root_pid`,
 /// parsed from a Linux `/proc` tree.
+///
+/// `proc_root` is a seam: production passes `/proc`, tests pass a synthesized
+/// tree so the parsing rules can be exercised without depending on what the
+/// machine happens to be listening on.
 #[cfg(target_os = "linux")]
 fn proc_listener_ports(root_pid: u32, proc_root: &Path) -> Vec<u16> {
-    let inherited = socket_inodes_for_pid(std::process::id(), proc_root);
+    proc_listener_ports_excluding(root_pid, proc_root, std::process::id())
+}
+
+/// Same as [`proc_listener_ports`], with the tree whose sockets count as
+/// inherited made explicit so a fixture can name the daemon it stands in for.
+#[cfg(target_os = "linux")]
+fn proc_listener_ports_excluding(
+    root_pid: u32,
+    proc_root: &Path,
+    inherited_root_pid: u32,
+) -> Vec<u16> {
+    let inherited = socket_inodes_for_pid(inherited_root_pid, proc_root);
     let owned_inodes = owned_socket_inodes(root_pid, proc_root);
     let mut listeners: HashMap<String, u16> = HashMap::new();
     for table in ["tcp", "tcp6"] {
@@ -329,6 +344,106 @@ mod tests {
         symlink("socket:[777]", root.join("200").join("fd").join("3")).expect("symlink");
         let ports = proc_listener_ports(100, root);
         assert_eq!(ports, vec![8080]);
+    }
+
+    /// Build a `/proc`-shaped fixture: `<root>/net/{tcp,tcp6}` plus one
+    /// directory per pid with `fd/` symlinks and thread-level `children` files.
+    #[cfg(target_os = "linux")]
+    struct ProcFixture {
+        dir: tempfile::TempDir,
+    }
+
+    #[cfg(target_os = "linux")]
+    use std::fmt::Write as _;
+
+    #[cfg(target_os = "linux")]
+    impl ProcFixture {
+        fn new() -> Self {
+            let dir = tempfile::TempDir::new().expect("tempdir");
+            std::fs::create_dir_all(dir.path().join("net")).expect("net");
+            Self { dir }
+        }
+
+        fn root(&self) -> &Path {
+            self.dir.path()
+        }
+
+        /// One socket table (`tcp` or `tcp6`) with `(inode, port, state)` rows.
+        fn table(&self, name: &str, rows: &[(&str, u16, &str)]) {
+            let mut text = String::from(
+                "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n",
+            );
+            for (index, (inode, port, state)) in rows.iter().enumerate() {
+                writeln!(
+                    text,
+                    " {index}: 0100007F:{port:04X} 00000000:0000 {state} 00000000:00000000 00:00000000 00000000 1000 0 {inode} 1 0"
+                )
+                .expect("format");
+            }
+            std::fs::write(self.root().join("net").join(name), text).expect("table");
+        }
+
+        /// One pid with a set of thread-level child lists and held socket inodes.
+        fn pid(&self, pid: u32, tasks: &[&[u32]], sockets: &[&str]) {
+            let task_dir = self.root().join(pid.to_string()).join("task");
+            for (index, children) in tasks.iter().enumerate() {
+                let tid = u32::try_from(index).expect("thread index") + pid;
+                let thread = task_dir.join(tid.to_string());
+                std::fs::create_dir_all(&thread).expect("thread");
+                let list = children.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
+                std::fs::write(thread.join("children"), list).expect("children");
+            }
+            let fd_dir = self.root().join(pid.to_string()).join("fd");
+            std::fs::create_dir_all(&fd_dir).expect("fd");
+            for (index, inode) in sockets.iter().enumerate() {
+                std::os::unix::fs::symlink(
+                    format!("socket:[{inode}]"),
+                    fd_dir.join((index + 3).to_string()),
+                )
+                .expect("symlink");
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_fixture_reads_tcp6_and_skips_non_listening_sockets() {
+        let fixture = ProcFixture::new();
+        // `01` is ESTABLISHED, `0A` is LISTEN.
+        fixture.table("tcp", &[("700", 4000, "01")]);
+        fixture.table("tcp6", &[("701", 5000, "0A"), ("702", 6000, "06")]);
+        fixture.pid(1000, &[&[2000]], &[]);
+        // The child holds three sockets: established, tcp6 LISTEN and TIME_WAIT.
+        fixture.pid(2000, &[&[]], &["700", "701", "702"]);
+        assert_eq!(proc_listener_ports_excluding(1000, fixture.root(), 9000), vec![5000]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_fixture_excludes_sockets_inherited_from_the_daemon() {
+        let fixture = ProcFixture::new();
+        fixture.table("tcp", &[("710", 4001, "0A"), ("711", 4002, "0A")]);
+        // The daemon (standing in for `std::process::id()`) holds 710 and the
+        // spawned child inherited it; only 711 is the service's own listener.
+        fixture.pid(9000, &[&[]], &["710"]);
+        fixture.pid(1000, &[&[2000]], &[]);
+        fixture.pid(2000, &[&[]], &["710", "711"]);
+        assert_eq!(proc_listener_ports_excluding(1000, fixture.root(), 9000), vec![4002]);
+        // With no inherited holder the same tree reports both listeners, which
+        // proves the exclusion above came from the inherited fd, not the table.
+        assert_eq!(proc_listener_ports_excluding(1000, fixture.root(), 123_456), vec![4001, 4002]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_fixture_follows_thread_level_children() {
+        let fixture = ProcFixture::new();
+        fixture.table("tcp", &[("720", 4003, "0A")]);
+        // The leader thread has no children; a worker thread spawned the service.
+        fixture.pid(1000, &[&[], &[2000]], &[]);
+        fixture.pid(2000, &[&[], &[3000]], &[]);
+        fixture.pid(3000, &[&[]], &["720"]);
+        assert_eq!(proc_listener_ports_excluding(1000, fixture.root(), 9000), vec![4003]);
     }
 
     #[test]
