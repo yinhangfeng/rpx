@@ -305,11 +305,13 @@ fn run_cli(
             output.stderr
         );
     }
-    let raw_stdout = normalizer.text(&output.stdout);
-    let stdout = if serde_json::from_str::<serde_json::Value>(&raw_stdout).is_ok() {
-        canonical_json(&raw_stdout)
+    // Canonicalize before tokenizing: replacing dynamic values first would make
+    // the payload unparseable and the two sides would then disagree on key
+    // order and indentation instead of on content.
+    let stdout = if serde_json::from_str::<serde_json::Value>(&output.stdout).is_ok() {
+        normalizer.text(&canonical_json(&output.stdout))
     } else {
-        raw_stdout
+        normalizer.text(&output.stdout)
     };
     Ok(Observation {
         step: label.to_owned(),
@@ -371,8 +373,8 @@ fn run_http(
     } else {
         response.headers.into_iter().filter(|(name, _)| name != "content-length").collect()
     };
-    let body_text = normalizer.text(&text);
-    let body_text = if is_json { canonical_json(&body_text) } else { body_text };
+    let body_text =
+        if is_json { normalizer.text(&canonical_json(&text)) } else { normalizer.text(&text) };
     let _ = sandbox;
     Ok(Observation {
         step: label.to_owned(),
@@ -493,9 +495,21 @@ fn collect_files(
             |_| path.to_string_lossy().into_owned(),
             |value| value.to_string_lossy().replace('\\', "/"),
         );
+        // Registry files are named after the (random) uid, so the name is
+        // normalized the same way the id inside the file is.
+        let relative = normalizer.file(&relative);
         let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
         let content = match String::from_utf8(bytes) {
-            Ok(text) => normalizer.file(&text),
+            // JSON files are compared by structure: key order carries no meaning
+            // and each writer picks its own.
+            Ok(text) => {
+                let canonical = if serde_json::from_str::<serde_json::Value>(&text).is_ok() {
+                    canonical_json(&text)
+                } else {
+                    text
+                };
+                normalizer.file(&canonical)
+            }
             Err(_) => "<BINARY>".to_owned(),
         };
         out.push(FileObservation { path: relative, content });

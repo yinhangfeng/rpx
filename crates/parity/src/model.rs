@@ -44,6 +44,11 @@ pub(crate) struct Case {
     /// Include this case in `--self-check` mutation coverage.
     #[serde(default)]
     pub(crate) self_check: bool,
+    /// Approved divergence id (`tests/parity/divergences.json`) this case is
+    /// allowed to differ on. Never a silent allow-list: the entry needs an
+    /// owner, a reason and a test, and the diff is still written out.
+    #[serde(default)]
+    pub(crate) divergence: Option<String>,
 }
 
 /// A named port that both sides use and the normalizer tokenizes.

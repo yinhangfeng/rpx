@@ -79,6 +79,12 @@ cli = [
   "--json",
 ]
 
+# Uids are random per run and `sites` lists by uid, so the aggregate order is
+# not a contract: select each service by id instead.
 [[case.steps]]
-name = "sites"
-cli = ["sites", "--json"]
+name = "sites-app"
+cli = ["sites", "app", "--json"]
+
+[[case.steps]]
+name = "sites-api"
+cli = ["sites", "api", "--json"]

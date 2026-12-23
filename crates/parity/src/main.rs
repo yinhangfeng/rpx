@@ -405,12 +405,21 @@ fn run_differential(
     let candidate_observed = run_side_case(options, case, rust, Side::Rust)?;
     let candidate = serde_json::to_value(&candidate_observed).context("encode candidate")?;
     let differences = diff::diff(&baseline, &candidate);
-    let status = if differences.is_empty() { "pass" } else { "fail" };
+    let status = if differences.is_empty() {
+        "pass"
+    } else if case.divergence.is_some() {
+        "diverged"
+    } else {
+        "fail"
+    };
     if differences.is_empty() {
         println!("PASS {} [{}]", case.id, case.matrix);
     } else {
         write_failure(&options.root, case, &baseline, &candidate, &differences)?;
-        println!("FAIL {} [{}]", case.id, case.matrix);
+        match &case.divergence {
+            Some(id) => println!("DIVERGES {} [{}] ({id})", case.id, case.matrix),
+            None => println!("FAIL {} [{}]", case.id, case.matrix),
+        }
         for line in differences.iter().take(12) {
             println!("  {line}");
         }
@@ -450,19 +459,21 @@ fn report(options: &Options, results: &[CaseResult], map_summary: &map::Summary)
         let entry = by_matrix.entry(result.matrix.clone()).or_insert((0, 0));
         if result.status == "pass" {
             entry.0 += 1;
-        } else {
+        } else if result.status == "fail" {
             entry.1 += 1;
         }
     }
     let passed = results.iter().filter(|result| result.status == "pass").count();
+    let diverged = results.iter().filter(|result| result.status == "diverged").count();
     println!("\nmatrix      pass fail");
     for (matrix, (pass, fail)) in &by_matrix {
         println!("{matrix:<11} {pass:>4} {fail:>4}");
     }
     println!(
-        "\ncases: {}/{} passed · ts-test-map: {} files ({})",
+        "\ncases: {}/{} passed{} · ts-test-map: {} files ({})",
         passed,
         results.len(),
+        if diverged == 0 { String::new() } else { format!(" ({diverged} known divergence)") },
         map_summary.total,
         format_counts(&map_summary.counts)
     );
@@ -482,8 +493,9 @@ fn report(options: &Options, results: &[CaseResult], map_summary: &map::Summary)
     }
     std::fs::write(&options.report, serde_json::to_string_pretty(&payload)?)
         .with_context(|| format!("write {}", options.report.display()))?;
-    if passed != results.len() && !options.report_only {
-        bail!("{} of {} cases differ from the baseline", results.len() - passed, results.len());
+    let failing = results.iter().filter(|result| result.status == "fail").count();
+    if failing > 0 && !options.report_only {
+        bail!("{failing} of {} cases differ from the baseline", results.len());
     }
     Ok(())
 }

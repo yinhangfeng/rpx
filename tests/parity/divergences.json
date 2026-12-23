@@ -1,0 +1,13 @@
+{
+  "divergences": [
+    {
+      "id": "DIV-001",
+      "matrix": "REG-01",
+      "case": "cli-unregister-unknown",
+      "title": "unregistering an unknown selector reproduces a baseline crash message",
+      "reason": "The baseline throws a TypeError while rendering the failure row for an unknown selector (`undefined is not an object (evaluating 'service.uid')`), so the only way to match it byte for byte would be to print a JavaScript engine message from Rust. Rust reports `no service matches selector \"<token>\"` instead: same exit code, same envelope, actionable text. Recorded as a deliberate divergence until the baseline is fixed upstream.",
+      "owner": "phase-1",
+      "test": "crates/parity/cases/cli.toml::cli-unregister-unknown"
+    }
+  ]
+}
