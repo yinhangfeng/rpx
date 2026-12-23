@@ -43,7 +43,16 @@ fn config_resolve_discovers_yaml_and_emits_report_with_registered_match() {
     std::fs::create_dir_all(env.registry_dir()).expect("registry dir");
     std::fs::write(
         env.registry_dir().join(format!("{env_uid}.json")),
-        serde_json::json!({"uid": env_uid, "to": "web.test"}).to_string(),
+        serde_json::json!({
+            "uid": env_uid,
+            "kind": "static",
+            "persistence": "persistent",
+            "from": "127.0.0.1:4000",
+            "to": "web.test",
+            "generation": 1,
+            "createdAt": "2026-01-01T00:00:00.000Z"
+        })
+        .to_string(),
     )
     .expect("registry");
     let report = env.run_json(&["config:resolve", "--json"]);

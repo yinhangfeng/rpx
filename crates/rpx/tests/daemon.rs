@@ -1027,7 +1027,7 @@ while True:
         &http_uid,
         json!({
             "uid": http_uid,
-            "kind": "proxy",
+            "kind": "static",
             "persistence": "persistent",
             "from": format!("http://127.0.0.1:{echo_port}"),
             "path": "/",
@@ -1044,7 +1044,7 @@ while True:
         &ws_uid,
         json!({
             "uid": ws_uid,
-            "kind": "proxy",
+            "kind": "static",
             "persistence": "persistent",
             "from": format!("http://127.0.0.1:{ws_port}"),
             "path": "/",
@@ -1084,7 +1084,7 @@ while True:
         &plain_uid,
         json!({
             "uid": plain_uid,
-            "kind": "proxy",
+            "kind": "static",
             "persistence": "persistent",
             "from": format!("http://127.0.0.1:{echo_port}"),
             "path": "/",
@@ -1192,6 +1192,7 @@ fn dashboard_ts_compat_routes_status_resources_sites_actions_trust() {
             "persistence": "persistent",
             "id": "compat",
             "cwd": root,
+            "to": "compat.test",
             "static": {"dir": root},
             "generation": 1,
             "createdAt": "2026-01-01T00:00:00.000Z"

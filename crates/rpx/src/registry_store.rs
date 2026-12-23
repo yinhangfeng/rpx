@@ -457,14 +457,37 @@ mod tests {
         std::fs::create_dir(&registry).expect("mkdir");
         let valid_a = "a".repeat(32);
         let valid_b = "b".repeat(32);
+        // Only records that pass the baseline validator are readable, so the
+        // fixtures carry the full minimal shape (`kind`, `persistence`,
+        // `createdAt`, `generation`, upstream and route target).
         std::fs::write(
             registry.join(format!("{valid_b}.json")),
-            json!({"uid": valid_b, "to": "b.test", "cwdKey": "dev"}).to_string(),
+            json!({
+                "uid": valid_b,
+                "kind": "static",
+                "persistence": "persistent",
+                "from": "127.0.0.1:4000",
+                "to": "b.test",
+                "cwdKey": "dev",
+                "generation": 2,
+                "createdAt": "2026-01-01T00:00:00.000Z"
+            })
+            .to_string(),
         )
         .expect("write");
         std::fs::write(
             registry.join(format!("{valid_a}.json")),
-            json!({"uid": valid_a, "to": "a.test", "cwdKey": null, "listen": true}).to_string(),
+            json!({
+                "uid": valid_a,
+                "kind": "static",
+                "persistence": "persistent",
+                "from": "127.0.0.1:4000",
+                "listen": {"protocol": "http", "port": 4001},
+                "cwdKey": null,
+                "generation": 1,
+                "createdAt": "2026-01-01T00:00:00.000Z"
+            })
+            .to_string(),
         )
         .expect("write");
         std::fs::write(registry.join(format!("{}.json", "c".repeat(32))), "{bad").expect("write");
@@ -475,17 +498,27 @@ mod tests {
             json!({"uid": valid_a}).to_string(),
         )
         .expect("write");
-        // mismatched filename/uid
+        // mismatched filename/uid: the payload itself is a valid record, so the
+        // reason is the uid mismatch rather than a validation failure.
         std::fs::write(
             registry.join(format!("{}.json", "d".repeat(32))),
-            json!({"uid": "e".repeat(32)}).to_string(),
+            json!({
+                "uid": "e".repeat(32),
+                "kind": "static",
+                "persistence": "persistent",
+                "from": "127.0.0.1:4000",
+                "to": "d.test",
+                "generation": 1,
+                "createdAt": "2026-01-01T00:00:00.000Z"
+            })
+            .to_string(),
         )
         .expect("write");
         let identities = read_registry_identities(&registry).expect("read");
         assert_eq!(identities.len(), 2);
         assert_eq!(identities[0].uid, valid_a);
         assert_eq!(identities[0].cwd_key, CwdKeyValue::Null);
-        assert_eq!(identities[0].listen, Some(Value::Bool(true)));
+        assert_eq!(identities[0].listen, Some(json!({"protocol": "http", "port": 4001})));
         assert_eq!(identities[1].uid, valid_b);
         assert_eq!(identities[1].cwd_key, CwdKeyValue::Named("dev".to_owned()));
     }

@@ -127,18 +127,49 @@ sites:
     let registry = root.path().join("registry.d");
     let uid_a = "a".repeat(32);
     let uid_b = "b".repeat(32);
+    // Only records that pass the baseline validator are read: managed records
+    // need a command and cwd, and every record needs kind/persistence/
+    // createdAt/generation.
     write(
         &registry.join(format!("{uid_a}.json")),
-        &serde_json::json!({ "uid": uid_a, "kind": "managed", "id": "web-id", "cwd": "/elsewhere" }).to_string(),
+        &serde_json::json!({
+            "uid": uid_a,
+            "kind": "managed",
+            "persistence": "persistent",
+            "id": "web-id",
+            "cwd": "/elsewhere",
+            "command": ["true"],
+            "generation": 1,
+            "createdAt": "2026-01-01T00:00:00.000Z"
+        })
+        .to_string(),
     );
     write(
         &registry.join(format!("{uid_b}.json")),
-        &serde_json::json!({ "uid": uid_b, "kind": "managed", "to": "web.test" }).to_string(),
+        &serde_json::json!({
+            "uid": uid_b,
+            "kind": "static",
+            "persistence": "persistent",
+            "from": "127.0.0.1:4000",
+            "to": "web.test",
+            "generation": 1,
+            "createdAt": "2026-01-01T00:00:00.000Z"
+        })
+        .to_string(),
     );
     // Mismatched filename/payload uid is ignored.
     write(
         &registry.join(format!("{}.json", "c".repeat(32))),
-        &serde_json::json!({ "uid": "d".repeat(32), "id": "web-id" }).to_string(),
+        &serde_json::json!({
+            "uid": "d".repeat(32),
+            "kind": "static",
+            "persistence": "persistent",
+            "from": "127.0.0.1:4000",
+            "to": "web.test",
+            "generation": 1,
+            "createdAt": "2026-01-01T00:00:00.000Z"
+        })
+        .to_string(),
     );
     let output = rpx(
         &["config:resolve", "--json", "--registry-dir", registry.to_str().expect("path")],

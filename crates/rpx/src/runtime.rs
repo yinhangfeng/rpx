@@ -1725,6 +1725,16 @@ mod tests {
             RecordKind::from_str(kind).unwrap_or_else(|_| RecordKind::Other(kind.to_owned()));
         record.persistence = Persistence::from_str(persistence)
             .unwrap_or_else(|_| Persistence::Other(persistence.to_owned()));
+        record.created_at = "2026-01-01T00:00:00.000Z".to_owned();
+        if kind == "static" {
+            // A static record has no command/cwd/serviceType and needs an
+            // upstream plus a route target, exactly like the baseline validator.
+            record.command = None;
+            record.cwd = None;
+            record.service_type = None;
+            record.from = Some("127.0.0.1:4000".to_owned());
+            record.to = Some("static.test".to_owned());
+        }
         record
     }
 
