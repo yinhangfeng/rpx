@@ -17,7 +17,16 @@ rpx daemon:stop
 `--listen-port upstream` 让子进程自己占用 loopback 端口。
 
 按需服务空闲超过 `idleTimeout`（默认 15 分钟，`0` 表示禁用）后进程停止并进入 sleeping，
-下次代理请求到达时自动重新拉起。`--upstream-port` 可固定上游端口。
+下次代理请求到达时自动重新拉起。未指定 `--upstream-port` 的 managed 服务会由子进程自行监听
+端口（例如 Vite 默认 5173）：daemon 仍会注入 `PORT`/`RPX_PORT` 作为提示，但实际以上游端口
+发现为准——Linux 扫描 `/proc/<pid>` 与 `/proc/net/tcp{,6}`，macOS 使用 `ps`/`lsof`，并对候选
+端口做 HTTP 探活。若子进程同时监听多个 HTTP 端口且都不等于注入端口，需要显式指定
+`--upstream-port`。
+
+按需 web 服务首次请求会异步启动：普通请求立即收到 503 starting 占位页（`Retry-After: 2`，2 秒
+自动刷新），浏览器导航（`Accept: text/html`）收到带实时日志与自动跳转的 boot 模式站点面板；
+子进程就绪后刷新即进入应用。启动失败返回 502 failed 占位页并记录日志尾，下次请求重试；达到
+`daemon.maxAutoStartServices` 时返回 503 paused 占位页，提示手动启动。API 服务保持同步等待就绪。
 
 ## 配置批量操作
 

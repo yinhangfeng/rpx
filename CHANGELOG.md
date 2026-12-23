@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### 修复
+
+- 修复真实 Vite 项目经 Rust rpx 默认流程打不开：managed 服务未指定 `upstreamPort` 时不再依赖子进程读取 `PORT`/`RPX_PORT`，而是扫描子进程树实际监听的 loopback HTTP 端口（Linux `/proc/<pid>` + `/proc/net/tcp{,6}`，macOS `ps`/`lsof`），并对候选端口做 `HTTP/` 探活；仍保留注入端口作为兼容回退，多候选时优先注入端口，否则报错要求 `--upstream-port`。Vite 6 默认 5173、无 `--host` 的 5199、HMR WebSocket、stop/restart、build/preview 与 auto 双监听均已实测。
+- 按需 web 服务首次请求改为异步启动：立即返回 503 starting 占位页（`Retry-After: 2`、2s 刷新）或 200 boot 模式站点面板（`Accept: text/html`），启动完成后刷新进入真实应用；启动失败保留 502 failed 占位页与日志尾、记录 `failed` 状态并在下次请求重试；达到 `maxAutoStartServices` 返回 503 paused 占位页/boot 面板。运行状态新增 `starting`/`failed`，状态 DTO 暴露 `error`。
+
+### 对齐
+
+- Rust 管理台、站点面板、`/trust` 与 CA 页面按 TS 基线完整对齐：内联基线 CSS 与逐字 `APP_SCRIPT`、图标与 toast、13 列服务表、站点详情/依赖/日志/搜索/复制/启停/重启交互、`window.__RPX__` bootstrap 安全转义、`cache-control: no-store`。
+- 管理台 DTO 补齐 `activity` 与 `capabilities`；新增 `POST /deps` 与 `/api/sites/<uid>/deps` 依赖编辑（alias 校验、selector 解析、dangling 保留、同 alias 替换、环检测、generation+1、无变化 `changed:false`），要求 `X-RPX-Action: 1`。
+- 新增 `dashboard_ui` / `vite_compat` 集成回归测试，覆盖全局面板、站点面板、占位页、启停/重启/资源 API、依赖编辑、固定端口类 Vite 与真实 Vite 流程（ignored，需 `RPX_VITE_PROJECT`）。
+
 ## v0.14.0-alpha.2
 
 ### 修复
