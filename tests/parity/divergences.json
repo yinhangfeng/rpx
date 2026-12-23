@@ -17,6 +17,15 @@
       "reason": "The baseline clears `sleepingSinceAt` when the *daemon* publishes a running service (`daemon.ts:1541` updatePersistentRuntime) but not when the service is woken through `rpx start`, so the same record shows the field present (TS) and absent (Rust, which clears it in `runtime.rs` `update_record_runtime`). Both daemons agree on the field's meaning; only the clearing path differs. The browser harness masks the field so the rest of the row is still compared, and this entry records the difference instead of hiding it.",
       "owner": "phase-2",
       "test": "tests/parity/browser/specs/dashboard-global.spec.mjs::registered service, running"
+    },
+    {
+      "id": "DIV-003",
+      "matrix": "DASH-03",
+      "case": "site-panel",
+      "title": "readiness probing asks the managed server a different number of times",
+      "reason": "The baseline probes every candidate port of a site on each readiness round and only returns once all of them answer (`site-supervisor.ts:890-896`), while the Rust runtime stops at the first port that answers (`runtime.rs` `ensure_started`). Both wait for the same condition, but a managed dev server that logs its requests prints one line per probe, so an access log can hold a different number of lines. The parity fixtures therefore run a server that does not log requests, and this entry records why: the difference is in the probing strategy, not in what the panel renders.",
+      "owner": "phase-2",
+      "test": "tests/parity/browser/specs/site-panel.spec.mjs::running service"
     }
   ]
 }
