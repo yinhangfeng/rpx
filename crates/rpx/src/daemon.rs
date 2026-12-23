@@ -351,7 +351,7 @@ struct DaemonInner {
     machine_daemon: rpx_core::machine_config::DaemonMachineConfig,
     dashboard: DashboardConfig,
     instance_id: String,
-    started_at: std::time::Instant,
+    started_at: Instant,
     shared_ports: Vec<u16>,
     /// Wire-compatible `Some(port) / Some(null) / null` shared gateway state.
     #[allow(clippy::option_option)]
@@ -477,7 +477,7 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
         machine_daemon: daemon_cfg.clone(),
         dashboard: dashboard_cfg,
         instance_id: instance_id.clone(),
-        started_at: std::time::Instant::now(),
+        started_at: Instant::now(),
         shared_ports: shared_ports.clone(),
         shared_gateway_port,
         listeners: StdMutex::new(HashMap::new()),

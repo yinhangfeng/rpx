@@ -1773,12 +1773,12 @@ mod tests {
         record.upstream_port = Some(port);
         record.cwd = Some(dir.path().to_string_lossy().into_owned());
         record.command = Some(vec!["sleep".to_owned(), "30".to_owned()]);
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let error = runtime.ensure_started(&record).await.expect_err("no listener");
         let elapsed = started.elapsed();
         // The readiness dial is capped, so the 3s startup timeout is honoured
         // even when the child exits without ever binding the port.
-        assert!(elapsed < std::time::Duration::from_secs(15), "boot took {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(15), "boot took {elapsed:?}");
         assert!(error.to_string().contains(&format!("did not listen on port {port}")), "{error}");
     }
 

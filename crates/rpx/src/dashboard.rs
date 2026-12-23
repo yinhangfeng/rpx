@@ -673,13 +673,13 @@ pub(crate) fn site_dto(
             .ports
             .iter()
             .map(|(name, port)| (name.clone(), serde_json::json!(port)))
-            .collect::<serde_json::Map<String, serde_json::Value>>();
-        object.insert("ports".to_owned(), serde_json::Value::Object(ports));
+            .collect::<serde_json::Map<String, Value>>();
+        object.insert("ports".to_owned(), Value::Object(ports));
     }
     if let Some(rewrites) = record.path_rewrites.as_ref().filter(|list| !list.is_empty()) {
         object.insert(
             "pathRewrites".to_owned(),
-            serde_json::to_value(rewrites).unwrap_or(serde_json::Value::Null),
+            serde_json::to_value(rewrites).unwrap_or(Value::Null),
         );
     }
     if let Some(status) = status {
