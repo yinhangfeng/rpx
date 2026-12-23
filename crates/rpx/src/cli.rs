@@ -1570,11 +1570,13 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
                         Duration::from_millis(state.startup_timeout_ms.unwrap_or(120_000) + 5000);
                     if let Err(error) = send_control(&rpx_dir, &state, &request, timeout) {
                         if args.json {
-                            let row = failed_command_row(
+                            let (code, message) = split_service_error(&format!("{error:#}"));
+                            let row = failed_definition_row(
                                 verb,
                                 item.uid.as_deref(),
-                                None,
-                                &format!("{error:#}"),
+                                Some(label),
+                                &code,
+                                &message,
                             );
                             println!("{}", serde_json::to_string_pretty(&json!([row]))?);
                             std::process::exit(1);
@@ -1592,11 +1594,13 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
                         Ok(result) => result,
                         Err(error) => {
                             if args.json {
-                                let row = failed_command_row(
+                                let (code, message) = split_service_error(&format!("{error:#}"));
+                                let row = failed_definition_row(
                                     verb,
                                     item.uid.as_deref(),
-                                    None,
-                                    &format!("{error:#}"),
+                                    Some(label),
+                                    &code,
+                                    &message,
                                 );
                                 println!("{}", serde_json::to_string_pretty(&json!([row]))?);
                                 std::process::exit(1);
@@ -1633,7 +1637,7 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
                             ok: true,
                             action: Some(action),
                             record: Some(&record),
-                            changed: None,
+                            changed: ChangedFields::Null,
                             public_url,
                             local_url,
                             skip_spawn: args.skip_spawn,
@@ -1709,7 +1713,21 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
             let request =
                 make_control(&state, "start", Some(&existing.uid), Some(existing.generation));
             let timeout = Duration::from_millis(state.startup_timeout_ms.unwrap_or(120_000) + 5000);
-            let _ = send_control(&rpx_dir, &state, &request, timeout)?;
+            if let Err(error) = send_control(&rpx_dir, &state, &request, timeout) {
+                if args.json {
+                    let (code, message) = split_service_error(&format!("{error:#}"));
+                    let row = failed_definition_row(
+                        verb,
+                        Some(&existing.uid),
+                        existing.id.as_deref(),
+                        &code,
+                        &message,
+                    );
+                    println!("{}", serde_json::to_string_pretty(&row)?);
+                    std::process::exit(1);
+                }
+                return Err(error);
+            }
             let updated = read_registry_records(&registry_dir)
                 .ok()
                 .and_then(|records| records.into_iter().find(|record| record.uid == existing.uid))
@@ -1723,7 +1741,7 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
                     ok: true,
                     action: Some("started"),
                     record: Some(&updated),
-                    changed: None,
+                    changed: ChangedFields::Absent,
                     public_url,
                     local_url,
                     skip_spawn: false,
@@ -1923,7 +1941,21 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
             }
             let request = make_control(&state, "start", Some(&record.uid), Some(record.generation));
             let timeout = Duration::from_millis(state.startup_timeout_ms.unwrap_or(120_000) + 5000);
-            let _ = send_control(&rpx_dir, &state, &request, timeout)?;
+            if let Err(error) = send_control(&rpx_dir, &state, &request, timeout) {
+                if args.json {
+                    let (code, message) = split_service_error(&format!("{error:#}"));
+                    let row = failed_definition_row(
+                        verb,
+                        Some(&record.uid),
+                        record.id.as_deref(),
+                        &code,
+                        &message,
+                    );
+                    println!("{}", serde_json::to_string_pretty(&row)?);
+                    std::process::exit(1);
+                }
+                return Err(error);
+            }
             output_statuses = live_statuses(&rpx_dir);
             if let Some(updated) = read_registry_records(&registry_dir)
                 .ok()
@@ -1935,29 +1967,24 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
     }
     if args.json {
         let action = if verb == "register" { "registered" } else { "started" };
-        let status = output_statuses.iter().find(|status| status.uid == output_record.uid);
-        let (public_url, local_url) = if args.skip_spawn {
-            (None, None)
-        } else {
-            let (public_url, local_url) = view_urls(&output_record);
-            (public_url, if status.is_some() { local_url } else { None })
-        };
+        let public_url = if args.skip_spawn { None } else { view_urls(&output_record).0 };
         let row = CommandRow {
             verb,
             ok: true,
             action: Some(action),
             record: Some(&output_record),
-            changed: Some(changed_fields(previous.as_ref(), &output_record)),
+            changed: ChangedFields::Fields(changed_fields(previous.as_ref(), &output_record)),
             public_url,
-            local_url,
+            local_url: None,
             skip_spawn: args.skip_spawn,
-            state: status.map(|status| status.state.as_str()),
-            pid: status.and_then(|status| status.pid),
+            state: None,
+            pid: None,
             code: None,
             message: None,
         }
         .render();
         println!("{}", serde_json::to_string_pretty(&row)?);
+        let _ = &output_statuses;
     } else {
         print_record_summary(&output_record, verb == "start");
     }
@@ -2268,13 +2295,20 @@ fn changed_fields(
 
 /// The `CommandJson` envelope the baseline prints for start/register/stop/
 /// restart/unregister, in both its success and in-band failure shapes.
+/// `changedFields` has three shapes in the baseline: absent on manage rows,
+/// `null` on batch rows, and an array on single definition rows.
+enum ChangedFields {
+    Absent,
+    Null,
+    Fields(Vec<String>),
+}
+
 struct CommandRow<'a> {
     verb: &'a str,
     ok: bool,
     action: Option<&'a str>,
     record: Option<&'a PersistentServiceRecord>,
-    /// `changedFields` exists only on definition rows; manage rows omit it.
-    changed: Option<Vec<String>>,
+    changed: ChangedFields,
     public_url: Option<String>,
     local_url: Option<String>,
     /// Only emitted when true, matching the baseline's `opts.skipSpawn || undefined`.
@@ -2311,8 +2345,14 @@ impl CommandRow<'_> {
         if self.skip_spawn {
             row.insert("skipSpawn".to_owned(), json!(true));
         }
-        if let Some(fields) = &self.changed {
-            row.insert("changedFields".to_owned(), json!(fields));
+        match &self.changed {
+            ChangedFields::Absent => {}
+            ChangedFields::Null => {
+                row.insert("changedFields".to_owned(), Value::Null);
+            }
+            ChangedFields::Fields(fields) => {
+                row.insert("changedFields".to_owned(), json!(fields));
+            }
         }
         row.insert("code".to_owned(), self.code.map_or(Value::Null, |code| json!(code)));
         if let Some(message) = self.message {
@@ -2322,16 +2362,41 @@ impl CommandRow<'_> {
     }
 }
 
-/// The pre-dispatch failure envelope: the baseline prints it from its top-level
-/// handler before any service row exists.
-fn failed_command_row(verb: &str, uid: Option<&str>, code: Option<&str>, message: &str) -> Value {
-    let mut row = serde_json::Map::new();
-    row.insert("ok".to_owned(), json!(false));
-    row.insert("verb".to_owned(), json!(verb));
-    row.insert("uid".to_owned(), uid.map_or(Value::Null, |uid| Value::String(uid.to_owned())));
-    row.insert("code".to_owned(), code.map_or(Value::Null, |code| Value::String(code.to_owned())));
-    row.insert("message".to_owned(), json!(message));
-    Value::Object(row)
+/// Split `code: message` out of a daemon rejection, as the baseline's
+/// `rejectControl` records it (`{code, message}` inside the control result).
+fn split_service_error(text: &str) -> (String, String) {
+    match text.split_once(": ") {
+        Some((code, message))
+            if !code.is_empty() && code.chars().all(|ch| ch.is_ascii_lowercase() || ch == '-') =>
+        {
+            (code.to_owned(), message.to_owned())
+        }
+        _ => ("service-operation-failed".to_owned(), text.to_owned()),
+    }
+}
+
+/// A failed definition row (`buildRow` with `ok: false`): the full envelope, not
+/// the pre-dispatch one, and `changedFields` stays null.
+fn failed_definition_row(
+    verb: &str,
+    uid: Option<&str>,
+    id: Option<&str>,
+    code: &str,
+    message: &str,
+) -> Value {
+    json!({
+        "ok": false,
+        "verb": verb,
+        "uid": uid,
+        "id": id,
+        "publicUrl": Value::Null,
+        "localUrl": Value::Null,
+        "state": Value::Null,
+        "pid": Value::Null,
+        "changedFields": Value::Null,
+        "code": code,
+        "message": message,
+    })
 }
 
 fn service_label(record: &PersistentServiceRecord) -> String {
@@ -2423,7 +2488,7 @@ fn run_manage(verb: &str, args: &ManageArgs) -> Result<()> {
                     ok: true,
                     action: Some("unregistered"),
                     record: Some(&record),
-                    changed: None,
+                    changed: ChangedFields::Absent,
                     public_url: None,
                     local_url: None,
                     skip_spawn: false,
@@ -2469,7 +2534,7 @@ fn run_manage(verb: &str, args: &ManageArgs) -> Result<()> {
                     ok: true,
                     action: Some(action),
                     record: Some(&updated),
-                    changed: None,
+                    changed: ChangedFields::Absent,
                     public_url,
                     local_url,
                     skip_spawn: false,
@@ -2586,11 +2651,13 @@ fn live_statuses(rpx_dir: &Path) -> Vec<runtime::ServiceStatus> {
                     .get("resolvedPort")
                     .and_then(Value::as_u64)
                     .and_then(|port| u16::try_from(port).ok()),
+                ports: Vec::new(),
                 active_connections: service
                     .get("activeConnections")
                     .and_then(Value::as_u64)
                     .unwrap_or(0),
                 uptime_seconds: 0,
+                idle_ms: 0,
                 error: service.get("error").and_then(Value::as_str).map(str::to_owned),
             })
         })
@@ -3433,6 +3500,8 @@ mod tests {
             port: Some(8123),
             active_connections: 2,
             uptime_seconds: 10,
+            idle_ms: 0,
+            ports: vec![("PORT".to_owned(), 8123)],
             error: None,
         };
         let live = service_row(

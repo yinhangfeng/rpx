@@ -252,8 +252,16 @@ fn daemon_lifecycle_dashboard_proxy_logs_ps_and_restart() {
     let prefixed = get(dashboard_port, "/__rpx__/api/status");
     assert_eq!(prefixed.status, 200);
     let api_status = prefixed.json();
-    assert_eq!(api_status["running"], true);
-    assert_eq!(api_status["pid"], pid);
+    // The global status body is the TS `buildGlobalStatus` envelope: daemon
+    // metadata lives under `daemon` (which has no `running` flag — a served
+    // body *is* proof of a running daemon).
+    assert_eq!(api_status["daemon"]["pid"], pid);
+    assert!(api_status["daemon"]["instanceId"].as_str().is_some_and(|id| id.len() == 36));
+    assert_eq!(api_status["daemon"]["hostname"], "127.0.0.1");
+    assert!(api_status["daemon"]["rpxDir"].as_str().is_some());
+    // `dashboard` mirrors the machine config the test wrote (`tailLines: 50`).
+    assert_eq!(api_status["dashboard"]["tailLines"], 50);
+    assert_eq!(api_status["dashboard"]["ca"]["url"], "/ca.crt");
     assert_eq!(api_status["services"][0]["state"], "sleeping");
     assert_eq!(get(dashboard_port, "/api/services").status, 200);
     let ca = get(dashboard_port, "/ca.crt");

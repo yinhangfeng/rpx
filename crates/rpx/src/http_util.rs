@@ -271,13 +271,23 @@ pub(crate) fn html_response(status: StatusCode, body: String) -> Response<RespBo
 /// Build a JSON response.
 #[must_use]
 pub(crate) fn json_response(status: StatusCode, value: &serde_json::Value) -> Response<RespBody> {
-    let body = serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_owned());
+    // HTTP bodies are compact (`JSON.stringify`); only CLI stdout is pretty.
+    let body = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_owned());
     let mut response = Response::new(full_body(body));
     *response.status_mut() = status;
     response.headers_mut().insert(
         http::header::CONTENT_TYPE,
         HeaderValue::from_static("application/json; charset=utf-8"),
     );
+    response
+}
+
+/// Mark a response as uncacheable (the baseline's `NO_STORE_JSON`).
+#[must_use]
+pub(crate) fn no_store(mut response: Response<RespBody>) -> Response<RespBody> {
+    response
+        .headers_mut()
+        .insert(http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 

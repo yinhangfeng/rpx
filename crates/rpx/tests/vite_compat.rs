@@ -159,12 +159,14 @@ fn fixed_port_vite_like_dev_server_is_reachable_and_restartable() {
     assert_eq!(started["publicUrl"], format!("https://127.0.0.1:{listener_port}"), "{started}");
     // The dedicated listener binds loopback, so there is no second local URL.
     assert_eq!(started["localUrl"], Value::Null, "{started}");
-    let uid = started["uid"].as_str().expect("uid").to_owned();
 
     let status = dashboard_status(dashboard_port, "vite-like");
     assert_eq!(status["state"], "running", "{status}");
-    assert_eq!(status["resolvedPort"], json!(upstream_port), "{status}");
-    assert_eq!(status["host"], json!(uid), "{status}");
+    // The TS DTO exposes the child's ports as the `ports` map (keyed by the
+    // route's `portEnv`); `resolvedPort` belongs to the listener entry only.
+    assert_eq!(status["ports"]["PORT"], json!(upstream_port), "{status}");
+    // `hostOf` prefers the listener's public host over the uid.
+    assert_eq!(status["host"], json!(format!("127.0.0.1:{listener_port}")), "{status}");
     let ca = env.ssl_dir().join("rpx-root-ca.crt");
     let request = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     let response = https_request(listener_port, "127.0.0.1", &ca, request).expect("https site");
@@ -189,7 +191,9 @@ fn fixed_port_vite_like_dev_server_is_reachable_and_restartable() {
     assert_eq!(restarted["localUrl"], Value::Null, "{restarted}");
     let status = dashboard_status(dashboard_port, "vite-like");
     assert_eq!(status["state"], "running", "{status}");
-    assert_eq!(status["resolvedPort"], json!(upstream_port), "{status}");
+    // The TS DTO exposes the child's ports as the `ports` map (keyed by the
+    // route's `portEnv`); `resolvedPort` belongs to the listener entry only.
+    assert_eq!(status["ports"]["PORT"], json!(upstream_port), "{status}");
     let response =
         https_request(listener_port, "127.0.0.1", &ca, request).expect("https site restart");
     assert_eq!(response.status, 200);
@@ -284,7 +288,7 @@ fn vite_real_project_config_start_hmr_stop_restart_build_preview() {
         .unwrap_or_else(|| panic!("parse listener port from {local_url}"));
     let status = dashboard_status(dashboard_port, "vite-real");
     assert_eq!(status["state"], "running", "{status}");
-    assert_eq!(status["resolvedPort"], json!(vite_port), "{status}");
+    assert_eq!(status["ports"]["PORT"], json!(vite_port), "{status}");
     assert!(
         wait_site_ok(listener_port, &ca, "/@vite/client", Duration::from_secs(15))
             .contains("/src/main.js")
@@ -373,7 +377,7 @@ ws.onerror = () => process.exit(3);
     wait_site_ok(listener_port, &ca, "/@vite/client", Duration::from_secs(15));
     let status = dashboard_status(dashboard_port, "vite-real");
     assert_eq!(status["state"], "running", "{status}");
-    assert_eq!(status["resolvedPort"], json!(vite_port), "{status}");
+    assert_eq!(status["ports"]["PORT"], json!(vite_port), "{status}");
 
     let restarted = run_in_project(&env, &project, &["restart", "vite-real", "--json"]);
     assert_eq!(restarted["ok"], true, "{restarted}");

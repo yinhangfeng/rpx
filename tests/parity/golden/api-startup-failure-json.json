@@ -23,13 +23,33 @@
       "body_is_json": false
     },
     {
-      "step": "request",
-      "kind": "http",
-      "stderr": "<NO_CONNECTION: refused>",
+      "step": "4.sleep",
+      "kind": "sleep",
       "body_is_json": false
     },
     {
-      "step": "5.cli",
+      "step": "request",
+      "kind": "http",
+      "status": 502,
+      "headers": [
+        [
+          "cache-control",
+          "no-store"
+        ],
+        [
+          "connection",
+          "close"
+        ],
+        [
+          "content-type",
+          "application/json; charset=utf-8"
+        ]
+      ],
+      "body": "{\n  \"dashboardUrl\": \"http://127.0.0.1:<PORT_SITE>/__rpx__/\",\n  \"error\": \"service_startup_failed\",\n  \"message\": \"process exited with code 1 before becoming ready. Inspect service status and logs at http://127.0.0.1:<PORT_SITE>/__rpx__/\"\n}",
+      "body_is_json": true
+    },
+    {
+      "step": "6.cli",
       "kind": "cli",
       "exit": 0,
       "stdout": "rpx daemon pid=<PID> stopped",

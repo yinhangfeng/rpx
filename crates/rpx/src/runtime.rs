@@ -197,6 +197,8 @@ fn poison_inner<T>(error: PoisonError<T>) -> T {
 struct RunningService {
     child: Child,
     port: u16,
+    /// Ports handed to the child, keyed by the env var they were exported as.
+    ports: Vec<(String, u16)>,
     started_at: Instant,
     active: Arc<AtomicU64>,
     log_tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -308,10 +310,14 @@ pub(crate) struct ServiceStatus {
     pub pid: Option<u32>,
     /// Allocated upstream port.
     pub port: Option<u16>,
+    /// Ports exported to the child, keyed by env var (baseline `site.ports`).
+    pub ports: Vec<(String, u16)>,
     /// Active proxied connections.
     pub active_connections: u64,
     /// Uptime seconds.
     pub uptime_seconds: u64,
+    /// Milliseconds since the last request touched this service.
+    pub idle_ms: u64,
     /// Last boot failure message, when state is `failed`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -774,20 +780,28 @@ impl Runtime {
         let failures = self.boot_failures.lock().await.clone();
         let services = self.services.lock().await;
         let connections = self.connections.lock().await;
+        let activity = self.last_activity.lock().await;
         records
             .iter()
             .map(|record| {
                 let active = connections
                     .get(&record.uid)
                     .map_or(0, |counter| counter.load(Ordering::Relaxed));
+                // `idleMs` is the age of the last request, not of the process.
+                let idle_ms = activity
+                    .get(&record.uid)
+                    .and_then(|instant| instant.lock().ok().map(|at| at.elapsed()))
+                    .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
                 if let Some(running) = services.get(&record.uid) {
                     ServiceStatus {
                         uid: record.uid.clone(),
                         state: ServiceState::Running,
                         pid: running.child.id(),
                         port: Some(running.port),
+                        ports: running.ports.clone(),
                         active_connections: active,
                         uptime_seconds: running.started_at.elapsed().as_secs(),
+                        idle_ms,
                         error: None,
                     }
                 } else if starting.contains(&record.uid) {
@@ -796,8 +810,10 @@ impl Runtime {
                         state: ServiceState::Starting,
                         pid: None,
                         port: None,
+                        ports: Vec::new(),
                         active_connections: active,
                         uptime_seconds: 0,
+                        idle_ms,
                         error: None,
                     }
                 } else if let Some(error) = failures.get(&record.uid) {
@@ -806,8 +822,10 @@ impl Runtime {
                         state: ServiceState::Failed,
                         pid: None,
                         port: None,
+                        ports: Vec::new(),
                         active_connections: active,
                         uptime_seconds: 0,
+                        idle_ms,
                         error: Some(error.clone()),
                     }
                 } else {
@@ -825,8 +843,10 @@ impl Runtime {
                         state,
                         pid: None,
                         port: None,
+                        ports: Vec::new(),
                         active_connections: active,
                         uptime_seconds: 0,
+                        idle_ms,
                         error: None,
                     }
                 }
@@ -862,6 +882,23 @@ impl Runtime {
         let uids: Vec<String> = self.services.lock().await.keys().cloned().collect();
         for uid in uids {
             let _ = self.stop_service(&uid).await;
+        }
+    }
+
+    /// Fold a just-published child back into its durable record: `pid`, plus —
+    /// for managed services — the loopback `from` address the daemon routes to.
+    fn publish_record_runtime(&self, uid: &str, pid: Option<u32>, port: u16, managed: bool) {
+        let records = self.records_or_default();
+        let Some(mut record) = records.iter().find(|record| record.uid == uid).cloned() else {
+            return;
+        };
+        record.pid = pid;
+        record.sleeping_since_at = None;
+        if managed {
+            record.from = Some(format!("127.0.0.1:{port}"));
+        }
+        if self.registry.write_record(&record).is_ok() {
+            self.invalidate_records_cache();
         }
     }
 
@@ -1105,11 +1142,13 @@ impl Runtime {
                 for task in &log_tasks {
                     task.abort();
                 }
-                bail!(
-                    "service {} exited before becoming ready ({status}){}",
-                    latest.uid,
-                    if tail.is_empty() { String::new() } else { format!(":\n{tail}") }
-                );
+                // Baseline wording: the browser/API client sees this text.
+                let _ = tail;
+                let code = match status.code() {
+                    Some(code) => format!(" with code {code}"),
+                    None => String::new(),
+                };
+                bail!("process exited{code} before becoming ready");
             }
             if discovers_upstream {
                 let Some(child_pid) = pid else {
@@ -1133,7 +1172,7 @@ impl Runtime {
                     }
                 }
             } else if let Some(injected) = injected_port
-                && tokio::net::TcpStream::connect(("127.0.0.1", injected)).await.is_ok()
+                && dial_ready(injected).await
             {
                 ready_port = Some(injected);
                 break;
@@ -1163,6 +1202,13 @@ impl Runtime {
             let injected = injected_port.map_or_else(|| "none".to_owned(), |port| port.to_string());
             bail!("did not listen on port {injected} within {}ms", timeout.as_millis());
         };
+        // Reading 2 of the port contract: the discovered port answers on the one
+        // route the definition declares (`state.ports.set(routes[0].portEnv, …)`).
+        let ports = if ports.is_empty() {
+            routes.first().map(|route| vec![(route.port_env.clone(), port)]).unwrap_or_default()
+        } else {
+            ports
+        };
         if injected_port.is_some_and(|injected| port != injected) {
             self.log(format!(
                 "service {} discovered upstream port {port} (injected {injected_port:?})",
@@ -1176,6 +1222,7 @@ impl Runtime {
                 RunningService {
                     child,
                     port,
+                    ports,
                     started_at: Instant::now(),
                     active: Arc::clone(&active),
                     log_tasks,
@@ -1186,7 +1233,10 @@ impl Runtime {
             let mut connections = self.connections.lock().await;
             connections.insert(latest.uid.clone(), active);
         }
-        self.update_record_runtime(&latest.uid, pid, None);
+        // The baseline's `publishRuntime` folds the live child back into the
+        // durable record: `from` becomes the loopback upstream and `pid` the live
+        // process, so the next boot (or a CLI read) sees the same route.
+        self.publish_record_runtime(&latest.uid, pid, port, latest.kind == RecordKind::Managed);
         self.log(format!("started service {} pid={pid:?} port={port}", latest.uid));
         Ok(port)
     }
@@ -1216,7 +1266,10 @@ impl Runtime {
         self: &Arc<Self>,
         record: &PersistentServiceRecord,
     ) -> Result<u16> {
-        if let Some(port) = record.upstream_port {
+        // A managed definition's `upstreamPort` pins the port but not the boot:
+        // the child still has to be started on demand (baseline `driveReadiness`
+        // runs for every managed site, discovered or pinned).
+        if let Some(port) = record.upstream_port.filter(|_| record.kind == RecordKind::Static) {
             return Ok(port);
         }
         if record.kind == RecordKind::Managed {
@@ -1371,6 +1424,22 @@ pub(crate) fn tail_file(path: &Path, lines: usize) -> String {
 ///
 /// On Unix the whole process group is signaled; on Windows `taskkill /T /F`
 /// tears down the entire process tree before waiting for the handle.
+/// Probe a port the child was told to use.
+///
+/// The dial is capped: a blackholed address (firewall drop instead of RST) would
+/// otherwise hang the readiness loop past its deadline, turning a 3s startup
+/// timeout into minutes.
+async fn dial_ready(port: u16) -> bool {
+    matches!(
+        tokio::time::timeout(
+            Duration::from_millis(250),
+            tokio::net::TcpStream::connect(("127.0.0.1", port)),
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
 pub(crate) async fn terminate_child(child: &mut Child) {
     if let Ok(Some(_)) = child.try_wait() {
         return;
@@ -1439,43 +1508,56 @@ fn format_http_url(protocol: &str, host: &str, port: u16) -> String {
 /// rules as the dashboard and CLI output.
 #[must_use]
 pub(crate) fn record_urls(record: &PersistentServiceRecord) -> (Option<String>, Option<String>) {
+    (public_url_for_record(record), local_url_for_record(record))
+}
+
+/// Port of the baseline `publicUrlForEntry`: hostname routes ride the shared
+/// gateway over https, listener-only services are reachable on the address they
+/// actually resolved. Both `resolvedAddress` and `resolvedPort` must be known —
+/// the configured-but-unbound `address` is deliberately not a fallback.
+pub(crate) fn public_url_for_record(record: &PersistentServiceRecord) -> Option<String> {
     if let Some(host) = record.to.as_deref().filter(|host| !host.is_empty()) {
-        return (Some(format!("https://{host}")), None);
+        return Some(format!("https://{host}"));
     }
     let Some(ListenValue::Listener(listener)) = &record.listen else {
-        return (None, None);
+        return None;
     };
-    let protocol = listener.protocol.as_ref().map_or("https", ListenerProtocol::as_str).to_owned();
-    let Some(port) = listener.resolved_port else {
-        return (None, None);
+    let address = listener.resolved_address.as_deref().filter(|value| !value.is_empty())?;
+    let port = listener.resolved_port?;
+    let protocol = listener.protocol.as_ref().map_or("https", ListenerProtocol::as_str);
+    Some(format_http_url(protocol, address, port))
+}
+
+/// Port of the baseline `localUrlForEntry`: a loopback listener *is* its own
+/// local URL, so nothing is published twice; `port: 'upstream'` listeners
+/// point at the child's own socket and publish nothing.
+pub(crate) fn local_url_for_record(record: &PersistentServiceRecord) -> Option<String> {
+    if record.to.as_deref().is_some_and(|host| !host.is_empty()) {
+        return None;
+    }
+    let Some(ListenValue::Listener(listener)) = &record.listen else {
+        return None;
     };
-    let address = listener
-        .resolved_address
-        .as_deref()
-        .or(listener.address.as_deref())
-        .filter(|value| !value.is_empty() && *value != "auto")
-        .unwrap_or("127.0.0.1");
-    let public_url = format_http_url(&protocol, address, port);
-    let is_upstream = matches!(&listener.port, Some(Value::String(value)) if value == "upstream");
-    let local_url = if is_upstream {
-        None
-    } else if crate::net::is_loopback_bind(address) {
-        // Preserve the existing Rust projection contract: loopback listeners
-        // report themselves as both the public and local URL.
-        Some(public_url.clone())
-    } else if let Some(local) = listener.local_address.as_deref().filter(|value| !value.is_empty())
-    {
-        if local == "::1" {
-            Some(format!("http://[::1]:{port}"))
+    if matches!(&listener.port, Some(Value::String(value)) if value == "upstream") {
+        return None;
+    }
+    let address = listener.resolved_address.as_deref().filter(|value| !value.is_empty())?;
+    let port = listener.resolved_port?;
+    if crate::net::is_loopback_bind(address) {
+        return None;
+    }
+    if let Some(local) = listener.local_address.as_deref().filter(|value| !value.is_empty()) {
+        return Some(if local == "::1" {
+            format!("http://[::1]:{port}")
         } else {
-            Some(format!("http://localhost:{port}"))
-        }
-    } else if crate::net::is_wildcard_bind(address) {
-        Some(format_http_url(&protocol, "localhost", port))
-    } else {
-        None
-    };
-    (Some(public_url), local_url)
+            format!("http://localhost:{port}")
+        });
+    }
+    if crate::net::is_wildcard_bind(address) {
+        let protocol = listener.protocol.as_ref().map_or("https", ListenerProtocol::as_str);
+        return Some(format_http_url(protocol, "localhost", port));
+    }
+    None
 }
 
 fn dependency_state(record: &PersistentServiceRecord) -> &'static str {
@@ -1669,6 +1751,27 @@ mod tests {
         .expect("runtime")
     }
 
+    #[tokio::test]
+    async fn fixed_port_boot_reports_timeout_instead_of_hanging() {
+        let dir = TempDir::new().expect("tempdir");
+        let runtime = runtime(&dir);
+        let mut record = record(&"f".repeat(32), "managed", "persistent");
+        // Reserve then release a port so nothing answers there.
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = reserved.local_addr().expect("addr").port();
+        drop(reserved);
+        record.upstream_port = Some(port);
+        record.cwd = Some(dir.path().to_string_lossy().into_owned());
+        record.command = Some(vec!["sleep".to_owned(), "30".to_owned()]);
+        let started = std::time::Instant::now();
+        let error = runtime.ensure_started(&record).await.expect_err("no listener");
+        let elapsed = started.elapsed();
+        // The readiness dial is capped, so the 3s startup timeout is honoured
+        // even when the child exits without ever binding the port.
+        assert!(elapsed < std::time::Duration::from_secs(15), "boot took {elapsed:?}");
+        assert!(error.to_string().contains(&format!("did not listen on port {port}")), "{error}");
+    }
+
     #[test]
     fn log_sink_rotates_three_generations_at_five_mebibytes() {
         let dir = TempDir::new().expect("tempdir");
@@ -1753,6 +1856,8 @@ mod tests {
             port: Some(3100),
             active_connections: 2,
             uptime_seconds: 9,
+            idle_ms: 0,
+            ports: vec![("PORT".to_owned(), 3100)],
             error: None,
         };
         let merged = service_json(&record, Some(&status));
@@ -1767,6 +1872,8 @@ mod tests {
             port: None,
             active_connections: 0,
             uptime_seconds: 0,
+            idle_ms: 0,
+            ports: Vec::new(),
             error: None,
         };
         let merged = service_json(&record, Some(&sleeping));
@@ -1851,7 +1958,7 @@ mod tests {
                 .to_string()
                 .contains("no command")
         );
-        record.command = Some(vec!["true".to_owned()]);
+        record.command = Some(vec!["sleep".to_owned(), "30".to_owned()]);
         record.cwd = None;
         assert!(
             runtime.ensure_started(&record).await.expect_err("cwd").to_string().contains("no cwd")
@@ -1878,7 +1985,8 @@ mod tests {
         record.upstream_port = Some(reserved.local_addr().expect("addr").port());
         drop(reserved);
         let error = runtime.ensure_started(&record).await.expect_err("early exit");
-        assert!(error.to_string().contains("exited before becoming ready"));
+        // Baseline wording (`site-supervisor.onProcessExit`).
+        assert_eq!(error.to_string(), "process exited with code 3 before becoming ready");
         let sleep = tokio::time::sleep(Duration::from_millis(50));
         tokio::pin!(sleep);
         let mut tail = String::new();
@@ -2016,7 +2124,11 @@ mod tests {
     async fn upstream_port_resolves_from_fixed_record_and_from_urls() {
         let dir = TempDir::new().expect("tempdir");
         let runtime = runtime(&dir);
-        let mut record = record(&"d".repeat(32), "managed", "persistent");
+        // A pinned `upstreamPort` is a static-route shortcut for static routes.
+        // Managed definitions boot on demand instead (`driveReadiness`), which
+        // the `runtime-fixed-upstream-async-boot` / `api-startup-failure-json`
+        // parity cases exercise end to end.
+        let mut record = record(&"d".repeat(32), "static", "persistent");
         record.upstream_port = Some(9001);
         assert_eq!(runtime.upstream_port(&record).await.expect("fixed"), 9001);
         record.upstream_port = None;

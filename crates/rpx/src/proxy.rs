@@ -282,18 +282,23 @@ async fn handle_request(
     if record.kind == rpx_core::registry::RecordKind::Managed
         && record.service_type != Some(rpx_core::registry::ServiceType::Api)
     {
+        let tail = if matches!(mode, RouteMode::Dedicated { .. }) {
+            String::new()
+        } else {
+            read_log_tail(ctx, record)
+        };
         let statuses = ctx.runtime.statuses().await;
         let status = statuses.iter().find(|status| status.uid == record.uid).cloned();
         if let Some(status) = status {
             match status.state {
                 crate::runtime::ServiceState::Running | crate::runtime::ServiceState::Active => {}
                 crate::runtime::ServiceState::Starting => {
-                    return Ok(present_starting(&request, ctx, record, &records, &status));
+                    return Ok(present_starting(&request, ctx, record, &records, &status, &tail));
                 }
                 crate::runtime::ServiceState::Failed => {
                     let error_text =
                         status.error.clone().unwrap_or_else(|| "failed to start".to_owned());
-                    let host = requested_hostname(&request);
+                    let host = splash_host(record);
                     let failed_status = crate::runtime::ServiceStatus {
                         state: crate::runtime::ServiceState::Failed,
                         error: Some(error_text.clone()),
@@ -315,12 +320,11 @@ async fn handle_request(
                     {
                         return Ok(response);
                     }
-                    let log_tail = read_log_tail(ctx, record);
-                    return Ok(crate::dashboard::render_failed_page(&host, &error_text, &log_tail));
+                    return Ok(crate::dashboard::render_failed_page(&host, &error_text, &tail));
                 }
                 crate::runtime::ServiceState::Sleeping | crate::runtime::ServiceState::Stopped => {
                     if let Some(gate) = ctx.runtime.auto_start_gate().await {
-                        let host = requested_hostname(&request);
+                        let host = splash_host(record);
                         if can_render_boot_panel(&request, ctx, record)
                             && let Some(response) = render_boot_panel_response(
                                 &request,
@@ -345,7 +349,14 @@ async fn handle_request(
                         error: None,
                         ..status
                     };
-                    return Ok(present_starting(&request, ctx, record, &records, &starting_status));
+                    return Ok(present_starting(
+                        &request,
+                        ctx,
+                        record,
+                        &records,
+                        &starting_status,
+                        &tail,
+                    ));
                 }
             }
         }
@@ -354,11 +365,24 @@ async fn handle_request(
     let port = match ctx.runtime.upstream_port(record).await {
         Ok(port) => port,
         Err(error) => {
-            // The auto-start gate refuses the request (paused splash stays on
-            // the dispatch path); every other boot/dial failure renders the
-            // failure splash with the captured log tail.
-            if error.downcast_ref::<crate::runtime::AutoStartLimitReached>().is_some() {
+            let api = is_api_service(record) && !is_websocket_upgrade(&request);
+            // API services answer boot failures as JSON (baseline
+            // `apiStartupFailure`); browser traffic keeps the HTML splash.
+            if let Some(gate) = error.downcast_ref::<crate::runtime::AutoStartLimitReached>() {
+                if api {
+                    return Ok(api_startup_failure(
+                        ctx,
+                        &request,
+                        &format!(
+                            "auto-start paused: {}/{} services are already running — start {} manually",
+                            gate.running, gate.limit, record.uid
+                        ),
+                    ));
+                }
                 return Err(error);
+            }
+            if api {
+                return Ok(api_startup_failure(ctx, &request, &error.to_string()));
             }
             let log_tail = read_log_tail(ctx, record);
             let requested = request_host(&request);
@@ -1050,10 +1074,39 @@ async fn site_action_response(
     }
 }
 
-fn requested_hostname(request: &Request<Incoming>) -> String {
-    let raw = request_host(request);
-    let name = raw.split(':').next().unwrap_or(&raw).trim().trim_end_matches('.');
-    if name.is_empty() { "this site".to_owned() } else { name.to_owned() }
+/// The name the baseline shows on splash pages: `site.host`, i.e. the public
+/// hostname when there is one and the uid for listener-only definitions.
+fn splash_host(record: &PersistentServiceRecord) -> String {
+    record.to.clone().filter(|host| !host.is_empty()).unwrap_or_else(|| record.uid.clone())
+}
+
+/// Machine-readable startup failure for `serviceType: api` (baseline
+/// `apiStartupFailure`): 502 JSON with the dashboard link instead of HTML.
+fn api_startup_failure(
+    ctx: &Arc<ProxyContext>,
+    request: &Request<Incoming>,
+    message: &str,
+) -> Response<RespBody> {
+    let mut payload = serde_json::Map::new();
+    payload.insert("error".to_owned(), json!("service_startup_failed"));
+    let mut message = message.to_owned();
+    if let rpx_core::machine_config::DashboardConfig::Enabled(options) =
+        ctx.runtime.machine_config().dashboard
+    {
+        let site_path = options.site_path.trim_end_matches('/');
+        let host = request_host(request);
+        let scheme = if request.uri().scheme_str() == Some("https") { "https" } else { "http" };
+        let dashboard_url = format!("{scheme}://{host}{site_path}/");
+        payload.insert("dashboardUrl".to_owned(), json!(dashboard_url));
+        message = format!("{message}. Inspect service status and logs at {dashboard_url}");
+    }
+    payload.insert("message".to_owned(), json!(message));
+    let response = json_response(StatusCode::BAD_GATEWAY, &serde_json::Value::Object(payload));
+    crate::http_util::no_store(response)
+}
+
+fn is_api_service(record: &PersistentServiceRecord) -> bool {
+    record.service_type == Some(rpx_core::registry::ServiceType::Api)
 }
 
 /// Whether a request should receive the boot-mode dashboard panel rather than
@@ -1140,6 +1193,7 @@ fn present_starting(
     record: &PersistentServiceRecord,
     records: &[PersistentServiceRecord],
     status: &crate::runtime::ServiceStatus,
+    log_tail: &str,
 ) -> Response<RespBody> {
     if can_render_boot_panel(request, ctx, record)
         && let Some(response) =
@@ -1147,9 +1201,8 @@ fn present_starting(
     {
         return response;
     }
-    let host = requested_hostname(request);
-    let log_tail = read_log_tail(ctx, record);
-    crate::dashboard::render_starting_page(&host, 0, Some(&log_tail))
+    let tail = (!log_tail.is_empty()).then_some(log_tail);
+    crate::dashboard::render_starting_page(&splash_host(record), 0, tail)
 }
 
 /// Read the trailing lines of the service's boot log for the failure splash.

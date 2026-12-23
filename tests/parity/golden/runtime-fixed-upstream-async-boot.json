@@ -23,18 +23,12 @@
       "body_is_json": false
     },
     {
-      "step": "first-request",
-      "kind": "http",
-      "stderr": "<NO_CONNECTION: refused>",
-      "body_is_json": false
-    },
-    {
-      "step": "5.sleep",
+      "step": "4.sleep",
       "kind": "sleep",
       "body_is_json": false
     },
     {
-      "step": "after-boot",
+      "step": "first-request",
       "kind": "http",
       "status": 503,
       "headers": [
@@ -45,10 +39,6 @@
         [
           "connection",
           "close"
-        ],
-        [
-          "content-length",
-          "1808"
         ],
         [
           "content-type",
@@ -63,7 +53,29 @@
       "body_is_json": false
     },
     {
-      "step": "7.cli",
+      "step": "6.sleep",
+      "kind": "sleep",
+      "body_is_json": false
+    },
+    {
+      "step": "after-boot",
+      "kind": "http",
+      "status": 200,
+      "headers": [
+        [
+          "connection",
+          "close"
+        ],
+        [
+          "server",
+          "BaseHTTP/0.6 Python/3.14.7"
+        ]
+      ],
+      "body": "slow",
+      "body_is_json": false
+    },
+    {
+      "step": "8.cli",
       "kind": "cli",
       "exit": 0,
       "stdout": "rpx daemon pid=<PID> stopped",

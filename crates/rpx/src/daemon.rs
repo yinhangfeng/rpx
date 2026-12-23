@@ -351,6 +351,7 @@ struct DaemonInner {
     machine_daemon: rpx_core::machine_config::DaemonMachineConfig,
     dashboard: DashboardConfig,
     instance_id: String,
+    started_at: std::time::Instant,
     shared_ports: Vec<u16>,
     /// Wire-compatible `Some(port) / Some(null) / null` shared gateway state.
     #[allow(clippy::option_option)]
@@ -412,7 +413,9 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
         ssl_dir: ssl_dir.clone(),
         connector: Arc::new(crate::http_util::DefaultUpstreamConnector),
     });
-    let instance_id = rpx_core::registry::generate_service_uid();
+    // The daemon instance id is a UUID in the baseline; keep the same shape so
+    // state files, controls and the console agree on its format.
+    let instance_id = uuid_from_hex(&rpx_core::registry::generate_service_uid());
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
 
     // Shared gateway listeners.
@@ -474,6 +477,7 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
         machine_daemon: daemon_cfg.clone(),
         dashboard: dashboard_cfg,
         instance_id: instance_id.clone(),
+        started_at: std::time::Instant::now(),
         shared_ports: shared_ports.clone(),
         shared_gateway_port,
         listeners: StdMutex::new(HashMap::new()),
@@ -672,6 +676,14 @@ fn resolve_management_bind(host: &str) -> (String, String, bool) {
     }
     let bind_host = requested.trim_start_matches('[').trim_end_matches(']').to_owned();
     (bind_host.clone(), bind_host, true)
+}
+
+/// Format a 32-hex id as a UUID (`8-4-4-4-12`), the baseline's instance id shape.
+fn uuid_from_hex(hex: &str) -> String {
+    if hex.len() != 32 || !hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return hex.to_owned();
+    }
+    format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
 }
 
 fn management_urls_for(
@@ -1262,17 +1274,23 @@ async fn reconcile_listeners(inner: &Arc<DaemonInner>) {
         listeners
             .iter()
             .map(|(uid, listener)| {
-                json!({
-                    "uid": uid,
-                    "target": {
+                {
+                    // Optional keys are omitted, not nulled: the baseline's
+                    // listener snapshots only carry what actually bound.
+                    let mut target = json!({
                         "protocol": listener.protocol,
                         "address": listener.address,
                         "port": listener.port,
                         "resolvedAddress": listener.address,
                         "resolvedPort": listener.port,
-                        "localAddress": listener.local_address,
+                    });
+                    if let Some(local) = &listener.local_address
+                        && let Some(object) = target.as_object_mut()
+                    {
+                        object.insert("localAddress".to_owned(), json!(local));
                     }
-                })
+                    json!({ "uid": uid, "target": target })
+                }
             })
             .collect()
     };
@@ -2220,7 +2238,7 @@ async fn dashboard_route(
     let path = if path.is_empty() { "/" } else { path };
 
     // Shared global status JSON used by `/api/status` and the TS-compat
-    // `/status.json` route.
+    // `/status.json` route: the baseline's `buildGlobalStatus` envelope.
     let global_status = |statuses: &[crate::runtime::ServiceStatus],
                          records: &[PersistentServiceRecord]| {
         let services: Vec<Value> = records
@@ -2233,7 +2251,32 @@ async fn dashboard_route(
                 )
             })
             .collect();
-        json!({ "running": true, "pid": std::process::id(), "services": services })
+        let urls = state.management_urls.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let tail_lines = match &runtime.machine_config().dashboard {
+            DashboardConfig::Enabled(options) => options.tail_lines,
+            DashboardConfig::Disabled => 40,
+        };
+        json!({
+            "daemon": {
+                "instanceId": daemon.instance_id,
+                "version": env!("CARGO_PKG_VERSION"),
+                "pid": std::process::id(),
+                "hostname": state.listen_host,
+                "uptimeMs": daemon.started_at.elapsed().as_millis(),
+                "rpxDir": runtime.rpx_dir.to_string_lossy(),
+            },
+            "services": services,
+            "listeners": daemon.active_listeners_json.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            "sharedPorts": daemon.shared_ports,
+            "dashboard": {
+                "sitePath": state.site_path,
+                "management": if urls.is_empty() { Value::Null } else { json!({ "urls": urls }) },
+                "ca": { "url": "/ca.crt" },
+                "tailLines": tail_lines,
+            },
+        })
     };
     match (method.clone(), path) {
         (Method::GET, "/") => {
@@ -2268,7 +2311,10 @@ async fn dashboard_route(
         (Method::GET, "/api/status" | "/status.json") => {
             let statuses = runtime.statuses().await;
             let records = runtime.records().unwrap_or_default();
-            json_response(StatusCode::OK, &global_status(&statuses, &records))
+            crate::http_util::no_store(json_response(
+                StatusCode::OK,
+                &global_status(&statuses, &records),
+            ))
         }
         (Method::GET, "/api/services") => {
             let statuses = runtime.statuses().await;

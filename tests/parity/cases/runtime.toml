@@ -363,6 +363,9 @@ cli = [
 ]
 
 [[case.steps]]
+sleep_ms = 1000
+
+[[case.steps]]
 name = "first-request"
 http = { method = "GET", url = "http://127.0.0.1:${site}/", allow_connect_error = true }
 
@@ -449,6 +452,9 @@ cli = [
   "python3",
   "fail.py",
 ]
+
+[[case.steps]]
+sleep_ms = 1000
 
 [[case.steps]]
 name = "request"

@@ -11,7 +11,7 @@
 use std::fmt::Write as _;
 
 use http::StatusCode;
-use rpx_core::registry::PersistentServiceRecord;
+use rpx_core::registry::{ListenValue, Persistence, PersistentServiceRecord};
 use serde_json::Value;
 
 use crate::http_util::{RespBody, escape_html, html_response};
@@ -384,7 +384,8 @@ pub(crate) fn render_trust_page(ca_url: &str, management_urls: &[String]) -> Str
 <title>Trust rpx CA</title>
 <style>{DASHBOARD_STYLE}</style>
 </head>
-<body><main class="detail" style="max-width: 720px">
+<body>
+  <main class="detail" style="max-width: 720px">
     <h1>Trust the rpx local CA</h1>
     {urls_html}
     <p>Download the certificate: <a href="{ca_url_html}">{ca_url_html}</a></p>
@@ -575,18 +576,42 @@ pub(crate) fn site_dto(
     status: Option<&ServiceStatus>,
     records: &[PersistentServiceRecord],
 ) -> Value {
-    let mut value = crate::runtime::service_json_with_records(record, status, records);
-    let Some(object) = value.as_object_mut() else {
-        return value;
-    };
-
-    let kind = record.kind.as_str();
-    let managed = kind == "managed";
-    let state =
-        status.map_or_else(|| "sleeping".to_owned(), |status| status.state.as_str().to_owned());
-    let running = matches!(state.as_str(), "running" | "active");
-
+    // Mirrors the baseline's `buildSiteStatus`: a fixed key order, optional
+    // fields only when they exist, and the durable record echoed as
+    // `registration` so the panel can show what was registered.
+    let (public_url, local_url) = crate::runtime::record_urls(record);
+    let host = record.to.clone().filter(|host| !host.is_empty()).or_else(|| {
+        public_url
+            .as_deref()
+            .and_then(|url| url.split_once("://").map(|(_, rest)| rest))
+            .map(|rest| rest.split('/').next().unwrap_or(rest).to_owned())
+    });
+    let kind = record.kind.as_str().to_owned();
+    let managed = kind != "static";
+    let raw_state = status.map_or_else(
+        || if managed { "sleeping".to_owned() } else { "active".to_owned() },
+        |status| status.state.as_str().to_owned(),
+    );
+    let state = if raw_state == "ready" { "running".to_owned() } else { raw_state };
+    let running = matches!(state.as_str(), "running" | "starting");
+    // `pathRewrites` only enters the in-memory entry once `publishRuntime` ran,
+    // i.e. at ready — a site that is still booting or already failed has none.
+    let published = state.as_str() == "running";
     let active_connections = status.map_or(0, |status| status.active_connections);
+
+    let mut object = serde_json::Map::new();
+    object.insert("uid".to_owned(), serde_json::json!(record.uid));
+    object.insert(
+        "host".to_owned(),
+        host.map_or_else(|| serde_json::json!(record.uid), Value::String),
+    );
+    object.insert("kind".to_owned(), serde_json::json!(kind));
+    object.insert("persistence".to_owned(), serde_json::json!(record.persistence.as_str()));
+    object.insert("state".to_owned(), serde_json::json!(state));
+    object.insert(
+        "pid".to_owned(),
+        status.and_then(|status| status.pid).map_or(Value::Null, |pid| serde_json::json!(pid)),
+    );
     object.insert(
         "activity".to_owned(),
         serde_json::json!({
@@ -604,22 +629,107 @@ pub(crate) fn site_dto(
             "canTailLogs": managed,
         }),
     );
-
-    // Normalize the host field: listener-only services fall back to the uid.
-    let host =
-        record.to.clone().filter(|host| !host.is_empty()).unwrap_or_else(|| record.uid.clone());
-    object.insert("host".to_owned(), Value::String(host));
-    object.insert("kind".to_owned(), Value::String(kind.to_owned()));
-    object.insert("persistence".to_owned(), Value::String(record.persistence.as_str().to_owned()));
-
-    value
+    if let Some(id) = &record.id {
+        object.insert("id".to_owned(), serde_json::json!(id));
+    }
+    if let Some(url) = &public_url {
+        object.insert("publicUrl".to_owned(), serde_json::json!(url));
+        // The panel link always sits under the site's own origin.
+        object.insert(
+            "dashboardUrl".to_owned(),
+            serde_json::json!(format!("{}/__rpx__/", url.trim_end_matches('/'))),
+        );
+    }
+    if let Some(url) = &local_url {
+        object.insert("localUrl".to_owned(), serde_json::json!(url));
+    }
+    let relationships = crate::runtime::dependency_projection(record, records);
+    if relationships.as_array().is_some_and(|edges| !edges.is_empty()) {
+        object.insert("relationships".to_owned(), relationships);
+    }
+    if record.persistence == Persistence::Persistent {
+        let mut registration =
+            serde_json::to_value(record).unwrap_or_else(|_| serde_json::json!({}));
+        if let Some(map) = registration.as_object_mut() {
+            map.remove("source");
+            // The baseline keeps `pathRewrites` in its in-memory entry (defaulted
+            // to `[]` by `publishRuntime`) even though the on-disk record omits
+            // the key, so a booted service echoes it as an empty list.
+            if managed && published && !map.contains_key("pathRewrites") {
+                map.insert("pathRewrites".to_owned(), serde_json::json!([]));
+            }
+        }
+        object.insert("registration".to_owned(), registration);
+    }
+    if let Some(upstream) = record.from.as_deref() {
+        object.insert("upstream".to_owned(), serde_json::json!(upstream));
+    }
+    if let Some(port) = record.upstream_port {
+        object.insert("upstreamPort".to_owned(), serde_json::json!(port));
+    }
+    if let Some(status) = status.filter(|status| !status.ports.is_empty()) {
+        let ports = status
+            .ports
+            .iter()
+            .map(|(name, port)| (name.clone(), serde_json::json!(port)))
+            .collect::<serde_json::Map<String, serde_json::Value>>();
+        object.insert("ports".to_owned(), serde_json::Value::Object(ports));
+    }
+    if let Some(rewrites) = record.path_rewrites.as_ref().filter(|list| !list.is_empty()) {
+        object.insert(
+            "pathRewrites".to_owned(),
+            serde_json::to_value(rewrites).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    if let Some(status) = status {
+        // The baseline only knows `uptimeMs`/`idleMs` for sites its supervisor
+        // tracks: a record that was never booted has no snapshot at all, so a
+        // resting managed service reports no timing fields.
+        if !matches!(state.as_str(), "sleeping" | "stopped" | "active") {
+            let uptime_ms = status.uptime_seconds.saturating_mul(1_000);
+            object.insert("uptimeMs".to_owned(), serde_json::json!(uptime_ms));
+            object.insert("idleMs".to_owned(), serde_json::json!(status.idle_ms));
+        }
+        if let Some(error) = &status.error {
+            object.insert("error".to_owned(), serde_json::json!(error));
+        }
+    }
+    if let Some(idle) = record.idle_timeout_ms {
+        object.insert("idleTimeoutMs".to_owned(), serde_json::json!(idle));
+    }
+    if let Some(from) = &record.from {
+        object.insert("upstream".to_owned(), serde_json::json!(from));
+    }
+    if let Some(port) = record.upstream_port {
+        object.insert("upstreamPort".to_owned(), serde_json::json!(port));
+    }
+    if let Some(command) = &record.command {
+        object.insert("command".to_owned(), serde_json::json!(command));
+    }
+    if let Some(cwd) = &record.cwd {
+        object.insert("cwd".to_owned(), serde_json::json!(cwd));
+    }
+    if let Some(env) = &record.env {
+        object.insert("env".to_owned(), serde_json::json!(env));
+    }
+    object.insert("createdAt".to_owned(), serde_json::json!(record.created_at));
+    object.insert("generation".to_owned(), serde_json::json!(record.generation));
+    if let Some(listen) = &record.listen {
+        let listener = match listen {
+            ListenValue::Listener(listener) => serde_json::to_value(listener),
+            ListenValue::Disabled(disabled) => serde_json::to_value(disabled),
+        }
+        .unwrap_or(Value::Null);
+        object.insert("listener".to_owned(), listener);
+    }
+    Value::Object(object)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use http_body_util::BodyExt as _;
-    use rpx_core::registry::PersistentServiceRecord;
+    use rpx_core::registry::{ListenValue, Persistence, PersistentServiceRecord};
     use serde_json::json;
 
     fn managed_record(uid: &str) -> PersistentServiceRecord {

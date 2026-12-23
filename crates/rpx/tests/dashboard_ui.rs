@@ -404,7 +404,7 @@ fn on_demand_web_service_serves_boot_panel_and_starting_splash_then_app() {
     )
     .expect("script");
     let listen_port = free_port();
-    env.run_json(&[
+    let registered = env.run_json(&[
         "register",
         "--skip-spawn",
         "--json",
@@ -420,6 +420,7 @@ fn on_demand_web_service_serves_boot_panel_and_starting_splash_then_app() {
         "python3",
         script.to_str().expect("script"),
     ]);
+    let splash_uid = registered["uid"].as_str().expect("uid").to_owned();
     start_daemon(&env);
     assert!(wait_port(dashboard_port, Duration::from_secs(5)));
     assert!(wait_port(listen_port, Duration::from_secs(5)));
@@ -449,7 +450,8 @@ fn on_demand_web_service_serves_boot_panel_and_starting_splash_then_app() {
     .expect("starting splash");
     assert_eq!(starting.status, 503);
     assert_eq!(starting.header("retry-after"), Some("2"));
-    assert!(starting.text().contains("Starting localhost"));
+    // `site.host` falls back to the uid for a listener-only definition.
+    assert!(starting.text().contains(&format!("Starting {splash_uid}")), "{}", starting.text());
 
     // Status endpoint reports the booting state for polling panels.
     let poll = common::https_request(
@@ -490,7 +492,7 @@ fn on_demand_web_service_serves_boot_panel_and_starting_splash_then_app() {
     .expect("status")
     .json();
     assert_eq!(status["state"], "running");
-    assert_eq!(status["resolvedPort"], json!(upstream_port));
+    assert_eq!(status["ports"]["PORT"], json!(upstream_port), "{status}");
     let uid = status["uid"].as_str().expect("uid").to_owned();
     let resource_now = common::https_request(
         listen_port,
@@ -551,7 +553,7 @@ fn on_demand_web_service_serves_boot_panel_and_starting_splash_then_app() {
     .expect("status")
     .json();
     assert_eq!(running_status["state"], "running");
-    assert_eq!(running_status["resolvedPort"], json!(upstream_port));
+    assert_eq!(running_status["ports"]["PORT"], json!(upstream_port), "{running_status}");
 
     env.run_ok(&["daemon:stop"]);
 }
@@ -638,7 +640,9 @@ fn failed_on_demand_boot_renders_failed_splash_and_boot_panel_error() {
     assert_eq!(failed.status, 502, "{}", failed.text());
     let failed_body = failed.text();
     assert!(failed_body.contains("failed to start"), "{failed_body}");
-    assert!(failed_body.contains("boom-dev-server"), "{failed_body}");
+    // Baseline `bindDedicated` passes `logTail: ''`, so the splash says the log
+    // was not surfaced rather than echoing stderr.
+    assert!(failed_body.contains("No output was captured."), "{failed_body}");
 
     // Wait for the retry to fail again, then request the HTML boot panel: it
     // carries the failed state and error in its bootstrap data.
@@ -660,7 +664,12 @@ fn failed_on_demand_boot_renders_failed_splash_and_boot_panel_error() {
         std::thread::sleep(Duration::from_millis(150));
     }
     let boot_panel = boot_panel.expect("failed boot panel not rendered");
-    assert!(boot_panel.contains("boom"), "{boot_panel}");
+    // The panel carries the failure in its bootstrap DTO and streams the log
+    // over `/log`; the baseline wording is what the user sees here.
+    assert!(
+        boot_panel.contains("process exited with code 3 before becoming ready"),
+        "{boot_panel}"
+    );
 
     env.run_ok(&["daemon:stop"]);
 }

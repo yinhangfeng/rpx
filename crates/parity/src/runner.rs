@@ -366,13 +366,13 @@ fn run_http(
     } else {
         String::new()
     };
-    // Without the body there is nothing to justify a byte-count header, and
-    // random payloads (CA certificates) would otherwise look like drift.
-    let headers = if spec.include_body {
-        response.headers
-    } else {
-        response.headers.into_iter().filter(|(name, _)| name != "content-length").collect()
-    };
+    // `content-length` is the byte count of the *raw* body, but the body itself
+    // is compared after normalisation replaces ports, uids, durations and even
+    // the package version. Its value therefore encodes incidental text lengths
+    // rather than a contract, so it is never compared: the body comparison is
+    // strictly stronger than the length.
+    let headers: Vec<(String, String)> =
+        response.headers.into_iter().filter(|(name, _)| name != "content-length").collect();
     let body_text =
         if is_json { normalizer.text(&canonical_json(&text)) } else { normalizer.text(&text) };
     let _ = sandbox;
