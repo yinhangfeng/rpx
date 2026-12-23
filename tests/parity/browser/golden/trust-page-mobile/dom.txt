@@ -1,0 +1,51 @@
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>
+      #12 chars
+    <style>
+      #8201 chars
+  <body>
+    <main.detail>
+      <h1>
+        "Trust the rpx local CA"
+      <p.meta>
+        "Console:"
+        <a href="<URL><ADDR>">
+          "<URL><ADDR>"
+      <p>
+        "Download the certificate:"
+        <a href="/ca.crt">
+          "/ca.crt"
+      <h2>
+        "iOS"
+      <p>
+        "Open the link in Safari, allow the profile download, then enable it under Settings → General → VPN & Device Management. Finally turn on full trust under Settings → General → About → Certificate Trust Settings."
+      <h2>
+        "Android"
+      <p>
+        "Download the PEM, then Settings → Security → Encryption & credentials → Install a certificate → CA certificate. Browsers on Android may still require per-app user-cert opt-in."
+      <h2>
+        "macOS"
+      <p>
+        "Open the file in Keychain Access, double-click the rpx certificate, expand Trust, set "When using this certificate" to Always Trust."
+      <h2>
+        "Linux"
+      <p>
+        "On Fedora/RHEL:"
+        <code>
+          "sudo cp rpx.crt /etc/pki/ca-trust/source/anchors/ && sudo update-ca-trust extract"
+        ". On Debian/Ubuntu: copy to"
+        <code>
+          "/usr/local/share/ca-certificates/"
+        "and run"
+        <code>
+          "sudo update-ca-certificates"
+        "."
+      <h2>
+        "Windows"
+      <p>
+        <code>
+          "certutil -addstore -user Root rpx.crt"
+        ", or double-click the file → Install Certificate → Current User → Trusted Root Certification Authorities."
