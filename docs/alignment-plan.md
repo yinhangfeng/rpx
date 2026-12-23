@@ -1,6 +1,6 @@
 # Rust 版 rpx 与 TS 基线系统性对齐方案
 
-> 状态：方案稿（等待评审后执行）
+> 状态：Phase 0 已落地（`tests/parity/` + `just parity-*`），Phase 1 待执行
 > 基线：`/home/yinhf/work/rpx-main-baseline/packages/rpx`（`@vuact/rpx@0.13.0`）
 > Rust 仓库：`/home/yinhf/work/rpx`，分支 `rust`，当前 HEAD `6847510`，保留上一轮未提交改动
 > 原则：先建立可重复的 TS 差分基线，再修行为；本文不修改生产代码，不 commit/push/publish

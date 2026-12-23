@@ -50,3 +50,36 @@ ci: check
 
 coverage:
     cargo llvm-cov --workspace --all-features --lcov --output-path lcov.info
+
+# ---------------------------------------------------------------------------
+# 差分对齐（Phase 0）：与 TypeScript 基线逐用例比较，默认不进 `just check`
+# ---------------------------------------------------------------------------
+
+# 校验基线哈希与 ts-test-map 完整性（无 bun 也可运行）
+parity-check:
+    cargo run -q -p rpx-parity -- --verify-lock
+    cargo run -q -p rpx-parity -- --check-map
+
+# 快速子集：CLI / 配置 / 注册表
+parity:
+    cargo run -q -p rpx-parity -- --filter cli- --filter config
+
+# 全部差分用例（实时 ts vs rust，失败即退出非零）
+parity-all:
+    cargo run -q -p rpx-parity --
+
+# 只对比已存 golden（无需 bun，可用于离线回归）
+parity-golden:
+    cargo run -q -p rpx-parity -- --golden
+
+# 从 TS 基线重生成 golden（Rust 不自产 golden）
+parity-update:
+    cargo run -q -p rpx-parity -- --update
+
+# 反向验证：故意改坏观测，确认比较器不会永远绿
+parity-self-check:
+    cargo run -q -p rpx-parity -- --self-check --filter cli-version --filter cli-config-resolve-json --filter runtime-vite-default-port
+
+# 矩阵通过率报告（已知差异不阻断，输出 JSON + 表格）
+parity-report:
+    cargo run -q -p rpx-parity -- --report-only
