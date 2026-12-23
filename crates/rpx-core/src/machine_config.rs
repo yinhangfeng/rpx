@@ -21,9 +21,10 @@ pub const DEFAULT_MAX_AUTO_START_SERVICES: u64 = 6;
 
 /// Default dashboard path prefix.
 pub const DEFAULT_DASHBOARD_SITE_PATH: &str = "/__rpx__";
-/// Default management bind host (loopback for safety; set `0.0.0.0` or a LAN
-/// address explicitly to expose the dashboard).
-pub const DEFAULT_MANAGEMENT_HOST: &str = "127.0.0.1";
+/// Default management bind host: `auto` follows the legacy dashboard contract
+/// (LAN HTTPS plus loopback HTTP alias). Set `127.0.0.1` to restrict it to
+/// loopback-only or a concrete LAN address to pin it.
+pub const DEFAULT_MANAGEMENT_HOST: &str = "auto";
 /// Default management port.
 pub const DEFAULT_MANAGEMENT_PORT: u16 = 7777;
 /// Default log tail line count.
@@ -684,7 +685,7 @@ mod tests {
             panic!("default management enabled");
         };
         assert!(management.enabled);
-        assert_eq!(management.host, "127.0.0.1");
+        assert_eq!(management.host, "auto");
         assert_eq!(management.port, 7777);
         assert_eq!(management.allow_hosts, None);
         let config =

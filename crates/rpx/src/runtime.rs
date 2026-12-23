@@ -1,6 +1,6 @@
 //! Service process supervisor and runtime state.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -10,7 +10,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use rpx_core::machine_config::MachineConfig;
-use rpx_core::registry::{ListenValue, Persistence, PersistentServiceRecord, RecordKind};
+use rpx_core::registry::{
+    ListenValue, ListenerProtocol, Persistence, PersistentServiceRecord, RecordKind,
+};
 use serde_json::{Value, json};
 use tokio::io::AsyncBufReadExt as _;
 use tokio::io::AsyncWriteExt as _;
@@ -32,6 +34,8 @@ pub(crate) struct ServiceLaunch {
     pub cwd: String,
     /// Fully resolved environment variables.
     pub env: HashMap<String, String>,
+    /// Environment keys to remove from the inherited environment.
+    pub unset_env: Vec<String>,
     /// Service uid.
     pub uid: String,
 }
@@ -73,6 +77,9 @@ impl Supervisor for TokioSupervisor {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(false);
+        for key in &launch.unset_env {
+            process.env_remove(key);
+        }
         for (key, value) in &launch.env {
             process.env(key, value);
         }
@@ -445,6 +452,28 @@ impl Runtime {
         *cache = None;
     }
 
+    /// Persist a registry record and invalidate the in-memory snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the registry backend cannot write the record.
+    pub(crate) fn write_record(&self, record: &PersistentServiceRecord) -> Result<()> {
+        self.registry.write_record(record)?;
+        self.invalidate_records_cache();
+        Ok(())
+    }
+
+    /// Remove a registry record and invalidate the in-memory snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the registry backend cannot remove the record.
+    pub(crate) fn remove_record(&self, uid: &str) -> Result<()> {
+        self.registry.remove_record(uid)?;
+        self.invalidate_records_cache();
+        Ok(())
+    }
+
     /// Load the cached machine-level config (`<rpxDir>/config.json`).
     ///
     /// A missing file yields defaults; a malformed or unreadable file yields
@@ -685,7 +714,10 @@ impl Runtime {
     /// # Errors
     ///
     /// Returns an error when spawning or readiness waiting fails.
-    pub(crate) async fn ensure_started(&self, record: &PersistentServiceRecord) -> Result<u16> {
+    pub(crate) async fn ensure_started(
+        self: &Arc<Self>,
+        record: &PersistentServiceRecord,
+    ) -> Result<u16> {
         if record.kind == RecordKind::Static {
             return Ok(record.upstream_port.unwrap_or(0));
         }
@@ -709,6 +741,60 @@ impl Runtime {
         outcome
     }
 
+    /// Start a service without launching its dependencies (used by the
+    /// dependency bring-up tasks so the future stays finite and `Send`).
+    async fn ensure_started_basic(
+        self: &Arc<Self>,
+        record: &PersistentServiceRecord,
+    ) -> Result<u16> {
+        if record.kind == RecordKind::Static {
+            return Ok(record.upstream_port.unwrap_or(0));
+        }
+        if let Some(port) = self.living_port(&record.uid).await {
+            return Ok(port);
+        }
+        let reserved = {
+            let mut starting = self.starting.lock().await;
+            if starting.contains(&record.uid) {
+                false
+            } else {
+                starting.insert(record.uid.clone());
+                true
+            }
+        };
+        if !reserved {
+            return self.wait_for_inflight_start(&record.uid).await;
+        }
+        let outcome = self.spawn_service_core(record).await;
+        self.starting.lock().await.remove(&record.uid);
+        outcome
+    }
+
+    /// Spawn dependency bring-up tasks (best effort) and start the service.
+    async fn spawn_service(self: &Arc<Self>, record: &PersistentServiceRecord) -> Result<u16> {
+        if let Some(port) = self.living_port(&record.uid).await {
+            return Ok(port);
+        }
+        let records = self.records_or_default();
+        let latest = records
+            .iter()
+            .find(|item| item.uid == record.uid)
+            .cloned()
+            .unwrap_or_else(|| record.clone());
+        for dep_uid in crate::dependency::dependency_uids(&latest, &records) {
+            let Some(dep_record) = records.iter().find(|item| item.uid == dep_uid).cloned() else {
+                continue;
+            };
+            let runtime = Arc::clone(self);
+            tokio::spawn(async move {
+                if let Err(error) = runtime.ensure_started_basic(&dep_record).await {
+                    runtime.log(format!("dependency {dep_uid} failed to start: {error}"));
+                }
+            });
+        }
+        self.spawn_service_core(record).await
+    }
+
     /// Wait for another in-flight starter to register the service.
     async fn wait_for_inflight_start(&self, uid: &str) -> Result<u16> {
         let timeout = Duration::from_millis(self.startup_timeout_ms.max(1000));
@@ -725,7 +811,7 @@ impl Runtime {
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn spawn_service(&self, record: &PersistentServiceRecord) -> Result<u16> {
+    async fn spawn_service_core(self: &Arc<Self>, record: &PersistentServiceRecord) -> Result<u16> {
         if let Some(port) = self.living_port(&record.uid).await {
             return Ok(port);
         }
@@ -745,19 +831,29 @@ impl Runtime {
             bail!("service {} cwd does not exist: {cwd}", latest.uid);
         }
         let port = self.allocate_port(latest.upstream_port).await?;
+        let records = self.records_or_default();
         let mut env = HashMap::new();
         env.insert("PORT".to_owned(), port.to_string());
         env.insert("RPX_PORT".to_owned(), port.to_string());
         env.insert("RPX_SERVICE_UID".to_owned(), latest.uid.clone());
+        let mut unset_env = Vec::new();
         if let Some(extra) = &latest.env {
+            let mut pre_rendered = BTreeMap::new();
             for (key, value) in extra {
-                env.insert(key.clone(), render_env_template(value, &latest, port));
+                pre_rendered.insert(key.clone(), render_env_template(value, &latest, port));
             }
+            let rendered =
+                crate::dependency::render_dependency_env(&latest, &records, &pre_rendered)?;
+            for (key, value) in rendered.env {
+                env.insert(key, value);
+            }
+            unset_env = rendered.unset;
         }
         let launch = ServiceLaunch {
             command: command.clone(),
             cwd: cwd.to_owned(),
             env,
+            unset_env,
             uid: latest.uid.clone(),
         };
         let mut child = self.supervisor.spawn(&launch)?;
@@ -854,7 +950,10 @@ impl Runtime {
     }
 
     /// Resolve upstream port for a record, starting managed processes if needed.
-    pub(crate) async fn upstream_port(&self, record: &PersistentServiceRecord) -> Result<u16> {
+    pub(crate) async fn upstream_port(
+        self: &Arc<Self>,
+        record: &PersistentServiceRecord,
+    ) -> Result<u16> {
         if let Some(port) = record.upstream_port {
             return Ok(port);
         }
@@ -1016,19 +1115,182 @@ impl Drop for ConnectionGuard {
 
 /// Build a JSON record update helper for the dashboard.
 #[must_use]
+fn format_http_url(protocol: &str, host: &str, port: u16) -> String {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if host.contains(':') {
+        format!("{protocol}://[{host}]:{port}")
+    } else {
+        format!("{protocol}://{host}:{port}")
+    }
+}
+
+/// Resolve the public and local URLs for a service record using the same
+/// rules as the dashboard and CLI output.
+#[must_use]
+pub(crate) fn record_urls(record: &PersistentServiceRecord) -> (Option<String>, Option<String>) {
+    if let Some(host) = record.to.as_deref().filter(|host| !host.is_empty()) {
+        return (Some(format!("https://{host}")), None);
+    }
+    let Some(ListenValue::Listener(listener)) = &record.listen else {
+        return (None, None);
+    };
+    let protocol = listener.protocol.as_ref().map_or("https", ListenerProtocol::as_str).to_owned();
+    let Some(port) = listener.resolved_port else {
+        return (None, None);
+    };
+    let address = listener
+        .resolved_address
+        .as_deref()
+        .or(listener.address.as_deref())
+        .filter(|value| !value.is_empty() && *value != "auto")
+        .unwrap_or("127.0.0.1");
+    let public_url = format_http_url(&protocol, address, port);
+    let is_upstream = matches!(&listener.port, Some(Value::String(value)) if value == "upstream");
+    let local_url = if is_upstream {
+        None
+    } else if crate::net::is_loopback_bind(address) {
+        // Preserve the existing Rust projection contract: loopback listeners
+        // report themselves as both the public and local URL.
+        Some(public_url.clone())
+    } else if let Some(local) = listener.local_address.as_deref().filter(|value| !value.is_empty())
+    {
+        if local == "::1" {
+            Some(format!("http://[::1]:{port}"))
+        } else {
+            Some(format!("http://localhost:{port}"))
+        }
+    } else if crate::net::is_wildcard_bind(address) {
+        Some(format_http_url(&protocol, "localhost", port))
+    } else {
+        None
+    };
+    (Some(public_url), local_url)
+}
+
+fn dependency_state(record: &PersistentServiceRecord) -> &'static str {
+    if record.kind == RecordKind::Static {
+        "active"
+    } else if record.persistence == Persistence::Ephemeral && record.pid.is_some() {
+        "running"
+    } else {
+        "sleeping"
+    }
+}
+
+fn edge_projection(
+    alias: Option<&str>,
+    target: Option<&PersistentServiceRecord>,
+    selector: Option<&str>,
+) -> Value {
+    let mut object = serde_json::Map::new();
+    object.insert(
+        "alias".to_owned(),
+        alias.map_or(Value::Null, |value| Value::String(value.to_owned())),
+    );
+    object.insert(
+        "uid".to_owned(),
+        target.map_or(Value::Null, |record| Value::String(record.uid.clone())),
+    );
+    object.insert(
+        "state".to_owned(),
+        Value::String(target.map_or("pending", dependency_state).to_owned()),
+    );
+    object.insert(
+        "cwd".to_owned(),
+        target.and_then(|record| record.cwd.clone()).map_or(Value::Null, Value::String),
+    );
+    object.insert(
+        "cwdKey".to_owned(),
+        target
+            .and_then(|record| record.cwd_key.marker().flatten().map(str::to_owned))
+            .map_or(Value::Null, Value::String),
+    );
+    if let Some(selector) = selector {
+        object.insert("selector".to_owned(), Value::String(selector.to_owned()));
+    }
+    Value::Object(object)
+}
+
+/// Project a record's dependency edges/selectors for JSON output.
+#[must_use]
+pub(crate) fn dependency_projection(
+    record: &PersistentServiceRecord,
+    records: &[PersistentServiceRecord],
+) -> Value {
+    let mut entries = Vec::new();
+    if let Some(edges) = &record.depends_on {
+        for edge in edges {
+            let Some(object) = edge.as_object() else { continue };
+            let Some(uid) = object.get("uid").and_then(Value::as_str) else { continue };
+            let alias = object.get("alias").and_then(Value::as_str);
+            let target = records.iter().find(|candidate| candidate.uid == uid);
+            entries.push(edge_projection(alias, target, None));
+        }
+    }
+    if let Some(selectors) = &record.depends_on_selector {
+        let edge_aliases: HashSet<&str> = record
+            .depends_on
+            .as_ref()
+            .into_iter()
+            .flatten()
+            .filter_map(|edge| edge.get("alias").and_then(Value::as_str))
+            .collect();
+        for entry in selectors {
+            let (alias, selector) = if let Some(object) = entry.as_object() {
+                (
+                    object.get("alias").and_then(Value::as_str),
+                    object.get("selector").and_then(Value::as_str).unwrap_or(""),
+                )
+            } else if let Some(selector) = entry.as_str() {
+                (None, selector)
+            } else {
+                continue;
+            };
+            if let Some(ref_name) = selector.strip_prefix("ref:")
+                && edge_aliases.contains(alias.unwrap_or(ref_name))
+            {
+                continue;
+            }
+            let target = crate::dependency::resolve_raw_selector(records, selector);
+            entries.push(edge_projection(alias, target, Some(selector)));
+        }
+    }
+    Value::Array(entries)
+}
+
 pub(crate) fn service_json(
     record: &PersistentServiceRecord,
     status: Option<&ServiceStatus>,
 ) -> Value {
+    service_json_with_records(record, status, &[])
+}
+
+pub(crate) fn service_json_with_records(
+    record: &PersistentServiceRecord,
+    status: Option<&ServiceStatus>,
+    records: &[PersistentServiceRecord],
+) -> Value {
     let mut value = serde_json::to_value(record).unwrap_or_else(|_| json!({}));
-    if let Some(status) = status
-        && let Some(object) = value.as_object_mut()
-    {
-        object.insert("state".to_owned(), Value::String(status.state.as_str().to_owned()));
-        object.insert("pid".to_owned(), status.pid.map_or(Value::Null, |pid| json!(pid)));
-        object.insert("activeConnections".to_owned(), json!(status.active_connections));
-        if let Some(port) = status.port {
-            object.insert("resolvedPort".to_owned(), json!(port));
+    let (public_url, local_url) = record_urls(record);
+    if let Some(object) = value.as_object_mut() {
+        object.insert("publicUrl".to_owned(), public_url.map_or(Value::Null, Value::String));
+        object.insert("localUrl".to_owned(), local_url.map_or(Value::Null, Value::String));
+        object.insert("dependsOn".to_owned(), dependency_projection(record, records));
+        object.insert(
+            "envResolved".to_owned(),
+            if records.is_empty() {
+                Value::Null
+            } else {
+                crate::dependency::project_dependency_env(record, records).unwrap_or(Value::Null)
+            },
+        );
+        if let Some(status) = status {
+            object.insert("state".to_owned(), Value::String(status.state.as_str().to_owned()));
+            object.insert("pid".to_owned(), status.pid.map_or(Value::Null, |pid| json!(pid)));
+            object.insert("activeConnections".to_owned(), json!(status.active_connections));
+            if let Some(port) = status.port {
+                object.insert("resolvedPort".to_owned(), json!(port));
+            }
         }
     }
     value

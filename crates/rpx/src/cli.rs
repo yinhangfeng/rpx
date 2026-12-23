@@ -698,6 +698,276 @@ fn record_from_site(
     record
 }
 
+fn cli_env_map(entries: &[String]) -> Result<Option<BTreeMap<String, String>>> {
+    let mut env: Option<BTreeMap<String, String>> = None;
+    for entry in entries {
+        let Some((key, value)) = entry.split_once('=') else {
+            bail!("invalid --env; expected KEY=VALUE");
+        };
+        if key.is_empty() {
+            bail!("invalid --env; expected KEY=VALUE");
+        }
+        env.get_or_insert_with(BTreeMap::new).insert(key.to_owned(), value.to_owned());
+    }
+    Ok(env)
+}
+
+fn normalize_cli_dependencies(
+    entries: &[String],
+    base_cwd: &Path,
+) -> Result<Vec<crate::dependency::DependencyValue>> {
+    let mut values = Vec::new();
+    for entry in entries {
+        if entry.is_empty() {
+            bail!("--depends-on requires a non-empty selector");
+        }
+        let mut value = crate::dependency::normalize_dependency_value(entry, base_cwd)?;
+        if let crate::dependency::SelectorKind::Config { path, .. } = &mut value.selector
+            && !Path::new(path.as_str()).is_absolute()
+        {
+            *path =
+                absolute_path(base_cwd, Path::new(path.as_str())).to_string_lossy().into_owned();
+        }
+        values.push(value);
+    }
+    Ok(values)
+}
+
+fn apply_record_dependencies(
+    record: &mut PersistentServiceRecord,
+    values: &[crate::dependency::DependencyValue],
+    virtual_records: &mut Vec<PersistentServiceRecord>,
+) -> Result<()> {
+    record.depends_on = None;
+    record.depends_on_selector = None;
+    if let Some(position) = virtual_records.iter().position(|item| item.uid == record.uid) {
+        virtual_records[position] = record.clone();
+    } else {
+        virtual_records.push(record.clone());
+    }
+    let mut aliases = std::collections::HashSet::new();
+    let mut seen_uids = std::collections::HashSet::new();
+    let mut edges = Vec::new();
+    let mut dangling = Vec::new();
+    for value in values {
+        match &value.selector {
+            crate::dependency::SelectorKind::Ref(_)
+            | crate::dependency::SelectorKind::Config { .. } => {
+                bail!(
+                    "ref: and config: dependency selectors are only valid inside --config batches"
+                );
+            }
+            _ => {}
+        }
+        if let Some(alias) = &value.alias
+            && !aliases.insert(alias.clone())
+        {
+            bail!("duplicate dependency alias {alias:?}");
+        }
+        match crate::dependency::resolve_dependency_selector(virtual_records, &value.selector) {
+            crate::dependency::SelectorResolution::Match(target) => {
+                if target.uid == record.uid {
+                    bail!("invalid self dependency on {}", record.uid);
+                }
+                let target_uid = target.uid.clone();
+                if seen_uids.insert(target_uid.clone()) {
+                    let mut edge = serde_json::Map::new();
+                    edge.insert("uid".to_owned(), Value::String(target_uid));
+                    if let Some(alias) = &value.alias {
+                        edge.insert("alias".to_owned(), Value::String(alias.clone()));
+                    }
+                    edges.push(Value::Object(edge));
+                }
+            }
+            crate::dependency::SelectorResolution::Ambiguous(count) => {
+                bail!(
+                    "dependency selector {:?} matches {count} services; use a unique selector",
+                    value.raw
+                );
+            }
+            crate::dependency::SelectorResolution::NotFound => {
+                if matches!(
+                    value.selector,
+                    crate::dependency::SelectorKind::Uid(_)
+                        | crate::dependency::SelectorKind::Port(_)
+                ) {
+                    bail!(
+                        "dependency selector {:?} could not be resolved (uid/port selectors must reference an existing service)",
+                        value.raw
+                    );
+                }
+                let mut entry = serde_json::Map::new();
+                entry.insert("selector".to_owned(), Value::String(value.raw.clone()));
+                if let Some(alias) = &value.alias {
+                    entry.insert("alias".to_owned(), Value::String(alias.clone()));
+                }
+                dangling.push(Value::Object(entry));
+            }
+        }
+    }
+    if !edges.is_empty() {
+        record.depends_on = Some(edges);
+    }
+    if !dangling.is_empty() {
+        record.depends_on_selector = Some(dangling);
+    }
+    if let Some(position) = virtual_records.iter().position(|item| item.uid == record.uid) {
+        virtual_records[position] = record.clone();
+    }
+    Ok(())
+}
+
+const MAX_CONFIG_IMPORT_DEPTH: usize = 5;
+
+fn canonical_config_path(path: &Path) -> Result<PathBuf> {
+    std::fs::canonicalize(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            anyhow::anyhow!("config dependency file not found: {}", path.display())
+        } else {
+            anyhow::anyhow!("failed to resolve config dependency file {}: {error}", path.display())
+        }
+    })
+}
+
+struct ConfigExpander {
+    expanded: Vec<rpx_core::config::NormalizedConfigSite>,
+    ref_owners: BTreeMap<String, PathBuf>,
+    added: std::collections::HashSet<(PathBuf, usize)>,
+}
+
+impl ConfigExpander {
+    fn add_file(
+        &mut self,
+        sites: &[rpx_core::config::NormalizedConfigSite],
+        file_path: &Path,
+        chain: &[PathBuf],
+    ) -> Result<()> {
+        if chain.len() > MAX_CONFIG_IMPORT_DEPTH {
+            let display = chain
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            bail!("config import nested deeper than {MAX_CONFIG_IMPORT_DEPTH} files: {display}");
+        }
+        let file_dir = file_path.parent().unwrap_or_else(|| Path::new("/"));
+        for site in sites {
+            let file_site_key = (file_path.to_path_buf(), site.index);
+            if !self.added.insert(file_site_key) {
+                continue;
+            }
+            if let Some(ref_name) = &site.ref_name {
+                if let Some(owner) = self.ref_owners.get(ref_name) {
+                    if owner != file_path {
+                        bail!(
+                            "config ref {ref_name:?} is declared by both {} and {}; rename one of them",
+                            owner.display(),
+                            file_path.display()
+                        );
+                    }
+                } else {
+                    self.ref_owners.insert(ref_name.clone(), file_path.to_path_buf());
+                }
+            }
+            let mut depends_on = Vec::new();
+            for raw in &site.depends_on {
+                let value = crate::dependency::normalize_dependency_value(raw, file_dir)?;
+                let text = if let crate::dependency::SelectorKind::Config { path, ref_name } =
+                    &value.selector
+                {
+                    let candidate = absolute_path(file_dir, Path::new(path));
+                    let target_path = canonical_config_path(&candidate)?;
+                    if chain.contains(&target_path) {
+                        let mut display_chain = chain.to_vec();
+                        display_chain.push(target_path.clone());
+                        let display = display_chain
+                            .iter()
+                            .map(|path| path.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(" -> ");
+                        bail!("config import cycle: {display}");
+                    }
+                    let loaded = FsConfigSource.load_project_config(&target_path)?;
+                    let selected =
+                        select_config_sites(&loaded.sites, std::slice::from_ref(ref_name))
+                            .map_err(|error| {
+                                anyhow::anyhow!(
+                                    "config ref not found: {}#{} ({error})",
+                                    target_path.display(),
+                                    ref_name
+                                )
+                            })?;
+                    let mut next_chain = chain.to_vec();
+                    next_chain.push(target_path.clone());
+                    self.add_file(&selected, &target_path, &next_chain)?;
+                    value.alias.as_ref().map_or_else(
+                        || format!("ref:{ref_name}"),
+                        |alias| format!("{alias}=ref:{ref_name}"),
+                    )
+                } else {
+                    let selector = crate::dependency::serialize_selector(&value.selector);
+                    value
+                        .alias
+                        .as_ref()
+                        .map_or_else(|| selector.clone(), |alias| format!("{alias}={selector}"))
+                };
+                depends_on.push(text);
+            }
+            let mut copy = site.clone();
+            copy.index = self.expanded.len();
+            copy.depends_on = depends_on;
+            self.expanded.push(copy);
+        }
+        Ok(())
+    }
+}
+
+fn expand_config_refs(
+    root_path: &Path,
+    root_sites: &[rpx_core::config::NormalizedConfigSite],
+) -> Result<Vec<rpx_core::config::NormalizedConfigSite>> {
+    let canonical_root = canonical_config_path(root_path)?;
+    let mut expander = ConfigExpander {
+        expanded: Vec::new(),
+        ref_owners: BTreeMap::new(),
+        added: std::collections::HashSet::new(),
+    };
+    expander.add_file(root_sites, &canonical_root, std::slice::from_ref(&canonical_root))?;
+    Ok(expander.expanded)
+}
+
+fn config_site_has_identity(input: &rpx_core::config::NormalizedServiceInput) -> bool {
+    if input.id.as_deref().is_some_and(|value| !value.is_empty())
+        || input.to.as_deref().is_some_and(|value| !value.is_empty())
+    {
+        return true;
+    }
+    if input.cwd_key.is_set() && !input.cwd.is_empty() {
+        return true;
+    }
+    input.listen.as_ref().is_some_and(|listen| {
+        listen.resolved_address.as_deref().is_some_and(|value| !value.is_empty())
+            && listen.resolved_port.is_some()
+    })
+}
+
+fn listener_matches_input(
+    record: &PersistentServiceRecord,
+    listen: &rpx_core::config::ListenerTarget,
+) -> bool {
+    let (Some(address), Some(port)) = (listen.resolved_address.as_deref(), listen.resolved_port)
+    else {
+        return false;
+    };
+    let Some(ListenValue::Listener(record_listener)) = &record.listen else {
+        return false;
+    };
+    let protocol = record_listener.protocol.as_ref().map_or("https", ListenerProtocol::as_str);
+    record_listener.resolved_address.as_deref() == Some(address)
+        && record_listener.resolved_port == Some(port)
+        && protocol == listen.protocol
+}
+
 fn find_config_target(
     records: &[PersistentServiceRecord],
     site: &rpx_core::config::NormalizedConfigSite,
@@ -709,6 +979,322 @@ fn find_config_target(
             || (input.cwd_key.is_set()
                 && record.cwd_key == input.cwd_key
                 && record.cwd == Some(input.cwd.clone()))
+            || input.listen.as_ref().is_some_and(|listen| listener_matches_input(record, listen))
+    })
+}
+
+struct ConfigBatchItem {
+    site: rpx_core::config::NormalizedConfigSite,
+    uid: Option<String>,
+    persistent: bool,
+}
+
+struct ConfigBatchPlan {
+    items: Vec<ConfigBatchItem>,
+    start_order: Vec<usize>,
+    written: Vec<PersistentServiceRecord>,
+}
+
+fn assert_config_dependency_acyclic(records: &[PersistentServiceRecord]) -> Result<()> {
+    fn visit(
+        uid: &str,
+        records: &[PersistentServiceRecord],
+        marks: &mut BTreeMap<String, u8>,
+        trail: &mut Vec<String>,
+    ) -> Result<()> {
+        match marks.get(uid).copied() {
+            Some(2) => return Ok(()),
+            Some(1) => {
+                let mut cycle = trail.clone();
+                cycle.push(uid.to_owned());
+                bail!("dependency cycle detected: {}", cycle.join(" -> "));
+            }
+            _ => {}
+        }
+        marks.insert(uid.to_owned(), 1);
+        trail.push(uid.to_owned());
+        let record = records.iter().find(|record| record.uid == uid);
+        if let Some(record) = record {
+            for dependency in crate::dependency::dependency_uids(record, records) {
+                if records.iter().any(|candidate| candidate.uid == dependency) {
+                    visit(&dependency, records, marks, trail)?;
+                }
+            }
+        }
+        trail.pop();
+        marks.insert(uid.to_owned(), 2);
+        Ok(())
+    }
+    let mut marks = BTreeMap::new();
+    for record in records {
+        let mut trail = Vec::new();
+        visit(&record.uid, records, &mut marks, &mut trail)?;
+    }
+    Ok(())
+}
+
+fn config_start_order(
+    items: &[ConfigBatchItem],
+    records: &[PersistentServiceRecord],
+) -> Result<Vec<usize>> {
+    let mut by_uid = BTreeMap::new();
+    for (index, item) in items.iter().enumerate() {
+        if let Some(uid) = &item.uid {
+            by_uid.insert(uid.clone(), index);
+        }
+    }
+    let mut indegree = vec![0usize; items.len()];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); items.len()];
+    for (index, item) in items.iter().enumerate() {
+        let Some(uid) = &item.uid else { continue };
+        let Some(record) = records.iter().find(|record| record.uid == *uid) else { continue };
+        let mut seen_sources = std::collections::HashSet::new();
+        for dependency in crate::dependency::dependency_uids(record, records) {
+            if let Some(source) = by_uid.get(&dependency).copied()
+                && source != index
+                && seen_sources.insert(source)
+            {
+                dependents[source].push(index);
+                indegree[index] += 1;
+            }
+        }
+    }
+    let mut ready: std::collections::BTreeSet<usize> = indegree
+        .iter()
+        .enumerate()
+        .filter_map(|(index, degree)| (*degree == 0).then_some(index))
+        .collect();
+    let mut order = Vec::new();
+    while let Some(next) = ready.pop_first() {
+        order.push(next);
+        for dependent in &dependents[next] {
+            indegree[*dependent] -= 1;
+            if indegree[*dependent] == 0 {
+                ready.insert(*dependent);
+            }
+        }
+    }
+    if order.len() != items.len() {
+        bail!("dependency cycle detected in config batch");
+    }
+    Ok(order)
+}
+
+#[allow(clippy::too_many_lines)]
+fn plan_config_batch(
+    sites: &[rpx_core::config::NormalizedConfigSite],
+    current_records: &[PersistentServiceRecord],
+    force: bool,
+    verb: &str,
+) -> Result<ConfigBatchPlan> {
+    if sites.is_empty() {
+        bail!("config contains no service items");
+    }
+    let mut refs = BTreeMap::new();
+    for (index, site) in sites.iter().enumerate() {
+        if let Some(ref_name) = &site.ref_name {
+            if !crate::dependency::is_valid_alias(ref_name) || ref_name == "dep" {
+                bail!("invalid config managed site ref {ref_name:?}");
+            }
+            if refs.insert(ref_name.clone(), index).is_some() {
+                bail!("duplicate config managed site ref {ref_name:?}");
+            }
+        }
+    }
+    let mut used_uids: std::collections::HashSet<String> =
+        current_records.iter().map(|record| record.uid.clone()).collect();
+    let mut virtual_records = current_records.to_vec();
+    let mut items = Vec::new();
+    for site in sites {
+        if !config_site_has_identity(&site.input) {
+            if verb == "register" {
+                bail!("persistent identity required for config register");
+            }
+            if !site.depends_on.is_empty() {
+                bail!("identity-free config sites cannot declare dependencies");
+            }
+            items.push(ConfigBatchItem { site: site.clone(), uid: None, persistent: false });
+            continue;
+        }
+        let existing =
+            find_config_target(current_records, site).map(|index| current_records[index].clone());
+        let _ = force;
+        let uid = if let Some(record) = &existing {
+            record.uid.clone()
+        } else {
+            let mut generated = generate_service_uid();
+            while used_uids.contains(&generated) {
+                generated = generate_service_uid();
+            }
+            used_uids.insert(generated.clone());
+            generated
+        };
+        if items.iter().any(|item: &ConfigBatchItem| item.uid.as_deref() == Some(uid.as_str())) {
+            bail!("config batch resolves multiple sites to uid {uid}");
+        }
+        let mut record = record_from_site(site, existing.as_ref());
+        record.uid.clone_from(&uid);
+        record.depends_on = None;
+        record.depends_on_selector = None;
+        if let Some(position) = virtual_records.iter().position(|item| item.uid == uid) {
+            virtual_records[position] = record.clone();
+        } else {
+            virtual_records.push(record);
+        }
+        items.push(ConfigBatchItem { site: site.clone(), uid: Some(uid), persistent: true });
+    }
+    for item in &items {
+        let Some(uid) = item.uid.as_deref() else { continue };
+        let Some(record) = virtual_records.iter().find(|record| record.uid == uid).cloned() else {
+            continue;
+        };
+        if let Some(other) =
+            virtual_records.iter().find(|other| other.uid != uid && other.conflicts_with(&record))
+        {
+            bail!("config managed site conflict on uid {uid} with existing service {}", other.uid);
+        }
+    }
+    for index in 0..items.len() {
+        if !items[index].persistent {
+            continue;
+        }
+        let uid = items[index].uid.clone().unwrap_or_default();
+        let site = items[index].site.clone();
+        let mut aliases = std::collections::HashSet::new();
+        let mut seen_uids = std::collections::HashSet::new();
+        let mut edges = Vec::new();
+        let mut dangling = Vec::new();
+        for raw in &site.depends_on {
+            let value = crate::dependency::parse_dependency_value(raw)?;
+            match &value.selector {
+                crate::dependency::SelectorKind::Ref(ref_name) => {
+                    let Some(&target_index) = refs.get(ref_name) else {
+                        bail!("config ref dependency target is not selected: {raw:?}");
+                    };
+                    let target = &items[target_index];
+                    let Some(target_uid) = target.uid.clone().filter(|_| target.persistent) else {
+                        bail!(
+                            "config ref dependency must target a persistent config site: {raw:?}"
+                        );
+                    };
+                    let alias = value.alias.clone().unwrap_or_else(|| ref_name.clone());
+                    if !aliases.insert(alias.clone()) {
+                        bail!("duplicate dependency alias {alias:?}");
+                    }
+                    if target_uid == uid {
+                        bail!("invalid self dependency on {uid}");
+                    }
+                    if seen_uids.insert(target_uid.clone()) {
+                        edges.push(json!({ "alias": alias, "uid": target_uid }));
+                    }
+                    let mut selector_entry = serde_json::Map::new();
+                    selector_entry
+                        .insert("selector".to_owned(), Value::String(format!("ref:{ref_name}")));
+                    if let Some(alias) = &value.alias {
+                        selector_entry.insert("alias".to_owned(), Value::String(alias.clone()));
+                    }
+                    dangling.push(Value::Object(selector_entry));
+                }
+                crate::dependency::SelectorKind::Config { .. } => {
+                    bail!("config dependency selector was not expanded: {raw:?}");
+                }
+                _ => {
+                    if let Some(alias) = &value.alias
+                        && !aliases.insert(alias.clone())
+                    {
+                        bail!("duplicate dependency alias {alias:?}");
+                    }
+                    match crate::dependency::resolve_dependency_selector(
+                        &virtual_records,
+                        &value.selector,
+                    ) {
+                        crate::dependency::SelectorResolution::Match(target) => {
+                            if target.uid == uid {
+                                bail!("invalid self dependency on {uid}");
+                            }
+                            if seen_uids.insert(target.uid.clone()) {
+                                let mut edge = serde_json::Map::new();
+                                edge.insert("uid".to_owned(), Value::String(target.uid.clone()));
+                                if let Some(alias) = &value.alias {
+                                    edge.insert("alias".to_owned(), Value::String(alias.clone()));
+                                }
+                                edges.push(Value::Object(edge));
+                            }
+                        }
+                        crate::dependency::SelectorResolution::Ambiguous(count) => {
+                            bail!(
+                                "dependency selector {:?} matches {count} services; use a unique selector",
+                                value.raw
+                            );
+                        }
+                        crate::dependency::SelectorResolution::NotFound => {
+                            if matches!(
+                                value.selector,
+                                crate::dependency::SelectorKind::Uid(_)
+                                    | crate::dependency::SelectorKind::Port(_)
+                            ) {
+                                bail!(
+                                    "dependency selector {:?} could not be resolved (uid/port selectors must reference an existing service)",
+                                    crate::dependency::serialize_selector(&value.selector)
+                                );
+                            }
+                            let mut entry = serde_json::Map::new();
+                            entry.insert(
+                                "selector".to_owned(),
+                                Value::String(crate::dependency::serialize_selector(
+                                    &value.selector,
+                                )),
+                            );
+                            if let Some(alias) = &value.alias {
+                                entry.insert("alias".to_owned(), Value::String(alias.clone()));
+                            }
+                            dangling.push(Value::Object(entry));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(record) = virtual_records.iter_mut().find(|record| record.uid == uid) {
+            record.depends_on = (!edges.is_empty()).then_some(edges);
+            record.depends_on_selector = (!dangling.is_empty()).then_some(dangling);
+        }
+    }
+    assert_config_dependency_acyclic(&virtual_records)?;
+    let start_order = config_start_order(&items, &virtual_records)?;
+    let written: Vec<PersistentServiceRecord> = items
+        .iter()
+        .filter_map(|item| {
+            let uid = item.uid.as_deref()?;
+            virtual_records.iter().find(|record| record.uid == uid).cloned()
+        })
+        .collect();
+    Ok(ConfigBatchPlan { items, start_order, written })
+}
+
+fn ephemeral_definition(
+    input: &rpx_core::config::NormalizedServiceInput,
+) -> Result<rpx_core::state::EphemeralDefinition> {
+    let mut value = serde_json::to_value(input)?;
+    let Some(object) = value.as_object_mut() else {
+        bail!("failed to serialize ephemeral service definition");
+    };
+    let cwd = object.remove("cwd").and_then(|value| value.as_str().map(str::to_owned));
+    let command = object.remove("command").and_then(|value| serde_json::from_value(value).ok());
+    let to = object.remove("to").and_then(|value| value.as_str().map(str::to_owned));
+    let id = object.remove("id").and_then(|value| value.as_str().map(str::to_owned));
+    let upstream_port = object
+        .remove("upstreamPort")
+        .and_then(|value| value.as_u64())
+        .and_then(|value| u16::try_from(value).ok());
+    let listen = object.remove("listen");
+    Ok(rpx_core::state::EphemeralDefinition {
+        cwd,
+        command,
+        to,
+        id,
+        upstream_port,
+        listen,
+        extra: object.clone(),
     })
 }
 
@@ -721,25 +1307,89 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
         bail!("--check-cwd and --no-check-cwd are mutually exclusive");
     }
     if let Some(config_path) = &args.config {
+        if !args.depends_on.is_empty() && args.refs.is_empty() {
+            bail!("--depends-on with --config requires an explicit --ref");
+        }
+        if verb == "start" && args.skip_spawn {
+            bail!("start --config does not accept --skip-spawn");
+        }
+        let incompatible = [
+            ("--uid", args.common.uid.is_some()),
+            ("--id", args.common.id.is_some()),
+            ("--to", args.common.to.is_some()),
+            ("--listen-port", args.common.listen_port.is_some()),
+            ("--cwd", args.common.cwd.is_some()),
+            ("--cwd-key", args.common.cwd_key.is_some()),
+            ("--from", args.from.is_some()),
+            ("--service-type", args.service_type.is_some()),
+            ("--listen-protocol", args.listen_protocol.is_some()),
+            ("--listen-address", args.listen_address.is_some()),
+            ("--listen-port-start", args.listen_port_start.is_some()),
+            ("--upstream-port", args.upstream_port.is_some()),
+            ("--idle-timeout", args.idle_timeout.is_some()),
+            ("--check-cwd", args.check_cwd),
+            ("--no-check-cwd", args.no_check_cwd),
+            ("--clean-urls", args.clean_urls),
+            ("--change-origin", args.change_origin),
+            ("command", !args.command.is_empty()),
+            ("selector", args.selector.is_some()),
+        ];
+        let names: Vec<&str> = incompatible
+            .into_iter()
+            .filter_map(|(name, present)| present.then_some(name))
+            .collect();
+        if !names.is_empty() {
+            bail!("--config cannot be combined with {}", names.join(", "));
+        }
         let path = absolute_path(&cwd, config_path);
         let loaded = FsConfigSource.load_project_config(&path)?;
-        let sites = select_config_sites(&loaded.sites, &args.refs)?;
-        let lock = acquire_registry_lock(&registry_dir, Duration::from_secs(5))?;
-        let mut records = read_registry_records(&registry_dir)?;
-        let mut written = Vec::new();
-        for site in &sites {
-            let existing_idx = find_config_target(&records, site);
-            let existing = existing_idx.map(|idx| records[idx].clone());
-            let record = record_from_site(site, existing.as_ref());
-            if let Some(idx) = existing_idx {
-                records[idx] = record.clone();
-            } else {
-                records.push(record.clone());
+        let root_path = loaded.path.clone();
+        let mut root_sites = select_config_sites(&loaded.sites, &args.refs)?;
+        let cli_env = cli_env_map(&args.env)?;
+        let cli_deps = normalize_cli_dependencies(&args.depends_on, &cwd)?;
+        if cli_env.is_some() || !cli_deps.is_empty() {
+            for site in &mut root_sites {
+                if let Some(env) = &cli_env {
+                    let map = site.input.env.get_or_insert_with(BTreeMap::new);
+                    for (key, value) in env {
+                        map.insert(key.clone(), value.clone());
+                    }
+                }
+                for dependency in &cli_deps {
+                    let selector = crate::dependency::serialize_selector(&dependency.selector);
+                    let text = dependency
+                        .alias
+                        .as_ref()
+                        .map_or_else(|| selector.clone(), |alias| format!("{alias}={selector}"));
+                    site.depends_on.push(text);
+                }
             }
-            write_registry_record(&registry_dir, &record)?;
-            written.push(record);
+        }
+        let sites = expand_config_refs(&root_path, &root_sites)?;
+        let lock = acquire_registry_lock(&registry_dir, Duration::from_secs(5))?;
+        let current_records = read_registry_records(&registry_dir)?;
+        let plan = plan_config_batch(&sites, &current_records, args.force, verb)?;
+        let previous: Vec<Option<PersistentServiceRecord>> = plan
+            .written
+            .iter()
+            .map(|record| {
+                current_records.iter().find(|candidate| candidate.uid == record.uid).cloned()
+            })
+            .collect();
+        for (index, record) in plan.written.iter().enumerate() {
+            if let Err(error) = write_registry_record(&registry_dir, record) {
+                for (previous_index, old_record) in previous.iter().enumerate().take(index + 1) {
+                    if let Some(old_record) = old_record {
+                        let _ = write_registry_record(&registry_dir, old_record);
+                    } else if let Some(new_record) = plan.written.get(previous_index) {
+                        let _ = remove_registry_record(&registry_dir, &new_record.uid);
+                    }
+                }
+                return Err(error);
+            }
         }
         drop(lock);
+        let mut ephemeral_services: BTreeMap<usize, Value> = BTreeMap::new();
         if verb == "start" && !args.skip_spawn {
             let mut extra = Vec::new();
             if let Some(dir) = &args.common.rpx_dir {
@@ -759,33 +1409,72 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
                     "daemon does not support service control; restart it with `rpx daemon:stop && rpx daemon:start`"
                 );
             }
-            for record in &written {
-                let request =
-                    make_control(&state, "start", Some(&record.uid), Some(record.generation));
-                let timeout =
-                    Duration::from_millis(state.startup_timeout_ms.unwrap_or(120_000) + 5000);
-                send_control(&rpx_dir, &state, &request, timeout)?;
+            for index in &plan.start_order {
+                let item = &plan.items[*index];
+                let label = item
+                    .site
+                    .ref_name
+                    .as_deref()
+                    .or(item.site.input.id.as_deref())
+                    .or(item.site.input.to.as_deref())
+                    .unwrap_or("site");
+                if item.persistent {
+                    let uid = item.uid.as_deref().unwrap_or_default();
+                    let Some(record) = plan.written.iter().find(|record| record.uid == uid) else {
+                        continue;
+                    };
+                    if record.to.is_some() {
+                        ensure_shared_gateway_available(&state)?;
+                    }
+                    let request =
+                        make_control(&state, "start", Some(&record.uid), Some(record.generation));
+                    let timeout =
+                        Duration::from_millis(state.startup_timeout_ms.unwrap_or(120_000) + 5000);
+                    send_control(&rpx_dir, &state, &request, timeout)
+                        .with_context(|| format!("failed to start config site {label} ({uid})"))?;
+                } else {
+                    let mut request = make_control(&state, "create-ephemeral", None, None);
+                    request.definition = Some(ephemeral_definition(&item.site.input)?);
+                    let timeout =
+                        Duration::from_millis(state.startup_timeout_ms.unwrap_or(120_000) + 5000);
+                    let result = send_control(&rpx_dir, &state, &request, timeout)
+                        .with_context(|| format!("failed to start config site {label}"))?;
+                    if let Some(service) = result.service {
+                        ephemeral_services.insert(*index, service);
+                    }
+                }
             }
         }
         let statuses = if verb == "start" { live_statuses(&rpx_dir) } else { Vec::new() };
-        let current = read_registry_records(&registry_dir).unwrap_or(written.clone());
-        let output_records: Vec<PersistentServiceRecord> = written
-            .iter()
-            .filter_map(|record| {
-                current
+        let current = read_registry_records(&registry_dir).unwrap_or(plan.written.clone());
+        let mut rows = Vec::new();
+        let mut output_records = Vec::new();
+        for (index, item) in plan.items.iter().enumerate() {
+            if let Some(uid) = &item.uid {
+                let record = current
                     .iter()
-                    .find(|item| item.uid == record.uid)
+                    .find(|record| record.uid == *uid)
                     .cloned()
-                    .or_else(|| Some(record.clone()))
-            })
-            .collect();
+                    .or_else(|| plan.written.iter().find(|record| record.uid == *uid).cloned());
+                if let Some(record) = record {
+                    rows.push(service_to_row(
+                        &record,
+                        statuses.iter().find(|status| status.uid == record.uid),
+                        &current,
+                    ));
+                    output_records.push(record);
+                }
+            } else if let Some(service) = ephemeral_services.get(&index) {
+                rows.push(service.clone());
+            }
+        }
         if args.json {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "ok": true,
                     "verb": verb,
-                    "services": output_records.iter().map(|r| service_to_row(r, statuses.iter().find(|status| status.uid == r.uid))).collect::<Vec<_>>(),
+                    "services": rows,
                 }))?
             );
         } else {
@@ -795,7 +1484,6 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
         }
         return Ok(());
     }
-
     let records = read_registry_records(&registry_dir)?;
     let selector_token = args
         .selector
@@ -846,7 +1534,7 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(
-                        &json!({ "ok": true, "verb": verb, "service": service_to_row(&updated, statuses.iter().find(|status| status.uid == updated.uid)) })
+                        &json!({ "ok": true, "verb": verb, "service": service_to_row(&updated, statuses.iter().find(|status| status.uid == updated.uid), &records) })
                     )?
                 );
             } else {
@@ -856,7 +1544,7 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(
-                    &json!({ "ok": true, "verb": verb, "service": service_to_row(&existing, None) })
+                    &json!({ "ok": true, "verb": verb, "service": service_to_row(&existing, None, &records) })
                 )?
             );
         } else {
@@ -872,16 +1560,8 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
     if service_type != "web" && service_type != "api" {
         bail!("invalid --service-type {service_type:?}; expected web or api");
     }
-    let mut env_map: Option<BTreeMap<String, String>> = None;
-    for entry in &args.env {
-        let Some((key, value)) = entry.split_once('=') else {
-            bail!("invalid --env; expected KEY=VALUE");
-        };
-        if key.is_empty() {
-            bail!("invalid --env; expected KEY=VALUE");
-        }
-        env_map.get_or_insert_with(BTreeMap::new).insert(key.to_owned(), value.to_owned());
-    }
+    let env_map = cli_env_map(&args.env)?;
+    let dependency_values = normalize_cli_dependencies(&args.depends_on, &cwd)?;
     let idle_timeout_ms = match args.idle_timeout.as_deref() {
         Some(value) => parse_duration_ms(value)?,
         None => rpx_core::config::DEFAULT_IDLE_TIMEOUT_MS,
@@ -948,20 +1628,8 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
     record.listen = listen;
     record.pid = None;
     record.sleeping_since_at = None;
-    if !args.depends_on.is_empty() {
-        record.depends_on_selector = Some(
-            args.depends_on
-                .iter()
-                .map(|value| {
-                    if let Some((alias, selector)) = value.split_once('=') {
-                        json!({ "alias": alias, "selector": selector })
-                    } else {
-                        json!({ "selector": value })
-                    }
-                })
-                .collect(),
-        );
-    }
+    record.depends_on = None;
+    record.depends_on_selector = None;
 
     let lock = acquire_registry_lock(&registry_dir, Duration::from_secs(5))?;
     let current_records = read_registry_records(&registry_dir)?;
@@ -1005,6 +1673,8 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
             ..ListenerConfig::default()
         }));
     }
+    let mut virtual_records = current_records.clone();
+    apply_record_dependencies(&mut record, &dependency_values, &mut virtual_records)?;
     write_registry_record(&registry_dir, &record)?;
     drop(lock);
     let mut output_record = record.clone();
@@ -1049,7 +1719,7 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
         println!(
             "{}",
             serde_json::to_string_pretty(
-                &json!({ "ok": true, "verb": verb, "service": service_to_row(&output_record, output_statuses.iter().find(|status| status.uid == output_record.uid)) })
+                &json!({ "ok": true, "verb": verb, "service": service_to_row(&output_record, output_statuses.iter().find(|status| status.uid == output_record.uid), &current_records) })
             )?
         );
     } else {
@@ -1089,6 +1759,7 @@ fn print_record_summary(record: &PersistentServiceRecord, started: bool) {
 fn service_to_row(
     record: &PersistentServiceRecord,
     status: Option<&runtime::ServiceStatus>,
+    records: &[PersistentServiceRecord],
 ) -> Value {
     let mut value = serde_json::to_value(record).unwrap_or_else(|_| json!({}));
     if let Some(object) = value.as_object_mut() {
@@ -1113,20 +1784,18 @@ fn service_to_row(
             "activeConnections".to_owned(),
             json!(status.map_or(0, |status| status.active_connections)),
         );
-        let public_url = record.to.as_ref().map(|host| format!("https://{host}"));
-        let local_url = match &record.listen {
-            Some(ListenValue::Listener(listener)) => listener.resolved_port.map(|port| {
-                format!(
-                    "{}://{}:{}",
-                    listener.protocol.as_ref().map_or("https", ListenerProtocol::as_str),
-                    listener.resolved_address.as_deref().unwrap_or("127.0.0.1"),
-                    port
-                )
-            }),
-            _ => None,
-        };
+        let (public_url, local_url) = runtime::record_urls(record);
         object.insert("publicUrl".to_owned(), public_url.map_or(Value::Null, Value::String));
         object.insert("localUrl".to_owned(), local_url.map_or(Value::Null, Value::String));
+        object.insert("dependsOn".to_owned(), runtime::dependency_projection(record, records));
+        object.insert(
+            "envResolved".to_owned(),
+            if records.is_empty() {
+                Value::Null
+            } else {
+                crate::dependency::project_dependency_env(record, records).unwrap_or(Value::Null)
+            },
+        );
     }
     value
 }
@@ -1206,15 +1875,18 @@ fn run_manage(verb: &str, args: &ManageArgs) -> Result<()> {
             let timeout = Duration::from_millis(state.startup_timeout_ms.unwrap_or(120_000) + 5000);
             let _ = send_control(&rpx_dir, &state, &request, timeout)?;
             let statuses = live_statuses(&rpx_dir);
-            let updated = read_registry_records(&registry_dir)
-                .ok()
-                .and_then(|records| records.into_iter().find(|item| item.uid == record.uid))
+            let current_records =
+                read_registry_records(&registry_dir).unwrap_or_else(|_| records.clone());
+            let updated = current_records
+                .iter()
+                .find(|item| item.uid == record.uid)
+                .cloned()
                 .unwrap_or_else(|| record.clone());
             if args.json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(
-                        &json!({ "ok": true, "verb": verb, "service": service_to_row(&updated, statuses.iter().find(|status| status.uid == updated.uid)) })
+                        &json!({ "ok": true, "verb": verb, "service": service_to_row(&updated, statuses.iter().find(|status| status.uid == updated.uid), &records) })
                     )?
                 );
             } else {
@@ -1337,7 +2009,11 @@ fn run_sites(args: &SitesArgs) -> Result<()> {
     let rows: Vec<Value> = list
         .iter()
         .map(|record| {
-            service_to_row(record, statuses.iter().find(|status| status.uid == record.uid))
+            service_to_row(
+                record,
+                statuses.iter().find(|status| status.uid == record.uid),
+                &records,
+            )
         })
         .filter(|row| {
             if !args.running {
@@ -1408,7 +2084,11 @@ fn run_inspect(args: &InspectArgs) -> Result<()> {
     let services: Vec<Value> = records
         .iter()
         .map(|record| {
-            service_to_row(record, statuses.iter().find(|status| status.uid == record.uid))
+            service_to_row(
+                record,
+                statuses.iter().find(|status| status.uid == record.uid),
+                &records,
+            )
         })
         .collect();
     let selected =
@@ -1717,7 +2397,13 @@ fn run_dashboard(args: &DashboardArgs) -> Result<()> {
             println!("  {url}{}", id.map_or_else(String::new, |id| format!("  ({id})")));
         }
     }
-    if let Some(url) = publication.management.urls.first() {
+    let local_url = publication
+        .management
+        .urls
+        .iter()
+        .find(|url| url.starts_with("http://localhost:") || url.starts_with("http://127.0.0.1:"))
+        .or_else(|| publication.management.urls.first());
+    if let Some(url) = local_url {
         println!("\nCA download: {url}/ca.crt · trust help: {url}/trust");
         if args.open {
             let command = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
@@ -2036,12 +2722,12 @@ mod tests {
             resolved_port: Some(8123),
             local_address: None,
         }));
-        let row = service_to_row(&record, None);
+        let row = service_to_row(&record, None, std::slice::from_ref(&record));
         assert_eq!(row["state"], "sleeping");
         assert_eq!(row["pid"], Value::Null);
         assert_eq!(row["activeConnections"], 0);
         assert_eq!(row["publicUrl"], "https://app.test");
-        assert_eq!(row["localUrl"], "http://127.0.0.1:8123");
+        assert_eq!(row["localUrl"], Value::Null);
         let status = runtime::ServiceStatus {
             uid: record.uid.clone(),
             state: runtime::ServiceState::Running,
@@ -2050,17 +2736,23 @@ mod tests {
             active_connections: 2,
             uptime_seconds: 10,
         };
-        let row = service_to_row(&record, Some(&status));
+        let row = service_to_row(&record, Some(&status), std::slice::from_ref(&record));
         assert_eq!(row["state"], "running");
         assert_eq!(row["pid"], 4321);
         assert_eq!(row["activeConnections"], 2);
 
         let mut static_record = record.clone();
         static_record.kind = RecordKind::Static;
-        assert_eq!(service_to_row(&static_record, None)["state"], "active");
+        assert_eq!(
+            service_to_row(&static_record, None, std::slice::from_ref(&static_record))["state"],
+            "active"
+        );
         let mut ephemeral = record.clone();
         ephemeral.persistence = Persistence::Ephemeral;
-        assert_eq!(service_to_row(&ephemeral, None)["state"], "stopped");
+        assert_eq!(
+            service_to_row(&ephemeral, None, std::slice::from_ref(&ephemeral))["state"],
+            "stopped"
+        );
     }
 
     #[test]

@@ -363,3 +363,58 @@ fn dns_reconcile_removes_state_when_daemon_is_stopped() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("DNS reconcile complete"));
     assert!(!path.exists());
 }
+
+#[test]
+fn config_batch_expands_cross_file_refs_and_projects_dependency_env() {
+    let env = TempEnv::new();
+    std::fs::create_dir_all(env.root().join("a")).expect("a");
+    std::fs::create_dir_all(env.root().join("b")).expect("b");
+    std::fs::write(
+        env.root().join("extra.yaml"),
+        "sites:\n  - ref: db\n    id: db-id\n    cwd: ./a\n    command: echo db\n    listen:\n      protocol: http\n      address: 127.0.0.1\n      port: 3999\n",
+    )
+    .expect("extra");
+    std::fs::write(
+        env.root().join("root.yaml"),
+        "sites:\n  - ref: web\n    id: web-id\n    cwd: ./b\n    command: echo web\n    env:\n      DB_URL: \"http://127.0.0.1:${db.port}\"\n      OPTIONAL_NOTE: \"${missing.url?}\"\n    dependsOn:\n      - config:extra.yaml#db\n",
+    )
+    .expect("root");
+    let output = env.run_json(&[
+        "register",
+        "--skip-spawn",
+        "--json",
+        "--config",
+        "root.yaml",
+        "--ref",
+        "web",
+    ]);
+    let services = output["services"].as_array().expect("services");
+    assert_eq!(services.len(), 2, "{output}");
+    let web = services.iter().find(|row| row["id"].as_str() == Some("web-id")).expect("web");
+    let db = services.iter().find(|row| row["id"].as_str() == Some("db-id")).expect("db");
+    assert_eq!(web["dependsOn"].as_array().expect("dependsOn").len(), 1, "{web}");
+    assert_eq!(web["dependsOn"][0]["alias"], "db");
+    assert_eq!(web["dependsOn"][0]["uid"], db["uid"]);
+    assert_eq!(web["dependsOn"][0]["state"], "sleeping");
+    assert_eq!(web["envResolved"]["injected"]["DB_URL"], "http://127.0.0.1:3999");
+    assert!(
+        web["envResolved"]["unset"]
+            .as_array()
+            .expect("unset")
+            .iter()
+            .any(|key| key == "OPTIONAL_NOTE"),
+        "{web}"
+    );
+
+    let error = env.run_fail(&[
+        "register",
+        "--skip-spawn",
+        "--config",
+        "root.yaml",
+        "--ref",
+        "web",
+        "--id",
+        "forbidden",
+    ]);
+    assert!(error.contains("--config cannot be combined"), "{error}");
+}

@@ -12,7 +12,7 @@
 | /etc/hosts | `# rpx`、`# rpx:pid=<pid>`、`# Added by rpx` | 只清理带 rpx 标记或已死 PID 的条目；写入使用临时文件 + rename 原子替换并加跨进程锁 |
 | macOS resolver | `dns-state.json` 与 `/etc/resolver/*` | 仅 `dns:reconcile` 清理旧条目；Rust 运行期不启动 UDP DNS 服务、不安装 resolver 文件（见下方裁剪清单），resolver 模板端口保持旧版 `15353` |
 | 项目元数据 | `rpx.site.json`、`package.json#rpx` | 保留读取/兼容行为 |
-| Dashboard | `<rpxDir>/dashboard.json` | 发布 management、sitePath 与 CA URL；管理台默认绑定 `127.0.0.1` 并校验 Host/Origin |
+| Dashboard | `<rpxDir>/dashboard.json` | 发布 management、sitePath 与 CA URL；管理台默认 host `auto`（绑定 `0.0.0.0`，同端口 HTTPS + loopback 明文 HTTP，端口冲突顺序回退）并校验 Host/Origin |
 
 Rust 实现不会向旧版共享 JSON 写入未知字段；新增状态使用单独文件。
 

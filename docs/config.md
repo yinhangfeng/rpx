@@ -70,7 +70,7 @@ sites:
     "startupTimeoutMs": 120000
   },
   "dashboard": {
-    "management": { "host": "127.0.0.1", "port": 7777, "allowHosts": ["rpx.localhost"] }
+    "management": { "host": "auto", "port": 7777, "allowHosts": ["rpx.localhost"] }
   }
 }
 ```
@@ -78,8 +78,8 @@ sites:
 `dashboard.management` 说明：
 
 - 字段名是 `allowHosts`（不是 `allowedHosts`）；
-- `host` 默认 `127.0.0.1`（回环地址）。设为 `0.0.0.0` 或 LAN 地址会暴露管理台，请仅在可信网络使用；
-- 管理台请求会校验 `Host` 头，只接受 `localhost`、`*.localhost`、回环 IP 以及 `allowHosts` 中的主机名（大小写不敏感）；非安全方法（POST 等）还会校验 `Origin`/`Referer`。跨站或 DNS rebinding 请求返回 403。
+- `host` 默认 `auto`：从 `port` 起尝试绑定 `0.0.0.0` 并顺序回退最多 100 个端口；同端口同时提供 HTTPS（含局域网/回环入口）与 loopback 明文 HTTP，实际入口见 `dashboard.json`。显式设为 `127.0.0.1` 可恢复仅回环监听；
+- 管理台请求会校验 `Host` 头，只接受 `localhost`、`*.localhost`、回环 IP、本机接口 IP 以及 `allowHosts` 中的主机名（大小写不敏感）；非安全方法（POST 等）还会校验 `Origin`/`Referer`。跨站或 DNS rebinding 请求返回 403。
 
 ## 服务记录路由字段（registry）
 

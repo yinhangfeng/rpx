@@ -1101,3 +1101,190 @@ fn shared_gateway_routes_by_hostname() {
     );
     assert_eq!(missing.status, 404);
 }
+
+#[test]
+fn default_auto_dashboard_serves_http_https_and_auto_listener_loopback_alias() {
+    let env = TempEnv::new();
+    let app = env.root().join("app");
+    std::fs::create_dir_all(&app).expect("app");
+    std::fs::write(app.join("index.html"), "auto listener page").expect("index");
+    let listener_start = free_port().to_string();
+    let record = env.run_json(&[
+        "register",
+        "--skip-spawn",
+        "--json",
+        "--id",
+        "web",
+        "--cwd",
+        "app",
+        "--listen-address",
+        "auto",
+        "--listen-port-start",
+        &listener_start,
+        "--",
+        "sh",
+        "-c",
+        "python3 -m http.server \"$PORT\" --bind 127.0.0.1",
+    ]);
+    assert_eq!(record["service"]["listen"]["protocol"], "https");
+
+    let output = env.run_ok(&[
+        "daemon:start",
+        "--http-port",
+        "0",
+        "--https-port",
+        "0",
+        "--hostname",
+        "127.0.0.1",
+    ]);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("rpx daemon started"));
+    let _cleanup = DaemonCleanup { env: &env };
+
+    let dashboard_path = env.rpx_dir().join("dashboard.json");
+    assert!(wait_until(Duration::from_secs(5), || dashboard_path.is_file()));
+    let dashboard: Value =
+        serde_json::from_str(&std::fs::read_to_string(&dashboard_path).expect("dashboard"))
+            .expect("dashboard json");
+    assert_eq!(dashboard["management"]["protocol"], "https");
+    assert_eq!(dashboard["management"]["host"], "0.0.0.0");
+    let dashboard_port =
+        u16::try_from(dashboard["management"]["port"].as_u64().expect("port")).expect("u16 port");
+    let urls = dashboard["management"]["urls"].as_array().expect("urls");
+    assert!(
+        urls.iter().any(|url| url == &json!(format!("http://localhost:{dashboard_port}"))),
+        "{urls:?}"
+    );
+    assert!(
+        urls.iter().any(|url| url == &json!(format!("https://127.0.0.1:{dashboard_port}"))),
+        "{urls:?}"
+    );
+    assert!(wait_port(dashboard_port, Duration::from_secs(5)));
+
+    let http_status = http_request(
+        dashboard_port,
+        "GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(http_status.status, 200);
+    let https_status = common::https_request(
+        dashboard_port,
+        "localhost",
+        &env.ssl_dir().join("rpx-root-ca.crt"),
+        "GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .expect("https dashboard");
+    assert_eq!(https_status.status, 200);
+
+    let started = env.run_json(&["start", "--id", "web", "--json"]);
+    let service = &started["service"];
+    let local_url = service["localUrl"].as_str().expect("localUrl");
+    let public_url = service["publicUrl"].as_str().expect("publicUrl");
+    assert!(local_url.starts_with("http://localhost:"), "{local_url}");
+    assert!(public_url.starts_with("https://"), "{public_url}");
+    let listener_port =
+        u16::try_from(service["listen"]["resolvedPort"].as_u64().expect("resolved port"))
+            .expect("u16 listener port");
+    assert!(wait_port(listener_port, Duration::from_secs(5)));
+    let site = http_request(
+        listener_port,
+        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(site.status, 200);
+    assert!(site.text().contains("auto listener page"));
+}
+
+#[test]
+fn dependency_templates_inject_url_and_remove_inherited_optional_variable() {
+    let env = TempEnv::new();
+    let dashboard_port = free_port();
+    write_machine_config(&env, dashboard_port);
+    let api_dir = env.root().join("api");
+    let web_dir = env.root().join("web");
+    std::fs::create_dir_all(&api_dir).expect("api dir");
+    std::fs::create_dir_all(&web_dir).expect("web dir");
+
+    let api_listener = free_port();
+    let api_upstream = free_port();
+    env.run_ok(&[
+        "register",
+        "--skip-spawn",
+        "--id",
+        "api",
+        "--cwd",
+        api_dir.to_str().expect("api path"),
+        "--listen-protocol",
+        "http",
+        "--listen-address",
+        "127.0.0.1",
+        "--listen-port",
+        &api_listener.to_string(),
+        "--upstream-port",
+        &api_upstream.to_string(),
+        "--",
+        "python3",
+        "-m",
+        "http.server",
+        &api_upstream.to_string(),
+        "--bind",
+        "127.0.0.1",
+    ]);
+
+    let web_listener = free_port();
+    let web_upstream = free_port();
+    let web_command = format!(
+        "printf '%s|%s' \"$API_URL\" \"${{DROP_ME-unset}}\" > child-env.txt; exec python3 -m http.server {web_upstream} --bind 127.0.0.1"
+    );
+    env.run_ok(&[
+        "register",
+        "--skip-spawn",
+        "--id",
+        "web",
+        "--cwd",
+        web_dir.to_str().expect("web path"),
+        "--listen-protocol",
+        "http",
+        "--listen-address",
+        "127.0.0.1",
+        "--listen-port",
+        &web_listener.to_string(),
+        "--upstream-port",
+        &web_upstream.to_string(),
+        "--depends-on",
+        "api=id:api",
+        "--env",
+        "API_URL=${api.url}",
+        "--env",
+        "DROP_ME=${missing.url?}",
+        "--",
+        "sh",
+        "-c",
+        &web_command,
+    ]);
+
+    let output = env
+        .command()
+        .env("DROP_ME", "leaked")
+        .args(["daemon:start", "--http-port", "0", "--https-port", "0", "--hostname", "127.0.0.1"])
+        .output()
+        .expect("daemon start");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let _cleanup = DaemonCleanup { env: &env };
+
+    let started = env.run_json(&["start", "--id", "web", "--json"]);
+    assert_eq!(started["service"]["state"], "running", "{started}");
+    assert_eq!(
+        started["service"]["envResolved"]["injected"]["API_URL"],
+        format!("http://localhost:{api_listener}")
+    );
+    assert!(
+        started["service"]["envResolved"]["unset"]
+            .as_array()
+            .expect("unset")
+            .iter()
+            .any(|key| key == "DROP_ME"),
+        "{started}"
+    );
+    let env_path = web_dir.join("child-env.txt");
+    assert!(wait_until(Duration::from_secs(5), || env_path.is_file()));
+    let child_env = std::fs::read_to_string(&env_path).expect("child env");
+    assert_eq!(child_env, format!("http://localhost:{api_listener}|unset"));
+}

@@ -224,10 +224,13 @@ uid/port 须立即唯一命中，多匹配直接失败。
   重启）；不自动安装 Linux 用户级 `rpx-daemon.service`。需要外部进程管理器时使用
   `daemon:start --foreground`（systemd 用户单元仅保留模板渲染，未自动启用/安装）。
   macOS/Windows 同样走 detach。
-- Dashboard 默认只绑定回环地址 `127.0.0.1`；管理台会校验 `Host`（允许 localhost /
-  *.localhost / 回环 IP 以及机器配置 `dashboard.management.allowHosts`），
-  非安全请求还会校验 `Origin`/`Referer`。管理台无登录，可能展示完整 env/argv 并执行
-  控制操作，仅在可信网络使用；凭据不写进可分享的配置、报告或日志。
+- Dashboard 默认 host 为 `auto`：从 `7777` 起尝试绑定 `0.0.0.0`，同端口同时接受
+  HTTPS 与明文 HTTP（本机可用 `http://localhost:7777`），端口被占用时顺序回退最多
+  100 个端口，实际端口与入口以 `dashboard.json` / `rpx dashboard --json` 为准。
+  管理台会校验 `Host`（允许 localhost / *.localhost / 回环 IP / 本机接口 IP 以及机器
+  配置 `dashboard.management.allowHosts`），非安全请求还会校验 `Origin`/`Referer`。
+  管理台无登录，可能展示完整 env/argv 并执行控制操作，仅在可信网络使用；凭据不写进
+  可分享的配置、报告或日志。
 
 ## Dashboard
 
