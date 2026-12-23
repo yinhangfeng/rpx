@@ -112,11 +112,11 @@ fn run() -> Result<()> {
     let rust = SideInvocation { program: rust_binary(&options.root)?, prefix: Vec::new() };
 
     if options.self_check {
-        return self_check(&options, &selected, &ts);
+        return self_check(&options, &selected, &ts, &rust);
     }
     if options.update {
         for case in &selected {
-            let golden = run_ts_case(&options, case, &ts)?;
+            let golden = run_side_case(&options, case, &ts, &rust, Side::Ts)?;
             write_golden(&options.root, case, &golden)?;
             println!("updated golden: {}", case.id);
         }
@@ -294,14 +294,12 @@ fn load_cases(root: &Path) -> Result<Vec<Case>> {
 /// Observations captured from one side.
 type Observations = Vec<runner::Observation>;
 
-fn run_ts_case(options: &Options, case: &Case, ts: &SideInvocation) -> Result<Observations> {
-    run_side_case(options, case, ts, Side::Ts)
-}
-
+/// Run one case once, with `side` as the implementation that owns the run.
 fn run_side_case(
     options: &Options,
     case: &Case,
-    invocation: &SideInvocation,
+    ts: &SideInvocation,
+    rust: &SideInvocation,
     side: Side,
 ) -> Result<Observations> {
     let ports = allocate_ports(case)?;
@@ -311,8 +309,13 @@ fn run_side_case(
     if work.exists() {
         let _ = std::fs::remove_dir_all(&work);
     }
-    let sandbox = Sandbox::create(&work, side, ports, alloc_range)?;
-    let outcome = runner::run_case(case, &sandbox, invocation);
+    // Shared-state cases give one sandbox to both implementations so a step can
+    // hand a record written by one side to the other; isolated cases keep the
+    // per-side layout.
+    let label = if case.is_shared_state() { "shared" } else { side.label() };
+    let sandbox = Sandbox::create(&work, side, label, ports, alloc_range)?;
+    let sides = runner::Sides { ts, rust, primary: side };
+    let outcome = runner::run_case(case, &sandbox, &sides);
     let observations = match outcome {
         Ok(value) => value,
         Err(error) => {
@@ -399,10 +402,10 @@ fn run_differential(
     let baseline: Value = if options.golden {
         serde_json::to_value(read_golden(&options.root, case)?).context("encode golden")?
     } else {
-        let observed = run_ts_case(options, case, ts)?;
+        let observed = run_side_case(options, case, ts, rust, Side::Ts)?;
         serde_json::to_value(observed).context("encode baseline")?
     };
-    let candidate_observed = run_side_case(options, case, rust, Side::Rust)?;
+    let candidate_observed = run_side_case(options, case, ts, rust, Side::Rust)?;
     let candidate = serde_json::to_value(&candidate_observed).context("encode candidate")?;
     let differences = diff::diff(&baseline, &candidate);
     let status = if differences.is_empty() {
@@ -501,12 +504,17 @@ fn report(options: &Options, results: &[CaseResult], map_summary: &map::Summary)
 }
 
 /// Prove the comparison pipeline is not vacuously green.
-fn self_check(options: &Options, selected: &[&Case], ts: &SideInvocation) -> Result<()> {
+fn self_check(
+    options: &Options,
+    selected: &[&Case],
+    ts: &SideInvocation,
+    rust: &SideInvocation,
+) -> Result<()> {
     let mut checked = 0_usize;
     let flagged: Vec<&&Case> = selected.iter().filter(|case| case.self_check).collect();
     let pool: Vec<&&Case> = if flagged.is_empty() { selected.iter().collect() } else { flagged };
     for case in pool {
-        let observed = run_ts_case(options, case, ts)
+        let observed = run_side_case(options, case, ts, rust, Side::Ts)
             .with_context(|| format!("self-check needs a runnable baseline for `{}`", case.id))?;
         let baseline = serde_json::to_value(&observed).context("encode baseline")?;
         for mutation in ["exit", "stdout", "drop_observation"] {

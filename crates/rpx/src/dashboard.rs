@@ -571,6 +571,7 @@ pub(crate) fn render_auto_start_paused_page(
 /// runtime's record projection so the panel script can read `activity` and
 /// `capabilities` the same way it does against the TS baseline.
 #[must_use]
+#[allow(clippy::too_many_lines)] // one field per baseline `buildSiteStatus` line
 pub(crate) fn site_dto(
     record: &PersistentServiceRecord,
     status: Option<&ServiceStatus>,
@@ -729,7 +730,6 @@ pub(crate) fn site_dto(
 mod tests {
     use super::*;
     use http_body_util::BodyExt as _;
-    use rpx_core::registry::{ListenValue, Persistence, PersistentServiceRecord};
     use serde_json::json;
 
     fn managed_record(uid: &str) -> PersistentServiceRecord {

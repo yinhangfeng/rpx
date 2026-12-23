@@ -1,0 +1,283 @@
+# Registry persistence: one implementation's record must be valid for the other.
+#
+# `mode = "shared-state"` runs the same step list twice against one sandbox:
+# the baseline run writes with TypeScript, the candidate run writes with Rust.
+# Read steps are pinned with `as_side = "ts"` / `as_side = "rust"`, so every run
+# contains *both* cross-read directions. Comparing the two runs therefore proves
+# three things at once:
+#   writes:  `TS writes`        == `Rust writes`
+#   reads a: `TS reads TS`      == `TS reads Rust`   (TS accepts Rust records)
+#   reads b: `Rust reads TS`    == `Rust reads Rust` (Rust accepts TS records)
+# A symmetric difference on its own could let matching reader bugs cancel out;
+# pinning both readers in both runs removes that hole.
+#
+# Reads use a single-service selector: the full listing order is directory order
+# and is not stable enough to compare. Ordering-agnostic coverage of the whole
+# directory comes from the final snapshot.
+
+[[case]]
+id = "registry-cross-read"
+matrix = "REG-01"
+mode = "shared-state"
+title = "records written by one implementation are read and updated by the other"
+description = "A managed and a static registration written by the run's own implementation, plus hand-authored records a newer rpx could have written, must be listed, inspected and force-updated by both readers: unknown keys and ephemeral persistence are tolerated, a `source` key is rejected by both."
+ts_evidence = [
+  "packages/rpx/src/registry.ts:383",
+  "packages/rpx/src/registry.ts:544",
+  "packages/rpx/bin/cli.ts:809",
+]
+
+[[case.ports]]
+name = "upstream"
+
+[[case.ports]]
+name = "listen"
+
+# Written by neither implementation: a record from a newer rpx must stay readable
+# (unknown keys are tolerated, `persistence: "ephemeral"` is legal on disk).
+[[case.files]]
+path = "state/registry.d/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1.json"
+content = """
+{
+  "uid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1",
+  "kind": "static",
+  "persistence": "ephemeral",
+  "id": "legacy",
+  "from": "127.0.0.1:${upstream}",
+  "to": "legacy.test",
+  "createdAt": "2024-05-01T00:00:00.000Z",
+  "generation": 3,
+  "futureField": { "flag": true, "note": "written by a newer rpx" }
+}
+"""
+
+# Before anything is registered the directory holds exactly one usable record,
+# which keeps this full listing order-stable while still proving that both
+# readers ignore the `source`-marked file.
+[[case.steps]]
+name = "ts-sites-fixtures-only"
+as_side = "ts"
+cli = ["sites", "--json"]
+
+[[case.steps]]
+name = "rust-sites-fixtures-only"
+as_side = "rust"
+cli = ["sites", "--json"]
+
+# Written by this run's own implementation (TS in the baseline run, Rust in the
+# candidate run): one static route and one managed service with a dedicated
+# listener and a resolved dependency edge.
+[[case.steps]]
+name = "register-static"
+cli = [
+  "register",
+  "--from",
+  "127.0.0.1:${upstream}",
+  "--to",
+  "db.test",
+  "--id",
+  "db",
+  "--skip-spawn",
+  "--json",
+]
+
+[[case.steps]]
+name = "register-managed"
+cli = [
+  "register",
+  "--cwd",
+  "${project}",
+  "--id",
+  "api",
+  "--listen-port",
+  "${listen}",
+  "--listen-address",
+  "127.0.0.1",
+  "--listen-protocol",
+  "http",
+  "--depends-on",
+  "db=id:db",
+  "--skip-spawn",
+  "--json",
+  "--",
+  "python3",
+  "-c",
+  "pass",
+]
+
+[[case.steps]]
+name = "ts-reads-managed"
+as_side = "ts"
+cli = { args = ["sites", "api", "--json"], allow_failure = true }
+
+[[case.steps]]
+name = "rust-reads-managed"
+as_side = "rust"
+cli = { args = ["sites", "api", "--json"], allow_failure = true }
+
+[[case.steps]]
+name = "ts-reads-static"
+as_side = "ts"
+cli = { args = ["sites", "db", "--json"], allow_failure = true }
+
+[[case.steps]]
+name = "rust-reads-static"
+as_side = "rust"
+cli = { args = ["sites", "db", "--json"], allow_failure = true }
+
+[[case.steps]]
+name = "ts-reads-foreign-record"
+as_side = "ts"
+cli = { args = ["sites", "legacy", "--json"], allow_failure = true }
+
+# Scoped to a service: the full report lists the directory in read order, which
+# is not comparable across runs.
+[[case.steps]]
+name = "ts-inspect"
+as_side = "ts"
+cli = { args = ["inspect", "api", "--json"], allow_failure = true }
+
+[[case.steps]]
+name = "rust-inspect"
+as_side = "rust"
+cli = { args = ["inspect", "api", "--json"], allow_failure = true }
+
+# Both readers must accept what they read and rewrite it in place; the rewrite
+# then has to stay readable by both.
+[[case.steps]]
+name = "ts-force-reregister"
+as_side = "ts"
+cli = [
+  "register",
+  "--cwd",
+  "${project}",
+  "--id",
+  "api",
+  "--listen-port",
+  "${listen}",
+  "--listen-address",
+  "127.0.0.1",
+  "--listen-protocol",
+  "http",
+  "--force",
+  "--skip-spawn",
+  "--json",
+  "--",
+  "python3",
+  "-c",
+  "pass",
+]
+
+[[case.steps]]
+name = "rust-force-reregister"
+as_side = "rust"
+cli = [
+  "register",
+  "--cwd",
+  "${project}",
+  "--id",
+  "api",
+  "--listen-port",
+  "${listen}",
+  "--listen-address",
+  "127.0.0.1",
+  "--listen-protocol",
+  "http",
+  "--force",
+  "--skip-spawn",
+  "--json",
+  "--",
+  "python3",
+  "-c",
+  "pass",
+]
+
+[[case.steps]]
+name = "ts-reads-rewritten"
+as_side = "ts"
+cli = { args = ["sites", "api", "--json"], allow_failure = true }
+
+[[case.steps]]
+name = "rust-reads-rewritten"
+as_side = "rust"
+cli = { args = ["sites", "api", "--json"], allow_failure = true }
+
+[[case.steps]]
+name = "registry-bytes"
+snapshot = { path = "state" }
+
+# A record that fails the baseline validator must be ignored by both
+# implementations, with the baseline's warning on stderr. Kept separate from the
+# cross-read case so no other step reports the same file again: the number of
+# repeats would depend on how often a command reloads the registry.
+[[case]]
+id = "registry-invalid-record-ignored"
+matrix = "REG-01"
+mode = "shared-state"
+title = "an invalid registry file is ignored with the baseline warning"
+description = "A record carrying a `source` key fails `isValidPersistentRecord`; both implementations must skip it and warn with the same text, while a record with unknown keys and ephemeral persistence stays readable."
+ts_evidence = [
+  "packages/rpx/src/registry.ts:383",
+  "packages/rpx/src/registry.ts:758",
+]
+
+[[case.ports]]
+name = "upstream"
+
+[[case.files]]
+path = "state/registry.d/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1.json"
+content = """
+{
+  "uid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1",
+  "kind": "static",
+  "persistence": "persistent",
+  "id": "legacy",
+  "from": "127.0.0.1:${upstream}",
+  "to": "legacy.test",
+  "createdAt": "2024-05-01T00:00:00.000Z",
+  "generation": 3,
+  "futureField": { "flag": true }
+}
+"""
+
+[[case.files]]
+path = "state/registry.d/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2.json"
+content = """
+{
+  "uid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2",
+  "kind": "static",
+  "persistence": "persistent",
+  "id": "source-marked",
+  "source": "registry",
+  "from": "127.0.0.1:${upstream}",
+  "to": "source.test",
+  "createdAt": "2024-05-01T00:00:00.000Z",
+  "generation": 1
+}
+"""
+
+[[case.steps]]
+name = "ts-sites"
+as_side = "ts"
+cli = ["sites", "--json"]
+
+[[case.steps]]
+name = "rust-sites"
+as_side = "rust"
+cli = ["sites", "--json"]
+
+# The rejected record is invisible to a selector too: both sides report the same
+# `not_found` envelope.
+[[case.steps]]
+name = "ts-sites-rejected"
+as_side = "ts"
+cli = { args = ["sites", "source-marked", "--json"], allow_failure = true }
+
+[[case.steps]]
+name = "rust-sites-rejected"
+as_side = "rust"
+cli = { args = ["sites", "source-marked", "--json"], allow_failure = true }
+
+[[case.steps]]
+name = "registry-bytes"
+snapshot = { path = "state" }

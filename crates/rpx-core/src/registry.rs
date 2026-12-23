@@ -526,6 +526,282 @@ pub fn parse_registry_identity(value: &Value) -> Option<RegistryRecordIdentity> 
     })
 }
 
+/// Why a persisted payload is not a valid registry record, in the wording the
+/// TypeScript baseline prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordRejection {
+    /// The payload is not a plain object, or fails a field rule.
+    FailedValidation,
+}
+
+impl RecordRejection {
+    /// Message used in the `[rpx registry] ignoring registry file ...` warning.
+    #[must_use]
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::FailedValidation => "record failed validation",
+        }
+    }
+}
+
+/// Validate a `registry.d/<uid>.json` payload the way the TypeScript baseline's
+/// `isValidPersistentRecord` does.
+///
+/// Every rule here is mirrored one-for-one: unknown keys are tolerated (they are
+/// preserved by the round trip), `source` is not, and the field types match the
+/// baseline's `commonFieldValidation`. A record rejected here must be ignored
+/// and reported, never silently half-read.
+#[must_use]
+pub fn validate_persistent_record(value: &Value) -> Option<RecordRejection> {
+    if valid_persistent_record(value) { None } else { Some(RecordRejection::FailedValidation) }
+}
+
+/// `isValidPersistentRecord` from the baseline.
+fn valid_persistent_record(value: &Value) -> bool {
+    let Some(record) = value.as_object() else {
+        return false;
+    };
+    if record.contains_key("source") {
+        return false;
+    }
+    let Some(uid) = record.get("uid").and_then(Value::as_str) else {
+        return false;
+    };
+    if !is_service_uid(uid) {
+        return false;
+    }
+    if let Some(id) = record.get("id")
+        && !is_valid_service_id(id)
+    {
+        return false;
+    }
+    let kind = record.get("kind").and_then(Value::as_str);
+    if !matches!(kind, Some("managed" | "static")) {
+        return false;
+    }
+    if !matches!(
+        record.get("persistence").and_then(Value::as_str),
+        Some("persistent" | "ephemeral")
+    ) {
+        return false;
+    }
+    if record.get("createdAt").and_then(Value::as_str).is_none() {
+        return false;
+    }
+    let generation_ok =
+        record.get("generation").and_then(Value::as_u64).is_some_and(|generation| generation > 0)
+            && record.get("generation").is_some_and(Value::is_number);
+    if !generation_ok {
+        return false;
+    }
+    if !common_fields_valid(record) {
+        return false;
+    }
+    if let Some(pending) = record.get("pendingReplacement") {
+        // `pending.previous` must itself be a valid record for the same uid one
+        // generation earlier, and must not carry its own pending replacement.
+        let Some(pending) = pending.as_object() else {
+            return false;
+        };
+        let Some(previous) = pending.get("previous").and_then(Value::as_object) else {
+            return false;
+        };
+        if previous.contains_key("pendingReplacement") {
+            return false;
+        }
+        let previous_value = Value::Object(previous.clone());
+        if !valid_persistent_record(&previous_value) {
+            return false;
+        }
+        let same_uid = previous.get("uid").and_then(Value::as_str) == Some(uid);
+        let previous_generation = previous.get("generation").and_then(Value::as_u64);
+        let generation = record.get("generation").and_then(Value::as_u64).unwrap_or(0);
+        if !same_uid || previous_generation != generation.checked_sub(1) {
+            return false;
+        }
+    }
+    if kind == Some("managed") {
+        let command_ok = record.get("command").is_some_and(is_non_empty_string_array);
+        let cwd_ok = record.get("cwd").and_then(Value::as_str).is_some_and(|cwd| !cwd.is_empty());
+        if !command_ok || !cwd_ok {
+            return false;
+        }
+        let has_to = record.get("to").and_then(Value::as_str).is_some_and(|to| !to.is_empty());
+        let has_listen = active_listener(record.get("listen"));
+        if has_to && has_listen {
+            return false;
+        }
+        return true;
+    }
+    // Static records reject `serviceType`, need an upstream and a route target.
+    if record.get("serviceType").is_some() {
+        return false;
+    }
+    has_upstream(record) && has_route_target(record)
+}
+
+/// `commonFieldValidation` from the baseline.
+fn common_fields_valid(record: &serde_json::Map<String, Value>) -> bool {
+    let is_positive_integer = |value: &Value, max: u64| {
+        value.as_u64().is_some_and(|number| number > 0 && number <= max) && value.is_number()
+    };
+    let pid_ok = match record.get("pid") {
+        None => true,
+        Some(value) => is_positive_integer(value, u64::from(u32::MAX)),
+    };
+    let path_ok = record.get("path").is_none_or(Value::is_string);
+    let env_ok = match record.get("env") {
+        None => true,
+        Some(value) => value.as_object().is_some_and(|env| env.values().all(Value::is_string)),
+    };
+    let idle_ok = match record.get("idleTimeoutMs") {
+        None => true,
+        Some(value) => value.as_f64().is_some_and(|number| number.is_finite() && number >= 0.0),
+    };
+    let check_cwd_ok = record.get("checkCwdOnIdle").is_none_or(Value::is_boolean);
+    let sleeping_ok = record.get("sleepingSinceAt").is_none_or(Value::is_string);
+    let routes_ok = match record.get("routes") {
+        None => true,
+        Some(value) => value.as_array().is_some_and(|routes| {
+            routes.iter().all(|route| {
+                route
+                    .as_object()
+                    .is_some_and(|route| route.get("portEnv").is_some_and(Value::is_string))
+            })
+        }),
+    };
+    let self_registers_ok = record.get("selfRegisters").is_none_or(Value::is_boolean);
+    let service_type_ok =
+        record.get("serviceType").is_none_or(|value| matches!(value.as_str(), Some("web" | "api")));
+    let upstream_port_ok =
+        record.get("upstreamPort").is_none_or(|value| is_positive_integer(value, 65_535));
+    let listen_port_start_ok = record.get("listenPortStart").is_none_or(|value| {
+        value.as_u64().is_some_and(|port| (1024..=65_535).contains(&port)) && value.is_number()
+    });
+    let listen_ok = match record.get("listen") {
+        None | Some(Value::Bool(false)) => true,
+        Some(value) => is_listener_target(value),
+    };
+    let depends_on_ok = match record.get("dependsOn") {
+        None => true,
+        Some(value) => value.as_array().is_some_and(|edges| {
+            edges.iter().all(|edge| {
+                edge.as_object().is_some_and(|edge| edge.get("uid").is_some_and(Value::is_string))
+            })
+        }),
+    };
+    let depends_on_selector_ok = match record.get("dependsOnSelector") {
+        None => true,
+        Some(value) => value.as_array().is_some_and(|edges| {
+            edges.iter().all(|edge| {
+                edge.as_object()
+                    .is_some_and(|edge| edge.get("selector").is_some_and(Value::is_string))
+            })
+        }),
+    };
+    pid_ok
+        && path_ok
+        && env_ok
+        && idle_ok
+        && check_cwd_ok
+        && sleeping_ok
+        && routes_ok
+        && self_registers_ok
+        && service_type_ok
+        && upstream_port_ok
+        && listen_port_start_ok
+        && listen_ok
+        && depends_on_ok
+        && depends_on_selector_ok
+}
+
+/// `isValidId` from the baseline: 1..=128 chars of `[A-Za-z0-9._-]`.
+fn is_valid_service_id(value: &Value) -> bool {
+    let Some(id) = value.as_str() else {
+        return false;
+    };
+    !id.is_empty()
+        && id.len() <= 128
+        && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// `isNonEmptyStringArray` from the baseline.
+fn is_non_empty_string_array(value: &Value) -> bool {
+    value.as_array().is_some_and(|items| !items.is_empty() && items.iter().all(Value::is_string))
+}
+
+/// `hasActiveListenerRoute` from the baseline.
+fn active_listener(listen: Option<&Value>) -> bool {
+    matches!(listen, Some(value) if !matches!(value, Value::Bool(false)))
+}
+
+/// `isListenerTarget` from the baseline.
+fn is_listener_target(value: &Value) -> bool {
+    let Some(target) = value.as_object() else {
+        return false;
+    };
+    let protocol_ok =
+        target.get("protocol").is_none_or(|value| matches!(value.as_str(), Some("http" | "https")));
+    let address_ok = match target.get("address") {
+        None => true,
+        Some(Value::String(address)) => address == "auto" || !address.is_empty(),
+        Some(_) => false,
+    };
+    let port_ok = match target.get("port") {
+        None => true,
+        Some(Value::String(keyword)) => keyword == "auto" || keyword == "upstream",
+        Some(value) => {
+            value.as_u64().is_some_and(|port| (1..=65_535).contains(&port)) && value.is_number()
+        }
+    };
+    let resolved_address_ok = match target.get("resolvedAddress") {
+        None => true,
+        Some(Value::String(address)) => !address.is_empty(),
+        Some(_) => false,
+    };
+    let resolved_port_ok = match target.get("resolvedPort") {
+        None => true,
+        Some(value) => {
+            value.as_u64().is_some_and(|port| (1..=65_535).contains(&port)) && value.is_number()
+        }
+    };
+    let local_address_ok = match target.get("localAddress") {
+        None => true,
+        Some(Value::String(address)) => !address.is_empty(),
+        Some(_) => false,
+    };
+    protocol_ok
+        && address_ok
+        && port_ok
+        && resolved_address_ok
+        && resolved_port_ok
+        && local_address_ok
+}
+
+/// `hasUpstream` from the baseline.
+fn has_upstream(record: &serde_json::Map<String, Value>) -> bool {
+    let from_ok = match record.get("from") {
+        Some(Value::String(from)) => !from.is_empty(),
+        Some(Value::Array(from)) => !from.is_empty(),
+        _ => false,
+    };
+    let static_ok = match record.get("static") {
+        Some(Value::String(_)) => true,
+        Some(value) => {
+            value.as_object().is_some_and(|config| config.get("dir").is_some_and(Value::is_string))
+        }
+        None => false,
+    };
+    from_ok || static_ok
+}
+
+/// `hasRouteTarget` from the baseline.
+fn has_route_target(record: &serde_json::Map<String, Value>) -> bool {
+    let has_domain = record.get("to").and_then(Value::as_str).is_some_and(|to| !to.is_empty());
+    let has_listener = active_listener(record.get("listen"));
+    (has_domain || has_listener) && !(has_domain && has_listener)
+}
+
 /// Listener configuration persisted on a service record.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
@@ -904,6 +1180,82 @@ mod tests {
         let uid = generate_service_uid();
         assert!(is_service_uid(&uid));
         assert!(!is_service_uid("ABC"));
+    }
+
+    #[test]
+    fn persistent_record_validation_matches_baseline_rules() {
+        let uid = "0123456789abcdef0123456789abcdef";
+        let valid_static = json!({
+            "uid": uid,
+            "kind": "static",
+            "persistence": "persistent",
+            "from": "127.0.0.1:4000",
+            "to": "app.test",
+            "createdAt": "2026-12-22T00:00:00.000Z",
+            "generation": 1
+        });
+        assert_eq!(validate_persistent_record(&valid_static), None);
+
+        // Unknown keys are tolerated so a newer rpx can round-trip them.
+        let mut with_unknown = valid_static.clone();
+        with_unknown["futureField"] = json!({ "flag": true });
+        assert_eq!(validate_persistent_record(&with_unknown), None);
+
+        // `source` is a presentation-only field and must never be persisted.
+        let mut with_source = valid_static.clone();
+        with_source["source"] = json!("registry");
+        assert_eq!(
+            validate_persistent_record(&with_source),
+            Some(RecordRejection::FailedValidation)
+        );
+
+        // `generation` must be a positive integer.
+        let mut zero_generation = valid_static.clone();
+        zero_generation["generation"] = json!(0);
+        assert_eq!(
+            validate_persistent_record(&zero_generation),
+            Some(RecordRejection::FailedValidation)
+        );
+
+        // Static records may not carry `serviceType`, and need an upstream.
+        let mut typed_static = valid_static.clone();
+        typed_static["serviceType"] = json!("web");
+        assert_eq!(
+            validate_persistent_record(&typed_static),
+            Some(RecordRejection::FailedValidation)
+        );
+
+        // managed requires command + cwd and rejects `to` together with a listener.
+        let managed = json!({
+            "uid": uid,
+            "kind": "managed",
+            "persistence": "persistent",
+            "cwd": "/tmp/app",
+            "command": ["npm", "run", "dev"],
+            "listen": { "port": 4100 },
+            "createdAt": "2026-12-22T00:00:00.000Z",
+            "generation": 1
+        });
+        assert_eq!(validate_persistent_record(&managed), None);
+        let mut both_targets = managed.clone();
+        both_targets["to"] = json!("app.test");
+        assert_eq!(
+            validate_persistent_record(&both_targets),
+            Some(RecordRejection::FailedValidation)
+        );
+        let mut no_command = managed.clone();
+        no_command["command"] = json!([]);
+        assert_eq!(
+            validate_persistent_record(&no_command),
+            Some(RecordRejection::FailedValidation)
+        );
+
+        // A pending replacement's `previous` must be one generation earlier.
+        let mut pending = valid_static.clone();
+        let mut previous = valid_static.clone();
+        previous["generation"] = json!(0);
+        pending["pendingReplacement"] = json!({ "previous": previous });
+        assert_eq!(validate_persistent_record(&pending), Some(RecordRejection::FailedValidation));
     }
 
     #[test]

@@ -49,6 +49,21 @@ pub(crate) struct Case {
     /// owner, a reason and a test, and the diff is still written out.
     #[serde(default)]
     pub(crate) divergence: Option<String>,
+    /// Execution mode. `isolated` (default) gives each side its own sandbox, so
+    /// a run only ever exercises one implementation. `shared-state` gives one
+    /// sandbox to both implementations inside the same run, which turns the
+    /// comparison into a cross-read: the baseline run is `TS write → Rust read`
+    /// and the candidate run is `Rust write → TS read`.
+    #[serde(default)]
+    pub(crate) mode: Option<String>,
+}
+
+impl Case {
+    /// Whether this case runs both implementations against one shared state dir.
+    #[must_use]
+    pub(crate) fn is_shared_state(&self) -> bool {
+        self.mode.as_deref() == Some("shared-state")
+    }
 }
 
 /// A named port that both sides use and the normalizer tokenizes.
@@ -91,6 +106,11 @@ pub(crate) struct Step {
     /// Write a file mid-case.
     #[serde(default)]
     pub(crate) write: Option<FileSpec>,
+    /// Which implementation runs this step inside a `shared-state` case:
+    /// `primary` (the side whose run this is) or `other` (the opposite one).
+    /// `isolated` cases always use `primary`.
+    #[serde(default)]
+    pub(crate) as_side: Option<String>,
 }
 
 /// CLI invocation, either bare arguments or a detailed form.

@@ -1,0 +1,54 @@
+{
+  "case": "registry-invalid-record-ignored",
+  "matrix": "REG-01",
+  "generated_from": "typescript-baseline",
+  "observations": [
+    {
+      "step": "ts-sites",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "[\n  {\n    \"activeConnections\": null,\n    \"cwd\": null,\n    \"cwdKey\": null,\n    \"dependsOn\": null,\n    \"dependsOnSelector\": null,\n    \"envResolved\": null,\n    \"id\": \"legacy\",\n    \"idleTimeoutMs\": null,\n    \"kind\": \"static\",\n    \"listen\": null,\n    \"localUrl\": null,\n    \"persistence\": \"persistent\",\n    \"pid\": null,\n    \"publicUrl\": null,\n    \"state\": null,\n    \"to\": \"legacy.test\",\n    \"uid\": \"<UID>\",\n    \"upstream\": null\n  }\n]",
+      "stderr": "[rpx registry] ignoring registry file <RPX_DIR>/registry.d/<UID>.json: record failed validation\nwarning: runtime unavailable; ephemeral services omitted (daemon is offline or does not support service status)",
+      "body_is_json": false
+    },
+    {
+      "step": "rust-sites",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "[\n  {\n    \"activeConnections\": null,\n    \"cwd\": null,\n    \"cwdKey\": null,\n    \"dependsOn\": null,\n    \"dependsOnSelector\": null,\n    \"envResolved\": null,\n    \"id\": \"legacy\",\n    \"idleTimeoutMs\": null,\n    \"kind\": \"static\",\n    \"listen\": null,\n    \"localUrl\": null,\n    \"persistence\": \"persistent\",\n    \"pid\": null,\n    \"publicUrl\": null,\n    \"state\": null,\n    \"to\": \"legacy.test\",\n    \"uid\": \"<UID>\",\n    \"upstream\": null\n  }\n]",
+      "stderr": "[rpx registry] ignoring registry file <RPX_DIR>/registry.d/<UID>.json: record failed validation\nwarning: runtime unavailable; ephemeral services omitted (daemon is offline or does not support service status)",
+      "body_is_json": false
+    },
+    {
+      "step": "ts-sites-rejected",
+      "kind": "cli",
+      "exit": 1,
+      "stdout": "{\n  \"code\": null,\n  \"message\": \"not_found: no service matches selector\",\n  \"ok\": false\n}",
+      "stderr": "[rpx registry] ignoring registry file <RPX_DIR>/registry.d/<UID>.json: record failed validation\nwarning: runtime unavailable; ephemeral services omitted (daemon is offline or does not support service status)",
+      "body_is_json": false
+    },
+    {
+      "step": "rust-sites-rejected",
+      "kind": "cli",
+      "exit": 1,
+      "stdout": "{\n  \"code\": null,\n  \"message\": \"no service matches selector \\\"source-marked\\\"\",\n  \"ok\": false\n}",
+      "stderr": "[rpx registry] ignoring registry file <RPX_DIR>/registry.d/<UID>.json: record failed validation\nwarning: runtime unavailable; ephemeral services omitted (daemon is offline or does not support service status)",
+      "body_is_json": false
+    },
+    {
+      "step": "registry-bytes",
+      "kind": "snapshot",
+      "body_is_json": false,
+      "files": [
+        {
+          "path": "registry.d/<UID>.json",
+          "content": "{\n  \"createdAt\": \"<TIMESTAMP>\",\n  \"from\": \"127.0.0.1:<PORT_UPSTREAM>\",\n  \"futureField\": {\n    \"flag\": true\n  },\n  \"generation\": 3,\n  \"id\": \"legacy\",\n  \"kind\": \"static\",\n  \"persistence\": \"persistent\",\n  \"to\": \"legacy.test\",\n  \"uid\": \"<UID>\"\n}"
+        },
+        {
+          "path": "registry.d/<UID>.json",
+          "content": "{\n  \"createdAt\": \"<TIMESTAMP>\",\n  \"from\": \"127.0.0.1:<PORT_UPSTREAM>\",\n  \"generation\": 1,\n  \"id\": \"source-marked\",\n  \"kind\": \"static\",\n  \"persistence\": \"persistent\",\n  \"source\": \"registry\",\n  \"to\": \"source.test\",\n  \"uid\": \"<UID>\"\n}"
+        }
+      ]
+    }
+  ]
+}

@@ -103,14 +103,15 @@ pub(crate) struct Sandbox {
 }
 
 impl Sandbox {
-    /// Create the directory layout for one side.
+    /// Create the directory layout for one side (or for a shared run).
     pub(crate) fn create(
         work_root: &Path,
         side: Side,
+        label: &str,
         ports: BTreeMap<String, u16>,
         alloc_range: (u16, u16),
     ) -> Result<Self> {
-        let root = work_root.join(side.label());
+        let root = work_root.join(label);
         let home = root.join("home");
         let project = root.join("project");
         let state = home.join(".stacks").join("rpx");
@@ -201,11 +202,47 @@ pub(crate) fn substitute(text: &str, vars: &BTreeMap<String, String>) -> String 
     out
 }
 
+/// Both implementations, addressed by name, plus the one whose run this is.
+///
+/// A `shared-state` case runs the *same* step list twice against one sandbox:
+/// once with `primary = Ts` (baseline) and once with `primary = Rust`
+/// (candidate). Steps may pin themselves to `ts` or `rust` so a single run
+/// contains both cross-read directions — `TS reads what Rust wrote` and
+/// `Rust reads what TS wrote` — instead of a symmetric difference that would let
+/// two matching reader bugs cancel out.
+pub(crate) struct Sides<'a> {
+    /// TypeScript baseline invocation.
+    pub(crate) ts: &'a SideInvocation,
+    /// Rust candidate invocation.
+    pub(crate) rust: &'a SideInvocation,
+    /// Implementation that owns this run.
+    pub(crate) primary: Side,
+}
+
+impl Sides<'_> {
+    /// Implementation a step runs on.
+    fn resolve(&self, as_side: Option<&str>, label: &str) -> Result<&SideInvocation> {
+        match as_side {
+            None | Some("primary") => Ok(match self.primary {
+                Side::Ts => self.ts,
+                Side::Rust => self.rust,
+            }),
+            Some("other") => Ok(match self.primary {
+                Side::Ts => self.rust,
+                Side::Rust => self.ts,
+            }),
+            Some("ts") => Ok(self.ts),
+            Some("rust") => Ok(self.rust),
+            Some(other) => bail!("step `{label}` has unknown side `{other}`"),
+        }
+    }
+}
+
 /// Run every step of a case inside its sandbox.
 pub(crate) fn run_case(
     case: &Case,
     sandbox: &Sandbox,
-    invocation: &SideInvocation,
+    sides: &Sides<'_>,
 ) -> Result<Vec<Observation>> {
     let vars = sandbox.vars();
     for spec in &case.files {
@@ -216,6 +253,7 @@ pub(crate) fn run_case(
     for (index, step) in case.steps.iter().enumerate() {
         let label =
             step.name.clone().unwrap_or_else(|| format!("{}.{}", index + 1, step_kind(step)));
+        let invocation = sides.resolve(step.as_side.as_deref(), &label)?;
         let observation = if let Some(cli) = &step.cli {
             run_cli(sandbox, invocation, cli, &label, &vars, &normalizer)?
         } else if let Some(http) = &step.http {
@@ -446,7 +484,12 @@ fn run_snapshot(
     };
     let mut files = Vec::new();
     collect_files(&root, &root, exclude, normalizer, &mut files)?;
-    files.sort_by(|left, right| left.path.cmp(&right.path));
+    // Sort on the normalized path first and the content second: normalized paths
+    // collapse identifiers (`<UID>.json`), and directory order is arbitrary, so
+    // the content tiebreak is what keeps a snapshot of `registry.d` stable.
+    files.sort_by(|left, right| {
+        left.path.cmp(&right.path).then_with(|| left.content.cmp(&right.content))
+    });
     Ok(Observation {
         step: label.to_owned(),
         kind: "snapshot".to_owned(),

@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use rpx_core::registry::{
     PersistentServiceRecord, RegistryRecordIdentity, is_service_uid, parse_registry_identity,
+    validate_persistent_record,
 };
 use rpx_storage::state::write_json_atomic;
 use serde_json::Value;
@@ -17,6 +18,17 @@ pub(crate) fn default_rpx_dir() -> PathBuf {
         return PathBuf::from(dir);
     }
     rpx_storage::state::default_rpx_dir()
+}
+
+/// Warn about a registry file that was skipped, in the baseline's exact wording.
+///
+/// The baseline prints this on stderr from every read path, so a caller silently
+/// dropping a record would hide a real compatibility break.
+fn warn_ignored_registry_file(registry_dir: &Path, name: &str, reason: &str) {
+    eprintln!(
+        "[rpx registry] ignoring registry file {}: {reason}",
+        registry_dir.join(name).display()
+    );
 }
 
 /// Registry dir under an rpx state dir.
@@ -62,21 +74,42 @@ pub(crate) fn read_registry_identities(registry_dir: &Path) -> Result<Vec<Regist
         let raw = match std::fs::read_to_string(&path) {
             Ok(raw) => raw,
             Err(error) => {
-                eprintln!("warning: ignoring registry file {}: {error}", path.display());
+                warn_ignored_registry_file(
+                    registry_dir,
+                    &format!("{file_uid}.json"),
+                    &error.to_string(),
+                );
                 continue;
             }
         };
-        let value = match serde_json::from_str::<Value>(&raw) {
-            Ok(value) => value,
-            Err(error) => {
-                eprintln!("warning: ignoring registry file {}: {error}", path.display());
-                continue;
-            }
-        };
-        let Some(record) = parse_registry_identity(&value) else {
+        let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+            warn_ignored_registry_file(registry_dir, &format!("{file_uid}.json"), "invalid JSON");
             continue;
         };
-        if record.uid != file_uid {
+        if let Some(rejection) = validate_persistent_record(&value) {
+            warn_ignored_registry_file(
+                registry_dir,
+                &format!("{file_uid}.json"),
+                rejection.reason(),
+            );
+            continue;
+        }
+        let Some(record) = parse_registry_identity(&value) else {
+            warn_ignored_registry_file(
+                registry_dir,
+                &format!("{file_uid}.json"),
+                "record failed validation",
+            );
+            continue;
+        };
+        if let Some(payload_uid) = value.get("uid").and_then(Value::as_str)
+            && record.uid != file_uid
+        {
+            warn_ignored_registry_file(
+                registry_dir,
+                &format!("{file_uid}.json"),
+                &format!("filename uid {file_uid} does not match payload uid {payload_uid}"),
+            );
             continue;
         }
         records.push(record);
@@ -114,23 +147,39 @@ pub(crate) fn read_registry_records(registry_dir: &Path) -> Result<Vec<Persisten
     files.sort_by(|left, right| left.0.cmp(&right.0));
     let mut records = Vec::new();
     for (file_uid, path) in files {
+        let name = format!("{file_uid}.json");
         let raw = match std::fs::read_to_string(&path) {
             Ok(raw) => raw,
             Err(error) => {
-                eprintln!("warning: ignoring registry file {}: {error}", path.display());
+                warn_ignored_registry_file(registry_dir, &name, &error.to_string());
                 continue;
             }
         };
-        let record = match serde_json::from_str::<PersistentServiceRecord>(&raw) {
-            Ok(record) => record,
-            Err(error) => {
-                eprintln!("warning: ignoring registry file {}: {error}", path.display());
-                continue;
-            }
+        let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+            warn_ignored_registry_file(registry_dir, &name, "invalid JSON");
+            continue;
         };
-        if record.uid == file_uid {
-            records.push(record);
+        if let Some(rejection) = validate_persistent_record(&value) {
+            warn_ignored_registry_file(registry_dir, &name, rejection.reason());
+            continue;
         }
+        let Ok(record) = serde_json::from_value::<PersistentServiceRecord>(value.clone()) else {
+            warn_ignored_registry_file(registry_dir, &name, "record failed validation");
+            continue;
+        };
+        let Some(payload_uid) = value.get("uid").and_then(Value::as_str) else {
+            warn_ignored_registry_file(registry_dir, &name, "record failed validation");
+            continue;
+        };
+        if payload_uid != file_uid {
+            warn_ignored_registry_file(
+                registry_dir,
+                &name,
+                &format!("filename uid {file_uid} does not match payload uid {payload_uid}"),
+            );
+            continue;
+        }
+        records.push(record);
     }
     Ok(records)
 }
@@ -461,6 +510,54 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].uid, uid);
         assert_eq!(records[0].to.as_deref(), Some("one.test"));
+    }
+
+    #[test]
+    fn record_reader_applies_baseline_validation_and_keeps_unknown_fields() {
+        let dir = TempDir::new().expect("tempdir");
+        let registry = dir.path().join("registry.d");
+        std::fs::create_dir_all(&registry).expect("mkdir");
+        // A record with unknown keys must survive the read/round-trip untouched.
+        let uid = "5".repeat(32);
+        std::fs::write(
+            registry.join(format!("{uid}.json")),
+            json!({
+                "uid": uid,
+                "kind": "static",
+                "persistence": "persistent",
+                "from": "127.0.0.1:4000",
+                "to": "app.test",
+                "createdAt": "2026-12-22T00:00:00.000Z",
+                "generation": 1,
+                "futureField": { "flag": true }
+            })
+            .to_string(),
+        )
+        .expect("write");
+        // `source` is not a persisted field: the baseline validator rejects the
+        // whole record, so it must be ignored rather than half-read.
+        std::fs::write(
+            registry.join(format!("{}.json", "6".repeat(32))),
+            json!({
+                "uid": "6".repeat(32),
+                "kind": "static",
+                "persistence": "persistent",
+                "source": "registry",
+                "from": "127.0.0.1:4000",
+                "to": "ghost.test",
+                "createdAt": "2026-12-22T00:00:00.000Z",
+                "generation": 1
+            })
+            .to_string(),
+        )
+        .expect("write");
+        let records = read_registry_records(&registry).expect("read");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].uid, uid);
+        assert!(records[0].extra.contains_key("futureField"));
+        let identities = read_registry_identities(&registry).expect("identities");
+        assert_eq!(identities.len(), 1);
+        assert_eq!(identities[0].uid, uid);
     }
 
     #[test]
