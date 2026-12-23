@@ -91,7 +91,14 @@ impl TempEnv {
     pub fn run_fail(&self, args: &[&str]) -> String {
         let output = self.run(args);
         assert!(!output.status.success(), "rpx {:?} unexpectedly succeeded", args);
-        String::from_utf8_lossy(&output.stderr).into_owned()
+        let mut text = String::from_utf8_lossy(&output.stderr).into_owned();
+        if !output.stdout.is_empty() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&String::from_utf8_lossy(&output.stdout));
+        }
+        text
     }
 }
 
@@ -174,11 +181,18 @@ impl HttpResponse {
 }
 
 pub fn try_http_request(port: u16, request: &str) -> Result<HttpResponse, String> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).map_err(|error| error.to_string())?;
+    try_http_request_to("127.0.0.1", port, request)
+}
+
+pub fn try_http_request_to(host: &str, port: u16, request: &str) -> Result<HttpResponse, String> {
+    let mut stream = TcpStream::connect((host, port)).map_err(|error| error.to_string())?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(|error| error.to_string())?;
     stream.write_all(request.as_bytes()).map_err(|error| error.to_string())?;
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).map_err(|error| error.to_string())?;
+    if !raw.windows(4).any(|window| window == b"\r\n\r\n") {
+        return Err("connection closed before a complete HTTP response".to_owned());
+    }
     Ok(parse_response(&raw))
 }
 
@@ -255,6 +269,16 @@ pub fn https_request(
     ca_cert_path: &Path,
     request: &str,
 ) -> Result<HttpResponse, String> {
+    https_request_to("127.0.0.1", port, sni, ca_cert_path, request)
+}
+
+pub fn https_request_to(
+    connect_host: &str,
+    port: u16,
+    sni: &str,
+    ca_cert_path: &Path,
+    request: &str,
+) -> Result<HttpResponse, String> {
     use rustls::pki_types::pem::PemObject as _;
     use std::sync::Arc;
 
@@ -275,7 +299,7 @@ pub fn https_request(
         .map_err(|error| error.to_string())?;
     let connection = rustls::ClientConnection::new(Arc::new(config), server_name)
         .map_err(|error| error.to_string())?;
-    let stream = TcpStream::connect(("127.0.0.1", port)).map_err(|error| error.to_string())?;
+    let stream = TcpStream::connect((connect_host, port)).map_err(|error| error.to_string())?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(|error| error.to_string())?;
     let mut tls = rustls::StreamOwned::new(connection, stream);
     tls.write_all(request.as_bytes()).map_err(|error| error.to_string())?;

@@ -567,8 +567,8 @@ fn parse_template(expression: &str) -> Result<ParsedTemplate> {
     let name = expression[..dot].to_owned();
     let mut helper_name = &expression[dot + 1..];
     let optional = helper_name.ends_with('?');
-    if optional {
-        helper_name = helper_name.trim_end_matches('?');
+    if let Some(stripped) = helper_name.strip_suffix('?') {
+        helper_name = stripped;
     }
     let Some(helper) = Helper::parse(helper_name) else {
         bail!(
@@ -804,6 +804,12 @@ mod tests {
         assert_eq!(rendered.unset, ["OPT"]);
         assert_eq!(rendered.empty, ["EMPTY"]);
         assert_eq!(rendered.env["EMPTY"], "");
+    }
+
+    #[test]
+    fn template_optional_marker_accepts_single_question_only() {
+        assert!(parse_template("api.url?").is_ok());
+        assert!(parse_template("api.url??").is_err());
     }
 
     #[test]

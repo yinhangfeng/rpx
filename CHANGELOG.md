@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.14.0-alpha.2
+
+### 修复
+
+- 恢复默认管理台 `auto` 行为：优先 LAN IPv4 提供 HTTPS，并在同端口附加 loopback 明文 HTTP 别名；移除 wildcard 双协议嗅探，避免 LAN 明文入口；证书 SAN 覆盖 `allowHosts`，修复 IPv6 管理 URL。
+- 修复 `auto` listener 依赖启动竞态（控制启动前先同步监听器解析），并在复用持久化 `resolvedAddress`/`resolvedPort` 前校验地址仍属本机、端口仍可绑定。
+- 修复 `--config` 批处理的 `--force` 冲突语义、identity 匹配优先级、CLI `--env`/`--depends-on` 覆盖范围，以及多个 alias 指向同一依赖时丢失环境绑定。
+- 修复站点 dashboard payload 缺少依赖投影，以及可选模板 `${alias.helper??}` 被误接受的问题。
+
+### 安全与行为对齐（第 4 轮审查修复）
+
+- 管理台仪表盘、站点面板、`/trust` 页对 uid/host/url/状态做 HTML 转义，内联脚本值额外做 JS 转义；显式 `management.host` 加入 Host/Origin 放行；`allowHosts` 不再发布到 URL 列表；本机接口 IP 放行缓存改为 30 秒 TTL；loopback alias 仅容忍 `AddrInUse`/`AddrNotAvailable`。
+- WebSocket 透传移除固定空闲/总时长硬超时，保留必需升级头并剥离其余 hop-by-hop 头；上游响应体移除 100MB 截断上限，仅保留逐帧空闲超时；`RPX_UPSTREAM_TIMEOUT` 统一为秒制且未设置/0/非法值禁用。
+- 主代理与 gateway 补齐通配符主机路由（精确优先、最长后缀优先、不匹配裸 apex）、`cleanUrls` 301、`changeOrigin` Host/Origin 对齐、文本缓冲式 gzip 与 favicon 吸收；`dotfiles` 默认允许；静态资源 `no-cache` + charset；`..` 路径归一化；`X-Forwarded-Proto` 恒为 `https`。
+- 管理台 API 对齐 TS：新增 `/status.json`、`/resources.json`、站点 `log`（managed SSE / static 404）、`action/<verb>`（`X-RPX-Action: 1` 校验与 404/405/403/400 状态码）；`resources.json` 无 live pid 返回 409；`/ca.crt` 增加 `no-store`。
+- CLI `--json` 错误信封写入 stdout；全量命令结果扁平化；配置批量注册返回数组；`inspect --json` 返回 `services` 数组；`--running` 与 selector 互斥；define/unregister 校验与 `detach` 对齐；logs 缺失报错与全量读取；locator 回退 `resolved ?? requested`；control 请求使用 O_EXCL 防覆盖。
+- 运行时支持 `checkCwdOnIdle`、按 `reapIdleDefinitionsAfterMs` 回收持久化休眠定义，并实现 `maxAutoStartServices` 自启动闸口（超限 503 + `no-store`）。
+- 同步更新配置、gateway、API、架构、兼容性与内置 SKILL 文档。
+
+[Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.14.0-alpha.1...v0.14.0-alpha.2)
+
 ## v0.14.0-alpha.1
 
 ### 修复

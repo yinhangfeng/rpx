@@ -14,34 +14,33 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use bytes::Bytes;
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode};
-use http_body_util::{BodyExt as _, Full, Limited, combinators::BoxBody};
+use http_body::Frame;
+use http_body_util::{BodyExt as _, Full, StreamBody, combinators::BoxBody};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use rpx_core::registry::AuthConfig;
 use sha1::Digest as _;
+use std::io::Write;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+use tokio_stream::StreamExt as _;
+use tokio_stream::wrappers::ReceiverStream;
 
 /// Boxed response body.
 pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// Hyper response body type.
 pub(crate) type RespBody = BoxBody<Bytes, BoxError>;
 
-/// Default upstream TCP connect timeout.
-const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Default upstream request / response headers timeout.
-const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default TLS handshake timeout for incoming connections.
 const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default idle timeout between upstream response body frames.
 const DEFAULT_RESPONSE_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-/// WebSocket idle timeout between frames.
-const DEFAULT_WS_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
-/// Maximum total lifetime of a tunneled WebSocket connection.
-const DEFAULT_WS_TOTAL_TIMEOUT: Duration = Duration::from_secs(1800);
-/// Default maximum request/response body size (100 MB).
+/// Default maximum request body size (100 MB). Response bodies are not size
+/// bounded at the proxy boundary; only the per-frame idle timeout applies.
 const DEFAULT_MAX_BODY_SIZE: usize = 100 * 1024 * 1024;
 
 /// Read a millisecond duration from an environment variable, when set and valid.
@@ -51,16 +50,34 @@ fn env_millis(var: &str) -> Option<Duration> {
     Some(Duration::from_millis(millis))
 }
 
-/// Upstream connect timeout (overridable via `RPX_UPSTREAM_TIMEOUT` in milliseconds).
+/// Upstream inactivity timeout in seconds from `RPX_UPSTREAM_TIMEOUT`.
+///
+/// Aligned with the TS baseline: `0` (the default) disables the timeout — rpx
+/// commonly fronts dev servers doing SSE/HMR/long-poll, where an inactivity
+/// timeout would sever legitimately-quiet streams. A non-zero value enables
+/// both the connect and the request/response-headers bound.
 #[must_use]
-pub(crate) fn connect_timeout() -> Duration {
-    env_millis("RPX_UPSTREAM_TIMEOUT").unwrap_or(DEFAULT_CONNECT_TIMEOUT)
+pub(crate) fn upstream_timeout() -> Option<Duration> {
+    parse_upstream_timeout(std::env::var("RPX_UPSTREAM_TIMEOUT").ok().as_deref())
 }
 
-/// Upstream request/response headers timeout (overridable via `RPX_UPSTREAM_TIMEOUT`).
+/// Parse `RPX_UPSTREAM_TIMEOUT` as seconds (`0`/invalid disables the timeout,
+/// matching the TS baseline which parses seconds and treats `<= 0` as off).
+fn parse_upstream_timeout(raw: Option<&str>) -> Option<Duration> {
+    let secs: u64 = raw?.trim().parse().ok()?;
+    (secs > 0).then(|| Duration::from_secs(secs))
+}
+
+/// Upstream connect timeout (`None` when disabled via `RPX_UPSTREAM_TIMEOUT=0`).
 #[must_use]
-pub(crate) fn request_timeout() -> Duration {
-    env_millis("RPX_UPSTREAM_TIMEOUT").unwrap_or(DEFAULT_REQUEST_TIMEOUT)
+pub(crate) fn connect_timeout() -> Option<Duration> {
+    upstream_timeout()
+}
+
+/// Upstream request/response headers timeout (`None` when disabled).
+#[must_use]
+pub(crate) fn request_timeout() -> Option<Duration> {
+    upstream_timeout()
 }
 
 /// TLS handshake timeout for incoming connections (overridable via
@@ -77,7 +94,8 @@ pub(crate) fn response_body_idle_timeout() -> Duration {
     env_millis("RPX_RESPONSE_BODY_TIMEOUT").unwrap_or(DEFAULT_RESPONSE_BODY_IDLE_TIMEOUT)
 }
 
-/// Maximum permitted request/response body size (overridable via `RPX_MAX_REQUEST_BODY_SIZE`).
+/// Maximum permitted request body size (overridable via `RPX_MAX_REQUEST_BODY_SIZE`).
+/// Response bodies are streamed without a byte cap (only the per-frame idle timeout).
 #[must_use]
 pub(crate) fn max_body_size() -> usize {
     std::env::var("RPX_MAX_REQUEST_BODY_SIZE")
@@ -120,6 +138,28 @@ pub(crate) fn host_header(headers: &HeaderMap) -> String {
         .unwrap_or_default()
 }
 
+/// Whether a host pattern is a wildcard (`*.example.com`).
+pub(crate) fn is_wildcard_pattern(pattern: &str) -> bool {
+    pattern.starts_with("*.")
+}
+
+/// Wildcard match: `*.example.com` matches `a.example.com` and `a.b.example.com`,
+/// but NOT the bare apex `example.com` (the matched suffix must carry at least
+/// one leading label).
+pub(crate) fn matches_wildcard(hostname: &str, pattern: &str) -> bool {
+    if !is_wildcard_pattern(pattern) {
+        return false;
+    }
+    let suffix = pattern[1..].to_ascii_lowercase();
+    let host = hostname.to_ascii_lowercase();
+    host.len() > suffix.len() && host.ends_with(&suffix)
+}
+
+/// Exact case-insensitive match, or a wildcard suffix match.
+pub(crate) fn host_pattern_matches(pattern: &str, hostname: &str) -> bool {
+    pattern.eq_ignore_ascii_case(hostname) || matches_wildcard(hostname, pattern)
+}
+
 pub(crate) fn is_websocket_upgrade(request: &Request<Incoming>) -> bool {
     request
         .headers()
@@ -139,61 +179,67 @@ pub(crate) fn insert_forwarded_headers(
     headers: &mut HeaderMap,
     forwarded_host: &str,
     peer: SocketAddr,
-    is_https: bool,
 ) {
     let client_ip = peer.ip().to_string();
     if let Ok(value) = HeaderValue::from_str(&client_ip) {
         headers.insert(HeaderName::from_static("x-forwarded-for"), value.clone());
         headers.insert(HeaderName::from_static("x-real-ip"), value);
     }
-    headers.insert(
-        HeaderName::from_static("x-forwarded-proto"),
-        HeaderValue::from_static(if is_https { "https" } else { "http" }),
-    );
+    // Aligned with the TS baseline: the proxy terminates TLS and is the first
+    // hop, so `x-forwarded-proto` is always `https` regardless of the listener
+    // scheme the client connected on.
+    headers.insert(HeaderName::from_static("x-forwarded-proto"), HeaderValue::from_static("https"));
     if let Ok(value) = HeaderValue::from_str(forwarded_host) {
         headers.insert(HeaderName::from_static("x-forwarded-host"), value);
     }
 }
 
-/// Relay one direction of a tunneled WebSocket, enforcing idle and total timeouts.
+/// Relay one direction of a tunneled WebSocket until either side closes.
+///
+/// Aligned with the TS baseline long-connection semantics: there is no idle
+/// frame timeout and no total lifetime cap; the relay just transparently
+/// forwards bytes until EOF or an I/O error.
 pub(crate) async fn relay_tunnel<R, W>(mut reader: R, mut writer: W) -> std::io::Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
     let mut buf = vec![0u8; 8192];
-    let total = tokio::time::sleep(DEFAULT_WS_TOTAL_TIMEOUT);
-    tokio::pin!(total);
     loop {
-        let read = tokio::time::timeout(DEFAULT_WS_IDLE_TIMEOUT, reader.read(&mut buf));
-        tokio::select! {
-            () = &mut total => break,
-            result = read => {
-                let n = match result {
-                    Ok(Ok(n)) => n,
-                    Ok(Err(error)) => return Err(error),
-                    Err(_) => break,
-                };
-                if n == 0 {
-                    break;
-                }
-                writer.write_all(&buf[..n]).await?;
-                writer.flush().await?;
-            }
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
         }
+        writer.write_all(&buf[..n]).await?;
+        writer.flush().await?;
     }
     Ok(())
 }
 
+/// Hop-by-hop headers that describe the single proxy hop and must not be
+/// forwarded to (or copied from) the upstream.
 pub(crate) fn is_hop_by_hop(name: &HeaderName) -> bool {
-    name == http::header::CONNECTION
-        || name == http::header::PROXY_AUTHENTICATE
-        || name == http::header::PROXY_AUTHORIZATION
-        || name == http::header::TE
-        || name == http::header::TRAILER
-        || name == http::header::TRANSFER_ENCODING
-        || name == http::header::UPGRADE
-        || name.as_str() == "keep-alive"
+    matches!(
+        name.as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+    )
+}
+
+/// Headers that must survive the WebSocket outbound filter so the transparent
+/// upgrade handshake reaches the upstream intact: the upgrade directive
+/// itself and the `Sec-WebSocket-*` handshake parameters.
+pub(crate) fn is_ws_upgrade_header(name: &HeaderName) -> bool {
+    name == http::header::UPGRADE
+        || name == http::header::CONNECTION
+        || name.as_str().starts_with("sec-websocket-")
 }
 
 /// Build a plain text response.
@@ -229,6 +275,75 @@ pub(crate) fn json_response(status: StatusCode, value: &serde_json::Value) -> Re
         HeaderValue::from_static("application/json; charset=utf-8"),
     );
     response
+}
+
+/// HTML-escape a value interpolated into markup (`& < > " '`).
+#[must_use]
+pub(crate) fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Escape a value interpolated into a JS string literal: backslashes and
+/// quotes, line breaks/tabs, control characters and the `</script>` sequence
+/// that would close the panel page early.
+#[must_use]
+pub(crate) fn escape_js_string(input: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.replace("</", "<\\/")
+}
+
+/// Build the clean-URL redirect `Location` for a `.html` request, keeping the
+/// mount prefix and the query string. Aligned with the TS `cleanUrl`:
+/// `/index.html` → `/`, `docs/index.html` → `/docs/`, `about.html` → `/about`.
+#[must_use]
+pub(crate) fn clean_url_location(mount: &str, rel: &str, query: Option<&str>) -> String {
+    let mounted = mount.trim_end_matches('/');
+    let clean = if rel.eq_ignore_ascii_case("index.html") {
+        "/".to_owned()
+    } else if let Some(stripped) =
+        rel.strip_suffix("/index.html").or_else(|| rel.strip_suffix("/index.HTML"))
+    {
+        format!("/{stripped}/")
+    } else if let Some(stripped) = rel.strip_suffix(".html").or_else(|| rel.strip_suffix(".HTML")) {
+        format!("/{stripped}")
+    } else {
+        format!("/{rel}")
+    };
+    let mut location = format!("{mounted}{clean}");
+    if location.is_empty() {
+        location.push('/');
+    }
+    if let Some(query) = query {
+        location.push('?');
+        location.push_str(query);
+    }
+    location
 }
 
 /// Percent-decode a URI path component.
@@ -385,6 +500,11 @@ pub(crate) enum RedirectMode {
 }
 
 /// Compute the redirect status and Location value under an explicit mode.
+///
+/// Note on status codes: the TS baseline restricts redirects to
+/// `301 | 302 | 307 | 308`; this Rust implementation deliberately keeps a
+/// broader superset — any valid 1xx–5xx status is honored, falling back to the
+/// mode default when the configured value cannot be parsed.
 #[must_use]
 pub(crate) fn redirect_parts(
     redirect: &rpx_core::registry::RedirectConfig,
@@ -402,8 +522,12 @@ pub(crate) fn redirect_parts(
             if preserve {
                 let path = uri.path();
                 let query = uri.query().map(|query| format!("?{query}")).unwrap_or_default();
+                // TS `buildRedirectLocation`: when the request tail is the bare
+                // root (`/`) with no query, the target keeps one trailing slash;
+                // otherwise the request path + query are appended to the trimmed
+                // target base.
                 if path == "/" && query.is_empty() {
-                    to
+                    format!("{}/", to.trim_end_matches('/'))
                 } else {
                     format!(
                         "{}{}{}",
@@ -426,12 +550,13 @@ pub(crate) fn redirect_parts(
                     format!("https://{target}")
                 };
                 if preserve {
-                    base = format!(
-                        "{}{}{}",
-                        base.trim_end_matches('/'),
-                        uri.path(),
-                        uri.query().map(|query| format!("?{query}")).unwrap_or_default()
-                    );
+                    let path = uri.path();
+                    let query = uri.query().map(|query| format!("?{query}")).unwrap_or_default();
+                    if path == "/" && query.is_empty() {
+                        base = format!("{}/", base.trim_end_matches('/'));
+                    } else {
+                        base = format!("{}{}{}", base.trim_end_matches('/'), path, query);
+                    }
                 }
                 base
             }
@@ -480,21 +605,31 @@ pub(crate) fn decode_static_path(pathname: &str) -> Option<String> {
     Some(decoded)
 }
 
-/// Strict static relative path sanitizer.
+/// Static relative path sanitizer, aligned with the TS `safeRelativePath`.
 ///
-/// `..` segments are rejected (not popped) for both proxy and gateway; empty
-/// and `.` segments are skipped. Callers still canonicalize under the base dir.
+/// Decodes `%XX` (rejecting NUL, controls and backslashes), then normalizes
+/// `..`/`.` segments the way `path.posix.normalize('/' + decoded)` does: a
+/// leading root keeps the result rooted so traversal above the base is clamped
+/// away rather than rejected outright. A filename may legitimately contain
+/// `..` (e.g. a bundler chunk named `_...grid_.js`); only a literal residual
+/// `..` segment after normalization is a safety violation.
 pub(crate) fn safe_static_relative(pathname: &str) -> Option<PathBuf> {
     let decoded = decode_static_path(pathname)?;
     let mut out = PathBuf::new();
     for segment in decoded.split('/') {
-        if segment.is_empty() || segment == "." {
-            continue;
+        match segment {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            other => out.push(other),
         }
-        if segment == ".." {
-            return None;
-        }
-        out.push(segment);
+    }
+    if out.components().any(|component| match component {
+        Component::Normal(part) => part == "..",
+        _ => false,
+    }) {
+        return None;
     }
     Some(out)
 }
@@ -585,15 +720,51 @@ pub(crate) fn gateway_static_candidates(lookup: GatewayStaticLookup<'_>) -> Vec<
     candidates
 }
 
-/// Insert content-type and optional cache-control headers for static files.
+/// Minimal extension → MIME map, aligned with the TS `contentTypeFor`.
+/// Textual types carry `charset=utf-8`; binary assets do not.
+fn content_type_for(file: &Path) -> &'static str {
+    let ext =
+        file.extension().and_then(|ext| ext.to_str()).unwrap_or_default().to_ascii_lowercase();
+    match ext.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "json" | "map" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "eot" => "application/vnd.ms-fontobject",
+        "txt" => "text/plain; charset=utf-8",
+        "xml" => "application/xml; charset=utf-8",
+        "pdf" => "application/pdf",
+        "wasm" => "application/wasm",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Insert content-type and cache-control headers for a static file.
+///
+/// `max_age == 0` (the TS default) serves `no-cache`; a positive value sends
+/// `public, max-age=N`.
 pub(crate) fn insert_static_headers(headers: &mut HeaderMap, file: &Path, max_age: u64) {
-    let mime = mime_guess::from_path(file).first_or_octet_stream();
-    if let Ok(value) = HeaderValue::from_str(mime.as_ref()) {
+    if let Ok(value) = HeaderValue::from_str(content_type_for(file)) {
         headers.insert(http::header::CONTENT_TYPE, value);
     }
-    if max_age > 0
-        && let Ok(value) = HeaderValue::from_str(&format!("public, max-age={max_age}"))
-    {
+    let cache_control =
+        if max_age > 0 { format!("public, max-age={max_age}") } else { "no-cache".to_owned() };
+    if let Ok(value) = HeaderValue::from_str(&cache_control) {
         headers.insert(http::header::CACHE_CONTROL, value);
     }
 }
@@ -631,7 +802,7 @@ where
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
-    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, BoxError>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         if self.done {
             return Poll::Ready(None);
         }
@@ -661,13 +832,175 @@ where
     }
 }
 
-/// Stream an upstream body with both a maximum size and per-frame idle timeout.
+/// Stream an upstream response body with only the per-frame idle timeout.
 ///
-/// The idle timer resets after every frame; if no frame arrives in time the
-/// stream yields an error and terminates.
+/// The response body is not size-bounded at the proxy boundary (the TS
+/// baseline streams upstream bodies through without a 100 MB cap); the idle
+/// timer resets after every frame and terminates the stream if no frame
+/// arrives in time. Request bodies keep their own `Limited` bound at the
+/// outbound call site.
 #[must_use]
-pub(crate) fn bounded_idle_body(incoming: Incoming, max_bytes: usize, idle: Duration) -> RespBody {
-    IdleBody::new(Limited::new(incoming, max_bytes), idle).boxed()
+pub(crate) fn bounded_idle_body(incoming: Incoming, idle: Duration) -> RespBody {
+    IdleBody::new(incoming, idle).boxed()
+}
+
+/// Response content-types worth compressing at the proxy boundary, aligned
+/// with the TS `COMPRESSIBLE_RESPONSE_TYPES`.
+const COMPRESSIBLE_RESPONSE_TYPES: &[&str] = &[
+    "text/",
+    "application/json",
+    "application/javascript",
+    "application/xml",
+    "application/xhtml+xml",
+    "application/rss+xml",
+    "application/atom+xml",
+    "application/manifest+json",
+    "image/svg+xml",
+];
+
+/// Bodies smaller than this are passed through uncompressed.
+const MIN_COMPRESSION_BYTES: u64 = 1024;
+
+/// Whether the client accepts gzip, honoring `q` values: `gzip;q=0` is an
+/// explicit refusal, and a wildcard only counts when gzip was not named
+/// directly.
+#[must_use]
+pub(crate) fn accepts_gzip(header: Option<&str>) -> bool {
+    let Some(header) = header else {
+        return false;
+    };
+    let mut wildcard_quality: Option<f64> = None;
+    for raw_part in header.split(',') {
+        let mut parts = raw_part.trim().split(';');
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        if name != "gzip" && name != "*" && name != "*/*" {
+            continue;
+        }
+        let mut quality = 1.0;
+        for parameter in parts {
+            let parameter = parameter.trim();
+            if let Some(value) = parameter
+                .strip_prefix("q=")
+                .or_else(|| parameter.strip_prefix("Q="))
+                .and_then(|value| value.trim().parse::<f64>().ok())
+            {
+                quality = value;
+            }
+        }
+        if name == "gzip" {
+            return quality.is_finite() && quality > 0.0;
+        }
+        wildcard_quality = Some(quality);
+    }
+    wildcard_quality.is_some_and(|quality| quality.is_finite() && quality > 0.0)
+}
+
+fn add_vary_accept_encoding(headers: &mut HeaderMap) {
+    let has_accept_encoding =
+        headers.get(http::header::VARY).and_then(|value| value.to_str().ok()).is_some_and(|vary| {
+            vary.split(',').any(|item| item.trim().eq_ignore_ascii_case("accept-encoding"))
+        });
+    if has_accept_encoding {
+        return;
+    }
+    match headers.get(http::header::VARY) {
+        Some(existing) => {
+            let mut value = existing.to_str().unwrap_or_default().to_owned();
+            value.push_str(", Accept-Encoding");
+            if let Ok(value) = HeaderValue::from_str(&value) {
+                headers.insert(http::header::VARY, value);
+            }
+        }
+        None => {
+            headers.insert(http::header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        }
+    }
+}
+
+fn gzip_bytes(input: &[u8]) -> Result<Bytes> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(input)?;
+    Ok(Bytes::from(encoder.finish()?))
+}
+
+/// Compress an upstream response at the proxy boundary when the app did not,
+/// aligned with the TS `compressResponseForClient`.
+///
+/// Exemptions: HEAD, 204/206/304, an already encoded response, `no-transform`
+/// cache control, Range requests, non-gzip clients, event streams,
+/// non-compressible types, and bodies whose declared length is below
+/// [`MIN_COMPRESSION_BYTES`]. The original `Content-Length`/`MD5`/`Digest`/
+/// `Accept-Ranges`/`ETag` describe the untransformed representation and are
+/// dropped after compression.
+///
+/// This is the reliable buffered implementation: the body is collected,
+/// gzipped, and returned as a single frame rather than piped chunk by chunk.
+pub(crate) async fn compress_response(
+    request_method: &http::Method,
+    request_headers: &HeaderMap,
+    mut response: Response<RespBody>,
+) -> Result<Response<RespBody>> {
+    let status = response.status();
+    let headers = response.headers();
+    let content_type = headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let content_base = content_type.split(';').next().unwrap_or_default().trim();
+    let declared_length = headers
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    let cache_control = headers
+        .get(http::header::CACHE_CONTROL)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    let applies = *request_method != http::Method::HEAD
+        && status != StatusCode::NO_CONTENT
+        && status != StatusCode::PARTIAL_CONTENT
+        && status != StatusCode::NOT_MODIFIED
+        && !headers.contains_key(http::header::CONTENT_ENCODING)
+        && !cache_control.contains("no-transform")
+        && !request_headers.contains_key(http::header::RANGE)
+        && accepts_gzip(
+            request_headers
+                .get(http::header::ACCEPT_ENCODING)
+                .and_then(|value| value.to_str().ok()),
+        )
+        && content_base != "text/event-stream"
+        && COMPRESSIBLE_RESPONSE_TYPES.iter().any(|prefix| content_type.starts_with(*prefix))
+        && declared_length.is_none_or(|length| length >= MIN_COMPRESSION_BYTES);
+
+    if !applies {
+        return Ok(response);
+    }
+
+    let collected = response
+        .body_mut()
+        .collect()
+        .await
+        .map_err(|error| anyhow::anyhow!("collect upstream body: {error}"))?;
+    let compressed = gzip_bytes(&collected.to_bytes())?;
+    let headers = response.headers_mut();
+    headers.insert(http::header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    add_vary_accept_encoding(headers);
+    for doomed in [
+        http::header::CONTENT_LENGTH,
+        HeaderName::from_static("content-md5"),
+        HeaderName::from_static("content-digest"),
+        http::header::ACCEPT_RANGES,
+        http::header::ETAG,
+    ] {
+        headers.remove(doomed);
+    }
+    *response.body_mut() = full_body(compressed);
+    Ok(response)
 }
 
 pub(crate) trait AsyncReadWrite:
@@ -740,6 +1073,87 @@ pub(crate) async fn connect_upstream(
     Ok(TokioIo::new(Box::new(tls_stream) as Box<dyn AsyncReadWrite>))
 }
 
+/// Build a TS-compatible SSE log tail response: initial last `tail_lines`
+/// lines, then appended contents, with `: connected` / `: ping` comments.
+pub(crate) fn sse_log_response(log_path: PathBuf, tail_lines: usize) -> Response<RespBody> {
+    use tokio::sync::mpsc;
+
+    let (tx, rx) = mpsc::channel::<String>(128);
+    tokio::spawn(async move {
+        let send_line = |line: &str| {
+            let cleaned = line.replace('\r', "");
+            format!("data: {cleaned}\n\n")
+        };
+        if tx.send(": connected\n\n".to_owned()).await.is_err() {
+            return;
+        }
+        let mut offset = 0u64;
+        let mut sent_initial = false;
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+        heartbeat.tick().await;
+        loop {
+            if !sent_initial {
+                if let Ok(content) = tokio::fs::read(&log_path).await {
+                    offset = u64::try_from(content.len()).unwrap_or(0);
+                    let text = String::from_utf8_lossy(&content);
+                    let all: Vec<&str> = text.lines().collect();
+                    let start = all.len().saturating_sub(tail_lines);
+                    for line in &all[start..] {
+                        if tx.send(send_line(line)).await.is_err() {
+                            return;
+                        }
+                    }
+                    sent_initial = true;
+                }
+            } else if let Ok(metadata) = tokio::fs::metadata(&log_path).await {
+                let len = metadata.len();
+                if len < offset {
+                    offset = 0;
+                }
+                if len > offset
+                    && let Ok(mut file) = tokio::fs::File::open(&log_path).await
+                {
+                    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+                    if file.seek(std::io::SeekFrom::Start(offset)).await.is_ok() {
+                        let mut chunk = Vec::new();
+                        if file.read_to_end(&mut chunk).await.is_ok() {
+                            offset = len;
+                            let text = String::from_utf8_lossy(&chunk);
+                            for line in text.lines() {
+                                if tx.send(send_line(line)).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_millis(250)) => {}
+                _ = heartbeat.tick() => {
+                    if tx.send(": ping\n\n".to_owned()).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+
+    let stream =
+        ReceiverStream::new(rx).map(|chunk| Ok::<_, BoxError>(Frame::data(Bytes::from(chunk))));
+    let body = StreamBody::new(stream).boxed();
+    let mut response = Response::new(body);
+    response.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    response
+        .headers_mut()
+        .insert(http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(http::header::CONNECTION, HeaderValue::from_static("keep-alive"));
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -774,9 +1188,10 @@ mod tests {
             headers.remove(name);
         }
         let peer: SocketAddr = "203.0.113.7:5555".parse().expect("addr");
-        insert_forwarded_headers(&mut headers, "public.test", peer, true);
+        insert_forwarded_headers(&mut headers, "public.test", peer);
         assert_eq!(headers["x-forwarded-for"], "203.0.113.7");
         assert_eq!(headers["x-real-ip"], "203.0.113.7");
+        // X-Forwarded-Proto is always `https` on the edge, matching the TS baseline.
         assert_eq!(headers["x-forwarded-proto"], "https");
         assert_eq!(headers["x-forwarded-host"], "public.test");
     }
@@ -808,6 +1223,7 @@ mod tests {
     fn hop_by_hop_header_helper_covers_standard_headers() {
         for name in [
             "connection",
+            "proxy-connection",
             "proxy-authenticate",
             "proxy-authorization",
             "te",
@@ -821,6 +1237,35 @@ mod tests {
         }
         assert!(!is_hop_by_hop(&http::header::HOST));
         assert!(!is_hop_by_hop(&http::header::CONTENT_TYPE));
+    }
+
+    #[test]
+    fn ws_outbound_keeps_upgrade_directive_and_handshake_parameters() {
+        // The transparent upgrade must reach the upstream: Connection/Upgrade
+        // and every Sec-WebSocket-* header survive the hop-by-hop filter, while
+        // proxy-connection/keep-alive/te/trailer/proxy-authorization are dropped.
+        for name in [
+            "connection",
+            "upgrade",
+            "sec-websocket-key",
+            "sec-websocket-version",
+            "sec-websocket-extensions",
+        ] {
+            let header = HeaderName::from_bytes(name.as_bytes()).expect("header");
+            assert!(is_ws_upgrade_header(&header), "passthrough: {name}");
+        }
+        for name in [
+            "proxy-connection",
+            "keep-alive",
+            "te",
+            "trailer",
+            "proxy-authorization",
+            "proxy-authenticate",
+        ] {
+            let header = HeaderName::from_bytes(name.as_bytes()).expect("header");
+            assert!(!is_ws_upgrade_header(&header), "filtered: {name}");
+            assert!(is_hop_by_hop(&header), "hop-by-hop: {name}");
+        }
     }
 
     #[test]
@@ -950,8 +1395,15 @@ mod tests {
             flat: true,
         });
         assert_eq!(gateway, vec![PathBuf::from("about.html"), PathBuf::from("index.html")]);
-        assert_eq!(safe_static_relative("/a/../b"), None);
+        // `..` segments normalize against a leading root (clamped away), not
+        // rejected outright; only NUL/controls/backslash and malformed encoding
+        // are unsafe. A bundler chunk name containing `..` is a valid asset.
+        assert_eq!(safe_static_relative("/a/../b"), Some(PathBuf::from("b")));
+        assert_eq!(safe_static_relative("/../a"), Some(PathBuf::from("a")));
         assert_eq!(safe_static_relative("/a//b/./c"), Some(PathBuf::from("a/b/c")));
+        assert_eq!(safe_static_relative("/_...grid_.js"), Some(PathBuf::from("_...grid_.js")));
+        assert_eq!(safe_static_relative("/a/%2e%2e/b"), Some(PathBuf::from("b")));
+        assert_eq!(safe_static_relative("/a%5Cb"), None);
     }
 
     #[tokio::test]
@@ -967,12 +1419,12 @@ mod tests {
             fn poll_frame(
                 mut self: Pin<&mut Self>,
                 _cx: &mut TaskContext<'_>,
-            ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, BoxError>>> {
+            ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
                 if self.sent_first {
                     Poll::Pending
                 } else {
                     self.sent_first = true;
-                    Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::from_static(b"ok")))))
+                    Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"ok")))))
                 }
             }
         }
@@ -986,5 +1438,197 @@ mod tests {
         assert!(second.is_err(), "stalled stream must yield an idle timeout error");
         assert!(started.elapsed() >= Duration::from_millis(15));
         assert!(body.frame().await.is_none(), "body terminates after timeout");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn relay_tunnel_stays_open_across_long_idle_gaps() {
+        let (client_side, mut server_side) = tokio::io::duplex(64);
+        let (mut reader, client_writer) = tokio::io::split(client_side);
+        // Keep the client write half alive until the server writes its payload.
+        let server = async {
+            tokio::time::sleep(Duration::from_secs(301)).await;
+            server_side.write_all(b"late").await.expect("write");
+            drop(server_side);
+        };
+        let mut sink = Vec::new();
+        let (result, ()) = tokio::join!(relay_tunnel(&mut reader, &mut sink), server);
+        result.expect("relay");
+        assert_eq!(sink, b"late");
+        drop(client_writer);
+    }
+
+    #[tokio::test]
+    async fn sse_log_response_sets_headers_and_streams_initial_tail() {
+        use http_body_util::BodyExt as _;
+        let dir = TempDir::new().expect("tmp");
+        let log = dir.path().join("site.log");
+        std::fs::write(&log, "one\r\ntwo\nthree\n").expect("log");
+        let mut response = sse_log_response(log, 2);
+        assert_eq!(
+            response.headers()[http::header::CONTENT_TYPE],
+            "text/event-stream; charset=utf-8"
+        );
+        assert_eq!(response.headers()[http::header::CACHE_CONTROL], "no-store");
+        let mut text = String::new();
+        for _ in 0..3 {
+            let frame = tokio::time::timeout(Duration::from_secs(2), response.body_mut().frame())
+                .await
+                .expect("frame timeout")
+                .expect("frame")
+                .expect("data");
+            text.push_str(&String::from_utf8_lossy(frame.data_ref().expect("bytes")));
+        }
+        assert!(text.contains(": connected\n\n"), "{text}");
+        assert!(text.contains("data: two\n\n"), "{text}");
+        assert!(text.contains("data: three\n\n"), "{text}");
+        assert!(!text.contains("data: one\n\n"), "{text}");
+    }
+
+    #[test]
+    fn host_pattern_exact_and_longest_suffix_wildcard_match() {
+        assert!(host_pattern_matches("api.example.com", "api.example.com"));
+        assert!(host_pattern_matches("API.Example.COM", "api.example.com"));
+        assert!(matches_wildcard("a.example.com", "*.example.com"));
+        assert!(matches_wildcard("a.b.example.com", "*.example.com"));
+        // Bare apex does not match a wildcard.
+        assert!(!matches_wildcard("example.com", "*.example.com"));
+        assert!(!matches_wildcard("notexample.com", "*.example.com"));
+        // Longer (more specific) suffix wins over a broader one.
+        assert!(matches_wildcard("deep.a.example.com", "*.a.example.com"));
+        assert!(!matches_wildcard("other.test", "*.example.com"));
+    }
+
+    #[test]
+    fn html_and_js_string_escaping_neutralize_special_characters() {
+        let nasty = "<script>alert(1)</script>&\"'";
+        let html = escape_html(nasty);
+        assert!(!html.contains('<') || html.contains("&lt;"));
+        assert!(html.contains("&lt;script&gt;"));
+        assert!(html.contains("&amp;"));
+        assert!(html.contains("&quot;"));
+        assert!(html.contains("&#39;"));
+
+        let js = escape_js_string("x</script>\n\"'\t\\");
+        assert!(!js.contains("</script"));
+        assert!(js.contains("\\n"));
+        assert!(js.contains("\\\""));
+        assert!(js.contains("\\t"));
+        assert!(js.contains("\\\\"));
+        // Newline inside an HTML-delimited script block must be escaped.
+        assert!(!escape_js_string("line1\nline2").contains('\n'));
+    }
+
+    #[test]
+    fn clean_url_location_keeps_mount_and_query() {
+        assert_eq!(clean_url_location("", "index.html", None), "/");
+        assert_eq!(clean_url_location("/app", "about.html", Some("x=1")), "/app/about?x=1");
+        assert_eq!(clean_url_location("/app/", "docs/index.html", None), "/app/docs/");
+        assert_eq!(clean_url_location("/", "page/index.HTML", None), "/page/");
+        assert_eq!(clean_url_location("/", "FILE.HTML", None), "/FILE");
+        assert_eq!(clean_url_location("/", "assets/app.js", None), "/assets/app.js");
+    }
+
+    #[test]
+    fn accepts_gzip_parses_quality_and_wildcard() {
+        assert!(accepts_gzip(Some("gzip")));
+        assert!(accepts_gzip(Some("gzip, deflate")));
+        assert!(accepts_gzip(Some("*/*")));
+        assert!(accepts_gzip(Some("deflate, *;q=0.8")));
+        assert!(!accepts_gzip(Some("gzip;q=0")));
+        assert!(!accepts_gzip(Some("deflate")));
+        assert!(!accepts_gzip(None));
+        assert!(!accepts_gzip(Some("*;q=0")));
+    }
+
+    #[tokio::test]
+    async fn compress_response_gzips_text_and_strips_invalidation_headers() {
+        let payload = "hello rpx ".repeat(200);
+        let mut response = Response::new(full_body(Bytes::from(payload.clone())));
+        response.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        response.headers_mut().insert(
+            http::header::CONTENT_LENGTH,
+            HeaderValue::from_str(&payload.len().to_string()).expect("content-length"),
+        );
+        response.headers_mut().insert(http::header::ETAG, HeaderValue::from_static("\"abc\""));
+        let mut request_headers = HeaderMap::new();
+        request_headers.insert(http::header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+
+        let mut compressed = compress_response(&http::Method::GET, &request_headers, response)
+            .await
+            .expect("compress");
+        assert_eq!(compressed.headers()[http::header::CONTENT_ENCODING], "gzip");
+        assert!(!compressed.headers().contains_key(http::header::CONTENT_LENGTH));
+        assert!(!compressed.headers().contains_key(http::header::ETAG));
+        assert!(compressed.headers().contains_key(http::header::VARY));
+
+        let body = compressed.body_mut().collect().await.expect("body").to_bytes();
+        let decoder = flate2::read::GzDecoder::new(&body[..]);
+        let restored = std::io::read_to_string(decoder).expect("decode");
+        assert_eq!(restored, payload);
+    }
+
+    #[tokio::test]
+    async fn compress_response_skips_head_range_sse_and_already_encoded() {
+        let make_response = |content_type: &str, encoding: Option<&str>| {
+            let mut response = Response::new(full_body(Bytes::from("x".repeat(2000))));
+            response.headers_mut().insert(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_str(content_type).expect("ct"),
+            );
+            if let Some(encoding) = encoding {
+                response.headers_mut().insert(
+                    http::header::CONTENT_ENCODING,
+                    HeaderValue::from_str(encoding).expect("ce"),
+                );
+            }
+            response
+        };
+        let mut request_headers = HeaderMap::new();
+        request_headers.insert(http::header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+
+        // HEAD requests are never compressed.
+        let head = compress_response(
+            &http::Method::HEAD,
+            &request_headers,
+            make_response("text/plain", None),
+        )
+        .await
+        .expect("head");
+        assert!(!head.headers().contains_key(http::header::CONTENT_ENCODING));
+
+        // Range responses are passed through byte-for-byte.
+        request_headers.insert(http::header::RANGE, HeaderValue::from_static("bytes=0-99"));
+        let ranged = compress_response(
+            &http::Method::GET,
+            &request_headers,
+            make_response("text/plain", None),
+        )
+        .await
+        .expect("range");
+        assert!(!ranged.headers().contains_key(http::header::CONTENT_ENCODING));
+        request_headers.remove(http::header::RANGE);
+
+        // Event streams keep their small frames.
+        let sse = compress_response(
+            &http::Method::GET,
+            &request_headers,
+            make_response("text/event-stream", None),
+        )
+        .await
+        .expect("sse");
+        assert!(!sse.headers().contains_key(http::header::CONTENT_ENCODING));
+
+        // Already encoded responses are untouched.
+        let encoded = compress_response(
+            &http::Method::GET,
+            &request_headers,
+            make_response("text/plain", Some("br")),
+        )
+        .await
+        .expect("encoded");
+        assert_eq!(encoded.headers()[http::header::CONTENT_ENCODING], "br");
     }
 }

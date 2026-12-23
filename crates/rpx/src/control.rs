@@ -8,7 +8,6 @@ use rpx_core::state::{
     ControlAction, ControlRequest, ControlResult, DaemonState, EphemeralDefinition,
     ProcessResourceTarget, control_dir, control_path, daemon_state_path,
 };
-use rpx_storage::state::write_json_atomic;
 use serde::Serialize;
 
 /// Generate a random 32-char hex request id.
@@ -81,10 +80,60 @@ pub(crate) fn read_daemon_state(rpx_dir: &Path) -> Option<DaemonState> {
 ///
 /// Returns an error when the file cannot be written.
 pub(crate) fn write_control_request(rpx_dir: &Path, request: &ControlRequest) -> Result<()> {
-    let path = control_path(rpx_dir, &request.request_id, "request")
+    use std::io::Write;
+    let control_dir = control_dir(rpx_dir);
+    std::fs::create_dir_all(&control_dir)?;
+    let request_path = control_path(rpx_dir, &request.request_id, "request")
         .context("resolve control request path")?;
-    write_json_atomic(&path, request).context("write control request")?;
-    Ok(())
+
+    // Match the TS baseline `createJsonFile` O_EXCL + hardlink semantics: the
+    // request is published atomically and never overwritten, so two concurrent
+    // clients cannot truncate each other's in-flight control action.
+    let body = serde_json::to_string_pretty(request)?;
+    let temp_path =
+        control_dir.join(format!("{}.request.tmp-{}", request.request_id, std::process::id()));
+    {
+        let mut temp = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .context("create control request temp file")?;
+        temp.write_all(body.as_bytes())?;
+        temp.write_all(b"\n")?;
+        temp.sync_all()?;
+    }
+    match std::fs::hard_link(&temp_path, &request_path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&temp_path);
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&temp_path);
+            reconcile_existing_request(&request_path, request)
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp_path);
+            Err(error).context("publish control request file")
+        }
+    }
+}
+
+/// Reconcile a pre-existing request slot: an identical request is a replay
+/// (accepted), a different definition occupying the same id is a collision.
+fn reconcile_existing_request(path: &Path, request: &ControlRequest) -> Result<()> {
+    let raw = std::fs::read_to_string(path).context("read existing control request")?;
+    let existing: ControlRequest =
+        serde_json::from_str(&raw).context("parse existing control request")?;
+    let identical = existing.request_id == request.request_id
+        && existing.daemon_instance_id == request.daemon_instance_id
+        && existing.action == request.action
+        && existing.uid == request.uid
+        && existing.generation == request.generation;
+    if identical {
+        Ok(())
+    } else {
+        bail!("control request {} already exists with a different definition", request.request_id)
+    }
 }
 
 /// Wait for `control.d/<id>.result.json` matching the request.
@@ -262,6 +311,40 @@ mod tests {
         cleanup_control_files(dir.path(), "req_a");
         assert!(!control_dir(dir.path()).join("req_a.request.json").exists());
         assert!(control_dir(dir.path()).join("req_b.request.json").exists());
+    }
+
+    #[test]
+    fn request_file_is_exclusive_replay_same_and_reject_collision() {
+        let dir = TempDir::new().expect("tempdir");
+        let req = request("req_exclusive", "start");
+        write_control_request(dir.path(), &req).expect("first write");
+        // An identical replay over an existing slot is accepted.
+        write_control_request(dir.path(), &req).expect("replay");
+        // A different definition occupying the same request id is a collision.
+        let mut colliding = req.clone();
+        colliding.action = ControlAction::Stop;
+        let error = write_control_request(dir.path(), &colliding).expect_err("collision");
+        assert!(error.to_string().contains("already exists"));
+    }
+
+    #[test]
+    fn concurrent_distinct_requests_both_publish() {
+        let dir = TempDir::new().expect("tempdir");
+        let handles: Vec<_> = (0..4)
+            .map(|index| {
+                let dir_path = dir.path().to_owned();
+                std::thread::spawn(move || {
+                    let mut req = request("req_concurrent", "start");
+                    req.request_id = format!("req-concurrent-{index}");
+                    write_control_request(&dir_path, &req).expect("concurrent write");
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("join");
+        }
+        let pending = pending_request_files(dir.path());
+        assert_eq!(pending.len(), 4);
     }
 
     #[tokio::test]

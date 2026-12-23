@@ -16,16 +16,19 @@ use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use rpx_core::registry::{PersistentServiceRecord, RedirectConfig, StaticConfig};
+use serde_json::json;
 
 // Re-exported for modules (e.g. the daemon) that still refer to the proxy
 // module surface; the definitions themselves live in `crate::http_util`.
 use crate::http_util::{
     RedirectMode, UpstreamConnector, auth_challenge, bounded_idle_body, check_basic_auth,
-    connect_timeout, has_hidden_static_segment, host_header, insert_forwarded_headers,
+    clean_url_location, compress_response, connect_timeout, escape_html, escape_js_string,
+    has_hidden_static_segment, host_header, host_pattern_matches, insert_forwarded_headers,
     insert_static_headers, is_forwarded_address_header, is_hop_by_hop, is_websocket_upgrade,
-    is_ws_special_header, max_body_size, parse_upstream_origin, proxy_static_candidates,
-    redirect_parts, relay_tunnel, request_timeout, response_body_idle_timeout,
-    safe_static_relative, static_base_dir, tls_handshake_timeout, upstream_candidates,
+    is_ws_special_header, is_ws_upgrade_header, max_body_size, parse_upstream_origin,
+    proxy_static_candidates, redirect_parts, relay_tunnel, request_timeout,
+    response_body_idle_timeout, safe_static_relative, sse_log_response, static_base_dir,
+    tls_handshake_timeout, upstream_candidates,
 };
 pub(crate) use crate::http_util::{
     RespBody, full_body, html_response, json_response, text_response,
@@ -164,6 +167,15 @@ async fn dispatch(
     match handle_request(request, ctx, mode, peer, is_https).await {
         Ok(response) => response,
         Err(error) => {
+            if let Some(limit) = error.downcast_ref::<crate::runtime::AutoStartLimitReached>() {
+                ctx.runtime.log(format!("proxy auto-start refused from {peer}: {limit}"));
+                let mut response =
+                    text_response(StatusCode::SERVICE_UNAVAILABLE, format!("{limit}\n"));
+                response
+                    .headers_mut()
+                    .insert(http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                return response;
+            }
             ctx.runtime.log(format!("proxy error from {peer}: {error}"));
             text_response(StatusCode::BAD_GATEWAY, format!("rpx proxy error: {error}\n"))
         }
@@ -210,13 +222,9 @@ async fn handle_request(
     // Dashboard panel on proxied hosts.
     let dashboard = ctx.runtime.machine_config().dashboard;
     if let rpx_core::machine_config::DashboardConfig::Enabled(options) = dashboard
-        && request.uri().path().starts_with(&options.site_path)
+        && let Some(response) = site_panel_response(&request, ctx, record, &records, &options).await
     {
-        let path = request.uri().path();
-        if path == format!("{}/api.json", options.site_path) {
-            return Ok(dashboard_json_response(&ctx.runtime, record, &records).await);
-        }
-        return Ok(dashboard_response(&ctx.runtime, record, &records).await);
+        return Ok(response);
     }
 
     if let Some(auth) = &record.auth
@@ -243,6 +251,21 @@ async fn handle_request(
         return proxy_websocket(&mut request, ctx, record, port, peer, is_https).await;
     }
 
+    // Proxy-side cleanUrls: strip `.html` and 301 to the extensionless URL,
+    // keeping the mount prefix and the query string (TS `createProxyFetchHandler`).
+    if record.clean_urls.unwrap_or(false)
+        && let Some(clean_path) = request.uri().path().strip_suffix(".html")
+    {
+        let query = request.uri().query().map(|query| format!("?{query}")).unwrap_or_default();
+        let mut response = Response::new(full_body(Bytes::new()));
+        *response.status_mut() = StatusCode::MOVED_PERMANENTLY;
+        response.headers_mut().insert(
+            http::header::LOCATION,
+            HeaderValue::from_str(&format!("{clean_path}{query}")).context("clean-url location")?,
+        );
+        return Ok(response);
+    }
+
     if let Some(content_length) = request
         .headers()
         .get(http::header::CONTENT_LENGTH)
@@ -259,38 +282,126 @@ async fn handle_request(
     proxy_http(request, ctx, record, port, peer, is_https).await
 }
 
+fn path_matches(record: &PersistentServiceRecord, request_path: &str) -> bool {
+    let Some(prefix) = record.path.as_deref().filter(|prefix| *prefix != "/" && !prefix.is_empty())
+    else {
+        return true;
+    };
+    request_path == prefix || request_path.starts_with(&format!("{prefix}/"))
+}
+
+fn pick_path<'b>(
+    mut candidates: Vec<&'b PersistentServiceRecord>,
+    request_path: &str,
+) -> Option<&'b PersistentServiceRecord> {
+    candidates.sort_by_key(|record| std::cmp::Reverse(record.path.as_deref().unwrap_or("/").len()));
+    candidates.into_iter().find(|record| path_matches(record, request_path))
+}
+
+/// Handle the per-site dashboard panel prefixed at `dashboard.sitePath`.
+/// Returns `None` when the request does not target the panel so normal routing
+/// (auth, static, proxy) continues.
+async fn site_panel_response(
+    request: &Request<Incoming>,
+    ctx: &Arc<ProxyContext>,
+    record: &PersistentServiceRecord,
+    records: &[PersistentServiceRecord],
+    options: &rpx_core::machine_config::DashboardOptions,
+) -> Option<Response<RespBody>> {
+    let site_path = options.site_path.as_str();
+    let path = request.uri().path();
+
+    // Absorb the browser's conventional favicon request for the panel so it
+    // never falls through to (and wakes) a sleeping proxied site. Only when
+    // the image request's same-page referrer lives under this dashboard
+    // prefix; other `/favicon.ico` requests are proxied normally.
+    if request.method() == http::Method::GET
+        && path == "/favicon.ico"
+        && request.headers().get("sec-fetch-dest").and_then(|value| value.to_str().ok())
+            == Some("image")
+        && request
+            .headers()
+            .get(http::header::REFERER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(referer_path)
+            .is_some_and(|referer| {
+                referer == site_path || referer.starts_with(&format!("{site_path}/"))
+            })
+    {
+        let mut response = Response::new(full_body(Bytes::new()));
+        *response.status_mut() = StatusCode::NO_CONTENT;
+        response
+            .headers_mut()
+            .insert(http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return Some(response);
+    }
+
+    if path != site_path && !path.starts_with(&format!("{site_path}/")) {
+        return None;
+    }
+    let rest = if path == site_path { "/" } else { &path[site_path.len()..] };
+    let response = match rest {
+        "/api.json" => dashboard_json_response(&ctx.runtime, record, records).await,
+        "/status.json" if request.method() == http::Method::GET => {
+            site_status_json_response(&ctx.runtime, record, records).await
+        }
+        "/resources.json" if request.method() == http::Method::GET => {
+            site_resources_response(&ctx.runtime, &record.uid).await
+        }
+        "/deps" => json_panel(
+            StatusCode::METHOD_NOT_ALLOWED,
+            &json!({"error": "dependency editing unavailable in this mode"}),
+        ),
+        "/log" if request.method() == http::Method::GET => {
+            if record.kind == rpx_core::registry::RecordKind::Static {
+                text_response(StatusCode::NOT_FOUND, "this service has no log\n".to_owned())
+            } else {
+                let tail_lines = options.tail_lines as usize;
+                let log_path =
+                    ctx.runtime.rpx_dir.join("sites").join(format!("{}.log", record.uid));
+                sse_log_response(log_path, tail_lines)
+            }
+        }
+        rest if rest.starts_with("/action/") => {
+            let verb = &rest["/action/".len()..];
+            site_action_response(request, &ctx.runtime, record, verb).await
+        }
+        "/" => dashboard_response(&ctx.runtime, record, records).await,
+        _ => json_panel(StatusCode::NOT_FOUND, &json!({"error": "not found"})),
+    };
+    Some(response)
+}
+
 fn select_host_record<'a>(
     records: &'a [PersistentServiceRecord],
     host: &str,
     request_path: &str,
 ) -> Option<&'a PersistentServiceRecord> {
     let host = host.split(':').next().unwrap_or(host).trim_end_matches('.').to_ascii_lowercase();
-    let mut candidates: Vec<&PersistentServiceRecord> = records
+
+    // Exact host match wins over any wildcard, mirroring the TS `matchHost`
+    // semantics (exact first, then the most-specific suffix wildcard).
+    let exact: Vec<&PersistentServiceRecord> = records
+        .iter()
+        .filter(|record| {
+            record.to.as_deref().is_some_and(|candidate| candidate.eq_ignore_ascii_case(&host))
+        })
+        .collect();
+    if let Some(found) = pick_path(exact, request_path) {
+        return Some(found);
+    }
+
+    let mut wildcard: Vec<&PersistentServiceRecord> = records
         .iter()
         .filter(|record| {
             record.to.as_deref().is_some_and(|candidate| {
-                candidate.trim_end_matches('.').eq_ignore_ascii_case(&host)
+                !candidate.eq_ignore_ascii_case(&host) && host_pattern_matches(candidate, &host)
             })
         })
         .collect();
-    candidates.sort_by_key(|record| std::cmp::Reverse(record.path.as_deref().unwrap_or("/").len()));
-    candidates
-        .into_iter()
-        .find(|record| {
-            let Some(prefix) =
-                record.path.as_deref().filter(|prefix| *prefix != "/" && !prefix.is_empty())
-            else {
-                return true;
-            };
-            request_path == prefix || request_path.starts_with(&format!("{prefix}/"))
-        })
-        .or_else(|| {
-            records.iter().find(|record| {
-                record.to.as_deref().is_some_and(|candidate| {
-                    candidate.trim_end_matches('.').eq_ignore_ascii_case(&host)
-                })
-            })
-        })
+    wildcard
+        .sort_by_key(|record| std::cmp::Reverse(record.to.as_deref().unwrap_or_default().len()));
+    pick_path(wildcard, request_path)
 }
 
 fn request_host(request: &Request<Incoming>) -> String {
@@ -309,7 +420,7 @@ async fn proxy_http(
     record: &PersistentServiceRecord,
     default_port: u16,
     peer: SocketAddr,
-    is_https: bool,
+    _is_https: bool,
 ) -> Result<Response<RespBody>> {
     let upstream = choose_upstream(record, default_port, request.uri().path(), &ctx.runtime);
     let target_path = rewritten_path(record, &upstream, request.uri().path());
@@ -318,20 +429,19 @@ async fn proxy_http(
     let (scheme, host, port) = parse_upstream_origin(&upstream.origin)?;
 
     let connector = Arc::clone(&ctx.connector);
-    let io = match tokio::time::timeout(
-        connect_timeout(),
-        connector.connect(host.clone(), port, scheme == "https", host.clone()),
-    )
-    .await
-    {
-        Ok(Ok(io)) => io,
-        Ok(Err(error)) => return Err(error),
-        Err(_) => {
-            return Ok(text_response(
-                StatusCode::GATEWAY_TIMEOUT,
-                "rpx: upstream connect timed out\n".to_owned(),
-            ));
-        }
+    let connect_fut = connector.connect(host.clone(), port, scheme == "https", host.clone());
+    let io = match connect_timeout() {
+        Some(duration) => match tokio::time::timeout(duration, connect_fut).await {
+            Ok(Ok(io)) => io,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                return Ok(text_response(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "rpx: upstream connect timed out\n".to_owned(),
+                ));
+            }
+        },
+        None => connect_fut.await?,
     };
     let (mut sender, connection) =
         client_http1::Builder::new().handshake(io).await.context("upstream handshake")?;
@@ -339,35 +449,47 @@ async fn proxy_http(
         let _ = connection.await;
     });
 
+    let change_origin = record.change_origin == Some(true);
     let (parts, incoming_body) = request.into_parts();
-    let mut builder = Request::builder().method(parts.method).uri(&path_and_query);
+    let request_method = parts.method.clone();
+    let request_headers = parts.headers.clone();
+    let mut builder = Request::builder().method(parts.method.clone()).uri(&path_and_query);
     {
         let headers = builder.headers_mut().context("build request headers")?;
         for (name, value) in &parts.headers {
             if is_hop_by_hop(name)
                 || name == http::header::HOST
                 || is_forwarded_address_header(name)
+                || (change_origin && name.as_str() == "origin")
             {
                 continue;
             }
             headers.append(name.clone(), value.clone());
         }
-        if record.change_origin == Some(true) {
+        // The Host header always names the upstream `host:port` (TS behavior),
+        // regardless of `changeOrigin`.
+        headers.insert(
+            http::header::HOST,
+            HeaderValue::from_str(&format!("{host}:{port}"))
+                .unwrap_or_else(|_| HeaderValue::from_static("localhost")),
+        );
+        if change_origin {
+            // `changeOrigin` rewrites Origin to the upstream origin and drops the
+            // client-supplied Origin; otherwise the client Origin is preserved.
             headers.insert(
-                http::header::HOST,
-                HeaderValue::from_str(&format!("{host}:{port}"))
-                    .unwrap_or_else(|_| HeaderValue::from_static("localhost")),
+                http::header::ORIGIN,
+                HeaderValue::from_str(&format!("http://{host}:{port}"))
+                    .unwrap_or_else(|_| HeaderValue::from_static("http://localhost")),
             );
-        } else if let Some(host_value) = parts.headers.get(http::header::HOST) {
-            headers.insert(http::header::HOST, host_value.clone());
         }
-        insert_forwarded_headers(headers, &host_header(&parts.headers), peer, is_https);
+        insert_forwarded_headers(headers, &host_header(&parts.headers), peer);
     }
     let limited_request = Limited::new(incoming_body, max_body_size());
     let outbound = builder.body(limited_request).context("build upstream request")?;
 
-    let response =
-        match tokio::time::timeout(request_timeout(), sender.send_request(outbound)).await {
+    let response = match request_timeout() {
+        Some(duration) => match tokio::time::timeout(duration, sender.send_request(outbound)).await
+        {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => return Err(error).context("upstream request"),
             Err(_) => {
@@ -376,7 +498,9 @@ async fn proxy_http(
                     "rpx: upstream response timed out\n".to_owned(),
                 ));
             }
-        };
+        },
+        None => sender.send_request(outbound).await.context("upstream request")?,
+    };
 
     let (parts, incoming) = response.into_parts();
     let mut response_builder = Response::builder().status(parts.status);
@@ -387,10 +511,13 @@ async fn proxy_http(
             }
         }
     }
-    let body = bounded_idle_body(incoming, max_body_size(), response_body_idle_timeout());
-    Ok(response_builder.body(body).unwrap_or_else(|_| {
+    let body = bounded_idle_body(incoming, response_body_idle_timeout());
+    let response = response_builder.body(body).unwrap_or_else(|_| {
         text_response(StatusCode::BAD_GATEWAY, "invalid upstream response\n".to_owned())
-    }))
+    });
+    // Compress eligible text responses at the proxy boundary (TS
+    // `compressResponseForClient`); exemptions live in the helper.
+    compress_response(&request_method, &request_headers, response).await
 }
 
 async fn proxy_websocket(
@@ -399,7 +526,7 @@ async fn proxy_websocket(
     record: &PersistentServiceRecord,
     default_port: u16,
     peer: SocketAddr,
-    is_https: bool,
+    _is_https: bool,
 ) -> Result<Response<RespBody>> {
     let client_upgrade = hyper::upgrade::on(&mut *request);
     let upstream = choose_upstream(record, default_port, request.uri().path(), &ctx.runtime);
@@ -408,20 +535,19 @@ async fn proxy_websocket(
     let path_and_query = format!("{target_path}{query}");
     let (scheme, host, port) = parse_upstream_origin(&upstream.origin)?;
     let connector = Arc::clone(&ctx.connector);
-    let io = match tokio::time::timeout(
-        connect_timeout(),
-        connector.connect(host.clone(), port, scheme == "https", host.clone()),
-    )
-    .await
-    {
-        Ok(Ok(io)) => io,
-        Ok(Err(error)) => return Err(error),
-        Err(_) => {
-            return Ok(text_response(
-                StatusCode::GATEWAY_TIMEOUT,
-                "rpx: upstream connect timed out\n".to_owned(),
-            ));
-        }
+    let connect_fut = connector.connect(host.clone(), port, scheme == "https", host.clone());
+    let io = match connect_timeout() {
+        Some(duration) => match tokio::time::timeout(duration, connect_fut).await {
+            Ok(Ok(io)) => io,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                return Ok(text_response(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "rpx: upstream connect timed out\n".to_owned(),
+                ));
+            }
+        },
+        None => connect_fut.await?,
     };
     let (mut sender, connection) =
         client_http1::Builder::new().handshake(io).await.context("upstream ws handshake")?;
@@ -432,7 +558,13 @@ async fn proxy_websocket(
     {
         let headers = builder.headers_mut().context("build ws headers")?;
         for (name, value) in request.headers() {
-            if name == http::header::HOST || is_forwarded_address_header(name) {
+            // Drop hop-by-hop framing headers, but keep the transparent upgrade
+            // directive and the Sec-WebSocket-* handshake parameters so the
+            // upstream completes the WS upgrade.
+            if name == http::header::HOST
+                || is_forwarded_address_header(name)
+                || (is_hop_by_hop(name) && !is_ws_upgrade_header(name))
+            {
                 continue;
             }
             headers.append(name.clone(), value.clone());
@@ -442,11 +574,12 @@ async fn proxy_websocket(
             HeaderValue::from_str(&format!("{host}:{port}"))
                 .unwrap_or_else(|_| HeaderValue::from_static("localhost")),
         );
-        insert_forwarded_headers(headers, &request_host(request), peer, is_https);
+        insert_forwarded_headers(headers, &request_host(request), peer);
     }
     let outbound = builder.body(Full::<Bytes>::new(Bytes::new())).context("build ws request")?;
-    let mut response =
-        match tokio::time::timeout(request_timeout(), sender.send_request(outbound)).await {
+    let mut response = match request_timeout() {
+        Some(duration) => match tokio::time::timeout(duration, sender.send_request(outbound)).await
+        {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => return Err(error).context("upstream ws request"),
             Err(_) => {
@@ -455,7 +588,9 @@ async fn proxy_websocket(
                     "rpx: upstream ws response timed out\n".to_owned(),
                 ));
             }
-        };
+        },
+        None => sender.send_request(outbound).await.context("upstream ws request")?,
+    };
     if response.status() != StatusCode::SWITCHING_PROTOCOLS {
         let (parts, incoming) = response.into_parts();
         let mut result = Response::builder().status(parts.status);
@@ -466,7 +601,7 @@ async fn proxy_websocket(
                 }
             }
         }
-        let body = bounded_idle_body(incoming, max_body_size(), response_body_idle_timeout());
+        let body = bounded_idle_body(incoming, response_body_idle_timeout());
         return Ok(result.body(body)?);
     }
     let upstream_upgrade = hyper::upgrade::on(&mut response);
@@ -584,7 +719,7 @@ async fn serve_static(
             false,
             0u64,
             record.clean_urls.unwrap_or(false),
-            "deny".to_owned(),
+            "allow".to_owned(),
             "directory".to_owned(),
         ),
         Some(StaticConfig::Options(options)) => (
@@ -592,7 +727,7 @@ async fn serve_static(
             options.spa.unwrap_or(false),
             options.max_age.unwrap_or(0),
             options.clean_urls.unwrap_or_else(|| record.clean_urls.unwrap_or(false)),
-            options.dotfiles.clone().unwrap_or_else(|| "deny".to_owned()),
+            options.dotfiles.clone().unwrap_or_else(|| "allow".to_owned()),
             options.path_rewrite_style.clone().unwrap_or_else(|| "directory".to_owned()),
         ),
         None => return Ok(text_response(StatusCode::NOT_FOUND, "not found\n".to_owned())),
@@ -601,6 +736,8 @@ async fn serve_static(
     let Ok(base_real) = tokio::fs::canonicalize(&base).await else {
         return Ok(text_response(StatusCode::NOT_FOUND, "not found\n".to_owned()));
     };
+    let mount =
+        record.path.as_deref().filter(|prefix| *prefix != "/" && !prefix.is_empty()).unwrap_or("");
     let raw_path = request.uri().path();
     let path = record
         .path
@@ -611,10 +748,26 @@ async fn serve_static(
     let Some(rel) = safe_static_relative(path) else {
         return Ok(text_response(StatusCode::FORBIDDEN, "forbidden path\n".to_owned()));
     };
-    if dotfiles != "allow" && has_hidden_static_segment(&rel) {
+    // Dotfiles are served by default (TS baseline); only an explicit `deny`
+    // policy rejects them. `.well-known` stays allowed either way.
+    if dotfiles == "deny" && has_hidden_static_segment(&rel) {
         return Ok(text_response(StatusCode::FORBIDDEN, "forbidden path\n".to_owned()));
     }
     let rel_string = rel.to_string_lossy().into_owned();
+
+    // Static cleanUrls: redirect an explicit `.html` request to its clean URL,
+    // restoring the mount prefix and keeping the query string.
+    if clean_urls && rel_string.to_ascii_lowercase().ends_with(".html") {
+        let location = clean_url_location(mount, &rel_string, request.uri().query());
+        let mut response = Response::new(full_body(Bytes::new()));
+        *response.status_mut() = StatusCode::MOVED_PERMANENTLY;
+        response.headers_mut().insert(
+            http::header::LOCATION,
+            HeaderValue::from_str(&location).context("clean-url location")?,
+        );
+        return Ok(response);
+    }
+
     let resolved = resolve_static_file(&base, &rel_string, spa, clean_urls, &rewrite_style);
     let Some(file_path) = resolved else {
         if spa {
@@ -628,6 +781,10 @@ async fn serve_static(
                     http::header::CONTENT_TYPE,
                     HeaderValue::from_static("text/html; charset=utf-8"),
                 );
+                // SPA fallback is never cached (TS `serveStaticFile`).
+                response
+                    .headers_mut()
+                    .insert(http::header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
                 return Ok(response);
             }
         }
@@ -658,6 +815,23 @@ fn resolve_static_file(
         .find(|candidate| candidate.is_file())
 }
 
+/// Extract the pathname from an absolute `Referer` URL, when it parses.
+fn referer_path(referer: &str) -> Option<&str> {
+    let after_scheme = referer.split("://").nth(1)?;
+    let slash = after_scheme.find('/')?;
+    Some(&after_scheme[slash..])
+}
+
+/// Build a panel JSON response with `no-store`, matching the TS dashboard
+/// middleware headers.
+fn json_panel(status: StatusCode, value: &serde_json::Value) -> Response<RespBody> {
+    let mut response = json_response(status, value);
+    response
+        .headers_mut()
+        .insert(http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
 async fn dashboard_payload(
     runtime: &Arc<Runtime>,
     record: &PersistentServiceRecord,
@@ -668,14 +842,15 @@ async fn dashboard_payload(
     let services: Vec<serde_json::Value> = records
         .iter()
         .map(|item| {
-            crate::runtime::service_json(
+            crate::runtime::service_json_with_records(
                 item,
                 statuses.iter().find(|status| status.uid == item.uid),
+                records,
             )
         })
         .collect();
     serde_json::json!({
-        "service": crate::runtime::service_json(record, status),
+        "service": crate::runtime::service_json_with_records(record, status, records),
         "services": services,
     })
 }
@@ -689,20 +864,92 @@ async fn dashboard_json_response(
     json_response(StatusCode::OK, &payload)
 }
 
+async fn site_status_json_response(
+    runtime: &Arc<Runtime>,
+    record: &PersistentServiceRecord,
+    records: &[PersistentServiceRecord],
+) -> Response<RespBody> {
+    let statuses = runtime.statuses().await;
+    let dto = crate::runtime::service_json_with_records(
+        record,
+        statuses.iter().find(|status| status.uid == record.uid),
+        records,
+    );
+    json_panel(StatusCode::OK, &dto)
+}
+
+async fn site_resources_response(runtime: &Arc<Runtime>, uid: &str) -> Response<RespBody> {
+    let statuses = runtime.statuses().await;
+    let Some(pid) = statuses.iter().find(|status| status.uid == uid).and_then(|status| status.pid)
+    else {
+        return json_panel(
+            StatusCode::CONFLICT,
+            &json!({"code": "target-unavailable", "error": "service has no live process"}),
+        );
+    };
+    json_panel(StatusCode::OK, &crate::daemon::process_resource_dto(pid))
+}
+
+async fn site_action_response(
+    request: &Request<Incoming>,
+    runtime: &Arc<Runtime>,
+    record: &PersistentServiceRecord,
+    verb: &str,
+) -> Response<RespBody> {
+    if !matches!(verb, "start" | "stop" | "restart") {
+        return json_panel(StatusCode::NOT_FOUND, &json!({"error": "unknown action"}));
+    }
+    if request.method() != http::Method::POST {
+        return json_panel(StatusCode::METHOD_NOT_ALLOWED, &json!({"error": "POST required"}));
+    }
+    if request.headers().get("x-rpx-action").and_then(|value| value.to_str().ok()) != Some("1") {
+        return json_panel(StatusCode::FORBIDDEN, &json!({"error": "missing x-rpx-action header"}));
+    }
+    if record.kind != rpx_core::registry::RecordKind::Managed {
+        return json_panel(
+            StatusCode::BAD_REQUEST,
+            &json!({"error": "static service has no managed process"}),
+        );
+    }
+    let outcome = match verb {
+        "start" => runtime.ensure_started(record).await.map(|_| ()),
+        "stop" => runtime.stop_service(&record.uid).await.map(|_| ()),
+        "restart" => match runtime.stop_service(&record.uid).await {
+            Ok(_) => runtime.ensure_started(record).await.map(|_| ()),
+            Err(error) => Err(error),
+        },
+        _ => unreachable!("validated above"),
+    };
+    match outcome {
+        Ok(()) => json_panel(StatusCode::OK, &json!({"ok": true})),
+        Err(error) => json_panel(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({"code": "action-failed", "error": error.to_string()}),
+        ),
+    }
+}
+
 async fn dashboard_response(
     runtime: &Arc<Runtime>,
     record: &PersistentServiceRecord,
     records: &[PersistentServiceRecord],
 ) -> Response<RespBody> {
-    let payload = dashboard_payload(runtime, record, records).await;
-    let page = format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>rpx · {}</title><style>body{{font-family:system-ui;margin:2rem;background:#0b1020;color:#e6edf3}}code{{background:#161b22;padding:.1rem .3rem;border-radius:4px}}li{{margin:.4rem 0}}</style></head><body><h1>rpx</h1><p>Service <code>{}</code> · <code>{}</code></p><pre id=\"state\"></pre><script>fetch(location.pathname.replace(/\\/$/,'') + '/api.json').then(r=>r.json()).then(d=>document.getElementById('state').textContent=JSON.stringify(d,null,2)).catch(()=>{{}})</script></body></html>",
-        record.uid,
-        record.uid,
-        record.to.as_deref().unwrap_or("-")
-    );
-    let _ = payload;
-    html_response(StatusCode::OK, page)
+    let _payload = dashboard_payload(runtime, record, records).await;
+    let host = record.to.as_deref().unwrap_or("-");
+    html_response(StatusCode::OK, site_dashboard_html(&record.uid, host))
+}
+
+/// Render the per-site panel shell. Values interpolated into markup go through
+/// HTML escaping; values embedded in the inline script go through JS-string
+/// escaping so a crafted uid/host cannot break out of the panel page.
+fn site_dashboard_html(uid: &str, host: &str) -> String {
+    let uid_html = escape_html(uid);
+    let host_html = escape_html(host);
+    let uid_js = escape_js_string(uid);
+    let host_js = escape_js_string(host);
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>rpx · {uid_html}</title><style>body{{font-family:system-ui;margin:2rem;background:#0b1020;color:#e6edf3}}code{{background:#161b22;padding:.1rem .3rem;border-radius:4px}}li{{margin:.4rem 0}}</style></head><body><h1>rpx</h1><p>Service <code>{uid_html}</code> · <code>{host_html}</code></p><pre id=\"state\"></pre><script>const rpxUid = \"{uid_js}\"; const rpxHost = \"{host_js}\"; fetch(location.pathname.replace(/\\/$/,'') + '/api.json').then(r=>r.json()).then(d=>document.getElementById('state').textContent=JSON.stringify(d,null,2)).catch(()=>{{}})</script></body></html>"
+    )
 }
 
 #[cfg(test)]
@@ -722,6 +969,16 @@ mod tests {
         );
         record.to = Some(to.to_owned());
         record
+    }
+
+    #[test]
+    fn site_dashboard_html_escapes_markup_and_script_values() {
+        let page = site_dashboard_html("u\"</code><script>alert(1)</script>", "host'\\\n");
+        assert!(!page.contains("<script>alert(1)</script>"));
+        assert!(!page.contains("</code><script>"));
+        assert!(page.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(page.contains("const rpxUid = \"u\\\""));
+        assert!(page.contains("const rpxHost = \"host\\'\\\\\\n\""));
     }
 
     #[test]
@@ -746,7 +1003,8 @@ mod tests {
         let root: Uri = "/".parse().expect("uri");
         let string: RedirectConfig = serde_json::from_value(json!("example.test")).expect("root");
         let response = build_redirect(&string, &root).expect("root");
-        assert_eq!(response.headers()[http::header::LOCATION], "https://example.test");
+        // preservePath on the bare root keeps one trailing slash (TS `buildRedirectLocation`).
+        assert_eq!(response.headers()[http::header::LOCATION], "https://example.test/");
         let with_query: Uri = "/x?a=b".parse().expect("uri");
         let bad_status: RedirectConfig =
             serde_json::from_value(json!({"to": "example.test", "status": 1000}))
@@ -794,10 +1052,13 @@ mod tests {
     }
 
     #[test]
-    fn safe_relative_path_rejects_traversal_controls_and_backslashes() {
+    fn safe_relative_path_normalizes_traversal_but_rejects_controls_backslashes() {
         assert_eq!(safe_static_relative("/a//b/./c").as_deref(), Some(Path::new("a/b/c")));
-        assert_eq!(safe_static_relative("/a/%2e%2e/b"), None);
-        assert_eq!(safe_static_relative("/a/..%2Fb"), None);
+        // `..` segments normalize against the root (clamped away) rather than
+        // being rejected outright; traversal above the base cannot escape.
+        assert_eq!(safe_static_relative("/a/%2e%2e/b").as_deref(), Some(Path::new("b")));
+        assert_eq!(safe_static_relative("/a/..%2Fb").as_deref(), Some(Path::new("b")));
+        assert_eq!(safe_static_relative("/../a").as_deref(), Some(Path::new("a")));
         assert_eq!(safe_static_relative("/a\\b"), None);
         assert_eq!(safe_static_relative("/a%5Cb"), None);
         assert_eq!(safe_static_relative("/a%00b"), None);
@@ -829,6 +1090,28 @@ mod tests {
         );
         assert!(select_host_record(&records, "other.test", "/").is_none());
         assert!(select_host_record(&[], "app.test", "/").is_none());
+    }
+
+    #[test]
+    fn wildcard_host_routes_exact_first_then_longest_suffix_and_skip_bare_apex() {
+        let mut broad = record("00000000000000000000000000000003", "*.app.test");
+        broad.path = Some("/".to_owned());
+        let mut narrow = record("00000000000000000000000000000004", "*.api.app.test");
+        narrow.path = Some("/".to_owned());
+        let records = vec![broad, narrow];
+
+        // Subdomains match the wildcard; the narrow suffix wins over the broad one.
+        assert_eq!(
+            select_host_record(&records, "deep.api.app.test", "/").expect("narrow").uid,
+            "00000000000000000000000000000004"
+        );
+        assert_eq!(
+            select_host_record(&records, "other.app.test", "/").expect("broad").uid,
+            "00000000000000000000000000000003"
+        );
+        // The bare apex does not match a wildcard; a look-alike domain does not either.
+        assert!(select_host_record(&records, "app.test", "/").is_none());
+        assert!(select_host_record(&records, "notapp.test", "/").is_none());
     }
 
     #[test]

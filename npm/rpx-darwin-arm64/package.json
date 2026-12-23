@@ -1,6 +1,6 @@
 {
   "name": "@vuact/rpx-darwin-arm64",
-  "version": "0.14.0-alpha.1",
+  "version": "0.14.0-alpha.2",
   "description": "Prebuilt rpx binary for @vuact/rpx on macOS arm64.",
   "license": "MIT",
   "repository": {

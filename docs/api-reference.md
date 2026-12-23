@@ -5,7 +5,7 @@
 - `--rpx-dir <dir>`：覆盖状态目录（默认 `RPX_DIR` 或 `~/.stacks/rpx`）；
 - `--registry-dir <dir>`：覆盖 registry 目录；
 - `--verbose`：输出详细日志；
-- `--json`：输出稳定 JSON 便于脚本消费。
+- `--json`：输出稳定 JSON 便于脚本消费；错误信封（`ok:false`、`verb`、`code`、`message` 等）写入 stdout，非 JSON 模式错误写入 stderr。管理命令的 JSON 结果采用扁平字段；`inspect --json` 的 `services`、批量 `register --config --json` 的结果均为数组。
 
 架构与模块划分见 [架构说明](architecture.md)。
 
@@ -37,7 +37,7 @@
 - `RPX_NODE`：执行 `rpx.config.ts` 的 Node 可执行文件（默认 `node`，建议 ≥22.6）；
 - `RPX_DISABLE_DASHBOARD=1`：禁用管理台；
 - `RPX_DAEMON_FOREGROUND=1`：daemon 前台运行；
-- `RPX_UPSTREAM_TIMEOUT`：上游连接/请求超时（毫秒，默认 10000 连接 / 60000 请求）；
-- `RPX_MAX_REQUEST_BODY_SIZE`：请求/响应体上限（字节，默认 104857600 即 100MB，超限返回 413）；
+- `RPX_UPSTREAM_TIMEOUT`：上游请求超时（**秒**；未设置、`0`、负数或非法值禁用，超时返回 504）；
+- `RPX_MAX_REQUEST_BODY_SIZE`：请求体大小上限（字节，默认 104857600 即 100MB，超限返回 413；响应体不设总上限）；
 - `RPX_TLS_HANDSHAKE_TIMEOUT`：入站 TLS 握手超时（毫秒，默认 10000）；
 - `RPX_RESPONSE_BODY_TIMEOUT`：上游响应体逐帧空闲超时（毫秒，默认 60000，超时终止流）。

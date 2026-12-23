@@ -184,7 +184,7 @@ fn daemon_lifecycle_dashboard_proxy_logs_ps_and_restart() {
         "--bind",
         "127.0.0.1",
     ]);
-    let web_uid = record["service"]["uid"].as_str().expect("uid").to_owned();
+    let web_uid = record["uid"].as_str().expect("uid").to_owned();
 
     let state = start_daemon(&env);
     let _cleanup = DaemonCleanup { env: &env };
@@ -198,8 +198,11 @@ fn daemon_lifecycle_dashboard_proxy_logs_ps_and_restart() {
     let dashboard_json = env.run_json(&["dashboard", "--json"]);
     let urls = dashboard_json["management"]["urls"].as_array().expect("urls");
     assert!(urls.iter().any(|url| url == &json!(format!("http://localhost:{dashboard_port}"))));
-    assert!(urls.iter().any(|url| url == &json!(format!("http://127.0.0.1:{dashboard_port}"))));
-    assert!(urls.iter().any(|url| url == &json!(format!("http://console.test:{dashboard_port}"))));
+    // `allowHosts` are guard-only and must not be published into the URL list.
+    assert!(
+        !urls.iter().any(|url| url == &json!(format!("http://console.test:{dashboard_port}"))),
+        "{urls:?}"
+    );
     assert_eq!(dashboard_json["sites"], json!([]));
     let plain_dashboard = env.run_ok(&["dashboard"]);
     assert!(String::from_utf8_lossy(&plain_dashboard.stdout).contains("CA download"));
@@ -242,8 +245,8 @@ fn daemon_lifecycle_dashboard_proxy_logs_ps_and_restart() {
 
     let started = env.run_json(&["start", "--id", "web", "--json"]);
     assert_eq!(started["ok"], true);
-    assert_eq!(started["service"]["state"], "running");
-    let running_pid = started["service"]["pid"].as_u64().expect("service pid");
+    assert_eq!(started["state"], "running");
+    let running_pid = started["pid"].as_u64().expect("service pid");
     assert!(running_pid > 0);
     assert!(wait_port(listen_port, Duration::from_secs(3)));
     let proxied = get(listen_port, "/");
@@ -273,11 +276,11 @@ fn daemon_lifecycle_dashboard_proxy_logs_ps_and_restart() {
     assert!(String::from_utf8_lossy(&logs.stdout).contains("GET /"));
 
     let stopped = env.run_json(&["stop", "--id", "web", "--json"]);
-    assert_eq!(stopped["service"]["state"], "sleeping");
-    assert_eq!(stopped["service"]["pid"], Value::Null);
+    assert_eq!(stopped["state"], "sleeping");
+    assert_eq!(stopped["pid"], Value::Null);
     let restarted = env.run_json(&["restart", "--id", "web", "--json"]);
-    assert_eq!(restarted["service"]["state"], "running");
-    let restarted_pid = restarted["service"]["pid"].as_u64().expect("pid");
+    assert_eq!(restarted["state"], "running");
+    let restarted_pid = restarted["pid"].as_u64().expect("pid");
     assert!(restarted_pid > 0 && restarted_pid != running_pid);
     assert!(wait_until(Duration::from_secs(3), || get(listen_port, "/").status == 200));
 
@@ -313,6 +316,73 @@ fn daemon_lifecycle_dashboard_proxy_logs_ps_and_restart() {
 }
 
 #[test]
+fn max_auto_start_cap_returns_503_until_a_service_stops() {
+    let env = TempEnv::new();
+    let dashboard_port = free_port();
+    write_machine_config(&env, dashboard_port);
+    // Allocate managed upstream ports in a test-local range so parallel daemon
+    // tests do not race for the shared default `listenPortStart` (3000).
+    let port_start = free_port();
+    let config_path = env.rpx_dir().join("config.json");
+    let mut config: Value =
+        serde_json::from_str(&std::fs::read_to_string(&config_path).expect("config"))
+            .expect("config json");
+    config["daemon"]["listenPortStart"] = json!(port_start);
+    std::fs::write(&config_path, config.to_string()).expect("write config");
+    let app = env.root().join("app");
+    std::fs::create_dir_all(&app).expect("app");
+    std::fs::write(app.join("index.html"), "ok").expect("index");
+
+    let mut services = Vec::new();
+    for index in 0..3 {
+        let listen_port = free_port();
+        let record = env.run_json(&[
+            "register",
+            "--skip-spawn",
+            "--json",
+            "--id",
+            &format!("app-{index}"),
+            "--cwd",
+            "app",
+            "--listen-protocol",
+            "http",
+            "--listen-address",
+            "127.0.0.1",
+            "--listen-port",
+            &listen_port.to_string(),
+            "--",
+            "sh",
+            "-c",
+            "python3 -m http.server \"$RPX_PORT\" --bind 127.0.0.1",
+        ]);
+        services.push((record["uid"].as_str().expect("uid").to_owned(), listen_port));
+    }
+
+    let _state = start_daemon(&env);
+    let _cleanup = DaemonCleanup { env: &env };
+    assert!(wait_port(dashboard_port, Duration::from_secs(5)));
+    for (_, port) in &services {
+        assert!(wait_port(*port, Duration::from_secs(5)));
+    }
+
+    for (index, (_, port)) in services[..2].iter().enumerate() {
+        assert!(
+            wait_until(Duration::from_secs(8), || get(*port, "/").status == 200),
+            "service {index} should auto-start"
+        );
+    }
+    let refused = get(services[2].1, "/");
+    assert_eq!(refused.status, 503);
+    assert_eq!(refused.header("cache-control"), Some("no-store"));
+    assert!(refused.text().contains("auto-start paused"));
+
+    let stopped = env.run_json(&["stop", "--id", "app-0", "--json"]);
+    assert_eq!(stopped["state"], "sleeping");
+    assert!(wait_until(Duration::from_secs(8), || get(services[2].1, "/").status == 200));
+    env.run_ok(&["daemon:stop"]);
+}
+
+#[test]
 fn daemon_idle_sleep_status_and_dashboard_json_offline_fallback() {
     let env = TempEnv::new();
     let dashboard_port = free_port();
@@ -339,13 +409,13 @@ fn daemon_idle_sleep_status_and_dashboard_json_offline_fallback() {
         "--bind",
         "127.0.0.1",
     ]);
-    let uid = record["service"]["uid"].as_str().expect("uid").to_owned();
+    let uid = record["uid"].as_str().expect("uid").to_owned();
     let _state = start_daemon(&env);
     let _cleanup = DaemonCleanup { env: &env };
     assert!(wait_port(dashboard_port, Duration::from_secs(5)));
 
     let started = env.run_json(&["start", "--id", "idle", "--json"]);
-    assert_eq!(started["service"]["state"], "running");
+    assert_eq!(started["state"], "running");
     let slept = wait_until(Duration::from_secs(6), || {
         let sites = env.run_json(&["sites", "--json"]);
         sites
@@ -414,7 +484,7 @@ fn daemon_control_protocol_v2_status_validation_quarantine_ephemeral_and_cleanup
         "--bind",
         "127.0.0.1",
     ]);
-    let web_uid = record["service"]["uid"].as_str().expect("uid").to_owned();
+    let web_uid = record["uid"].as_str().expect("uid").to_owned();
     let state = start_daemon(&env);
     let _cleanup = DaemonCleanup { env: &env };
     let instance = state["instanceId"].as_str().expect("instance").to_owned();
@@ -712,10 +782,14 @@ fn daemon_dedicated_static_auth_dashboard_panel_and_https_listener() {
     };
     assert_eq!(with_auth("/").text(), "static home");
     assert_eq!(with_auth("/docs").text(), "docs page");
-    assert_eq!(with_auth("/about.html").text(), "about html");
+    let clean_redirect = with_auth("/about.html");
+    assert_eq!(clean_redirect.status, 301);
+    assert_eq!(clean_redirect.header("location"), Some("/about"));
     assert_eq!(with_auth("/about").text(), "about html");
-    assert_eq!(with_auth("/missing.html").status, 404);
-    assert_eq!(with_auth("/..%2fCargo.toml").status, 403);
+    let missing_redirect = with_auth("/missing.html");
+    assert_eq!(missing_redirect.status, 301);
+    assert_eq!(missing_redirect.header("location"), Some("/missing"));
+    assert_eq!(with_auth("/..%2fCargo.toml").status, 404);
 
     // Reserved site panel bypasses static auth and exposes its JSON bootstrap.
     let panel = get(http_port, "/__rpx__");
@@ -726,6 +800,33 @@ fn daemon_dedicated_static_auth_dashboard_panel_and_https_listener() {
     let panel_json = panel_json.json();
     assert_eq!(panel_json["service"]["uid"], http_uid);
     assert_eq!(panel_json["services"].as_array().expect("services").len(), 2);
+
+    // Panel favicon is absorbed only with a same-panel image referrer.
+    let favicon = get(http_port, "/__rpx__/favicon.ico");
+    assert_eq!(favicon.status, 404);
+    let absorbed = http_request(
+        http_port,
+        "GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\nSec-Fetch-Dest: image\r\nReferer: http://localhost/__rpx__/\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(absorbed.status, 204);
+    assert_eq!(absorbed.header("cache-control"), Some("no-store"));
+    assert_eq!(get(http_port, "/favicon.ico").status, 401);
+
+    // Per-site TS-compat routes on the proxied panel.
+    let site_status = get(http_port, "/__rpx__/status.json");
+    assert_eq!(site_status.status, 200);
+    assert_eq!(site_status.json()["uid"], http_uid);
+    assert_eq!(get(http_port, "/__rpx__/resources.json").status, 409);
+    assert_eq!(get(http_port, "/__rpx__/deps").status, 405);
+    assert_eq!(get(http_port, "/__rpx__/log").status, 404);
+    assert_eq!(get(http_port, "/__rpx__/action/start").status, 405);
+    assert_eq!(post(http_port, "/__rpx__/action/start").status, 403);
+    assert_eq!(post(http_port, "/__rpx__/action/bogus").status, 404);
+    let static_action = http_request(
+        http_port,
+        "POST /__rpx__/action/start HTTP/1.1\r\nHost: localhost\r\nX-Rpx-Action: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(static_action.status, 400);
 
     let ca = env.ssl_dir().join("rpx-root-ca.crt");
     let tls = common::https_request(
@@ -749,8 +850,8 @@ fn daemon_dedicated_static_auth_dashboard_panel_and_https_listener() {
     );
 
     let inspect = env.run_json(&["inspect", "--id", "static-site", "--json"]);
-    assert_eq!(inspect["service"]["uid"], http_uid);
-    assert_eq!(inspect["service"]["localUrl"], format!("http://127.0.0.1:{http_port}"));
+    assert_eq!(inspect["services"][0]["uid"], http_uid);
+    assert_eq!(inspect["services"][0]["localUrl"], format!("http://127.0.0.1:{http_port}"));
     env.run_ok(&["daemon:stop"]);
 }
 
@@ -920,7 +1021,7 @@ while True:
     assert_eq!(echo["body"], "payload");
     assert_eq!(echo["headers"]["host"], format!("127.0.0.1:{echo_port}"));
     assert_eq!(echo["headers"]["x-custom"], "yes");
-    assert_eq!(echo["headers"]["x-forwarded-proto"], "http");
+    assert_eq!(echo["headers"]["x-forwarded-proto"], "https");
     assert_eq!(echo["headers"]["x-real-ip"], "127.0.0.1");
     assert_eq!(echo["headers"]["x-forwarded-for"], "127.0.0.1");
     assert_eq!(echo["headers"]["x-forwarded-host"], "public.test");
@@ -950,7 +1051,7 @@ while True:
     assert_eq!(plain.status, 200);
     let echo = plain.json();
     assert_eq!(echo["path"], "/hello");
-    assert_eq!(echo["headers"]["host"], "public.test");
+    assert_eq!(echo["headers"]["host"], format!("127.0.0.1:{echo_port}"));
 
     // WebSocket upgrade is forwarded and upgraded connections tunnel raw bytes.
     let mut stream = TcpStream::connect(("127.0.0.1", ws_listen)).expect("ws connect");
@@ -1021,6 +1122,129 @@ fn dashboard_rejects_foreign_host_and_cross_origin_posts() {
         ),
     );
     assert_ne!(same_origin.status, 403);
+}
+
+#[test]
+fn dashboard_ts_compat_routes_status_resources_sites_actions_trust() {
+    let env = TempEnv::new();
+    let dashboard_port = free_port();
+    write_machine_config(&env, dashboard_port);
+    let root = env.root().join("site");
+    std::fs::create_dir_all(&root).expect("site dir");
+    std::fs::write(root.join("index.html"), "home").expect("home");
+    let uid = "3".repeat(32);
+    seed_record(
+        &env,
+        &uid,
+        json!({
+            "uid": uid,
+            "kind": "static",
+            "persistence": "persistent",
+            "id": "compat",
+            "cwd": root,
+            "static": {"dir": root},
+            "generation": 1,
+            "createdAt": "2026-01-01T00:00:00.000Z"
+        }),
+    );
+    let _state = start_daemon(&env);
+    let _cleanup = DaemonCleanup { env: &env };
+    assert!(wait_port(dashboard_port, Duration::from_secs(5)));
+
+    // Global TS-compat JSON routes.
+    let status = get(dashboard_port, "/status.json").json();
+    assert!(
+        status["services"]
+            .as_array()
+            .expect("services")
+            .iter()
+            .any(|service| service["uid"] == uid)
+    );
+    let resources = get(dashboard_port, "/resources.json");
+    assert_eq!(resources.status, 200);
+    assert!(resources.json().get("rootPid").is_some());
+
+    // Per-site compat routes.
+    assert_eq!(get(dashboard_port, &format!("/api/sites/{uid}/status.json")).status, 200);
+    let site = get(dashboard_port, &format!("/api/sites/{uid}/status.json")).json();
+    assert_eq!(site["uid"], uid);
+    let site_resources = get(dashboard_port, &format!("/api/sites/{uid}/resources.json"));
+    assert_eq!(site_resources.status, 409);
+    assert_eq!(site_resources.json()["code"], "target-unavailable");
+    assert_eq!(get(dashboard_port, &format!("/api/sites/{uid}/log")).status, 404);
+
+    // Unknown service → 404.
+    let missing = "9".repeat(32);
+    assert_eq!(get(dashboard_port, &format!("/api/sites/{missing}/status.json")).status, 404);
+    assert_eq!(get(dashboard_port, &format!("/api/sites/{missing}/resources.json")).status, 404);
+
+    // Action status codes aligned with dashboard-server.ts:530-543.
+    assert_eq!(post(dashboard_port, &format!("/api/sites/{uid}/action/bogus")).status, 404);
+    assert_eq!(get(dashboard_port, &format!("/api/sites/{uid}/action/start")).status, 405);
+    let no_header = http_request(
+        dashboard_port,
+        &format!(
+            "POST /api/sites/{uid}/action/start HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert_eq!(no_header.status, 403);
+    let ok = http_request(
+        dashboard_port,
+        &format!(
+            "POST /api/sites/{uid}/action/start HTTP/1.1\r\nHost: localhost\r\nX-Rpx-Action: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert_eq!(ok.status, 200);
+    assert_eq!(ok.json()["ok"], true);
+
+    // CA cert carries no-store; trust page is escaped HTML.
+    let ca = get(dashboard_port, "/ca.crt");
+    assert_eq!(ca.header("cache-control"), Some("no-store"));
+    let trust = get(dashboard_port, "/trust");
+    assert_eq!(trust.status, 200);
+    let trust_html = trust.text();
+    assert!(trust_html.contains("Trust the rpx local CA"));
+    assert!(trust_html.contains("/ca.crt"));
+}
+
+#[test]
+fn dashboard_explicit_localhost_host_stays_localhost_in_publication() {
+    let env = TempEnv::new();
+    let dashboard_port = free_port();
+    std::fs::create_dir_all(env.rpx_dir()).expect("rpx dir");
+    std::fs::write(
+        env.rpx_dir().join("config.json"),
+        json!({
+            "dashboard": {
+                "sitePath": "/__rpx__",
+                "management": {
+                    "enabled": true,
+                    "host": "localhost",
+                    "port": dashboard_port
+                },
+                "tailLines": 20
+            },
+            "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 3000 }
+        })
+        .to_string(),
+    )
+    .expect("config");
+    let _state = start_daemon(&env);
+    let _cleanup = DaemonCleanup { env: &env };
+    assert!(wait_port(dashboard_port, Duration::from_secs(5)));
+
+    let dashboard: Value = serde_json::from_str(
+        &std::fs::read_to_string(env.rpx_dir().join("dashboard.json")).expect("dashboard"),
+    )
+    .expect("dashboard json");
+    // The socket binds 127.0.0.1, but the published display host stays
+    // `localhost` (TS resolveManagementBind).
+    assert_eq!(dashboard["management"]["host"], "localhost");
+    let urls = dashboard["management"]["urls"].as_array().expect("urls");
+    assert!(
+        urls.iter().any(|url| url == &json!(format!("http://localhost:{dashboard_port}"))),
+        "{urls:?}"
+    );
 }
 
 #[test]
@@ -1126,7 +1350,14 @@ fn default_auto_dashboard_serves_http_https_and_auto_listener_loopback_alias() {
         "-c",
         "python3 -m http.server \"$PORT\" --bind 127.0.0.1",
     ]);
-    assert_eq!(record["service"]["listen"]["protocol"], "https");
+    let registered_sites = env.run_json(&["sites", "--json"]);
+    let registered_web = registered_sites
+        .as_array()
+        .expect("sites")
+        .iter()
+        .find(|row| row["uid"] == record["uid"])
+        .expect("registered web");
+    assert_eq!(registered_web["listen"]["protocol"], "https");
 
     let output = env.run_ok(&[
         "daemon:start",
@@ -1146,40 +1377,84 @@ fn default_auto_dashboard_serves_http_https_and_auto_listener_loopback_alias() {
         serde_json::from_str(&std::fs::read_to_string(&dashboard_path).expect("dashboard"))
             .expect("dashboard json");
     assert_eq!(dashboard["management"]["protocol"], "https");
-    assert_eq!(dashboard["management"]["host"], "0.0.0.0");
+    let management_host = dashboard["management"]["host"].as_str().expect("host").to_owned();
     let dashboard_port =
         u16::try_from(dashboard["management"]["port"].as_u64().expect("port")).expect("u16 port");
     let urls = dashboard["management"]["urls"].as_array().expect("urls");
-    assert!(
-        urls.iter().any(|url| url == &json!(format!("http://localhost:{dashboard_port}"))),
-        "{urls:?}"
-    );
-    assert!(
-        urls.iter().any(|url| url == &json!(format!("https://127.0.0.1:{dashboard_port}"))),
-        "{urls:?}"
-    );
+    let https_url = if management_host == "0.0.0.0" {
+        format!("https://127.0.0.1:{dashboard_port}")
+    } else {
+        format!("https://{management_host}:{dashboard_port}")
+    };
+    assert!(urls.iter().any(|url| url == &json!(https_url)), "{urls:?}");
     assert!(wait_port(dashboard_port, Duration::from_secs(5)));
 
-    let http_status = http_request(
-        dashboard_port,
-        "GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    );
-    assert_eq!(http_status.status, 200);
-    let https_status = common::https_request(
-        dashboard_port,
-        "localhost",
-        &env.ssl_dir().join("rpx-root-ca.crt"),
-        "GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .expect("https dashboard");
-    assert_eq!(https_status.status, 200);
+    if management_host == "0.0.0.0" {
+        // `auto` fallback when no LAN IP is available: wildcard TLS only.
+        assert!(
+            !urls.iter().any(|url| url.as_str().is_some_and(|url| url.starts_with("http://"))),
+            "{urls:?}"
+        );
+        let plain = common::try_http_request(
+            dashboard_port,
+            "GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(plain.is_err(), "wildcard TLS listener must not serve plaintext HTTP");
+        let https_status = common::https_request(
+            dashboard_port,
+            "localhost",
+            &env.ssl_dir().join("rpx-root-ca.crt"),
+            "GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .expect("https dashboard");
+        assert_eq!(https_status.status, 200);
+    } else {
+        assert!(
+            urls.iter().any(|url| url == &json!(format!("http://localhost:{dashboard_port}"))),
+            "{urls:?}"
+        );
+        assert!(
+            !urls.iter().any(|url| url == &json!(format!("https://127.0.0.1:{dashboard_port}"))),
+            "LAN listener must not advertise an unbundled loopback TLS URL: {urls:?}"
+        );
+        let http_status = http_request(
+            dashboard_port,
+            "GET /api/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(http_status.status, 200);
+        let https_status = common::https_request_to(
+            &management_host,
+            dashboard_port,
+            &management_host,
+            &env.ssl_dir().join("rpx-root-ca.crt"),
+            &format!(
+                "GET /api/status HTTP/1.1\r\nHost: {management_host}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .expect("https dashboard on LAN address");
+        assert_eq!(https_status.status, 200);
+        let lan_plain = common::try_http_request_to(
+            &management_host,
+            dashboard_port,
+            &format!(
+                "GET /api/status HTTP/1.1\r\nHost: {management_host}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(lan_plain.is_err(), "LAN address must reject plaintext HTTP: {lan_plain:?}");
+    }
 
     let started = env.run_json(&["start", "--id", "web", "--json"]);
-    let service = &started["service"];
-    let local_url = service["localUrl"].as_str().expect("localUrl");
-    let public_url = service["publicUrl"].as_str().expect("publicUrl");
+    let local_url = started["localUrl"].as_str().expect("localUrl");
+    let public_url = started["publicUrl"].as_str().expect("publicUrl");
     assert!(local_url.starts_with("http://localhost:"), "{local_url}");
     assert!(public_url.starts_with("https://"), "{public_url}");
+    let registered_sites = env.run_json(&["sites", "--json"]);
+    let service = registered_sites
+        .as_array()
+        .expect("sites")
+        .iter()
+        .find(|row| row["uid"] == started["uid"])
+        .expect("web row");
     let listener_port =
         u16::try_from(service["listen"]["resolvedPort"].as_u64().expect("resolved port"))
             .expect("u16 listener port");
@@ -1190,6 +1465,195 @@ fn default_auto_dashboard_serves_http_https_and_auto_listener_loopback_alias() {
     );
     assert_eq!(site.status, 200);
     assert!(site.text().contains("auto listener page"));
+}
+
+#[test]
+fn default_auto_dashboard_certificate_covers_allow_hosts() {
+    let env = TempEnv::new();
+    let dashboard_port = free_port();
+    std::fs::create_dir_all(env.rpx_dir()).expect("rpx dir");
+    std::fs::write(
+        env.rpx_dir().join("config.json"),
+        json!({
+            "dashboard": {
+                "sitePath": "/__rpx__",
+                "management": {
+                    "enabled": true,
+                    "host": "auto",
+                    "port": dashboard_port,
+                    "allowHosts": ["console.test"]
+                },
+                "tailLines": 20
+            },
+            "daemon": {
+                "httpPort": 0,
+                "httpsPort": 0,
+                "startupTimeoutMs": 3000
+            }
+        })
+        .to_string(),
+    )
+    .expect("config");
+    let output = env.run_ok(&[
+        "daemon:start",
+        "--http-port",
+        "0",
+        "--https-port",
+        "0",
+        "--hostname",
+        "127.0.0.1",
+    ]);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("rpx daemon started"));
+    let _cleanup = DaemonCleanup { env: &env };
+    let dashboard_path = env.rpx_dir().join("dashboard.json");
+    assert!(wait_until(Duration::from_secs(5), || dashboard_path.is_file()));
+    let dashboard: Value =
+        serde_json::from_str(&std::fs::read_to_string(&dashboard_path).expect("dashboard"))
+            .expect("dashboard json");
+    let management_host = dashboard["management"]["host"].as_str().expect("host").to_owned();
+    let port =
+        u16::try_from(dashboard["management"]["port"].as_u64().expect("port")).expect("u16 port");
+    let urls = dashboard["management"]["urls"].as_array().expect("urls");
+    // `allowHosts` stays in the certificate SANs and Host guard, but is not
+    // published as a management console URL.
+    assert!(
+        !urls.iter().any(|url| url == &json!(format!("https://console.test:{port}"))),
+        "{urls:?}"
+    );
+    let connect_host =
+        if management_host == "0.0.0.0" { "127.0.0.1" } else { management_host.as_str() };
+    let response = common::https_request_to(
+        connect_host,
+        port,
+        "console.test",
+        &env.ssl_dir().join("rpx-root-ca.crt"),
+        "GET /api/status HTTP/1.1\r\nHost: console.test\r\nConnection: close\r\n\r\n",
+    )
+    .expect("allowHosts certificate must validate");
+    assert_eq!(response.status, 200);
+}
+
+#[test]
+fn config_start_resolves_auto_listener_dependency_before_rendering_env() {
+    let env = TempEnv::new();
+    let dashboard_port = free_port();
+    let listener_start = 28_000u16 + (free_port() % 100);
+    write_machine_config(&env, dashboard_port);
+    let api_dir = env.root().join("api");
+    let web_dir = env.root().join("web");
+    std::fs::create_dir_all(&api_dir).expect("api dir");
+    std::fs::create_dir_all(&web_dir).expect("web dir");
+    std::fs::write(
+        env.root().join("batch.yaml"),
+        "sites:\n  - ref: api\n    id: api-id\n    cwd: ./api\n    command: 'python3 -m http.server \"$PORT\" --bind 127.0.0.1'\n    listen:\n      protocol: http\n      address: 127.0.0.1\n      port: auto\n  - ref: web\n    id: web-id\n    cwd: ./web\n    command: 'printf \"%s\" \"$API_URL\" > child-env.txt; exec python3 -m http.server \"$PORT\" --bind 127.0.0.1'\n    dependsOn: [ref:api]\n    env:\n      API_URL: \"${api.url}\"\n",
+    )
+    .expect("config");
+    let output = env.run_ok(&[
+        "daemon:start",
+        "--http-port",
+        "0",
+        "--https-port",
+        "0",
+        "--hostname",
+        "127.0.0.1",
+        "--listen-port-start",
+        &listener_start.to_string(),
+    ]);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("rpx daemon started"));
+    let _cleanup = DaemonCleanup { env: &env };
+    let started = env.run_json(&["start", "--config", "batch.yaml", "--ref", "web", "--json"]);
+    let rows = started.as_array().expect("started rows");
+    assert_eq!(rows.len(), 2, "{started}");
+    let sites = env.run_json(&["sites", "--json"]);
+    let services = sites.as_array().expect("services");
+    let api = services.iter().find(|row| row["id"] == "api-id").expect("api");
+    let web = services.iter().find(|row| row["id"] == "web-id").expect("web");
+    let api_listener = api["listen"]["resolvedPort"].as_u64().expect("resolved api port");
+    assert_eq!(api["state"], "running", "{api}");
+    assert_eq!(web["state"], "running", "{web}");
+    assert_eq!(
+        web["envResolved"]["injected"]["API_URL"],
+        format!("http://localhost:{api_listener}")
+    );
+    let child_env = std::fs::read_to_string(web_dir.join("child-env.txt")).expect("child env");
+    assert_eq!(child_env, format!("http://localhost:{api_listener}"));
+}
+
+#[test]
+fn auto_listener_reallocates_stale_persisted_port_on_restart() {
+    let env = TempEnv::new();
+    let dashboard_port = free_port();
+    let listener_start = 29_000u16 + (free_port() % 100);
+    write_machine_config(&env, dashboard_port);
+    std::fs::create_dir_all(env.root().join("app")).expect("app dir");
+    let listener_start_text = listener_start.to_string();
+    let output = env.run_ok(&[
+        "daemon:start",
+        "--http-port",
+        "0",
+        "--https-port",
+        "0",
+        "--hostname",
+        "127.0.0.1",
+        "--listen-port-start",
+        &listener_start_text,
+    ]);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("rpx daemon started"));
+    let record = env.run_json(&[
+        "register",
+        "--skip-spawn",
+        "--json",
+        "--id",
+        "web",
+        "--cwd",
+        "app",
+        "--listen-protocol",
+        "http",
+        "--listen-address",
+        "127.0.0.1",
+        "--listen-port-start",
+        &listener_start_text,
+        "--",
+        "python3",
+        "-m",
+        "http.server",
+        "$PORT",
+        "--bind",
+        "127.0.0.1",
+    ]);
+    let uid = record["uid"].as_str().expect("uid").to_owned();
+    let record_path = env.registry_dir().join(format!("{uid}.json"));
+    let read_port = || {
+        std::fs::read_to_string(&record_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|value| value["listen"]["resolvedPort"].as_u64())
+            .and_then(|port| u16::try_from(port).ok())
+    };
+    assert!(wait_until(Duration::from_secs(5), || read_port().is_some()));
+    let stale_port = read_port().expect("resolved port");
+    env.run_ok(&["daemon:stop", "--timeout", "3000"]);
+    let _holder =
+        std::net::TcpListener::bind(("127.0.0.1", stale_port)).expect("occupy stale port");
+    let output = env.run_ok(&[
+        "daemon:start",
+        "--http-port",
+        "0",
+        "--https-port",
+        "0",
+        "--hostname",
+        "127.0.0.1",
+        "--listen-port-start",
+        &listener_start_text,
+    ]);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("rpx daemon started"));
+    let _cleanup = DaemonCleanup { env: &env };
+    assert!(wait_until(Duration::from_secs(5), || {
+        read_port().is_some_and(|port| port != stale_port)
+    }));
+    let rebound = read_port().expect("rebound port");
+    assert_ne!(rebound, stale_port);
+    assert!(wait_port(rebound, Duration::from_secs(5)));
 }
 
 #[test]
@@ -1270,18 +1734,21 @@ fn dependency_templates_inject_url_and_remove_inherited_optional_variable() {
     let _cleanup = DaemonCleanup { env: &env };
 
     let started = env.run_json(&["start", "--id", "web", "--json"]);
-    assert_eq!(started["service"]["state"], "running", "{started}");
+    assert_eq!(started["state"], "running", "{started}");
+    let sites = env.run_json(&["sites", "--json"]);
+    let web_service =
+        sites.as_array().expect("sites").iter().find(|row| row["id"] == "web").expect("web row");
     assert_eq!(
-        started["service"]["envResolved"]["injected"]["API_URL"],
+        web_service["envResolved"]["injected"]["API_URL"],
         format!("http://localhost:{api_listener}")
     );
     assert!(
-        started["service"]["envResolved"]["unset"]
+        web_service["envResolved"]["unset"]
             .as_array()
             .expect("unset")
             .iter()
             .any(|key| key == "DROP_ME"),
-        "{started}"
+        "{web_service}"
     );
     let env_path = web_dir.join("child-env.txt");
     assert!(wait_until(Duration::from_secs(5), || env_path.is_file()));

@@ -12,7 +12,7 @@
 | /etc/hosts | `# rpx`、`# rpx:pid=<pid>`、`# Added by rpx` | 只清理带 rpx 标记或已死 PID 的条目；写入使用临时文件 + rename 原子替换并加跨进程锁 |
 | macOS resolver | `dns-state.json` 与 `/etc/resolver/*` | 仅 `dns:reconcile` 清理旧条目；Rust 运行期不启动 UDP DNS 服务、不安装 resolver 文件（见下方裁剪清单），resolver 模板端口保持旧版 `15353` |
 | 项目元数据 | `rpx.site.json`、`package.json#rpx` | 保留读取/兼容行为 |
-| Dashboard | `<rpxDir>/dashboard.json` | 发布 management、sitePath 与 CA URL；管理台默认 host `auto`（绑定 `0.0.0.0`，同端口 HTTPS + loopback 明文 HTTP，端口冲突顺序回退）并校验 Host/Origin |
+| Dashboard | `<rpxDir>/dashboard.json` | 发布 management、sitePath 与 CA URL；管理台默认 host `auto`（优先绑定本机 LAN IPv4 提供 HTTPS，同端口附加 `127.0.0.1` 明文 HTTP 别名；无 LAN 地址时回退 wildcard HTTPS-only，端口冲突顺序回退），证书 SAN 覆盖本机地址与 `allowHosts`，并校验 Host/Origin |
 
 Rust 实现不会向旧版共享 JSON 写入未知字段；新增状态使用单独文件。
 
@@ -22,11 +22,25 @@ Rust 实现不会向旧版共享 JSON 写入未知字段；新增状态使用单
 
 - macOS 运行期 DNS：不监听 UDP 15353、不写 `/etc/resolver/*`，仅保留 `dns:reconcile` 清理；开发域名依赖 `/etc/hosts`。
 - Linux 用户级 systemd 守护生命周期（`linux-user-systemd.ts`）：只保留 unit 文本渲染，不自动安装/启用；daemon 使用 detach 后台进程模型。
-- Dashboard 依赖绑定（`POST /deps`、`/api/sites/<uid>/deps`、`X-RPX-Action`）与项目视图元数据（`projectViews`/`projectOpen`）：未实现，管理台仅提供状态表与 start/stop/restart。
+- Dashboard 依赖编辑（`POST /deps`、`/api/sites/<uid>/deps` 返回 405）与项目视图元数据（`projectViews`/`projectOpen`）：未实现。管理台/站点面板已对齐 `status.json`、`resources.json`（仅 live pid 返回 200，否则 409 `target-unavailable`）、`log`（静态站点 404；managed 站点通过 SSE 推送日志尾）与 `POST /api/sites/<uid>/action/<start|stop|restart>`（要求 `X-RPX-Action: 1`，未知动作 404、非 POST 405、缺头 403）。
 - 集群 worker 模式（`--workers` / `RPX_WORKERS*`）：未实现。
 - `--no-on-demand` 仅关闭 daemon 的按需休眠语义，不提供旧版独立的纯代理监督路径。
-- 生产 gateway LAN 本地 CA 模式（`--local-ca-dir`/`--local-ca-hosts`/`--local-ca-ips`、fragment `localCa`）、`--install-trust`、`--max-tls-contexts`、`stop/restart --scope-root`：未实现。
+- 生产 gateway LAN 本地 CA 模式（`--local-ca-dir`/`--local-ca-hosts`/`--local-ca-ips`、fragment `localCa`）、`--install-trust`、`--max-tls-contexts`、`stop/restart --scope-root` 与完整项目范围隔离（`register --scope-root` 仅做参数校验，定义仍需 `--config`）：未实现。
 - 负载均衡主动/被动健康检查：未实现，仅轮询选上游。
-- `imgx`、`scan`、请求/响应头增删改、LAN socket discovery、启动页/站点活动流、日志尾、`cert-inspect`/系统信任自动修复：未实现。
+- `imgx`、`scan`、请求/响应头增删改、LAN socket discovery、启动页/站点活动流、`cert-inspect`/系统信任自动修复：未实现。
 - 旧环境变量（`RPX_MAX_UPSTREAM_CONNS`、`RPX_CONN_MAX_LIFETIME_MS`、`RPX_MAX_WS_PENDING_BYTES`、`RPX_QUEUE_WAIT_MS`、`RPX_MAX_QUEUED`、`RPX_IDLE_TIMEOUT`、`RPX_CHECKOUT_IDLE_MS`、`RPX_ALLOW_ROOT_SITES`、`RPX_BIND_HOSTNAME`、`RPX_BYPASS_CONNECTION_TEST`、`RPX_REUSE_PORT`、`RPX_HTTP`、`RPX_DAEMON_LOG`、`RPX_VERBOSE`、`ZAVD_SOCKET`、`ZAV_DB_PATH`、`ORIGIN_SECRET`）未接入。当前支持 `RPX_DIR`、`RPX_SSL_DIR`、`RPX_NODE`、`RPX_DISABLE_DASHBOARD`、`RPX_DAEMON_FOREGROUND`、`RPX_UPSTREAM_TIMEOUT`、`RPX_MAX_REQUEST_BODY_SIZE`、`RPX_TLS_HANDSHAKE_TIMEOUT`、`RPX_RESPONSE_BODY_TIMEOUT`。
 - `daemon:start --certs-dir` 现已驱动共享开发 listener：按 `<domain>.crt/.key`（通配符使用 `_wildcard.<apex>.crt/.key`）匹配 SNI，未命中时回退本地 CA 动态签发；生产证书仍推荐 `rpx gateway --certs-dir` 或 fragment `productionCerts`。
+- daemon 的 `RedirectHttps` 路径尚未接入 ACME webroot（`GET /.well-known/acme-challenge/*` 仍直通上游；TS CLI 也未暴露该选项）；生产 gateway 配置路径已支持。
+
+## 协议与转发行为对齐（Rust 实现）
+
+- **管理台安全**：管理台仪表盘、站点面板与 `/trust` 页对 uid/host/url/状态等插值做 HTML 转义，内联脚本值额外做 JS 字符串转义；`Host` 放行集由显式 `management.host`（含 `localhost` 别名）、回环名/地址、本机接口 IP 与 `allowHosts` 组成；`allowHosts` 仅用于 Host 守卫，不再发布到 `dashboard.json` 的 URL 列表。
+- **Host 匹配**：回环/通配形态（`127.0.0.x`、`0.0.0.0`、`::`、`[::]`、`::1`、`[::1]`、`*.localhost`）按规范解析；其余按严格 IP 解析与主机名比较，有意不采用 TS 的 `127.` 字符串前缀匹配，避免 `127.evil.com` 被误判为本机回环。
+- **上游超时**：`RPX_UPSTREAM_TIMEOUT` 以**秒**为单位解析并作为请求超时；未设置、`0`、负数或非法值表示禁用超时（与旧版秒制及 `<= 0` 语义一致）。连接超时与响应体空闲超时分别由 `RPX_TLS_HANDSHAKE_TIMEOUT`/`RPX_RESPONSE_BODY_TIMEOUT`（毫秒）控制。
+- **响应体**：不再对上游响应施加 100MB 截断上限，响应体流式透传（仅有每帧空闲超时）；请求体仍受 `RPX_MAX_REQUEST_BODY_SIZE` 限制。
+- **WebSocket**：透传隧道无固定总时长/空闲硬超时；出站过滤只保留必需的升级头（`Upgrade`、`Connection`、`Sec-WebSocket-*`），并剥离其他 hop-by-hop 头（含 `proxy-connection`）。与 TS 的“终结式 WebSocket 客户端”不同，Rust 保持原始握手透明隧道。
+- **路由与静态**：主路由与 gateway 均支持通配符主机（精确优先、最长后缀优先、不匹配裸 apex）；`cleanUrls` 对 `/x.html` 返回 301 到相对 `/x`（含 query），覆盖 proxy/gateway；`dotfiles` 默认 `allow`（仅显式 `deny` 拒绝）；静态资源 `no-cache` + charset；`..` 路径归一化；站点面板前缀下 `/favicon.ico`（`Sec-Fetch-Dest: image` 且同面板 `Referer`）返回 204 吸收，其他请求正常转发。
+- **压缩**：请求 `Accept-Encoding: gzip` 的可压缩文本响应以缓冲式 gzip 输出并剥离 `Content-Length`/`ETag` 等失效头（非 TS 流式 CompressionStream；大响应首字节与内存占用有差异）。
+- **管理台 API**：保留旧 `/api/*` 兼容路由，并新增 TS 风格 `/status.json`、`/resources.json`、`/api/sites/<uid>/status.json`、`/resources.json`、`/log`、`/action/<verb>`；`/ca.crt` 返回 `cache-control: no-store`。
+- **CLI JSON 契约**：`--json` 下错误信封写入 stdout（`{"ok":false,"code":...,"message":...}`，非 JSON 模式走 stderr）；批量配置注册返回行数组；`inspect --json` 的 `services` 为数组；locator 优先解析为 `resolved`，否则回退 `requested`。
+

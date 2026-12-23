@@ -78,8 +78,9 @@ sites:
 `dashboard.management` 说明：
 
 - 字段名是 `allowHosts`（不是 `allowedHosts`）；
-- `host` 默认 `auto`：从 `port` 起尝试绑定 `0.0.0.0` 并顺序回退最多 100 个端口；同端口同时提供 HTTPS（含局域网/回环入口）与 loopback 明文 HTTP，实际入口见 `dashboard.json`。显式设为 `127.0.0.1` 可恢复仅回环监听；
-- 管理台请求会校验 `Host` 头，只接受 `localhost`、`*.localhost`、回环 IP、本机接口 IP 以及 `allowHosts` 中的主机名（大小写不敏感）；非安全方法（POST 等）还会校验 `Origin`/`Referer`。跨站或 DNS rebinding 请求返回 403。
+- `host` 默认 `auto`：解析本机 LAN IPv4，主监听在该地址提供 HTTPS，并在同端口附加 `127.0.0.1` 明文 HTTP 别名（`http://localhost:<port>` 不需要证书）；选不到 LAN 地址时回退到 `0.0.0.0` 的 HTTPS-only 监听。端口从 `port` 起顺序回退最多 100 个，实际入口见 `dashboard.json`。显式设为 `127.0.0.1`/`localhost`/`::1` 仅提供回环明文 HTTP，显式 `0.0.0.0`/`::` 为 wildcard HTTPS-only；
+- 管理台证书 SAN 覆盖监听地址、回环名与本机接口 IP，以及 `allowHosts` 中的主机名；请求会校验 `Host` 头，只接受显式 `management.host`、`localhost`、`*.localhost`、回环 IP、本机接口 IP 以及 `allowHosts` 中的主机名（大小写不敏感）；非安全方法（POST 等）还会校验 `Origin`/`Referer`。跨站、DNS rebinding 或非回环来源的明文 HTTP 请求返回 403/拒绝连接。`allowHosts` 仅用于 Host 守卫，不会加入 `dashboard.json` 发布的 URL 列表。本机接口 IP 放行缓存 30 秒后自动刷新。
+- `daemon.maxAutoStartServices` 限制按需自动启动的并发服务数（运行中 + 启动中，`0` 为禁用）；达到上限时代理返回 `503`（`cache-control: no-store`）并提示手动启动，显式 `rpx start`/管理台动作不受限。`checkCwdOnIdle`、`reapIdleDefinitions` 与 `reapIdleDefinitionsAfterMs` 控制空闲时对定义（含持久化休眠定义）的回收。
 
 ## 服务记录路由字段（registry）
 
@@ -90,8 +91,8 @@ sites:
 | `from` | 静态路由上游地址（如 `localhost:3000`；也支持数组或 `{url}` 对象做多上游轮询） |
 | `path` | 请求路径前缀 |
 | `pathRewrites` | `[{ from, to, stripPrefix? }]` 路径重写 |
-| `static` | 静态目录：字符串或 `{ dir, spa, maxAge, cleanUrls, dotfiles, pathRewriteStyle }` |
-| `cleanUrls` / `changeOrigin` | 静态路由与转发选项 |
+| `static` | 静态目录：字符串或 `{ dir, spa, maxAge, cleanUrls, dotfiles, pathRewriteStyle }`；`dotfiles` 默认 `allow`，仅显式 `deny` 拒绝 |
+| `cleanUrls` / `changeOrigin` | 静态路由与转发选项；`cleanUrls` 将 `/x.html` 301 到 `/x`，`changeOrigin` 将转发 Host/Origin 改写为上游地址 |
 | `redirect` | 重定向：字符串目标或 `{ to, status, preservePath }` |
 | `auth` | Basic Auth：`username`/`password`、`users[]`、`htpasswdFile`、`realm` |
 | `loadBalancer` | 上游负载均衡配置（字段以实际记录 JSON 为准） |

@@ -25,12 +25,13 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::http_util::{
     BoxError, DefaultUpstreamConnector, RedirectMode, UpstreamConnector, auth_challenge,
-    bounded_idle_body, check_basic_auth, connect_timeout, full_body, gateway_static_candidates,
-    has_hidden_static_segment, host_header, insert_forwarded_headers, insert_static_headers,
+    bounded_idle_body, check_basic_auth, clean_url_location, compress_response, connect_timeout,
+    full_body, gateway_static_candidates, has_hidden_static_segment, host_header,
+    host_pattern_matches, insert_forwarded_headers, insert_static_headers,
     is_forwarded_address_header, is_hop_by_hop, is_websocket_upgrade, is_ws_special_header,
-    max_body_size, parse_upstream_origin, redirect_parts, relay_tunnel, request_timeout,
-    response_body_idle_timeout, safe_static_relative, static_base_dir, text_response,
-    tls_handshake_timeout, upstream_candidates,
+    is_ws_upgrade_header, max_body_size, parse_upstream_origin, redirect_parts, relay_tunnel,
+    request_timeout, response_body_idle_timeout, safe_static_relative, static_base_dir,
+    text_response, tls_handshake_timeout, upstream_candidates,
 };
 use crate::tls::{LocalCa, certified_key_from_files, leaf_cache_deadline};
 
@@ -710,25 +711,7 @@ async fn handle_gateway_request(
         return serve_acme_challenge(webroot, token, request.method()).await;
     }
 
-    if !is_https && state.https_enabled {
-        let port_suffix =
-            if state.https_port == 443 { String::new() } else { format!(":{}", state.https_port) };
-        let host_header = request
-            .headers()
-            .get(http::header::HOST)
-            .and_then(|value| value.to_str().ok())
-            .map_or_else(|| host.clone(), str::to_owned);
-        let host_only = host_header.split(':').next().unwrap_or(&host_header);
-        let location = format!(
-            "https://{host_only}{port_suffix}{}{}",
-            request.uri().path(),
-            request.uri().query().map(|query| format!("?{query}")).unwrap_or_default()
-        );
-        let mut response = Response::new(full_body(Bytes::new()));
-        *response.status_mut() = StatusCode::PERMANENT_REDIRECT;
-        if let Ok(value) = HeaderValue::from_str(&location) {
-            response.headers_mut().insert(http::header::LOCATION, value);
-        }
+    if let Some(response) = gateway_https_redirect(&request, &state, &host, is_https) {
         return response;
     }
 
@@ -750,15 +733,7 @@ async fn handle_gateway_request(
     }
 
     let routes = state.current_routes();
-    let mut candidates: Vec<&GatewayRoute> = routes
-        .iter()
-        .filter(|route| route.to.split(':').next().unwrap_or(&route.to) == host)
-        .filter(|route| {
-            route.path == "/" || path == route.path || path.starts_with(&format!("{}/", route.path))
-        })
-        .collect();
-    candidates.sort_by_key(|route| std::cmp::Reverse(route.path.len()));
-    let Some(route) = candidates.first().copied() else {
+    let Some(route) = select_gateway_route(&routes, &host, &path) else {
         return text_response(StatusCode::NOT_FOUND, "rpx gateway: no route for host\n".to_owned());
     };
     if let Some(auth) = &route.auth
@@ -786,7 +761,78 @@ async fn handle_gateway_request(
     if is_websocket_upgrade(&request) {
         return proxy_gateway_websocket(request, route, &state, peer, is_https).await;
     }
+    // Gateway proxy-side cleanUrls: strip `.html` and 301 to the extensionless
+    // path, keeping the query string.
+    if route.clean_urls
+        && let Some(clean_path) = request.uri().path().strip_suffix(".html")
+    {
+        let query = request.uri().query().map(|query| format!("?{query}")).unwrap_or_default();
+        let mut response = Response::new(full_body(Bytes::new()));
+        *response.status_mut() = StatusCode::MOVED_PERMANENTLY;
+        if let Ok(location) = HeaderValue::from_str(&format!("{clean_path}{query}")) {
+            response.headers_mut().insert(http::header::LOCATION, location);
+        }
+        return response;
+    }
     proxy_gateway_upstream(request, route, &state, peer, is_https).await
+}
+
+fn gateway_https_redirect(
+    request: &Request<Incoming>,
+    state: &GatewayState,
+    host: &str,
+    is_https: bool,
+) -> Option<Response<GatewayBody>> {
+    if is_https || !state.https_enabled {
+        return None;
+    }
+    let port_suffix =
+        if state.https_port == 443 { String::new() } else { format!(":{}", state.https_port) };
+    let host_header = request
+        .headers()
+        .get(http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map_or_else(|| host.to_owned(), str::to_owned);
+    let host_only = host_header.split(':').next().unwrap_or(&host_header);
+    let location = format!(
+        "https://{host_only}{port_suffix}{}{}",
+        request.uri().path(),
+        request.uri().query().map(|query| format!("?{query}")).unwrap_or_default()
+    );
+    let mut response = Response::new(full_body(Bytes::new()));
+    *response.status_mut() = StatusCode::PERMANENT_REDIRECT;
+    if let Ok(value) = HeaderValue::from_str(&location) {
+        response.headers_mut().insert(http::header::LOCATION, value);
+    }
+    Some(response)
+}
+
+/// Exact host match wins over wildcards; among wildcards the longest (most
+/// specific) suffix wins, matching the TS `matchHost` semantics.
+fn select_gateway_route<'a>(
+    routes: &'a [GatewayRoute],
+    host: &str,
+    path: &str,
+) -> Option<&'a GatewayRoute> {
+    let path_matches = |route: &GatewayRoute| {
+        route.path == "/" || path == route.path || path.starts_with(&format!("{}/", route.path))
+    };
+    let mut candidates: Vec<&GatewayRoute> = routes
+        .iter()
+        .filter(|route| route_host(route).eq_ignore_ascii_case(host))
+        .filter(|route| path_matches(route))
+        .collect();
+    if candidates.is_empty() {
+        let mut wild: Vec<&GatewayRoute> = routes
+            .iter()
+            .filter(|route| host_pattern_matches(route_host(route), host))
+            .filter(|route| path_matches(route))
+            .collect();
+        wild.sort_by_key(|route| std::cmp::Reverse(route_host(route).len()));
+        candidates = wild;
+    }
+    candidates.sort_by_key(|route| std::cmp::Reverse(route.path.len()));
+    candidates.first().copied()
 }
 
 async fn serve_acme_challenge(
@@ -809,6 +855,11 @@ async fn serve_acme_challenge(
     response
 }
 
+/// Strip an optional `:port` from a gateway route host.
+fn route_host(route: &GatewayRoute) -> &str {
+    route.to.split(':').next().unwrap_or(&route.to)
+}
+
 fn gateway_redirect(redirect: &RedirectConfig, uri: &http::Uri) -> Response<GatewayBody> {
     let (status, location) = redirect_parts(redirect, uri, RedirectMode::Gateway);
     let mut response = Response::new(full_body(Bytes::new()));
@@ -819,28 +870,14 @@ fn gateway_redirect(redirect: &RedirectConfig, uri: &http::Uri) -> Response<Gate
     response
 }
 
-fn clean_url_location(mount: &str, rel: &str, query: Option<&str>) -> String {
-    let mounted = mount.trim_end_matches('/');
-    let clean = if rel.eq_ignore_ascii_case("index.html") {
-        "/".to_owned()
-    } else if let Some(stripped) =
-        rel.strip_suffix("/index.html").or_else(|| rel.strip_suffix("/index.HTML"))
-    {
-        format!("/{stripped}/")
-    } else if let Some(stripped) = rel.strip_suffix(".html").or_else(|| rel.strip_suffix(".HTML")) {
-        format!("/{stripped}")
-    } else {
-        format!("/{rel}")
-    };
-    let mut location = format!("{mounted}{clean}");
-    if location.is_empty() {
-        location.push('/');
+fn gateway_static_method_guard(method: &Method) -> Option<Response<GatewayBody>> {
+    if method == Method::GET || method == Method::HEAD {
+        return None;
     }
-    if let Some(query) = query {
-        location.push('?');
-        location.push_str(query);
-    }
-    location
+    let mut response =
+        text_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed\n".to_owned());
+    response.headers_mut().insert(http::header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+    Some(response)
 }
 
 async fn gateway_static(
@@ -851,20 +888,19 @@ async fn gateway_static(
     method: &Method,
     query: Option<&str>,
 ) -> Response<GatewayBody> {
-    if method != Method::GET && method != Method::HEAD {
-        let mut response =
-            text_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed\n".to_owned());
-        response.headers_mut().insert(http::header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+    if let Some(response) = gateway_static_method_guard(method) {
         return response;
     }
+    // Dotfiles are served by default (TS baseline); only an explicit `deny`
+    // policy rejects them. `.well-known` stays allowed either way.
     let (dir, spa, max_age, flat, dotfiles_allow) = match cfg {
-        StaticConfig::Dir(dir) => (dir.clone(), false, 0u64, false, false),
+        StaticConfig::Dir(dir) => (dir.clone(), false, 0u64, false, true),
         StaticConfig::Options(options) => (
             options.dir.clone().unwrap_or_else(|| ".".to_owned()),
             options.spa.unwrap_or(false),
             options.max_age.unwrap_or(0),
             options.path_rewrite_style.as_deref() == Some("flat"),
-            options.dotfiles.as_deref() == Some("allow"),
+            options.dotfiles.as_deref() != Some("deny"),
         ),
     };
     let base = static_base_dir(&dir, None);
@@ -932,12 +968,25 @@ async fn gateway_static(
     let Ok(bytes) = tokio::fs::read(&file).await else {
         return text_response(StatusCode::INTERNAL_SERVER_ERROR, "read error\n".to_owned());
     };
+    // SPA fallback (root index.html) is always served `no-cache`, per the TS
+    // baseline; regular static files honor the configured maxAge.
+    let is_spa_fallback = spa && ext.is_empty();
     let mut response = Response::new(full_body(if method == Method::HEAD {
         Bytes::new()
     } else {
         Bytes::from(bytes)
     }));
-    insert_static_headers(response.headers_mut(), &file, max_age);
+    if is_spa_fallback {
+        response.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        response
+            .headers_mut()
+            .insert(http::header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    } else {
+        insert_static_headers(response.headers_mut(), &file, max_age);
+    }
     response
 }
 
@@ -1022,10 +1071,36 @@ fn build_gateway_response(
             }
         }
     }
-    let body = bounded_idle_body(incoming, max_body_size(), response_body_idle_timeout());
+    let body = bounded_idle_body(incoming, response_body_idle_timeout());
     result
         .body(body)
         .unwrap_or_else(|_| text_response(StatusCode::BAD_GATEWAY, "bad response\n".to_owned()))
+}
+
+type GatewayIo = TokioIo<Box<dyn crate::http_util::AsyncReadWrite>>;
+
+async fn connect_gateway_io(
+    connector: &Arc<dyn UpstreamConnector>,
+    host: &str,
+    port: u16,
+    tls: bool,
+) -> std::result::Result<GatewayIo, Response<GatewayBody>> {
+    let connect_fut = connector.connect(host.to_owned(), port, tls, host.to_owned());
+    let result = match connect_timeout() {
+        Some(duration) => tokio::time::timeout(duration, connect_fut).await,
+        None => Ok(connect_fut.await),
+    };
+    match result {
+        Ok(Ok(io)) => Ok(io),
+        Ok(Err(_)) => Err(text_response(
+            StatusCode::BAD_GATEWAY,
+            format!("rpx gateway: cannot connect upstream {host}:{port}\n"),
+        )),
+        Err(_) => Err(text_response(
+            StatusCode::GATEWAY_TIMEOUT,
+            "rpx gateway: upstream connect timed out\n".to_owned(),
+        )),
+    }
 }
 
 async fn proxy_gateway_upstream(
@@ -1033,7 +1108,7 @@ async fn proxy_gateway_upstream(
     route: &GatewayRoute,
     state: &GatewayState,
     peer: SocketAddr,
-    is_https: bool,
+    _is_https: bool,
 ) -> Response<GatewayBody> {
     if oversized_request(&request) {
         return text_response(
@@ -1051,26 +1126,9 @@ async fn proxy_gateway_upstream(
     let query = request.uri().query().map(|query| format!("?{query}")).unwrap_or_default();
     let target = format!("{target_path}{query}");
 
-    let connector = Arc::clone(&state.connector);
-    let io = match tokio::time::timeout(
-        connect_timeout(),
-        connector.connect(host.clone(), port, scheme == "https", host.clone()),
-    )
-    .await
-    {
-        Ok(Ok(io)) => io,
-        Ok(Err(_)) => {
-            return text_response(
-                StatusCode::BAD_GATEWAY,
-                format!("rpx gateway: cannot connect upstream {host}:{port}\n"),
-            );
-        }
-        Err(_) => {
-            return text_response(
-                StatusCode::GATEWAY_TIMEOUT,
-                "rpx gateway: upstream connect timed out\n".to_owned(),
-            );
-        }
+    let io = match connect_gateway_io(&state.connector, &host, port, scheme == "https").await {
+        Ok(io) => io,
+        Err(response) => return response,
     };
     let Ok((mut sender, connection)) = client_http1::Builder::new().handshake(io).await else {
         return text_response(
@@ -1083,27 +1141,34 @@ async fn proxy_gateway_upstream(
     });
 
     let (parts, incoming_body) = request.into_parts();
-    let mut builder = Request::builder().method(parts.method).uri(&target);
+    let request_headers = parts.headers.clone();
+    let mut builder = Request::builder().method(parts.method.clone()).uri(&target);
     if let Some(headers) = builder.headers_mut() {
         for (name, value) in &parts.headers {
             if is_hop_by_hop(name)
                 || name == http::header::HOST
                 || name == http::header::CONTENT_LENGTH
                 || is_forwarded_address_header(name)
+                || (route.change_origin && name.as_str() == "origin")
             {
                 continue;
             }
             headers.append(name.clone(), value.clone());
         }
-        let host_value = if route.change_origin {
-            if port == 80 && scheme == "http" { host.clone() } else { format!("{host}:{port}") }
-        } else {
-            host_header(&parts.headers)
-        };
-        if let Ok(value) = HeaderValue::from_str(&host_value) {
-            headers.insert(http::header::HOST, value);
+        // The Host header always names the upstream `host:port` (TS behavior).
+        headers.insert(
+            http::header::HOST,
+            HeaderValue::from_str(&format!("{host}:{port}"))
+                .unwrap_or_else(|_| HeaderValue::from_static("localhost")),
+        );
+        if route.change_origin {
+            headers.insert(
+                http::header::ORIGIN,
+                HeaderValue::from_str(&format!("http://{host}:{port}"))
+                    .unwrap_or_else(|_| HeaderValue::from_static("http://localhost")),
+            );
         }
-        insert_forwarded_headers(headers, &host_header(&parts.headers), peer, is_https);
+        insert_forwarded_headers(headers, &host_header(&parts.headers), peer);
     }
     let limited_request = Limited::new(incoming_body, max_body_size());
     let Ok(outbound) = builder.body(limited_request) else {
@@ -1112,8 +1177,9 @@ async fn proxy_gateway_upstream(
             "invalid upstream request\n".to_owned(),
         );
     };
-    let response =
-        match tokio::time::timeout(request_timeout(), sender.send_request(outbound)).await {
+    let response = match request_timeout() {
+        Some(duration) => match tokio::time::timeout(duration, sender.send_request(outbound)).await
+        {
             Ok(Ok(response)) => response,
             Ok(Err(_)) => {
                 return text_response(
@@ -1127,8 +1193,21 @@ async fn proxy_gateway_upstream(
                     "rpx gateway: upstream response timed out\n".to_owned(),
                 );
             }
-        };
-    build_gateway_response(response, true)
+        },
+        None => match sender.send_request(outbound).await {
+            Ok(response) => response,
+            Err(_) => {
+                return text_response(
+                    StatusCode::BAD_GATEWAY,
+                    format!("rpx gateway: upstream error: cannot reach {host}:{port}\n"),
+                );
+            }
+        },
+    };
+    let built = build_gateway_response(response, true);
+    compress_response(&parts.method, &request_headers, built)
+        .await
+        .unwrap_or_else(|_| text_response(StatusCode::BAD_GATEWAY, "bad response\n".to_owned()))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1137,7 +1216,7 @@ async fn proxy_gateway_websocket(
     route: &GatewayRoute,
     state: &GatewayState,
     peer: SocketAddr,
-    is_https: bool,
+    _is_https: bool,
 ) -> Response<GatewayBody> {
     let client_upgrade = hyper::upgrade::on(&mut request);
     let Some((upstream, target_path)) = select_gateway_upstream(route, &request, state) else {
@@ -1151,25 +1230,32 @@ async fn proxy_gateway_websocket(
     let target = format!("{target_path}{query}");
 
     let connector = Arc::clone(&state.connector);
-    let io = match tokio::time::timeout(
-        connect_timeout(),
-        connector.connect(host.clone(), port, scheme == "https", host.clone()),
-    )
-    .await
-    {
-        Ok(Ok(io)) => io,
-        Ok(Err(_)) => {
-            return text_response(
-                StatusCode::BAD_GATEWAY,
-                format!("rpx gateway: cannot connect upstream {host}:{port}\n"),
-            );
-        }
-        Err(_) => {
-            return text_response(
-                StatusCode::GATEWAY_TIMEOUT,
-                "rpx gateway: upstream connect timed out\n".to_owned(),
-            );
-        }
+    let connect_fut = connector.connect(host.clone(), port, scheme == "https", host.clone());
+    let io = match connect_timeout() {
+        Some(duration) => match tokio::time::timeout(duration, connect_fut).await {
+            Ok(Ok(io)) => io,
+            Ok(Err(_)) => {
+                return text_response(
+                    StatusCode::BAD_GATEWAY,
+                    format!("rpx gateway: cannot connect upstream {host}:{port}\n"),
+                );
+            }
+            Err(_) => {
+                return text_response(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "rpx gateway: upstream connect timed out\n".to_owned(),
+                );
+            }
+        },
+        None => match connect_fut.await {
+            Ok(io) => io,
+            Err(_) => {
+                return text_response(
+                    StatusCode::BAD_GATEWAY,
+                    format!("rpx gateway: cannot connect upstream {host}:{port}\n"),
+                );
+            }
+        },
     };
     let Ok((mut sender, connection)) = client_http1::Builder::new().handshake(io).await else {
         return text_response(
@@ -1184,7 +1270,12 @@ async fn proxy_gateway_websocket(
     let mut builder = Request::builder().method(request.method().clone()).uri(&target);
     if let Some(headers) = builder.headers_mut() {
         for (name, value) in request.headers() {
-            if name == http::header::HOST || is_forwarded_address_header(name) {
+            // Drop hop-by-hop framing headers, but keep the transparent upgrade
+            // directive and the Sec-WebSocket-* handshake parameters.
+            if name == http::header::HOST
+                || is_forwarded_address_header(name)
+                || (is_hop_by_hop(name) && !is_ws_upgrade_header(name))
+            {
                 continue;
             }
             headers.append(name.clone(), value.clone());
@@ -1194,7 +1285,7 @@ async fn proxy_gateway_websocket(
             HeaderValue::from_str(&format!("{host}:{port}"))
                 .unwrap_or_else(|_| HeaderValue::from_static("localhost")),
         );
-        insert_forwarded_headers(headers, &host_header(request.headers()), peer, is_https);
+        insert_forwarded_headers(headers, &host_header(request.headers()), peer);
     }
     let Ok(outbound) = builder.body(Full::<Bytes>::new(Bytes::new())) else {
         return text_response(
@@ -1202,8 +1293,9 @@ async fn proxy_gateway_websocket(
             "invalid upstream ws request\n".to_owned(),
         );
     };
-    let mut response =
-        match tokio::time::timeout(request_timeout(), sender.send_request(outbound)).await {
+    let mut response = match request_timeout() {
+        Some(duration) => match tokio::time::timeout(duration, sender.send_request(outbound)).await
+        {
             Ok(Ok(response)) => response,
             Ok(Err(_)) => {
                 return text_response(
@@ -1217,7 +1309,17 @@ async fn proxy_gateway_websocket(
                     "rpx gateway: upstream ws response timed out\n".to_owned(),
                 );
             }
-        };
+        },
+        None => match sender.send_request(outbound).await {
+            Ok(response) => response,
+            Err(_) => {
+                return text_response(
+                    StatusCode::BAD_GATEWAY,
+                    format!("rpx gateway: upstream ws error: cannot reach {host}:{port}\n"),
+                );
+            }
+        },
+    };
     if response.status() != StatusCode::SWITCHING_PROTOCOLS {
         return build_gateway_response(response, false);
     }
@@ -1531,12 +1633,11 @@ mod tests {
         assert_eq!(decode_static_path("/a%zz"), None);
         assert_eq!(decode_static_path("/a%2"), None);
         assert_eq!(decode_static_path("/a%FF"), None);
-        assert_eq!(
-            safe_static_relative("/a//b/./c/../d"),
-            None,
-            "traversal is rejected rather than normalized"
-        );
-        assert_eq!(safe_static_relative("/../a"), None);
+        // `..` segments normalize against the root (clamped away) per the TS
+        // `path.posix.normalize` semantics; only NUL/controls/backslash and
+        // malformed encoding are unsafe.
+        assert_eq!(safe_static_relative("/a//b/./c/../d"), Some(PathBuf::from("a/b/d")),);
+        assert_eq!(safe_static_relative("/../a"), Some(PathBuf::from("a")));
         assert_eq!(safe_static_relative("/"), Some(PathBuf::new()));
         assert_eq!(clean_url_location("", "index.html", None), "/");
         assert_eq!(clean_url_location("/app", "about.html", Some("x=1")), "/app/about?x=1");

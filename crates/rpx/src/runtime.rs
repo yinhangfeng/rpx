@@ -7,6 +7,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
+use time;
 
 use anyhow::{Context, Result, bail};
 use rpx_core::machine_config::MachineConfig;
@@ -235,6 +236,51 @@ impl std::str::FromStr for ServiceState {
             "sleeping" => Self::Sleeping,
             _ => Self::Stopped,
         })
+    }
+}
+
+/// Implicit-start gate returned when the `maxAutoStartServices` cap is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AutoStartGate {
+    /// Configured concurrent implicit-start cap.
+    pub limit: u64,
+    /// Services currently running or booting.
+    pub running: usize,
+}
+
+/// Error returned when an implicit proxy-triggered start is refused by the
+/// `maxAutoStartServices` cap. Explicit starts (`rpx start`, dashboard action,
+/// control start) bypass the gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AutoStartLimitReached {
+    /// Configured cap.
+    pub limit: u64,
+    /// Running plus booting services at refusal time.
+    pub running: usize,
+}
+
+impl std::fmt::Display for AutoStartLimitReached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "auto-start paused: {}/{} services are already running — start this service manually",
+            self.running, self.limit
+        )
+    }
+}
+
+impl std::error::Error for AutoStartLimitReached {}
+
+/// Pure gate decision: `None` when the cap is disabled or not reached.
+fn evaluate_gate(limit: u64, running: usize, starting: usize) -> Option<AutoStartGate> {
+    if limit == 0 {
+        return None;
+    }
+    let total = running + starting;
+    if u64::try_from(total).unwrap_or(u64::MAX) >= limit {
+        Some(AutoStartGate { limit, running: total })
+    } else {
+        None
     }
 }
 
@@ -558,9 +604,31 @@ impl Runtime {
     }
 
     /// Stop managed services whose idle timeout has elapsed with no activity.
+    ///
+    /// Also performs definition-level GC aligned with the TS supervisor:
+    /// - `checkCwdOnIdle`: a managed record whose working directory no longer
+    ///   exists is stopped and its definition removed.
+    /// - `reapIdleDefinitions`: a sleeping persistent definition that has been
+    ///   asleep longer than `reapIdleDefinitionsAfterMs` is removed.
     pub(crate) async fn reap_idle_services(&self) {
         let records = self.records_or_default();
+        let config = self.machine_config();
         let now = Instant::now();
+
+        // Definition GC: cwd-missing and long-idle sleeping registry entries.
+        for record in records.iter() {
+            if record.kind != RecordKind::Managed || record.uid.is_empty() {
+                continue;
+            }
+            let active = self.services.lock().await.contains_key(&record.uid);
+            if Self::definition_should_reap(record, &config, active, SystemTime::now()) {
+                let _ = self.stop_service(&record.uid).await;
+                if self.remove_record(&record.uid).is_ok() {
+                    self.log(format!("reaped idle definition {}", record.uid));
+                }
+            }
+        }
+
         let mut candidates = Vec::new();
         {
             let services = self.services.lock().await;
@@ -613,6 +681,61 @@ impl Runtime {
             self.update_record_runtime(&uid, None, Some(now_iso()));
             self.log(format!("service {uid} exited; marked sleeping"));
         }
+    }
+
+    /// Whether a managed registry definition should be stopped and removed by
+    /// the idle reaper: cwd missing (when enabled), or a sleeping persistent
+    /// definition past the idle-definition window.
+    fn definition_should_reap(
+        record: &PersistentServiceRecord,
+        config: &MachineConfig,
+        active: bool,
+        now: SystemTime,
+    ) -> bool {
+        let check_cwd = record.check_cwd_on_idle.unwrap_or(config.daemon.check_cwd_on_idle);
+        if check_cwd {
+            let Some(cwd) = record.cwd.as_deref() else {
+                return false;
+            };
+            let exists = std::fs::metadata(cwd).is_ok_and(|meta| meta.is_dir());
+            if !exists {
+                // A still-running process keeps its definition; only a stopped
+                // (or absent) entry is dropped, matching the TS supervisor.
+                return !active;
+            }
+        }
+        if !config.daemon.reap_idle_definitions {
+            return false;
+        }
+        if record.persistence == Persistence::Ephemeral {
+            return false;
+        }
+        if active {
+            return false;
+        }
+        let Some(since) = record.sleeping_since_at.as_deref() else {
+            return false;
+        };
+        let Ok(timestamp) =
+            time::OffsetDateTime::parse(since, &time::format_description::well_known::Rfc3339)
+        else {
+            return false;
+        };
+        let slept_at = SystemTime::from(timestamp);
+        let Ok(elapsed) = now.duration_since(slept_at) else {
+            return false;
+        };
+        elapsed > Duration::from_millis(config.daemon.reap_idle_definitions_after_ms)
+    }
+
+    /// Current implicit-start gate, or `None` when the cap is disabled (0) or
+    /// not reached. Counts services that are running or still booting, matching
+    /// the TS `autoStartGate` contract.
+    pub(crate) async fn auto_start_gate(&self) -> Option<AutoStartGate> {
+        let limit = self.machine_config().daemon.max_auto_start_services;
+        let running = self.services.lock().await.len();
+        let starting = self.starting.lock().await.len();
+        evaluate_gate(limit, running, starting)
     }
 
     /// List runtime status for every registered service.
@@ -958,6 +1081,14 @@ impl Runtime {
             return Ok(port);
         }
         if record.kind == RecordKind::Managed {
+            if let Some(port) = self.living_port(&record.uid).await {
+                return Ok(port);
+            }
+            if let Some(gate) = self.auto_start_gate().await {
+                return Err(
+                    AutoStartLimitReached { limit: gate.limit, running: gate.running }.into()
+                );
+            }
             return self.ensure_started(record).await;
         }
         let Some(from) = record.from.as_deref() else {
@@ -1258,6 +1389,7 @@ pub(crate) fn dependency_projection(
     Value::Array(entries)
 }
 
+#[cfg(test)]
 pub(crate) fn service_json(
     record: &PersistentServiceRecord,
     status: Option<&ServiceStatus>,
@@ -1313,6 +1445,7 @@ mod tests {
     use super::*;
     use crate::registry_store::write_registry_record;
     use rpx_core::registry::{ListenerProtocol, PersistentServiceRecord};
+    use rpx_storage::state::write_json_atomic;
     use std::str::FromStr;
     use tempfile::TempDir;
 
@@ -1733,5 +1866,102 @@ mod tests {
         .expect("runtime");
         assert_eq!(runtime.machine_config().daemon.http_port, 45678);
         assert!(runtime.records().expect("records").is_empty());
+    }
+
+    fn write_machine_config(
+        runtime: &Runtime,
+        mutate: impl FnOnce(&mut serde_json::Map<String, Value>),
+    ) {
+        std::fs::create_dir_all(&runtime.rpx_dir).expect("rpx dir");
+        let mut daemon = serde_json::Map::new();
+        mutate(&mut daemon);
+        let mut root = serde_json::Map::new();
+        root.insert("daemon".to_owned(), Value::Object(daemon));
+        write_json_atomic(&runtime.rpx_dir.join("config.json"), &Value::Object(root))
+            .expect("config");
+    }
+
+    fn records_uids(runtime: &Runtime) -> Vec<String> {
+        runtime.records().expect("records").iter().map(|record| record.uid.clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn reap_definition_removes_record_with_missing_cwd_when_enabled() {
+        let dir = TempDir::new().expect("tempdir");
+        let runtime = runtime(&dir);
+        write_machine_config(&runtime, |daemon| {
+            daemon.insert("checkCwdOnIdle".into(), json!(true));
+            daemon.insert("reapIdleDefinitions".into(), json!(false));
+            daemon.insert("maxAutoStartServices".into(), json!(0));
+        });
+
+        let mut kept = record(&"e".repeat(32), "managed", "persistent");
+        kept.cwd = Some(dir.path().to_string_lossy().into_owned());
+        write_registry_record(&runtime.registry_dir, &kept).expect("write");
+
+        let mut gone = record(&"f".repeat(32), "managed", "persistent");
+        gone.cwd = Some(dir.path().join("does-not-exist").to_string_lossy().into_owned());
+        write_registry_record(&runtime.registry_dir, &gone).expect("write");
+
+        runtime.reap_idle_services().await;
+        let uids = records_uids(&runtime);
+        assert!(uids.contains(&kept.uid));
+        assert!(!uids.contains(&gone.uid));
+    }
+
+    #[tokio::test]
+    async fn reap_definition_removes_long_sleeping_persistent_record() {
+        let dir = TempDir::new().expect("tempdir");
+        let runtime = runtime(&dir);
+        write_machine_config(&runtime, |daemon| {
+            daemon.insert("checkCwdOnIdle".into(), json!(false));
+            daemon.insert("reapIdleDefinitions".into(), json!(true));
+            daemon.insert("reapIdleDefinitionsAfterMs".into(), json!(60_000));
+            daemon.insert("maxAutoStartServices".into(), json!(0));
+        });
+
+        let old_ts = (time::OffsetDateTime::now_utc() - time::Duration::hours(1))
+            .format(&time::format_description::well_known::Rfc3339)
+            .expect("format");
+        let recent_ts = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .expect("format");
+
+        let mut old = record(&"a".repeat(32), "managed", "persistent");
+        old.sleeping_since_at = Some(old_ts.clone());
+        write_registry_record(&runtime.registry_dir, &old).expect("write");
+
+        let mut recent = record(&"b".repeat(32), "managed", "persistent");
+        recent.sleeping_since_at = Some(recent_ts);
+        write_registry_record(&runtime.registry_dir, &recent).expect("write");
+
+        let mut ephemeral = record(&"c".repeat(32), "managed", "ephemeral");
+        ephemeral.sleeping_since_at = Some(old_ts.clone());
+        write_registry_record(&runtime.registry_dir, &ephemeral).expect("write");
+
+        runtime.reap_idle_services().await;
+        let uids = records_uids(&runtime);
+        assert!(!uids.contains(&old.uid));
+        assert!(uids.contains(&recent.uid));
+        assert!(uids.contains(&ephemeral.uid));
+    }
+
+    #[test]
+    fn auto_start_gate_disabled_or_below_cap_is_none_reached_when_full() {
+        // 0 disables the cap.
+        assert!(evaluate_gate(0, 4, 0).is_none());
+        // Below the cap: running + starting below limit.
+        assert!(evaluate_gate(2, 1, 0).is_none());
+        // Reached: running alone at the limit.
+        assert_eq!(evaluate_gate(2, 2, 0), Some(AutoStartGate { limit: 2, running: 2 }));
+        // Reached when running + starting meet the limit.
+        assert_eq!(evaluate_gate(2, 1, 1), Some(AutoStartGate { limit: 2, running: 2 }));
+    }
+
+    #[tokio::test]
+    async fn auto_start_gate_none_for_idle_runtime_with_default_cap() {
+        let dir = TempDir::new().expect("tempdir");
+        let runtime = runtime(&dir);
+        assert!(runtime.auto_start_gate().await.is_none());
     }
 }

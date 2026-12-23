@@ -217,6 +217,8 @@ uid/port 须立即唯一命中，多匹配直接失败。
 - 持久服务 idle/stop 后转 sleeping，保留 uid、定义与公共 listener，可由访问再次
   唤醒；identity-free 的 `start` 是 ephemeral，显式 stop 或 daemon 关闭后 uid 失效。
   删除持久定义使用 `unregister`；删除前确认目标及引用关系，保留其它服务现场。
+  按需自动启动受机器配置 `daemon.maxAutoStartServices` 限制（运行中 + 启动中，0 禁用）；
+  达到上限时访问唤醒返回 503 并提示手动启动，显式 `start` 与管理台动作不受限。
 - 单 selector 启动或访问唤醒时，内部依赖拉起是弱保证：先拉起、不等待依赖 ready，
   依赖失败不阻止依赖方尝试启动；`start --config` 则采用“配置与依赖”中的批次契约。
   依赖方 stop/idle 不连带停止后端；业务连通性由主工作流第 4 步验证。
@@ -224,11 +226,15 @@ uid/port 须立即唯一命中，多匹配直接失败。
   重启）；不自动安装 Linux 用户级 `rpx-daemon.service`。需要外部进程管理器时使用
   `daemon:start --foreground`（systemd 用户单元仅保留模板渲染，未自动启用/安装）。
   macOS/Windows 同样走 detach。
-- Dashboard 默认 host 为 `auto`：从 `7777` 起尝试绑定 `0.0.0.0`，同端口同时接受
-  HTTPS 与明文 HTTP（本机可用 `http://localhost:7777`），端口被占用时顺序回退最多
-  100 个端口，实际端口与入口以 `dashboard.json` / `rpx dashboard --json` 为准。
-  管理台会校验 `Host`（允许 localhost / *.localhost / 回环 IP / 本机接口 IP 以及机器
-  配置 `dashboard.management.allowHosts`），非安全请求还会校验 `Origin`/`Referer`。
+- Dashboard 默认 host 为 `auto`：优先选本机 LAN IPv4 绑定 HTTPS，并在同端口附加
+  `127.0.0.1` 明文 HTTP 别名（本机可用 `http://localhost:7777`，LAN 地址不接受明文
+  HTTP）；选不到 LAN 地址时回退到 `0.0.0.0` 的 HTTPS-only 监听。端口被占用时从
+  `7777` 起顺序回退最多 100 个端口，实际端口与入口以 `dashboard.json` /
+  `rpx dashboard --json` 为准。
+  管理台证书 SAN 覆盖监听地址、回环名、本机接口 IP 与 `allowHosts`；请求会校验 `Host`
+  （允许显式 `management.host`、localhost / *.localhost / 回环 IP / 本机接口 IP 以及机器配置
+  `dashboard.management.allowHosts`），非安全请求还会校验 `Origin`/`Referer`。`allowHosts`
+  仅用于 Host 守卫，不会出现在 `dashboard.json` 发布的 URL 列表中。
   管理台无登录，可能展示完整 env/argv 并执行控制操作，仅在可信网络使用；凭据不写进
   可分享的配置、报告或日志。
 
@@ -243,12 +249,13 @@ rpx dashboard --json
 `sites --uid <uid> --json` 读取 `publicUrl`，默认面板路径为 `${publicUrl}/__rpx__/`。
 前缀可配置，打开面板本身不唤醒 sleeping 服务；管理入口与业务公开地址分开使用。
 
-当前 Rust 版管理台是精简控制台：展示服务状态表、`/api/status`、`/api/services`
-以及每个服务的 start/stop/restart 动作，并提供 `/ca.crt` 与 `/trust`。旧版的
-Dependencies 依赖编辑面板（Bind/Unbind、`POST /deps`、`/api/sites/<uid>/deps`、
-`X-RPX-Action: 1` 校验头）与项目视图（`projectViews`/`projectOpen`）未移植，
-不要依赖这些端点；依赖关系仍通过配置/`dependsOn` 与 `sites --json` 的
-`dependsOn`/`envResolved` 读取。
+当前 Rust 版管理台提供状态表、`/status.json`、`/resources.json`、`/api/sites/<uid>/`
+下的 `status.json`、`resources.json`、`log`、`action/<start|stop|restart>`，以及
+`/ca.crt` 与 `/trust`。站点动作要求 `X-RPX-Action: 1`；`resources.json` 在该站点无
+live pid 时返回 409 `target-unavailable`；managed 站点日志经 SSE 推送，静态站点返回
+404。旧版的 Dependencies 依赖编辑面板（Bind/Unbind、`POST /deps`、`/api/sites/<uid>/deps`）
+与项目视图（`projectViews`/`projectOpen`）未移植，不要依赖这些端点；依赖关系仍通过
+配置/`dependsOn` 与 `sites --json` 的 `dependsOn`/`envResolved` 读取。
 
 ## 按需参考
 

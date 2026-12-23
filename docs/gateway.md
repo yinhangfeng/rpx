@@ -42,10 +42,11 @@
 - 保留路径 `/__rpx__` 不通过 gateway 暴露；
 - `productionCerts.certsDir` 按 `<domain>.crt/.key`、`_wildcard.<apex>.crt/.key` 发现证书；
   未找到真实证书但域名匹配路由或 `allowedSuffixes` 时，使用本地 CA 动态签发（开发/内网用途）；
-- 支持 WebSocket 透传（含 101 响应头过滤）、请求/响应体流式转发与大小上限，响应体逐帧空闲超时由 `RPX_RESPONSE_BODY_TIMEOUT` 控制（默认 60s），入站 TLS 握手超时由 `RPX_TLS_HANDSHAKE_TIMEOUT` 控制（默认 10s）
-  （`RPX_MAX_REQUEST_BODY_SIZE`，默认 100MB，超限返回 413）、以及上游超时
-  （`RPX_UPSTREAM_TIMEOUT` 毫秒，默认连接 10s / 请求 60s，超时返回 504）；
-- 转发时附带 `X-Forwarded-For` / `X-Real-IP` / `X-Forwarded-Host` / `X-Forwarded-Proto`；
+- 支持 WebSocket 透明透传（保留必需升级头并剥离其余 hop-by-hop 头，无固定空闲硬超时）；文本响应按 `Accept-Encoding: gzip` 缓冲式压缩；
+- 请求体流式转发并受 `RPX_MAX_REQUEST_BODY_SIZE` 限制（默认 100MB，超限返回 413）；响应体流式转发且不设总大小上限，仅逐帧空闲超时由 `RPX_RESPONSE_BODY_TIMEOUT` 控制（毫秒，默认 60000）；
+- 上游请求超时由 `RPX_UPSTREAM_TIMEOUT` 控制（**秒**；未设置/`0`/非法值禁用，超时返回 504）；入站 TLS 握手超时由 `RPX_TLS_HANDSHAKE_TIMEOUT` 控制（毫秒，默认 10000）；
+- 转发时附带 `X-Forwarded-For` / `X-Real-IP` / `X-Forwarded-Host` / `X-Forwarded-Proto`（恒为 `https` 语义）；`changeOrigin` 时将 `Host`/`Origin` 对齐上游；
+- `cleanUrls` 将 `/x.html` 301 到相对 `/x`（保留 query）；`dotfiles` 默认允许，仅显式 `deny` 拒绝；通配符主机按精确 → 最长后缀选路（不匹配裸 apex）；
 - fragment 每 2 秒自动刷新，支持优雅退出（SIGINT/SIGTERM）。
 
 命令行：

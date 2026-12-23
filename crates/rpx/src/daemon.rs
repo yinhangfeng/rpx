@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config_loader::{ConfigSource, FsConfigSource};
@@ -356,6 +356,7 @@ struct DaemonInner {
     #[allow(clippy::option_option)]
     shared_gateway_port: Option<Option<u16>>,
     listeners: StdMutex<HashMap<String, ActiveListener>>,
+    reconcile_lock: tokio::sync::Mutex<()>,
     listener_errors: StdMutex<HashMap<String, String>>,
     stop: tokio::sync::watch::Sender<bool>,
     active_listeners_json: StdMutex<Vec<Value>>,
@@ -466,18 +467,32 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
         }
     }
 
-    // Dashboard management listener(s). The legacy default binds a concrete
-    // LAN address with HTTPS plus a plain-HTTP loopback alias, or falls back
-    // to wildcard HTTPS. We support both HTTPS and loopback HTTP on the
-    // wildcard listener so `http://localhost:7777` and `https://<lan>:7777`
-    // both work from different browsers/clients.
+    let inner = Arc::new(DaemonInner {
+        runtime: Arc::clone(&runtime),
+        ctx: Arc::clone(&ctx),
+        options: options.clone(),
+        machine_daemon: daemon_cfg.clone(),
+        dashboard: dashboard_cfg,
+        instance_id: instance_id.clone(),
+        shared_ports: shared_ports.clone(),
+        shared_gateway_port,
+        listeners: StdMutex::new(HashMap::new()),
+        reconcile_lock: tokio::sync::Mutex::new(()),
+        listener_errors: StdMutex::new(HashMap::new()),
+        stop: stop_tx.clone(),
+        active_listeners_json: StdMutex::new(Vec::new()),
+    });
+
+    // Dashboard management listener(s): `auto` binds the machine's LAN
+    // address with HTTPS and adds a plain-HTTP loopback alias on the same
+    // port; wildcard fallback or an explicit wildcard stays HTTPS-only.
     let mut dashboard_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let mut dashboard_urls: Vec<String> = Vec::new();
-    if let DashboardConfig::Enabled(dashboard_options) = &dashboard_cfg
+    if let DashboardConfig::Enabled(dashboard_options) = &inner.dashboard
         && let ManagementSetting::Enabled(management) = &dashboard_options.management
         && management.enabled
     {
-        match start_management_listener(&runtime, management, dashboard_options.site_path.clone())
+        match start_management_listener(&inner, management, dashboard_options.site_path.clone())
             .await
         {
             Ok(started) => {
@@ -538,20 +553,6 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
     let _ = write_json_atomic(&cluster_sni_path(&rpx_dir), &sni);
 
     let gateway_available = !shared_ports.is_empty();
-    let inner = Arc::new(DaemonInner {
-        runtime: Arc::clone(&runtime),
-        ctx: Arc::clone(&ctx),
-        options: options.clone(),
-        machine_daemon: daemon_cfg.clone(),
-        dashboard: dashboard_cfg,
-        instance_id: instance_id.clone(),
-        shared_ports,
-        shared_gateway_port,
-        listeners: StdMutex::new(HashMap::new()),
-        listener_errors: StdMutex::new(HashMap::new()),
-        stop: stop_tx.clone(),
-        active_listeners_json: StdMutex::new(Vec::new()),
-    });
 
     runtime.log(format!("rpx daemon started pid={pid} instance={instance_id}"));
     reconcile_hosts(&runtime, true, gateway_available);
@@ -589,8 +590,7 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
     inner.runtime.log("shutting down rpx daemon");
     // Stop dedicated listeners.
     {
-        let mut listeners =
-            inner.listeners.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut listeners = inner.listeners.lock().unwrap_or_else(PoisonError::into_inner);
         for (_, listener) in listeners.drain() {
             listener.abort();
         }
@@ -636,11 +636,50 @@ async fn wait_for_shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+fn management_url_host(host: &str) -> String {
+    let bare = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if bare == "127.0.0.1" || bare == "::1" || bare.eq_ignore_ascii_case("localhost") {
+        "localhost".to_owned()
+    } else if bare.contains(':') {
+        format!("[{bare}]")
+    } else {
+        bare.to_owned()
+    }
+}
+
+/// Resolve the management bind target.
+///
+/// Returns `(bind_host, display_host, tls)`. The `bind_host` is what the
+/// socket actually binds; `display_host` is the spelling published in
+/// `dashboard.json` and URLs (an explicit `localhost` stays `localhost` even
+/// though the socket binds `127.0.0.1`). Mirrors TS `resolveManagementBind`.
+fn resolve_management_bind(host: &str) -> (String, String, bool) {
+    let requested = host.trim().to_ascii_lowercase();
+    if requested == "auto" {
+        let listen_host = crate::net::select_lan_ipv4().unwrap_or_else(|| "0.0.0.0".to_owned());
+        return (listen_host.clone(), listen_host, true);
+    }
+    if crate::net::is_loopback_bind(&requested) {
+        let bind_host = if requested.eq_ignore_ascii_case("localhost") {
+            "127.0.0.1".to_owned()
+        } else {
+            requested.trim_start_matches('[').trim_end_matches(']').to_owned()
+        };
+        return (bind_host, requested, false);
+    }
+    if crate::net::is_wildcard_bind(&requested) {
+        return ("0.0.0.0".to_owned(), "0.0.0.0".to_owned(), true);
+    }
+    let bind_host = requested.trim_start_matches('[').trim_end_matches(']').to_owned();
+    (bind_host.clone(), bind_host, true)
+}
+
 fn management_urls_for(
-    host: &str,
+    listen_host: &str,
+    display_host: &str,
     port: u16,
     tls: bool,
-    allow_hosts: Option<&[String]>,
+    loopback_alias_bound: bool,
     local_ips: &[String],
 ) -> Vec<String> {
     let mut urls: Vec<String> = Vec::new();
@@ -650,50 +689,44 @@ fn management_urls_for(
         }
     };
     let scheme = if tls { "https" } else { "http" };
-    if host == "auto" || crate::net::is_wildcard_bind(host) {
+    if crate::net::is_wildcard_bind(listen_host) {
         let preferred = crate::net::select_lan_ipv4().or_else(|| local_ips.first().cloned());
         if let Some(ip) = preferred {
-            push(format!("{scheme}://{ip}:{port}"));
+            push(format!("{scheme}://{}:{port}", management_url_host(&ip)));
         }
         for ip in local_ips {
-            push(format!("{scheme}://{ip}:{port}"));
+            push(format!("{scheme}://{}:{port}", management_url_host(ip)));
         }
         push(format!("{scheme}://127.0.0.1:{port}"));
-        if host == "auto" {
-            push(format!("http://localhost:{port}"));
-            push(format!("http://127.0.0.1:{port}"));
-        }
-    } else if crate::net::is_loopback_bind(host) {
-        push(format!("http://localhost:{port}"));
-        let normalized = host.trim().trim_start_matches('[').trim_end_matches(']');
-        if normalized == "::1" {
-            push(format!("http://[::1]:{port}"));
-        } else if normalized != "localhost" {
-            push(format!("http://{normalized}:{port}"));
-        }
+    } else if crate::net::is_loopback_bind(listen_host) {
+        push(format!("http://{}:{port}", management_url_host(display_host)));
     } else {
-        push(format!("{scheme}://{host}:{port}"));
-        if tls {
+        push(format!("{scheme}://{}:{port}", management_url_host(display_host)));
+        if loopback_alias_bound {
             push(format!("http://localhost:{port}"));
         }
     }
-    if let Some(hosts) = allow_hosts {
-        for allowed in hosts {
-            push(format!("{scheme}://{allowed}:{port}"));
-        }
-    }
+    // `allowHosts` are guard-only extra names: per TS `startManagementListener`
+    // (dashboard-server.ts:590-596) they are never published into the URL list.
     urls
 }
 
 #[allow(dead_code)]
-fn management_urls(host: &str, port: u16, allow_hosts: Option<&[String]>) -> Vec<String> {
-    management_urls_for(host, port, false, allow_hosts, &[])
+fn management_urls(host: &str, port: u16) -> Vec<String> {
+    let (listen_host, display_host, tls) = resolve_management_bind(host);
+    management_urls_for(&listen_host, &display_host, port, tls, false, &[])
 }
 
 struct DashboardState {
+    daemon: Arc<DaemonInner>,
     runtime: Arc<Runtime>,
     site_path: String,
+    /// The resolved bind host for this management listener; added to the
+    /// permitted Host set alongside `allow_hosts` (TS `extraHosts`).
+    listen_host: String,
     allow_hosts: Vec<String>,
+    /// Published management URLs, mirrored for the `/trust` page.
+    management_urls: StdMutex<Vec<String>>,
 }
 
 struct ManagementStarted {
@@ -704,27 +737,24 @@ struct ManagementStarted {
     protocol: String,
 }
 
+/// Start the dashboard/management listener.
+///
+/// Scope note: the TS baseline also serves `/.well-known/acme-challenge/<token>`
+/// from the configured ACME webroot and redirects :80 traffic to :443 on the
+/// shared gateway listener. That routing lives in the proxy/gateway layer
+/// (`proxy.rs`/`gateway.rs`), not this management listener; it is intentionally
+/// not wired here and is tracked alongside the proxy refactor.
 #[allow(clippy::too_many_lines)]
 async fn start_management_listener(
-    runtime: &Arc<Runtime>,
+    inner: &Arc<DaemonInner>,
     management: &ManagementConfig,
     site_path: String,
 ) -> Result<ManagementStarted> {
+    let runtime = &inner.runtime;
     let requested_host = management.host.trim().to_owned();
-    let (listen_host, tls, dual_protocol, loopback_alias) = if requested_host == "auto" {
-        ("0.0.0.0".to_owned(), true, true, false)
-    } else if crate::net::is_loopback_bind(&requested_host) {
-        let host = if requested_host.eq_ignore_ascii_case("localhost") {
-            "127.0.0.1".to_owned()
-        } else {
-            requested_host.clone()
-        };
-        (host, false, false, false)
-    } else if crate::net::is_wildcard_bind(&requested_host) {
-        ("0.0.0.0".to_owned(), true, false, false)
-    } else {
-        (requested_host.clone(), true, false, true)
-    };
+    let (listen_host, display_host, tls) = resolve_management_bind(&requested_host);
+    let wildcard_bind = crate::net::is_wildcard_bind(&listen_host);
+    let loopback_alias = tls && !wildcard_bind;
 
     let mut bound: Option<(TcpListener, u16)> = None;
     let mut last_error = None;
@@ -763,7 +793,14 @@ async fn start_management_listener(
 
     let local_ips = crate::net::local_machine_ips();
     let allow_hosts = management.allow_hosts.clone().unwrap_or_default();
-    let state = Arc::new(DashboardState { runtime: Arc::clone(runtime), site_path, allow_hosts });
+    let state = Arc::new(DashboardState {
+        daemon: Arc::clone(inner),
+        runtime: Arc::clone(runtime),
+        site_path,
+        listen_host: listen_host.clone(),
+        allow_hosts: allow_hosts.clone(),
+        management_urls: StdMutex::new(Vec::new()),
+    });
 
     let acceptor = if tls {
         let mut hosts = vec![
@@ -772,12 +809,19 @@ async fn start_management_listener(
             "127.0.0.1".to_owned(),
             "::1".to_owned(),
         ];
-        if dual_protocol || crate::net::is_wildcard_bind(&listen_host) {
+        if wildcard_bind {
             hosts.extend(local_ips.iter().cloned());
         } else {
             hosts.push(listen_host.clone());
         }
-        let pair = runtime.ca.issue_leaf(&hosts).context("issue dashboard certificate")?;
+        hosts.extend(allow_hosts.iter().cloned());
+        let mut unique_hosts = Vec::with_capacity(hosts.len());
+        for host in hosts {
+            if !unique_hosts.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&host)) {
+                unique_hosts.push(host);
+            }
+        }
+        let pair = runtime.ca.issue_leaf(&unique_hosts).context("issue dashboard certificate")?;
         let resolver = SingleCertResolver::new(&pair.cert, &pair.key)?;
         let config = server_config_with_resolver(Arc::new(resolver))?;
         Some(tokio_rustls::TlsAcceptor::from(config))
@@ -786,15 +830,7 @@ async fn start_management_listener(
     };
 
     let mut tasks = Vec::new();
-    if dual_protocol {
-        let Some(acceptor) = acceptor else {
-            bail!("auto management listener requires TLS");
-        };
-        let state_clone = Arc::clone(&state);
-        tasks.push(tokio::spawn(async move {
-            serve_dashboard_dual(listener, state_clone, acceptor).await;
-        }));
-    } else if let Some(acceptor) = acceptor {
+    if let Some(acceptor) = acceptor {
         let state_clone = Arc::clone(&state);
         tasks.push(tokio::spawn(async move {
             serve_dashboard_tls(listener, state_clone, acceptor).await;
@@ -806,41 +842,47 @@ async fn start_management_listener(
         }));
     }
 
+    let mut loopback_alias_bound = false;
     if loopback_alias {
         match TcpListener::bind(("127.0.0.1", port)).await {
             Ok(alias) => {
+                loopback_alias_bound = true;
                 let state_clone = Arc::clone(&state);
                 tasks.push(tokio::spawn(async move {
                     serve_dashboard_http(alias, state_clone).await;
                 }));
             }
-            Err(error) => {
+            // TS `startManagementListener` only tolerates EADDRINUSE /
+            // EADDRNOTAVAIL for the loopback alias; any other bind error aborts
+            // the whole listener (primary socket stopped, error surfaced).
+            Err(error) if alias_error_tolerable(&error) => {
                 runtime.log(format!(
                     "warning: dashboard loopback HTTP alias on :{port} unavailable ({error}); HTTPS listener stays active"
                 ));
+            }
+            Err(error) => {
+                for task in tasks {
+                    task.abort();
+                }
+                return Err(error)
+                    .with_context(|| format!("bind dashboard loopback alias on 127.0.0.1:{port}"));
             }
         }
     }
 
     let urls = management_urls_for(
-        if requested_host == "auto" { "auto" } else { &listen_host },
+        &listen_host,
+        &display_host,
         port,
         tls,
-        management.allow_hosts.as_deref(),
+        loopback_alias_bound,
         &local_ips,
     );
-    // For an explicit concrete LAN host without a loopback alias, do not
-    // advertise a localhost URL that is not actually listening.
-    let urls = if tls && !dual_protocol && !crate::net::is_wildcard_bind(&listen_host) {
-        let alias_ok = tasks.len() > 1;
-        urls.into_iter().filter(|url| alias_ok || !url.starts_with("http://localhost:")).collect()
-    } else {
-        urls
-    };
+    (*state.management_urls.lock().unwrap_or_else(PoisonError::into_inner)).clone_from(&urls);
     Ok(ManagementStarted {
         tasks,
         urls,
-        host: listen_host,
+        host: display_host,
         port,
         protocol: if tls { "https" } else { "http" }.to_owned(),
     })
@@ -1009,6 +1051,7 @@ fn reconcile_hosts(runtime: &Runtime, startup: bool, gateway_available: bool) {
 
 #[allow(clippy::too_many_lines)]
 async fn reconcile_listeners(inner: &Arc<DaemonInner>) {
+    let _reconcile = inner.reconcile_lock.lock().await;
     let records = inner.runtime.records().unwrap_or_default();
     let mut desired_keys: HashSet<String> = HashSet::new();
     for record in records.iter() {
@@ -1036,12 +1079,15 @@ async fn reconcile_listeners(inner: &Arc<DaemonInner>) {
             .unwrap_or("127.0.0.1");
         let mut address = None;
         if configured_address == "auto" {
-            // Ignore a stale loopback resolution written by older builds for
-            // `auto`; old TS records resolved `auto` to the LAN address.
-            let stale_loopback =
-                listen_cfg.resolved_address.as_deref().is_some_and(crate::net::is_loopback_bind);
-            if !stale_loopback {
-                address.clone_from(&listen_cfg.resolved_address);
+            // Reuse a recorded LAN address only while it is still assigned to
+            // this machine; loopback/wildcard resolutions from older builds are
+            // stale for `auto`.
+            if let Some(stored) = listen_cfg.resolved_address.as_deref()
+                && !crate::net::is_loopback_bind(stored)
+                && !crate::net::is_wildcard_bind(stored)
+                && std::net::TcpListener::bind((stored, 0)).is_ok()
+            {
+                address = Some(stored.to_owned());
             }
         } else {
             address.clone_from(&listen_cfg.resolved_address);
@@ -1080,8 +1126,7 @@ async fn reconcile_listeners(inner: &Arc<DaemonInner>) {
             continue;
         };
         let already = {
-            let listeners =
-                inner.listeners.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let listeners = inner.listeners.lock().unwrap_or_else(PoisonError::into_inner);
             listeners
                 .get(&record.uid)
                 .filter(|active| {
@@ -1101,8 +1146,7 @@ async fn reconcile_listeners(inner: &Arc<DaemonInner>) {
         }
         // Abort stale listener first.
         {
-            let mut listeners =
-                inner.listeners.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut listeners = inner.listeners.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(old) = listeners.remove(&record.uid) {
                 old.abort();
             }
@@ -1179,8 +1223,7 @@ async fn reconcile_listeners(inner: &Arc<DaemonInner>) {
             })
         };
         {
-            let mut listeners =
-                inner.listeners.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut listeners = inner.listeners.lock().unwrap_or_else(PoisonError::into_inner);
             listeners.insert(
                 record.uid.clone(),
                 ActiveListener {
@@ -1193,11 +1236,7 @@ async fn reconcile_listeners(inner: &Arc<DaemonInner>) {
                 },
             );
         }
-        inner
-            .listener_errors
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&record.uid);
+        inner.listener_errors.lock().unwrap_or_else(PoisonError::into_inner).remove(&record.uid);
         let alias_suffix = bound_alias
             .as_deref()
             .map_or_else(String::new, |alias| format!(" + http://localhost:{port} ({alias})"));
@@ -1208,8 +1247,7 @@ async fn reconcile_listeners(inner: &Arc<DaemonInner>) {
     }
     // Remove listeners for deleted/changed records.
     {
-        let mut listeners =
-            inner.listeners.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut listeners = inner.listeners.lock().unwrap_or_else(PoisonError::into_inner);
         let stale: Vec<String> =
             listeners.keys().filter(|uid| !desired_keys.contains(*uid)).cloned().collect();
         for uid in stale {
@@ -1220,7 +1258,7 @@ async fn reconcile_listeners(inner: &Arc<DaemonInner>) {
     }
     // Publish listener snapshot JSON for status.
     let snapshot: Vec<Value> = {
-        let listeners = inner.listeners.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let listeners = inner.listeners.lock().unwrap_or_else(PoisonError::into_inner);
         listeners
             .iter()
             .map(|(uid, listener)| {
@@ -1238,8 +1276,19 @@ async fn reconcile_listeners(inner: &Arc<DaemonInner>) {
             })
             .collect()
     };
-    *inner.active_listeners_json.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-        snapshot;
+    *inner.active_listeners_json.lock().unwrap_or_else(PoisonError::into_inner) = snapshot;
+}
+
+async fn listener_ports_bindable(address: &str, port: u16, alias: Option<&str>) -> bool {
+    if TcpListener::bind((address, port)).await.is_err() {
+        return false;
+    }
+    if let Some(alias) = alias
+        && TcpListener::bind((alias, port)).await.is_err()
+    {
+        return false;
+    }
+    true
 }
 
 async fn listen_port_for(
@@ -1257,37 +1306,36 @@ async fn listen_port_for(
             record.upstream_port.or(listen_cfg.resolved_port)
         }
         _ => {
-            if let Some(port) = listen_cfg.resolved_port {
-                return Some(port);
-            }
-            // Prefer existing bound port from active listener.
+            let alias = if wants_alias {
+                Some(if address.contains(':') { "::1" } else { "127.0.0.1" })
+            } else {
+                None
+            };
+            // Keep an already-running listener's port without probing the
+            // socket it currently owns.
             if let Some(port) = inner
                 .listeners
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or_else(PoisonError::into_inner)
                 .get(&record.uid)
+                .filter(|listener| !listener.task.is_finished() && listener.address == address)
                 .map(|listener| listener.port)
             {
                 return Some(port);
             }
+            // A persisted auto port is only reusable while both the primary
+            // and loopback alias can still bind it.
+            if let Some(port) = listen_cfg.resolved_port
+                && listener_ports_bindable(address, port, alias).await
+            {
+                return Some(port);
+            }
             let start = inner.runtime.listen_port_start;
-            let alias = if wants_alias {
-                if address.contains(':') { Some("::1") } else { Some("127.0.0.1") }
-            } else {
-                None
-            };
             for offset in 0..500u16 {
                 let port = start.saturating_add(offset).max(1024);
-                let primary_ok = TcpListener::bind((address, port)).await.is_ok();
-                if !primary_ok {
-                    continue;
+                if listener_ports_bindable(address, port, alias).await {
+                    return Some(port);
                 }
-                if let Some(alias) = alias
-                    && TcpListener::bind((alias, port)).await.is_err()
-                {
-                    continue;
-                }
-                return Some(port);
             }
             None
         }
@@ -1311,8 +1359,7 @@ fn persist_resolved_listener(
 }
 
 fn record_listener_error(inner: &Arc<DaemonInner>, uid: &str, message: String) {
-    let mut errors =
-        inner.listener_errors.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut errors = inner.listener_errors.lock().unwrap_or_else(PoisonError::into_inner);
     if errors.get(uid).is_none_or(|previous| previous != &message) {
         inner.runtime.log(format!("listener {uid}: {message}"));
         errors.insert(uid.to_owned(), message);
@@ -1479,6 +1526,9 @@ async fn handle_control_request(
             let Some(uid) = request.uid.as_deref() else {
                 return reject("invalid-request", "lifecycle request requires uid".to_owned());
             };
+            if matches!(request.action, ControlAction::Start | ControlAction::Restart) {
+                reconcile_listeners(inner).await;
+            }
             let records = inner.runtime.records().unwrap_or_default();
             let Some(record) = records.iter().find(|record| record.uid == uid).cloned() else {
                 return reject("service-not-found", format!("service {uid} not found"));
@@ -1677,7 +1727,7 @@ fn cpu_percent(pid: u32) -> f64 {
             return 0.0;
         };
         let samples = CPU_SAMPLES.get_or_init(|| StdMutex::new(HashMap::new()));
-        let mut guard = samples.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = samples.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         match guard.insert(pid, (jiffies, now)) {
             Some((prev_jiffies, prev_time)) => cpu_percent_from_samples(
@@ -1694,7 +1744,7 @@ fn cpu_percent(pid: u32) -> f64 {
     }
 }
 
-fn process_resource_dto(pid: u32) -> Value {
+pub(crate) fn process_resource_dto(pid: u32) -> Value {
     let rss_bytes = std::fs::read_to_string(format!("/proc/{pid}/status"))
         .ok()
         .and_then(|status| {
@@ -1732,11 +1782,8 @@ async fn build_runtime_status(inner: &Arc<DaemonInner>) -> Value {
             )
         })
         .collect();
-    let listeners = inner
-        .active_listeners_json
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
+    let listeners =
+        inner.active_listeners_json.lock().unwrap_or_else(PoisonError::into_inner).clone();
     json!({
         "sites": [],
         "listeners": listeners,
@@ -1751,17 +1798,7 @@ where
 {
     let service = service_fn(move |request| {
         let state = Arc::clone(&state);
-        async move {
-            Ok::<_, std::convert::Infallible>(
-                dashboard_route(
-                    request,
-                    Arc::clone(&state.runtime),
-                    &state.site_path,
-                    &state.allow_hosts,
-                )
-                .await,
-            )
-        }
+        async move { Ok::<_, std::convert::Infallible>(dashboard_route(request, &state).await) }
     });
     let _ = server_http1::Builder::new().serve_connection(TokioIo::new(stream), service).await;
 }
@@ -1802,39 +1839,6 @@ async fn serve_dashboard_tls(
     }
 }
 
-async fn serve_dashboard_dual(
-    listener: TcpListener,
-    state: Arc<DashboardState>,
-    acceptor: tokio_rustls::TlsAcceptor,
-) {
-    loop {
-        let Ok((stream, _peer)) = listener.accept().await else {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            continue;
-        };
-        let state = Arc::clone(&state);
-        let acceptor = acceptor.clone();
-        tokio::spawn(async move {
-            let mut first = [0u8; 1];
-            let Ok(Ok(_)) =
-                tokio::time::timeout(Duration::from_secs(5), stream.peek(&mut first)).await
-            else {
-                return;
-            };
-            if first[0] == 0x16 {
-                let Ok(Ok(tls_stream)) =
-                    tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await
-                else {
-                    return;
-                };
-                serve_dashboard_connection(tls_stream, state).await;
-            } else {
-                serve_dashboard_connection(stream, state).await;
-            }
-        });
-    }
-}
-
 /// Normalize a raw `Host` / `Origin` host: strip brackets, port, trailing dot
 /// and lowercase for comparison.
 fn normalize_host(raw: &str) -> String {
@@ -1855,9 +1859,45 @@ fn normalize_host(raw: &str) -> String {
         .unwrap_or(trimmed)
 }
 
+/// How long the local-machine interface address set is reused before a
+/// refresh. Interface addresses change rarely; a short TTL keeps this off the
+/// hot path without caching forever (TS `localHostSet` uses 30s too).
+const LOCAL_IP_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Freshness check for a TTL cache entry, exposed for direct unit testing.
+fn cache_fresh(at: Instant, now: Instant, ttl: Duration) -> bool {
+    now.duration_since(at) < ttl
+}
+
+/// Local-machine IP addresses, cached for a 30-second TTL behind a mutex
+/// rather than a process-lifetime `OnceLock`.
+fn local_ip_set() -> HashSet<std::net::IpAddr> {
+    static CACHE: StdMutex<Option<(Instant, HashSet<std::net::IpAddr>)>> = StdMutex::new(None);
+    let mut guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    let now = Instant::now();
+    match &*guard {
+        Some((at, set)) if cache_fresh(*at, now, LOCAL_IP_CACHE_TTL) => set.clone(),
+        _ => {
+            let set: HashSet<std::net::IpAddr> = crate::net::local_machine_ips()
+                .iter()
+                .filter_map(|ip| ip.parse::<std::net::IpAddr>().ok())
+                .collect();
+            *guard = Some((now, set.clone()));
+            set
+        }
+    }
+}
+
+/// Whether a loopback-alias bind error is tolerable: only `AddrInUse` and
+/// `AddrNotAvailable` are swallowed, matching TS `startManagementListener`.
+fn alias_error_tolerable(error: &std::io::Error) -> bool {
+    matches!(error.kind(), std::io::ErrorKind::AddrInUse | std::io::ErrorKind::AddrNotAvailable)
+}
+
 /// Whether a request host is permitted to reach the dashboard: loopback names
-/// and addresses, plus any explicitly configured `allow_hosts` entry.
-fn host_is_allowed(host: &str, allow_hosts: &[String]) -> bool {
+/// and addresses, the management listener's own resolved bind host, plus any
+/// explicitly configured `allow_hosts` entry.
+fn host_is_allowed(host: &str, listen_host: &str, allow_hosts: &[String]) -> bool {
     let host = normalize_host(host);
     if host.is_empty() {
         return false;
@@ -1866,21 +1906,52 @@ fn host_is_allowed(host: &str, allow_hosts: &[String]) -> bool {
         return true;
     }
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        static LOCAL_IPS: OnceLock<HashSet<std::net::IpAddr>> = OnceLock::new();
         if ip.is_loopback() || ip.is_unspecified() {
             return true;
         }
-        let local = LOCAL_IPS.get_or_init(|| {
-            crate::net::local_machine_ips()
-                .iter()
-                .filter_map(|ip| ip.parse::<std::net::IpAddr>().ok())
-                .collect()
-        });
-        if local.contains(&ip) {
+        if local_ip_set().contains(&ip) {
             return true;
         }
     }
+    if listen_host.eq_ignore_ascii_case(&host) {
+        return true;
+    }
     allow_hosts.iter().any(|allowed| allowed.eq_ignore_ascii_case(&host))
+}
+
+/// Escape the five HTML-significant characters for safe HTML text/attribute
+/// interpolation. Mirrors the TS `escapeHtml` helper.
+fn escape_html(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Escape a value for interpolation inside a JS single-quoted string literal.
+/// The surrounding HTML attribute must still be HTML-escaped.
+fn escape_js(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Extract the host portion of an Origin/Referer URL. Relative referrers and
@@ -1894,12 +1965,13 @@ fn origin_host(origin: &str) -> Option<String> {
 /// is rejected.
 fn dashboard_guard(
     request: &Request<Incoming>,
+    listen_host: &str,
     allow_hosts: &[String],
 ) -> Option<Response<RespBody>> {
     let host = request.headers().get(http::header::HOST).and_then(|value| value.to_str().ok());
     // A plain local client (raw TCP / curl) may omit the Host header; browsers
     // always send one, so a present-but-invalid Host is what we reject.
-    let host_ok = host.is_none_or(|host| host_is_allowed(host, allow_hosts));
+    let host_ok = host.is_none_or(|host| host_is_allowed(host, listen_host, allow_hosts));
     if !host_ok {
         return Some(text_response(StatusCode::FORBIDDEN, "forbidden: invalid Host\n".to_owned()));
     }
@@ -1910,8 +1982,8 @@ fn dashboard_guard(
             .or_else(|| request.headers().get(http::header::REFERER))
             .and_then(|value| value.to_str().ok());
         if let Some(origin) = origin {
-            let origin_ok =
-                origin_host(origin).is_some_and(|host| host_is_allowed(&host, allow_hosts));
+            let origin_ok = origin_host(origin)
+                .is_some_and(|host| host_is_allowed(&host, listen_host, allow_hosts));
             if !origin_ok {
                 return Some(text_response(
                     StatusCode::FORBIDDEN,
@@ -1923,23 +1995,116 @@ fn dashboard_guard(
     None
 }
 
+/// 404 JSON body aligned with the TS dashboard middleware (`notFound`).
+fn not_found_json(message: &str) -> Response<RespBody> {
+    json_response(StatusCode::NOT_FOUND, &json!({ "error": message }))
+}
+
+/// `x-rpx-action` header required by mutating dashboard actions (TS `ACTION_HEADER`).
+const ACTION_HEADER: &str = "x-rpx-action";
+
+/// Run a TS-compat `/api/sites/<uid>/action/<verb>` lifecycle action, mapping
+/// status codes and error bodies per `dashboard-server.ts:530-543`.
+async fn site_action_response(
+    request: &Request<Incoming>,
+    daemon: &Arc<DaemonInner>,
+    runtime: &Arc<Runtime>,
+    record: &PersistentServiceRecord,
+    verb: &str,
+) -> Response<RespBody> {
+    if !matches!(verb, "start" | "stop" | "restart") {
+        return json_response(StatusCode::NOT_FOUND, &json!({ "error": "unknown action" }));
+    }
+    if request.method() != Method::POST {
+        return json_response(StatusCode::METHOD_NOT_ALLOWED, &json!({ "error": "POST required" }));
+    }
+    let action_header = request.headers().get(ACTION_HEADER).and_then(|value| value.to_str().ok());
+    if action_header != Some("1") {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            &json!({ "error": format!("missing {ACTION_HEADER} header") }),
+        );
+    }
+    if matches!(verb, "start" | "restart") {
+        reconcile_listeners(daemon).await;
+    }
+    let outcome = match verb {
+        "start" => runtime.ensure_started(record).await.map(|_| ()),
+        "stop" => runtime.stop_service(&record.uid).await.map(|_| ()),
+        "restart" => match runtime.stop_service(&record.uid).await {
+            Ok(_) => runtime.ensure_started(record).await.map(|_| ()),
+            Err(error) => Err(error),
+        },
+        _ => unreachable!(),
+    };
+    match outcome {
+        Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
+        Err(error) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "code": "action-failed", "error": error.to_string() }),
+        ),
+    }
+}
+
+/// Render the TS-style trust page: CA download link plus the published
+/// management console URLs, all safely HTML-escaped.
+fn render_trust_page(ca_url: &str, management_urls: &[String]) -> String {
+    let urls_html = if management_urls.is_empty() {
+        String::new()
+    } else {
+        let links = management_urls
+            .iter()
+            .map(|url| {
+                format!(
+                    "<p class=\"meta\">Console: <a href=\"{}\">{}</a></p>",
+                    escape_html(url),
+                    escape_html(url)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("<div>{links}</div>")
+    };
+    let ca_url_html = escape_html(ca_url);
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Trust rpx CA</title></head><body><main><h1>Trust the rpx local CA</h1>{urls_html}<p>Download the certificate: <a href=\"{ca_url_html}\">{ca_url_html}</a></p><h2>macOS</h2><p>Open the file in Keychain Access, double-click the rpx certificate, expand Trust, set \"When using this certificate\" to Always Trust.</p><h2>Linux</h2><p>On Debian/Ubuntu: copy to <code>/usr/local/share/ca-certificates/</code> and run <code>sudo update-ca-certificates</code>.</p><h2>Windows</h2><p><code>certutil -addstore -user Root rpx.crt</code>, or double-click the file and install into the Trusted Root Certification Authorities store.</p></main></body></html>"
+    )
+}
+
 #[allow(clippy::too_many_lines)]
 async fn dashboard_route(
     request: Request<Incoming>,
-    runtime: Arc<Runtime>,
-    site_path: &str,
-    allow_hosts: &[String],
+    state: &Arc<DashboardState>,
 ) -> Response<RespBody> {
-    if let Some(forbidden) = dashboard_guard(&request, allow_hosts) {
+    let runtime = Arc::clone(&state.runtime);
+    let daemon = Arc::clone(&state.daemon);
+    if let Some(forbidden) = dashboard_guard(&request, &state.listen_host, &state.allow_hosts) {
         return forbidden;
     }
     let method = request.method().clone();
     let raw_path = request.uri().path().to_owned();
     let path = raw_path
-        .strip_prefix(site_path)
+        .strip_prefix(&state.site_path)
         .filter(|rest| rest.is_empty() || rest.starts_with('/'))
         .unwrap_or(&raw_path);
     let path = if path.is_empty() { "/" } else { path };
+
+    // Shared global status JSON used by `/api/status` and the TS-compat
+    // `/status.json` route.
+    let global_status = |statuses: &[crate::runtime::ServiceStatus],
+                         records: &[PersistentServiceRecord]| {
+        let services: Vec<Value> = records
+            .iter()
+            .map(|record| {
+                service_json_with_records(
+                    record,
+                    statuses.iter().find(|status| status.uid == record.uid),
+                    records,
+                )
+            })
+            .collect();
+        json!({ "running": true, "pid": std::process::id(), "services": services })
+    };
     match (method.clone(), path) {
         (Method::GET, "/") => {
             let statuses = runtime.statuses().await;
@@ -1954,11 +2119,30 @@ async fn dashboard_route(
                 let primary_url = local_url.clone().or_else(|| public_url.clone());
                 let url_cell = primary_url.as_ref().map_or_else(
                     || "-".to_owned(),
-                    |url| format!("<a href=\"{url}\" target=\"_blank\" rel=\"noreferrer\">{url}</a>"),
+                    |url| {
+                        let url = escape_html(url);
+                        format!("<a href=\"{url}\" target=\"_blank\" rel=\"noreferrer\">{url}</a>")
+                    },
                 );
+                // Every dynamic value is HTML-escaped; the uid interpolated into
+                // the JS `onclick` literal is additionally JS-escaped before the
+                // attribute is HTML-escaped, preventing attribute/script injection.
+                let uid_html = escape_html(uid);
+                let host_html = escape_html(host);
+                let state_html = escape_html(state);
+                let pid_html = escape_html(&pid);
+                let onclick = |verb: &str| -> String {
+                    // JS-escape the uid for the single-quoted literal, then
+                    // HTML-escape the whole attribute value.
+                    let inner = format!("act('{}','{verb}')", escape_js(uid));
+                    escape_html(&inner)
+                };
                 let _ = write!(
                     output,
-                    "<tr><td><code>{uid}</code></td><td>{host}</td><td>{url_cell}</td><td>{state}</td><td>{pid}</td><td><button onclick=\"act('{uid}','start')\">Start</button> <button onclick=\"act('{uid}','stop')\">Stop</button> <button onclick=\"act('{uid}','restart')\">Restart</button></td></tr>"
+                    "<tr><td><code>{uid_html}</code></td><td>{host_html}</td><td>{url_cell}</td><td>{state_html}</td><td>{pid_html}</td><td><button onclick=\"{}\">Start</button> <button onclick=\"{}\">Stop</button> <button onclick=\"{}\">Restart</button></td></tr>",
+                    onclick("start"),
+                    onclick("stop"),
+                    onclick("restart")
                 );
                 output
             });
@@ -1967,23 +2151,10 @@ async fn dashboard_route(
             );
             html_response(StatusCode::OK, page)
         }
-        (Method::GET, "/api/status") => {
+        (Method::GET, "/api/status" | "/status.json") => {
             let statuses = runtime.statuses().await;
             let records = runtime.records().unwrap_or_default();
-            let services: Vec<Value> = records
-                .iter()
-                .map(|record| {
-                    service_json_with_records(
-                        record,
-                        statuses.iter().find(|status| status.uid == record.uid),
-                        &records,
-                    )
-                })
-                .collect();
-            json_response(
-                StatusCode::OK,
-                &json!({ "running": true, "pid": std::process::id(), "services": services }),
-            )
+            json_response(StatusCode::OK, &global_status(&statuses, &records))
         }
         (Method::GET, "/api/services") => {
             let statuses = runtime.statuses().await;
@@ -2000,11 +2171,82 @@ async fn dashboard_route(
                 .collect();
             json_response(StatusCode::OK, &json!({ "services": services }))
         }
+        (Method::GET, "/resources.json") => {
+            // Global process-tree sample for the daemon itself.
+            json_response(StatusCode::OK, &process_resource_dto(std::process::id()))
+        }
+        // TS-compat per-site panel routes: `/api/sites/<uid>/...`. The site
+        // panel itself may be served by the proxy on another listener; this
+        // management listener only answers its own control plane.
+        _ if path.starts_with("/api/sites/") => {
+            let rest = &path["/api/sites/".len()..];
+            let Some((uid, tail)) = rest.split_once('/') else {
+                return not_found_json("unknown service");
+            };
+            let records = runtime.records().unwrap_or_default();
+            let Some(record) = records.iter().find(|item| item.uid == uid).cloned() else {
+                return not_found_json("unknown service");
+            };
+            match tail {
+                "status.json" if method == Method::GET => {
+                    let statuses = runtime.statuses().await;
+                    let dto = service_json_with_records(
+                        &record,
+                        statuses.iter().find(|status| status.uid == uid),
+                        &records,
+                    );
+                    json_response(StatusCode::OK, &dto)
+                }
+                "resources.json" if method == Method::GET => {
+                    let statuses = runtime.statuses().await;
+                    let Some(pid) = statuses
+                        .iter()
+                        .find(|status| status.uid == uid)
+                        .and_then(|status| status.pid)
+                    else {
+                        return json_response(
+                            StatusCode::CONFLICT,
+                            &json!({"code": "target-unavailable", "error": "service has no live process"}),
+                        );
+                    };
+                    json_response(StatusCode::OK, &process_resource_dto(pid))
+                }
+                "log" if method == Method::GET => {
+                    if record.kind == rpx_core::registry::RecordKind::Static {
+                        return text_response(
+                            StatusCode::NOT_FOUND,
+                            "this service has no log\n".to_owned(),
+                        );
+                    }
+                    let tail_lines = match &runtime.machine_config().dashboard {
+                        DashboardConfig::Enabled(options) => options.tail_lines as usize,
+                        DashboardConfig::Disabled => 200,
+                    };
+                    let log_path = runtime.rpx_dir.join("sites").join(format!("{uid}.log"));
+                    crate::http_util::sse_log_response(log_path, tail_lines)
+                }
+                // Dependency editing is not exposed on this standalone listener;
+                // TS returns 405 when the embedder omits `setDependency`.
+                "deps" => json_response(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    &json!({ "error": "dependency editing unavailable in this mode" }),
+                ),
+                _ => match tail.strip_prefix("action/") {
+                    Some(verb) => {
+                        site_action_response(&request, &daemon, &runtime, &record, verb).await
+                    }
+                    None => not_found_json("not found"),
+                },
+            }
+        }
         (Method::POST, _) if path.starts_with("/api/services/") => {
             let rest = &path["/api/services/".len()..];
             let Some((uid, action)) = rest.rsplit_once('/') else {
                 return text_response(StatusCode::NOT_FOUND, "not found\n".to_owned());
             };
+            if matches!(action, "start" | "restart") {
+                reconcile_listeners(&daemon).await;
+            }
             let records = runtime.records().unwrap_or_default();
             let Some(record) = records.iter().find(|record| record.uid == uid).cloned() else {
                 return text_response(StatusCode::NOT_FOUND, "service not found\n".to_owned());
@@ -2038,17 +2280,14 @@ async fn dashboard_route(
                 http::HeaderValue::from_static("application/x-x509-ca-cert"),
             );
             response
+                .headers_mut()
+                .insert(http::header::CACHE_CONTROL, http::HeaderValue::from_static("no-store"));
+            response
         }
         (Method::GET, "/trust") => {
-            let ca_path = rpx_core::state::root_ca_cert_path(&crate::tls::ssl_dir());
-            let body = format!(
-                "rpx local CA\n\nCertificate: {}\n\nTrust on macOS:\nsudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain {}\n\nTrust on Linux (Debian/Ubuntu):\nsudo cp {} /usr/local/share/ca-certificates/rpx-root-ca.crt && sudo update-ca-certificates\n\nTrust in Node.js: export NODE_EXTRA_CA_CERTS={}\n",
-                ca_path.display(),
-                ca_path.display(),
-                ca_path.display(),
-                ca_path.display()
-            );
-            text_response(StatusCode::OK, body)
+            let management_urls =
+                state.management_urls.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            html_response(StatusCode::OK, render_trust_page("/ca.crt", &management_urls))
         }
         _ => text_response(StatusCode::NOT_FOUND, "not found\n".to_owned()),
     }
@@ -2122,23 +2361,35 @@ mod tests {
     }
 
     #[test]
-    fn management_urls_cover_loopback_ipv6_custom_and_allow_hosts() {
+    fn management_urls_cover_loopback_ipv6_custom_but_omit_allow_hosts() {
+        assert_eq!(management_urls("127.0.0.1", 7777), ["http://localhost:7777"]);
+        assert_eq!(management_urls("::1", 7777), ["http://localhost:7777"]);
+        // `allowHosts` are guard-only and must not appear in the published URL
+        // list (TS dashboard-server.ts:590-596).
+        assert_eq!(management_urls("192.168.1.5", 7777), ["https://192.168.1.5:7777"]);
+        // An explicit `localhost` binds 127.0.0.1 but keeps `localhost` as the
+        // published display host.
         assert_eq!(
-            management_urls("127.0.0.1", 7777, None),
-            ["http://localhost:7777", "http://127.0.0.1:7777"]
+            resolve_management_bind("localhost"),
+            ("127.0.0.1".to_owned(), "localhost".to_owned(), false)
         );
         assert_eq!(
-            management_urls("::1", 7777, None),
-            ["http://localhost:7777", "http://[::1]:7777"]
+            resolve_management_bind("0.0.0.0"),
+            ("0.0.0.0".to_owned(), "0.0.0.0".to_owned(), true)
         );
-        assert_eq!(
-            management_urls("192.168.1.5", 7777, Some(&["allowed.test".to_owned()])),
-            ["http://192.168.1.5:7777", "http://allowed.test:7777"]
+        let urls = management_urls_for(
+            "192.168.1.5",
+            "192.168.1.5",
+            7777,
+            true,
+            true,
+            &["192.168.1.5".to_owned()],
         );
-        let urls = management_urls_for("auto", 7777, true, Some(&["localhost".to_owned()]), &[]);
-        assert!(urls[0].starts_with("https://"), "urls: {urls:?}");
-        assert_eq!(urls.iter().filter(|url| *url == "http://localhost:7777").count(), 1);
-        assert!(urls.iter().any(|url| url == "http://localhost:7777"));
+        assert_eq!(urls, ["https://192.168.1.5:7777", "http://localhost:7777"]);
+        let wildcard =
+            management_urls_for("0.0.0.0", "0.0.0.0", 7777, true, false, &["10.0.0.5".to_owned()]);
+        assert!(wildcard.contains(&"https://127.0.0.1:7777".to_owned()), "{wildcard:?}");
+        assert!(!wildcard.iter().any(|url| url.starts_with("http://")), "{wildcard:?}");
     }
 
     #[test]
@@ -2186,28 +2437,85 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_host_guard_allows_loopback_and_configured_hosts() {
+    fn dashboard_host_guard_allows_loopback_listen_host_and_configured_hosts() {
         let allowed = ["console.test".to_owned()];
+        // The management listener's own resolved bind host is permitted even
+        // when `allowHosts` is unset (TS `extraHosts`).
+        let listen_host = "dashboard.localhost".to_owned();
         let allowed_cases = [
             "localhost",
             "LOCALHOST",
             "localhost.",
             "app.localhost",
             "127.0.0.1",
+            "127.0.0.2",
             "127.0.0.1:7777",
             "::1",
             "[::1]",
             "[::1]:7777",
+            "0.0.0.0",
             "console.test",
             "Console.Test",
+            "dashboard.localhost",
         ];
         for host in allowed_cases {
-            assert!(host_is_allowed(host, &allowed), "expected allowed: {host}");
+            assert!(host_is_allowed(host, &listen_host, &allowed), "expected allowed: {host}");
         }
         let rejected = ["evil.com", "127.evil.com", "8.8.8.8", "console.test.evil.com", ""];
         for host in rejected {
-            assert!(!host_is_allowed(host, &allowed), "expected rejected: {host}");
+            assert!(!host_is_allowed(host, &listen_host, &allowed), "expected rejected: {host}");
         }
+    }
+
+    #[test]
+    fn explicit_listen_host_is_allowed_without_allow_hosts() {
+        // No `allowHosts` configured; the resolved bind host still passes.
+        assert!(host_is_allowed("console.test", "console.test", &[]));
+        assert!(host_is_allowed("CONSOLE.test", "console.test", &[]));
+        assert!(!host_is_allowed("other.test", "console.test", &[]));
+    }
+
+    #[test]
+    fn escape_html_escapes_quotes_angle_brackets_and_ampersand() {
+        assert_eq!(escape_html("a&b<c>d\"e'f"), "a&amp;b&lt;c&gt;d&quot;e&#39;f");
+        assert_eq!(escape_html("plain"), "plain");
+    }
+
+    #[test]
+    fn escape_js_escapes_quotes_backslash_and_control_chars() {
+        assert_eq!(escape_js("it's"), "it\\'s");
+        assert_eq!(escape_js("say \"hi\""), "say \\\"hi\\\"");
+        assert_eq!(escape_js("a\\b"), "a\\\\b");
+        assert_eq!(escape_js("line1\nline2"), "line1\\nline2");
+    }
+
+    #[test]
+    fn local_ip_cache_ttl_freshness_expires_after_window() {
+        let at = Instant::now();
+        let ttl = Duration::from_secs(30);
+        assert!(cache_fresh(at, at + Duration::from_secs(10), ttl));
+        assert!(!cache_fresh(at, at + Duration::from_secs(31), ttl));
+    }
+
+    #[test]
+    fn alias_error_tolerable_only_for_addr_in_use_or_unavailable() {
+        let in_use = std::io::Error::from(std::io::ErrorKind::AddrInUse);
+        let unavailable = std::io::Error::from(std::io::ErrorKind::AddrNotAvailable);
+        let permission = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(alias_error_tolerable(&in_use));
+        assert!(alias_error_tolerable(&unavailable));
+        assert!(!alias_error_tolerable(&permission));
+    }
+
+    #[test]
+    fn trust_page_escapes_console_urls_and_ca_link() {
+        let page = render_trust_page(
+            "/ca.crt",
+            &["https://console.test/<script>alert(1)</script>".to_owned()],
+        );
+        assert!(!page.contains("<script>alert(1)</script>"));
+        assert!(page.contains("&lt;script&gt;"));
+        assert!(page.contains("href=\"/ca.crt\""));
     }
 
     #[test]
