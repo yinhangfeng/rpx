@@ -41,7 +41,7 @@
       "width": 1440,
       "height": 1892
     },
-    "text": "Home rpx v<VERSION> app Open service ↗ Open localhost ↗ <URL><ADDR>/ State running PID <N> Uptime / idle <DURATION> / <DURATION> Registered <TIMESTAMP> Resources CPU 0.0% · RSS 00.0 MiB · 0 processes Upstream <ADDR> Command sh -c echo booting >&2; sleep 6; exec python3 serve.py <N> CWD /home/yinhf/work/rpx/target/parity/browser/project/site-starting-desktop Connections HTTP 0 · WS 0 Actions Restart Stop Dependencies No dependencies. Add one to bind an env alias to a checkout. + Add dependency The alias is what ${alias.url} in this service env refers to. Environment — Registration { \"id\": \"app\", \"cwd\": \"/home/yinhf/work/rpx/target/parity/browser/project/site-starting-desktop\", \"command\": [ \"sh\", \"-c\", \"echo booting >&2; sleep 6; exec python3 serve.py <N>\" ], \"serviceType\": \"web\", \"idleTimeoutMs\": <N>, \"listen\": { \"protocol\": \"http\", \"address\": \"127.0.0.1\", \"port\": <N>, \"resolvedAddress\": \"127.0.0.1\", \"resolvedPort\": <N> }, \"uid\": \"<UID>\", \"kind\": \"managed\", \"persistence\": \"persistent\", \"generation\": 1, \"createdAt\": \"<TIMESTAMP>\", \"pid\": <N>, \"from\": \"<ADDR>\", \"pathRewrites\": [] } Logs booting"
+    "text": "Home rpx v<VERSION> app Open service ↗ Open localhost ↗ <URL><ADDR>/ State starting PID <N> Uptime / idle <DURATION> / <DURATION> Registered <TIMESTAMP> Resources CPU 0.0% · RSS 00.0 MiB · 0 processes Upstream - Command sh -c echo booting >&2; sleep 12; exec python3 serve.py <N> CWD /home/yinhf/work/rpx/target/parity/browser/project/site-starting-desktop Connections HTTP 0 · WS 0 Actions Restart Stop Dependencies No dependencies. Add one to bind an env alias to a checkout. + Add dependency The alias is what ${alias.url} in this service env refers to. Environment — Registration { \"id\": \"app\", \"cwd\": \"/home/yinhf/work/rpx/target/parity/browser/project/site-starting-desktop\", \"command\": [ \"sh\", \"-c\", \"echo booting >&2; sleep 12; exec python3 serve.py <N>\" ], \"serviceType\": \"web\", \"idleTimeoutMs\": <N>, \"listen\": { \"protocol\": \"http\", \"address\": \"127.0.0.1\", \"port\": <N>, \"resolvedAddress\": \"127.0.0.1\", \"resolvedPort\": <N> }, \"uid\": \"<UID>\", \"kind\": \"managed\", \"persistence\": \"persistent\", \"generation\": 1, \"createdAt\": \"<TIMESTAMP>\", } Logs booting"
   },
   "#site-header": {
     "style": {
@@ -218,7 +218,7 @@
       "width": 1400,
       "height": 1808
     },
-    "text": "app Open service ↗ Open localhost ↗ <URL><ADDR>/ State running PID <N> Uptime / idle <DURATION> / <DURATION> Registered <TIMESTAMP> Resources CPU 0.0% · RSS 00.0 MiB · 0 processes Upstream <ADDR> Command sh -c echo booting >&2; sleep 6; exec python3 serve.py <N> CWD /home/yinhf/work/rpx/target/parity/browser/project/site-starting-desktop Connections HTTP 0 · WS 0 Actions Restart Stop Dependencies No dependencies. Add one to bind an env alias to a checkout. + Add dependency The alias is what ${alias.url} in this service env refers to. Environment — Registration { \"id\": \"app\", \"cwd\": \"/home/yinhf/work/rpx/target/parity/browser/project/site-starting-desktop\", \"command\": [ \"sh\", \"-c\", \"echo booting >&2; sleep 6; exec python3 serve.py <N>\" ], \"serviceType\": \"web\", \"idleTimeoutMs\": <N>, \"listen\": { \"protocol\": \"http\", \"address\": \"127.0.0.1\", \"port\": <N>, \"resolvedAddress\": \"127.0.0.1\", \"resolvedPort\": <N> }, \"uid\": \"<UID>\", \"kind\": \"managed\", \"persistence\": \"persistent\", \"generation\": 1, \"createdAt\": \"<TIMESTAMP>\", \"pid\": <N>, \"from\": \"<ADDR>\", \"pathRewrites\": [] } Logs booting"
+    "text": "app Open service ↗ Open localhost ↗ <URL><ADDR>/ State starting PID <N> Uptime / idle <DURATION> / <DURATION> Registered <TIMESTAMP> Resources CPU 0.0% · RSS 00.0 MiB · 0 processes Upstream - Command sh -c echo booting >&2; sleep 12; exec python3 serve.py <N> CWD /home/yinhf/work/rpx/target/parity/browser/project/site-starting-desktop Connections HTTP 0 · WS 0 Actions Restart Stop Dependencies No dependencies. Add one to bind an env alias to a checkout. + Add dependency The alias is what ${alias.url} in this service env refers to. Environment — Registration { \"id\": \"app\", \"cwd\": \"/home/yinhf/work/rpx/target/parity/browser/project/site-starting-desktop\", \"command\": [ \"sh\", \"-c\", \"echo booting >&2; sleep 12; exec python3 serve.py <N>\" ], \"serviceType\": \"web\", \"idleTimeoutMs\": <N>, \"listen\": { \"protocol\": \"http\", \"address\": \"127.0.0.1\", \"port\": <N>, \"resolvedAddress\": \"127.0.0.1\", \"resolvedPort\": <N> }, \"uid\": \"<UID>\", \"kind\": \"managed\", \"persistence\": \"persistent\", \"generation\": 1, \"createdAt\": \"<TIMESTAMP>\", } Logs booting"
   },
   "#site-detail": {
     "style": {
@@ -262,7 +262,7 @@
       "width": 980,
       "height": 1808
     },
-    "text": "app Open service ↗ Open localhost ↗ <URL><ADDR>/ State running PID <N> Uptime / idle <DURATION> / <DURATION> Registered <TIMESTAMP> Resources CPU 0.0% · RSS 00.0 MiB · 0 processes Upstream <ADDR> Command sh -c echo booting >&2; sleep 6; exec python3 serve.py <N> CWD /home/yinhf/work/rpx/target/parity/browser/project/site-starting-desktop Connections HTTP 0 · WS 0 Actions Restart Stop Dependencies No dependencies. Add one to bind an env alias to a checkout. + Add dependency The alias is what ${alias.url} in this service env refers to. Environment — Registration { \"id\": \"app\", \"cwd\": \"/home/yinhf/work/rpx/target/parity/browser/project/site-starting-desktop\", \"command\": [ \"sh\", \"-c\", \"echo booting >&2; sleep 6; exec python3 serve.py <N>\" ], \"serviceType\": \"web\", \"idleTimeoutMs\": <N>, \"listen\": { \"protocol\": \"http\", \"address\": \"127.0.0.1\", \"port\": <N>, \"resolvedAddress\": \"127.0.0.1\", \"resolvedPort\": <N> }, \"uid\": \"<UID>\", \"kind\": \"managed\", \"persistence\": \"persistent\", \"generation\": 1, \"createdAt\": \"<TIMESTAMP>\", \"pid\": <N>, \"from\": \"<ADDR>\", \"pathRewrites\": [] } Logs booting"
+    "text": "app Open service ↗ Open localhost ↗ <URL><ADDR>/ State starting PID <N> Uptime / idle <DURATION> / <DURATION> Registered <TIMESTAMP> Resources CPU 0.0% · RSS 00.0 MiB · 0 processes Upstream - Command sh -c echo booting >&2; sleep 12; exec python3 serve.py <N> CWD /home/yinhf/work/rpx/target/parity/browser/project/site-starting-desktop Connections HTTP 0 · WS 0 Actions Restart Stop Dependencies No dependencies. Add one to bind an env alias to a checkout. + Add dependency The alias is what ${alias.url} in this service env refers to. Environment — Registration { \"id\": \"app\", \"cwd\": \"/home/yinhf/work/rpx/target/parity/browser/project/site-starting-desktop\", \"command\": [ \"sh\", \"-c\", \"echo booting >&2; sleep 12; exec python3 serve.py <N>\" ], \"serviceType\": \"web\", \"idleTimeoutMs\": <N>, \"listen\": { \"protocol\": \"http\", \"address\": \"127.0.0.1\", \"port\": <N>, \"resolvedAddress\": \"127.0.0.1\", \"resolvedPort\": <N> }, \"uid\": \"<UID>\", \"kind\": \"managed\", \"persistence\": \"persistent\", \"generation\": 1, \"createdAt\": \"<TIMESTAMP>\", } Logs booting"
   },
   "#site-detail h1": {
     "style": {
@@ -350,7 +350,7 @@
       "width": 946,
       "height": 214
     },
-    "text": "State running PID <N> Uptime / idle <DURATION> / <DURATION> Registered <TIMESTAMP> Resources CPU 0.0% · RSS 00.0 MiB · 0 processes Upstream <ADDR> Command sh -c echo booting >&2; sleep 6; exec python3 serve.py <N> CWD /home/yinhf/work/rpx/target/parity/browser/project/site-starting-desktop Connections HTTP 0 · WS 0"
+    "text": "State starting PID <N> Uptime / idle <DURATION> / <DURATION> Registered <TIMESTAMP> Resources CPU 0.0% · RSS 00.0 MiB · 0 processes Upstream - Command sh -c echo booting >&2; sleep 12; exec python3 serve.py <N> CWD /home/yinhf/work/rpx/target/parity/browser/project/site-starting-desktop Connections HTTP 0 · WS 0"
   },
   "[data-field=\"state\"]": {
     "style": {
@@ -394,7 +394,7 @@
       "width": 804,
       "height": 20
     },
-    "text": "running"
+    "text": "starting"
   },
   "[data-field=\"state-text\"]": {
     "style": {
@@ -435,10 +435,10 @@
     "box": {
       "x": 198,
       "y": 143,
-      "width": 49,
+      "width": 48,
       "height": 18
     },
-    "text": "running"
+    "text": "starting"
   },
   "[data-field=\"pid\"]": {
     "style": {
@@ -611,10 +611,10 @@
     "box": {
       "x": 179,
       "y": 290,
-      "width": 445,
+      "width": 452,
       "height": 17
     },
-    "text": "sh -c echo booting >&2; sleep 6; exec python3 serve.py <N>"
+    "text": "sh -c echo booting >&2; sleep 12; exec python3 serve.py <N>"
   },
   "[data-field=\"cwd\"]": {
     "style": {

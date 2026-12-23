@@ -618,6 +618,20 @@ fn ordered_registration(record: &PersistentServiceRecord) -> Value {
     Value::Object(ordered)
 }
 
+/// Fill `pid` from a child that exists but is not published yet.
+///
+/// The baseline's supervisor reports a site's pid from the moment it spawns, so
+/// a panel opened while the service boots already shows the process. `site_dto`
+/// only knows published statuses, so the caller supplies the live pid.
+pub(crate) fn inject_live_pid(dto: &mut Value, pid: Option<u32>) {
+    let Some(pid) = pid else { return };
+    if dto.get("pid").is_none_or(Value::is_null)
+        && let Some(object) = dto.as_object_mut()
+    {
+        object.insert("pid".to_owned(), serde_json::json!(pid));
+    }
+}
+
 pub(crate) fn site_dto(
     record: &PersistentServiceRecord,
     status: Option<&ServiceStatus>,

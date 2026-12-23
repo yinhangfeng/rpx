@@ -293,7 +293,9 @@ async fn handle_request(
             match status.state {
                 crate::runtime::ServiceState::Running | crate::runtime::ServiceState::Active => {}
                 crate::runtime::ServiceState::Starting => {
-                    return Ok(present_starting(&request, ctx, record, &records, &status, &tail));
+                    return Ok(
+                        present_starting(&request, ctx, record, &records, &status, &tail).await
+                    );
                 }
                 crate::runtime::ServiceState::Failed => {
                     let error_text =
@@ -317,6 +319,7 @@ async fn handle_request(
                             &failed_status,
                             None,
                         )
+                        .await
                     {
                         return Ok(response);
                     }
@@ -334,6 +337,7 @@ async fn handle_request(
                                 &status,
                                 Some((gate.limit, gate.running)),
                             )
+                            .await
                         {
                             return Ok(response);
                         }
@@ -356,7 +360,8 @@ async fn handle_request(
                         &records,
                         &starting_status,
                         &tail,
-                    ));
+                    )
+                    .await);
                 }
             }
         }
@@ -1015,11 +1020,12 @@ async fn site_status_json_response(
     records: &[PersistentServiceRecord],
 ) -> Response<RespBody> {
     let statuses = runtime.statuses().await;
-    let dto = crate::dashboard::site_dto(
+    let mut dto = crate::dashboard::site_dto(
         record,
         statuses.iter().find(|status| status.uid == record.uid),
         records,
     );
+    crate::dashboard::inject_live_pid(&mut dto, runtime.live_pid(&record.uid).await);
     json_panel(StatusCode::OK, &dto)
 }
 
@@ -1146,7 +1152,7 @@ fn can_render_boot_panel(
     )
 }
 
-fn render_boot_panel_response(
+async fn render_boot_panel_response(
     request: &Request<Incoming>,
     ctx: &ProxyContext,
     record: &PersistentServiceRecord,
@@ -1160,6 +1166,7 @@ fn render_boot_panel_response(
         return None;
     };
     let mut dto = crate::dashboard::site_dto(record, Some(status), records);
+    crate::dashboard::inject_live_pid(&mut dto, ctx.runtime.live_pid(&record.uid).await);
     if let Some((limit, running)) = wake_blocked
         && let Some(object) = dto.as_object_mut()
     {
@@ -1197,7 +1204,7 @@ fn spawn_on_demand_start(ctx: &Arc<ProxyContext>, record: &PersistentServiceReco
     });
 }
 
-fn present_starting(
+async fn present_starting(
     request: &Request<Incoming>,
     ctx: &Arc<ProxyContext>,
     record: &PersistentServiceRecord,
@@ -1207,7 +1214,7 @@ fn present_starting(
 ) -> Response<RespBody> {
     if can_render_boot_panel(request, ctx, record)
         && let Some(response) =
-            render_boot_panel_response(request, ctx, record, records, status, None)
+            render_boot_panel_response(request, ctx, record, records, status, None).await
     {
         return response;
     }
@@ -1242,11 +1249,12 @@ async fn dashboard_response(
     site_path: &str,
 ) -> Response<RespBody> {
     let statuses = runtime.statuses().await;
-    let dto = crate::dashboard::site_dto(
+    let mut dto = crate::dashboard::site_dto(
         record,
         statuses.iter().find(|status| status.uid == record.uid),
         records,
     );
+    crate::dashboard::inject_live_pid(&mut dto, runtime.live_pid(&record.uid).await);
     // The baseline inlines exactly these three keys, in this order, so the
     // header's Home link and version span paint before the first poll.
     let host = request

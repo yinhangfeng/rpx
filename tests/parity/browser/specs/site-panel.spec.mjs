@@ -140,8 +140,11 @@ test.describe('site panel', () => {
           const server = quietServer(sandbox)
           await registerPanel(
             sandbox,
-            ['sh', '-c', `echo booting >&2; sleep 6; exec ${server.join(' ')}`],
-            { startupTimeoutMs: 12_000 },
+            // The boot window has to outlast the settle loop: the page is
+            // captured only once its DOM stops changing, and a shorter sleep let
+            // the service reach `running` mid-settle.
+            ['sh', '-c', `echo booting >&2; sleep 12; exec ${server.join(' ')}`],
+            { startupTimeoutMs: 20_000 },
           )
         },
         run: async ({ page, sandbox }) => {
