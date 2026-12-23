@@ -198,21 +198,21 @@ file = "dependency-edges.test.ts"
 status = "todo"
 owner = "phase-1"
 matrix = ["RUNTIME-08"]
-reason = "Dependency env templates exist but still use the self-invented RPX_PORT and lack a baseline diff."
+reason = "Dependency env templates render route portEnv plus RPX_SITE_HOST/RPX_SITE_URL like the baseline (proved by runtime-route-env), but the dependency-prefixed templates still lack their own baseline diff."
 
 [[test]]
 file = "dependency-env.test.ts"
 status = "todo"
 owner = "phase-1"
 matrix = ["RUNTIME-08"]
-reason = "Dependency env templates exist but still use the self-invented RPX_PORT and lack a baseline diff."
+reason = "Dependency env templates render route portEnv plus RPX_SITE_HOST/RPX_SITE_URL like the baseline (proved by runtime-route-env), but the dependency-prefixed templates still lack their own baseline diff."
 
 [[test]]
 file = "dependency-review-fixes.test.ts"
 status = "todo"
 owner = "phase-1"
 matrix = ["RUNTIME-08"]
-reason = "Dependency env templates exist but still use the self-invented RPX_PORT and lack a baseline diff."
+reason = "Dependency env templates render route portEnv plus RPX_SITE_HOST/RPX_SITE_URL like the baseline (proved by runtime-route-env), but the dependency-prefixed templates still lack their own baseline diff."
 
 [[test]]
 file = "dns.test.ts"
@@ -275,21 +275,21 @@ file = "fork-dependency-env-edge.test.ts"
 status = "todo"
 owner = "phase-1"
 matrix = ["RUNTIME-08"]
-reason = "Dependency env templates exist but still use the self-invented RPX_PORT and lack a baseline diff."
+reason = "Dependency env templates render route portEnv plus RPX_SITE_HOST/RPX_SITE_URL like the baseline (proved by runtime-route-env), but the dependency-prefixed templates still lack their own baseline diff."
 
 [[test]]
 file = "fork-deps-edge.test.ts"
 status = "todo"
 owner = "phase-1"
 matrix = ["RUNTIME-08"]
-reason = "Dependency env templates exist but still use the self-invented RPX_PORT and lack a baseline diff."
+reason = "Dependency env templates render route portEnv plus RPX_SITE_HOST/RPX_SITE_URL like the baseline (proved by runtime-route-env), but the dependency-prefixed templates still lack their own baseline diff."
 
 [[test]]
 file = "fork-managed-site-edge.test.ts"
 status = "todo"
 owner = "phase-1"
 matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
-reason = "Managed start, route ports and discovery are implemented but still diverge from the baseline (discovery conditions, multi-port error, route portEnv, RPX_PORT)."
+reason = "Managed start, route ports and discovery match the baseline for the covered paths (runtime-route-env, runtime-vite-default-port, runtime-two-http-ports-rejected, runtime-fixed-upstream-async-boot); the remaining cases in this file are not mapped to a diff case yet."
 
 [[test]]
 file = "fork-misc-edge.test.ts"
@@ -359,14 +359,14 @@ file = "fork-service-commands-edge.test.ts"
 status = "todo"
 owner = "phase-1"
 matrix = ["RUNTIME-08"]
-reason = "Dependency env templates exist but still use the self-invented RPX_PORT and lack a baseline diff."
+reason = "Dependency env templates render route portEnv plus RPX_SITE_HOST/RPX_SITE_URL like the baseline (proved by runtime-route-env), but the dependency-prefixed templates still lack their own baseline diff."
 
 [[test]]
 file = "fork-service-selector-edge2.test.ts"
 status = "todo"
 owner = "phase-1"
 matrix = ["RUNTIME-08"]
-reason = "Dependency env templates exist but still use the self-invented RPX_PORT and lack a baseline diff."
+reason = "Dependency env templates render route portEnv plus RPX_SITE_HOST/RPX_SITE_URL like the baseline (proved by runtime-route-env), but the dependency-prefixed templates still lack their own baseline diff."
 
 [[test]]
 file = "fork-small-files-edge.test.ts"
@@ -519,21 +519,21 @@ file = "managed-site.test.ts"
 status = "todo"
 owner = "phase-1"
 matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
-reason = "Managed start, route ports and discovery are implemented but still diverge from the baseline (discovery conditions, multi-port error, route portEnv, RPX_PORT)."
+reason = "Managed start, route ports and discovery match the baseline for the covered paths (runtime-route-env, runtime-vite-default-port, runtime-two-http-ports-rejected, runtime-fixed-upstream-async-boot); the remaining cases in this file are not mapped to a diff case yet."
 
 [[test]]
 file = "multi-proxy.test.ts"
 status = "todo"
 owner = "phase-1"
 matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
-reason = "Managed start, route ports and discovery are implemented but still diverge from the baseline (discovery conditions, multi-port error, route portEnv, RPX_PORT)."
+reason = "Managed start, route ports and discovery match the baseline for the covered paths (runtime-route-env, runtime-vite-default-port, runtime-two-http-ports-rejected, runtime-fixed-upstream-async-boot); the remaining cases in this file are not mapped to a diff case yet."
 
 [[test]]
 file = "on-demand.test.ts"
 status = "todo"
 owner = "phase-1"
 matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
-reason = "Managed start, route ports and discovery are implemented but still diverge from the baseline (discovery conditions, multi-port error, route portEnv, RPX_PORT)."
+reason = "Managed start, route ports and discovery match the baseline for the covered paths (runtime-route-env, runtime-vite-default-port, runtime-two-http-ports-rejected, runtime-fixed-upstream-async-boot); the remaining cases in this file are not mapped to a diff case yet."
 
 [[test]]
 file = "origin-guard.test.ts"
@@ -707,21 +707,21 @@ file = "service-commands-dependencies.test.ts"
 status = "todo"
 owner = "phase-1"
 matrix = ["RUNTIME-08"]
-reason = "Dependency env templates exist but still use the self-invented RPX_PORT and lack a baseline diff."
+reason = "Dependency env templates render route portEnv plus RPX_SITE_HOST/RPX_SITE_URL like the baseline (proved by runtime-route-env), but the dependency-prefixed templates still lack their own baseline diff."
 
 [[test]]
 file = "service-commands.test.ts"
 status = "todo"
 owner = "phase-1"
 matrix = ["RUNTIME-08"]
-reason = "Dependency env templates exist but still use the self-invented RPX_PORT and lack a baseline diff."
+reason = "Dependency env templates render route portEnv plus RPX_SITE_HOST/RPX_SITE_URL like the baseline (proved by runtime-route-env), but the dependency-prefixed templates still lack their own baseline diff."
 
 [[test]]
 file = "service-dependencies.test.ts"
 status = "todo"
 owner = "phase-1"
 matrix = ["RUNTIME-08"]
-reason = "Dependency env templates exist but still use the self-invented RPX_PORT and lack a baseline diff."
+reason = "Dependency env templates render route portEnv plus RPX_SITE_HOST/RPX_SITE_URL like the baseline (proved by runtime-route-env), but the dependency-prefixed templates still lack their own baseline diff."
 
 [[test]]
 file = "service-identity.test.ts"
@@ -735,28 +735,28 @@ file = "service-selector-dependencies.test.ts"
 status = "todo"
 owner = "phase-1"
 matrix = ["RUNTIME-08"]
-reason = "Dependency env templates exist but still use the self-invented RPX_PORT and lack a baseline diff."
+reason = "Dependency env templates render route portEnv plus RPX_SITE_HOST/RPX_SITE_URL like the baseline (proved by runtime-route-env), but the dependency-prefixed templates still lack their own baseline diff."
 
 [[test]]
 file = "service-selector.test.ts"
 status = "todo"
 owner = "phase-1"
 matrix = ["RUNTIME-08"]
-reason = "Dependency env templates exist but still use the self-invented RPX_PORT and lack a baseline diff."
+reason = "Dependency env templates render route portEnv plus RPX_SITE_HOST/RPX_SITE_URL like the baseline (proved by runtime-route-env), but the dependency-prefixed templates still lack their own baseline diff."
 
 [[test]]
 file = "single-port.test.ts"
 status = "todo"
 owner = "phase-1"
 matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
-reason = "Managed start, route ports and discovery are implemented but still diverge from the baseline (discovery conditions, multi-port error, route portEnv, RPX_PORT)."
+reason = "Managed start, route ports and discovery match the baseline for the covered paths (runtime-route-env, runtime-vite-default-port, runtime-two-http-ports-rejected, runtime-fixed-upstream-async-boot); the remaining cases in this file are not mapped to a diff case yet."
 
 [[test]]
 file = "site-resolver.test.ts"
 status = "todo"
 owner = "phase-1"
 matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
-reason = "Managed start, route ports and discovery are implemented but still diverge from the baseline (discovery conditions, multi-port error, route portEnv, RPX_PORT)."
+reason = "Managed start, route ports and discovery match the baseline for the covered paths (runtime-route-env, runtime-vite-default-port, runtime-two-http-ports-rejected, runtime-fixed-upstream-async-boot); the remaining cases in this file are not mapped to a diff case yet."
 
 [[test]]
 file = "site-splash.test.ts"
@@ -770,14 +770,14 @@ file = "site-supervisor-dependencies.test.ts"
 status = "todo"
 owner = "phase-1"
 matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
-reason = "Managed start, route ports and discovery are implemented but still diverge from the baseline (discovery conditions, multi-port error, route portEnv, RPX_PORT)."
+reason = "Managed start, route ports and discovery match the baseline for the covered paths (runtime-route-env, runtime-vite-default-port, runtime-two-http-ports-rejected, runtime-fixed-upstream-async-boot); the remaining cases in this file are not mapped to a diff case yet."
 
 [[test]]
 file = "site-supervisor.test.ts"
 status = "todo"
 owner = "phase-1"
 matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
-reason = "Managed start, route ports and discovery are implemented but still diverge from the baseline (discovery conditions, multi-port error, route portEnv, RPX_PORT)."
+reason = "Managed start, route ports and discovery match the baseline for the covered paths (runtime-route-env, runtime-vite-default-port, runtime-two-http-ports-rejected, runtime-fixed-upstream-async-boot); the remaining cases in this file are not mapped to a diff case yet."
 
 [[test]]
 file = "sni-fallback.test.ts"
@@ -812,28 +812,28 @@ file = "start-lb-passthrough.test.ts"
 status = "todo"
 owner = "phase-1"
 matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
-reason = "Managed start, route ports and discovery are implemented but still diverge from the baseline (discovery conditions, multi-port error, route portEnv, RPX_PORT)."
+reason = "Managed start, route ports and discovery match the baseline for the covered paths (runtime-route-env, runtime-vite-default-port, runtime-two-http-ports-rejected, runtime-fixed-upstream-async-boot); the remaining cases in this file are not mapped to a diff case yet."
 
 [[test]]
 file = "start-on-demand.test.ts"
 status = "todo"
 owner = "phase-1"
 matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
-reason = "Managed start, route ports and discovery are implemented but still diverge from the baseline (discovery conditions, multi-port error, route portEnv, RPX_PORT)."
+reason = "Managed start, route ports and discovery match the baseline for the covered paths (runtime-route-env, runtime-vite-default-port, runtime-two-http-ports-rejected, runtime-fixed-upstream-async-boot); the remaining cases in this file are not mapped to a diff case yet."
 
 [[test]]
 file = "start-single-proxy-production-certs.test.ts"
 status = "todo"
 owner = "phase-1"
 matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
-reason = "Managed start, route ports and discovery are implemented but still diverge from the baseline (discovery conditions, multi-port error, route portEnv, RPX_PORT)."
+reason = "Managed start, route ports and discovery match the baseline for the covered paths (runtime-route-env, runtime-vite-default-port, runtime-two-http-ports-rejected, runtime-fixed-upstream-async-boot); the remaining cases in this file are not mapped to a diff case yet."
 
 [[test]]
 file = "start.test.ts"
 status = "todo"
 owner = "phase-1"
 matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
-reason = "Managed start, route ports and discovery are implemented but still diverge from the baseline (discovery conditions, multi-port error, route portEnv, RPX_PORT)."
+reason = "Managed start, route ports and discovery match the baseline for the covered paths (runtime-route-env, runtime-vite-default-port, runtime-two-http-ports-rejected, runtime-fixed-upstream-async-boot); the remaining cases in this file are not mapped to a diff case yet."
 
 [[test]]
 file = "static-files.test.ts"

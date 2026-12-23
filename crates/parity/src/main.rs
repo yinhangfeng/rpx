@@ -49,6 +49,11 @@ struct Options {
     report_only: bool,
     keep_work: bool,
     report: PathBuf,
+    /// Upstream commit to pin in the lock (`--lock-commit`), kept across
+    /// regenerations when not given explicitly.
+    lock_commit: Option<String>,
+    /// Upstream tag to pin in the lock (`--lock-tag`).
+    lock_tag: Option<String>,
 }
 
 fn run() -> Result<()> {
@@ -70,8 +75,14 @@ fn run() -> Result<()> {
         return Ok(());
     }
     lock.verify(&options.baseline)?;
+    let provenance = match (&lock.tag, &lock.commit) {
+        (Some(tag), Some(commit)) => format!(", {tag} @ {}", &commit[..commit.len().min(7)]),
+        (Some(tag), None) => format!(", {tag}"),
+        (None, Some(commit)) => format!(", commit {}", &commit[..commit.len().min(7)]),
+        (None, None) => String::new(),
+    };
     println!(
-        "baseline ok: {} v{} ({} pinned files) at {}",
+        "baseline ok: {} v{} ({} pinned files{provenance}) at {}",
         lock.package,
         lock.version,
         lock.files.len(),
@@ -163,6 +174,8 @@ fn parse_args() -> Result<Options> {
         report_only: false,
         keep_work: false,
         report: root.join("target/parity/report.json"),
+        lock_commit: None,
+        lock_tag: None,
     };
     let mut baseline_arg: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
@@ -189,6 +202,12 @@ fn parse_args() -> Result<Options> {
             "--write-lock" => options.write_lock = true,
             "--report-only" => options.report_only = true,
             "--keep-work" => options.keep_work = true,
+            "--lock-commit" => {
+                options.lock_commit = Some(args.next().context("--lock-commit needs a value")?);
+            }
+            "--lock-tag" => {
+                options.lock_tag = Some(args.next().context("--lock-tag needs a value")?);
+            }
             "--help" | "-h" => {
                 print_help();
                 std::process::exit(0);
@@ -198,6 +217,9 @@ fn parse_args() -> Result<Options> {
     }
     if options.write_lock && !options.filters.is_empty() {
         bail!("--write-lock does not take --filter");
+    }
+    if (options.lock_commit.is_some() || options.lock_tag.is_some()) && !options.write_lock {
+        bail!("--lock-commit/--lock-tag only apply to --write-lock");
     }
     if options.update && options.golden {
         bail!("--update writes goldens from the baseline; --golden reads them. Pick one.");
@@ -225,7 +247,9 @@ fn print_help() {
          --baseline <dir>  baseline checkout (default ../rpx-main-baseline, or RPX_TS_BASELINE)\n  \
          --report <path>   JSON report path (default target/parity/report.json)\n  \
          --report-only     write the report but exit 0 even when cases differ\n  \
-         --keep-work       keep sandboxes under target/parity/work"
+         --keep-work       keep sandboxes under target/parity/work\n  \
+         --lock-commit <sha>  upstream commit to pin with --write-lock\n  \
+         --lock-tag <tag>     upstream tag to pin with --write-lock"
     );
 }
 
@@ -591,11 +615,21 @@ fn write_lock(options: &Options, lock_path: &Path) -> Result<()> {
         let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
         files.insert(relative, lock::hex_sha256(&bytes));
     }
+    // Keep whatever the previous lock already pinned unless the caller names a
+    // new value, so regenerating hashes never silently drops provenance.
+    let previous = BaselineLock::load(lock_path).ok();
+    let commit = options
+        .lock_commit
+        .clone()
+        .or_else(|| git_rev(baseline))
+        .or_else(|| previous.as_ref().and_then(|lock| lock.commit.clone()));
+    let tag =
+        options.lock_tag.clone().or_else(|| previous.as_ref().and_then(|lock| lock.tag.clone()));
     let lock = BaselineLock {
         package,
         version,
-        commit: git_rev(baseline),
-        tag: None,
+        commit,
+        tag,
         captured_at: "2026-12-23".to_owned(),
         baseline_dir: "../rpx-main-baseline".to_owned(),
         files,

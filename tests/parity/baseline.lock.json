@@ -1,8 +1,8 @@
 {
   "package": "@vuact/rpx",
   "version": "0.13.0",
-  "commit": null,
-  "tag": null,
+  "commit": "9a84f057c93df38def8b59219d2cdf443f8a6d40",
+  "tag": "v0.13.0",
   "captured_at": "2026-12-23",
   "baseline_dir": "../rpx-main-baseline",
   "files": {
