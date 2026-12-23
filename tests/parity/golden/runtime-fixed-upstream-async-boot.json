@@ -1,0 +1,73 @@
+{
+  "case": "runtime-fixed-upstream-async-boot",
+  "matrix": "RUNTIME-07",
+  "generated_from": "typescript-baseline",
+  "observations": [
+    {
+      "step": "1.cli",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "rpx daemon started (pid=<PID>) — logs: <RPX_DIR>/daemon.log; stop with `rpx daemon:stop`",
+      "body_is_json": false
+    },
+    {
+      "step": "2.sleep",
+      "kind": "sleep",
+      "body_is_json": false
+    },
+    {
+      "step": "register",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "{\n  \"action\": \"registered\",\n  \"changedFields\": [\n    \"kind\",\n    \"serviceType\",\n    \"id\",\n    \"cwd\",\n    \"command\",\n    \"idleTimeoutMs\",\n    \"upstreamPort\",\n    \"listen\"\n  ],\n  \"code\": null,\n  \"id\": \"fixed\",\n  \"localUrl\": null,\n  \"ok\": true,\n  \"pid\": null,\n  \"publicUrl\": null,\n  \"skipSpawn\": true,\n  \"state\": null,\n  \"uid\": \"<UID>\",\n  \"verb\": \"register\"\n}",
+      "body_is_json": false
+    },
+    {
+      "step": "first-request",
+      "kind": "http",
+      "stderr": "<NO_CONNECTION: refused>",
+      "body_is_json": false
+    },
+    {
+      "step": "5.sleep",
+      "kind": "sleep",
+      "body_is_json": false
+    },
+    {
+      "step": "after-boot",
+      "kind": "http",
+      "status": 503,
+      "headers": [
+        [
+          "cache-control",
+          "no-store"
+        ],
+        [
+          "connection",
+          "close"
+        ],
+        [
+          "content-length",
+          "1808"
+        ],
+        [
+          "content-type",
+          "text/html; charset=utf-8"
+        ],
+        [
+          "retry-after",
+          "2"
+        ]
+      ],
+      "body": "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta http-equiv=\"refresh\" content=\"2\">\n<title>Starting <UID></title>\n<style>\n  :root { color-scheme: light dark }\n  * { box-sizing: border-box }\n  body {\n    margin: 0; min-height: 100vh; display: grid; place-items: center;\n    font: 15px/1.5 ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", sans-serif;\n    background: #0b0c0f; color: #e7e9ee;\n  }\n  .card { width: min(92vw, 540px); padding: 2.25rem 2.5rem; }\n  .row { display: flex; align-items: center; gap: .75rem; }\n  h1 { font-size: 1.15rem; margin: 0; font-weight: 600; letter-spacing: -.01em }\n  p { margin: .5rem 0 0; color: #9aa1ad }\n  code { color: #cbd2dc; background: #16181d; padding: .1rem .4rem; border-radius: 5px }\n  pre {\n    margin: 1.25rem 0 0; padding: 1rem; max-height: 40vh; overflow: auto;\n    background: #16181d; border: 1px solid #23262d; border-radius: 8px;\n    font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; color: #aeb6c2;\n    white-space: pre-wrap; word-break: break-word;\n  }\n  .spinner {\n    width: 16px; height: 16px; border-radius: 50%;\n    border: 2px solid #3a3f4b; border-top-color: #8ab4f8;\n    animation: spin .8s linear infinite;\n  }\n  .dot { width: 10px; height: 10px; border-radius: 50%; background: #f87171 }\n  @keyframes spin { to { transform: rotate(360deg) } }\n</style>\n</head>\n<body><main class=\"card\">\n    <div class=\"row\"><div class=\"spinner\"></div><h1>Starting <UID>…</h1></div>\n    <p>rpx is booting this site's dev server on demand. This page reloads itself —\n    it'll switch to the app as soon as it's ready (usually a few seconds).</p>\n    <p>Booting for 1s.</p>\n    </main></body>\n</html>",
+      "body_is_json": false
+    },
+    {
+      "step": "7.cli",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "rpx daemon pid=<PID> stopped",
+      "body_is_json": false
+    }
+  ]
+}

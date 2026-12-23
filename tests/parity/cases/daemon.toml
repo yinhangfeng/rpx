@@ -1,0 +1,113 @@
+# Daemon lifecycle, control protocol and machine configuration.
+
+[[case]]
+id = "daemon-status-offline"
+matrix = "DAEMON-01"
+title = "daemon:status without a daemon"
+description = "With no daemon running, `daemon:status --json` must report the offline envelope without booting one."
+ts_evidence = [
+  "packages/rpx/bin/cli.ts:1311",
+  "packages/rpx/test/daemon.test.ts",
+]
+
+[[case.steps]]
+cli = { args = ["daemon:status", "--json"], allow_failure = true }
+
+[[case]]
+id = "daemon-start-status-sites-stop"
+matrix = "DAEMON-01"
+title = "daemon start, status, sites and stop"
+description = "A direct daemon (custom ports) must publish status, list the (empty) registry and stop cleanly."
+ts_evidence = [
+  "packages/rpx/src/daemon.ts:635",
+  "packages/rpx/test/daemon.test.ts",
+]
+
+[[case.ports]]
+name = "dashboard"
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{
+  "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": true, "host": "127.0.0.1", "port": ${dashboard} }, "tailLines": 20 },
+  "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 8000, "checkCwdOnIdle": false, "reapIdleDefinitions": false, "maxAutoStartServices": 3 }
+}
+"""
+
+[[case.steps]]
+name = "daemon-start"
+cli = [
+  "daemon:start",
+  "--http-port",
+  "0",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+  "--listen-port-start",
+  "${alloc_start}",
+]
+
+[[case.steps]]
+name = "status"
+cli = ["daemon:status", "--json"]
+
+[[case.steps]]
+name = "sites"
+cli = ["sites", "--json"]
+
+[[case.steps]]
+name = "daemon-stop"
+cli = ["daemon:stop"]
+
+[[case]]
+id = "daemon-start-twice"
+matrix = "DAEMON-01"
+title = "second daemon:start reuses the running daemon"
+description = "Starting an already running daemon must report the same state instead of spawning a second process."
+ts_evidence = [
+  "packages/rpx/src/daemon.ts:635",
+  "packages/rpx/test/daemon-runner.test.ts",
+]
+
+[[case.ports]]
+name = "dashboard"
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{
+  "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": true, "host": "127.0.0.1", "port": ${dashboard} }, "tailLines": 20 },
+  "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 8000, "checkCwdOnIdle": false, "reapIdleDefinitions": false, "maxAutoStartServices": 3 }
+}
+"""
+
+[[case.steps]]
+cli = [
+  "daemon:start",
+  "--http-port",
+  "0",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+  "--listen-port-start",
+  "${alloc_start}",
+]
+
+[[case.steps]]
+cli = [
+  "daemon:start",
+  "--http-port",
+  "0",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+  "--listen-port-start",
+  "${alloc_start}",
+]
+
+[[case.steps]]
+cli = ["daemon:stop"]

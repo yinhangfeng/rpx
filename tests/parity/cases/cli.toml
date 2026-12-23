@@ -1,0 +1,137 @@
+# CLI surface: arguments, JSON envelopes, exit codes and error text.
+
+[[case]]
+id = "cli-version"
+matrix = "CLI-01"
+title = "version prints the release version"
+description = "Bare `version` must print one version line and exit 0 on both sides."
+ts_evidence = ["packages/rpx/bin/cli.ts:1434"]
+self_check = true
+
+[[case.steps]]
+cli = ["version"]
+
+[[case]]
+id = "cli-register-static-skip-spawn"
+matrix = "CLI-01"
+title = "register a static route without spawning"
+description = "Static registration with --skip-spawn must succeed, report the public URL and keep a stable JSON envelope."
+ts_evidence = ["packages/rpx/bin/cli.ts:809", "packages/rpx/test/cli.test.ts"]
+
+[[case.steps]]
+cli = [
+  "register",
+  "--from",
+  "http://127.0.0.1:4010",
+  "--to",
+  "app.test",
+  "--id",
+  "app",
+  "--skip-spawn",
+  "--json",
+]
+
+[[case]]
+id = "cli-register-missing-input"
+matrix = "CLI-01"
+title = "register without arguments reports the baseline error"
+description = "A bare `register --json` must fail with the argument error envelope instead of partially registering."
+ts_evidence = ["packages/rpx/bin/cli.ts:809", "packages/rpx/test/cli.test.ts"]
+
+[[case.steps]]
+cli = { args = ["register", "--json"], allow_failure = true }
+
+[[case]]
+id = "cli-register-conflict-and-force"
+matrix = "REG-01"
+title = "second register without --force is refused, --force bumps the generation"
+description = "Registration conflicts and forced updates must report the same action/generation semantics."
+ts_evidence = [
+  "packages/rpx/src/registry.ts:820",
+  "packages/rpx/test/cli.test.ts",
+]
+
+[[case.steps]]
+cli = [
+  "register",
+  "--from",
+  "http://127.0.0.1:4010",
+  "--to",
+  "app.test",
+  "--id",
+  "app",
+  "--skip-spawn",
+  "--json",
+]
+
+[[case.steps]]
+cli = { args = [
+  "register",
+  "--from",
+  "http://127.0.0.1:4020",
+  "--to",
+  "other.test",
+  "--id",
+  "app",
+  "--skip-spawn",
+  "--json",
+], allow_failure = true }
+
+[[case.steps]]
+cli = [
+  "register",
+  "--from",
+  "http://127.0.0.1:4020",
+  "--to",
+  "other.test",
+  "--id",
+  "app",
+  "--skip-spawn",
+  "--force",
+  "--json",
+]
+
+[[case.steps]]
+name = "sites"
+cli = ["sites", "--json"]
+
+[[case.steps]]
+name = "registry-files"
+snapshot = { path = "state" }
+
+[[case]]
+id = "cli-sites-empty"
+matrix = "CLI-01"
+title = "sites on an empty machine returns an empty list"
+description = "With no registry entries and no daemon, `sites --json` must print an empty array and the runtime warning on stderr."
+ts_evidence = ["packages/rpx/test/cli.test.ts", "packages/rpx/src/cli.ts:972"]
+
+[[case.steps]]
+cli = { args = ["sites", "--json"], allow_failure = true }
+
+[[case]]
+id = "cli-inspect-offline"
+matrix = "CLI-02"
+title = "inspect offline envelope"
+description = "inspect --json must keep schemaVersion 1 and the offline `unavailable` marker without booting a daemon."
+ts_evidence = [
+  "packages/rpx/src/inspect.ts:1",
+  "packages/rpx/test/inspect.test.ts:236",
+]
+
+[[case.steps]]
+cli = ["inspect", "--json"]
+
+[[case]]
+id = "cli-unregister-unknown"
+matrix = "REG-01"
+title = "unregistering an unknown service fails cleanly"
+description = "Removing a service that is not registered must fail with the baseline error envelope and leave the registry untouched."
+ts_evidence = ["packages/rpx/bin/cli.ts:833", "packages/rpx/test/cli.test.ts"]
+
+[[case.steps]]
+cli = { args = ["unregister", "--id", "ghost", "--json"], allow_failure = true }
+
+[[case.steps]]
+name = "sites"
+cli = ["sites", "--json"]

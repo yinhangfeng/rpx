@@ -1,0 +1,28 @@
+{
+  "case": "daemon-start-twice",
+  "matrix": "DAEMON-01",
+  "generated_from": "typescript-baseline",
+  "observations": [
+    {
+      "step": "1.cli",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "rpx daemon started (pid=<PID>) — logs: <RPX_DIR>/daemon.log; stop with `rpx daemon:stop`",
+      "body_is_json": false
+    },
+    {
+      "step": "2.cli",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "rpx daemon already running (pid=<PID>)",
+      "body_is_json": false
+    },
+    {
+      "step": "3.cli",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "rpx daemon pid=<PID> stopped",
+      "body_is_json": false
+    }
+  ]
+}

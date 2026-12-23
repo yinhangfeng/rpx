@@ -1,0 +1,35 @@
+{
+  "case": "daemon-start-status-sites-stop",
+  "matrix": "DAEMON-01",
+  "generated_from": "typescript-baseline",
+  "observations": [
+    {
+      "step": "daemon-start",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "rpx daemon started (pid=<PID>) — logs: <RPX_DIR>/daemon.log; stop with `rpx daemon:stop`",
+      "body_is_json": false
+    },
+    {
+      "step": "status",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "{\n  \"running\": true,\n  \"pid\":<PID>,\n  \"pidFile\": \"<RPX_DIR>/daemon.pid\",\n  \"rpxDir\": \"<RPX_DIR>\",\n  \"registryDir\": \"<RPX_DIR>/registry.d\",\n  \"service\": {\n    \"name\": \"rpx-daemon.service\",\n    \"installed\": false,\n    \"enabled\": null,\n    \"activeState\": null,\n    \"mainPid\": null,\n    \"error\": \"systemctl show failed (exit 1): Failed to connect to user scope bus via local transport: $DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR not defined (consider using --machine=<user>@.host --user to connect to bus of other user)\"\n  },\n  \"entries\": []\n}",
+      "body_is_json": false
+    },
+    {
+      "step": "sites",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "[]",
+      "body_is_json": false
+    },
+    {
+      "step": "daemon-stop",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "rpx daemon pid=<PID> stopped",
+      "body_is_json": false
+    }
+  ]
+}

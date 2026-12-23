@@ -1,0 +1,84 @@
+# Config discovery and batch registration.
+
+[[case]]
+id = "cli-config-resolve-json"
+matrix = "CONFIG-01"
+title = "config:resolve emits the resolve envelope"
+description = "A local rpx.config.ts with one managed site must resolve to the same JSON envelope and registry match."
+ts_evidence = [
+  "packages/rpx/src/config-resolve.ts",
+  "packages/rpx/test/config-resolve.test.ts",
+]
+self_check = true
+
+[[case.files]]
+path = "project/rpx.config.ts"
+content = """
+export default {
+  sites: [
+    { id: 'app', to: 'app.test', cwd: '.', command: ['python3', '-c', 'import time; time.sleep(60)'] },
+  ],
+}
+"""
+
+[[case.steps]]
+cli = ["config:resolve", "${project}/rpx.config.ts", "--json"]
+
+[[case]]
+id = "cli-config-resolve-invalid"
+matrix = "CONFIG-01"
+title = "config:resolve rejects an invalid config"
+description = "An unknown top-level key must fail with the same error text and exit code."
+ts_evidence = [
+  "packages/rpx/src/config-resolve.ts",
+  "packages/rpx/test/config-resolve.test.ts",
+]
+
+[[case.files]]
+path = "project/rpx.config.ts"
+content = """
+export default {
+  sites: 42,
+}
+"""
+
+[[case.steps]]
+cli = { args = [
+  "config:resolve",
+  "${project}/rpx.config.ts",
+  "--json",
+], allow_failure = true }
+
+[[case]]
+id = "cli-config-batch-register"
+matrix = "CONFIG-01"
+title = "register --config writes every definition"
+description = "Batch registration from a config file must create the same records and report the same summary."
+ts_evidence = [
+  "packages/rpx/src/config-batch.ts",
+  "packages/rpx/test/config-batch.test.ts",
+]
+
+[[case.files]]
+path = "project/rpx.config.ts"
+content = """
+export default {
+  sites: [
+    { id: 'app', to: 'app.test', cwd: '.', command: ['python3', '-c', 'import time; time.sleep(60)'] },
+    { id: 'api', to: 'api.test', cwd: '.', command: ['python3', '-c', 'import time; time.sleep(60)'] },
+  ],
+}
+"""
+
+[[case.steps]]
+cli = [
+  "register",
+  "--config",
+  "${project}/rpx.config.ts",
+  "--skip-spawn",
+  "--json",
+]
+
+[[case.steps]]
+name = "sites"
+cli = ["sites", "--json"]

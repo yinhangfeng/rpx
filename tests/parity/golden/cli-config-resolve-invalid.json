@@ -1,0 +1,14 @@
+{
+  "case": "cli-config-resolve-invalid",
+  "matrix": "CONFIG-01",
+  "generated_from": "typescript-baseline",
+  "observations": [
+    {
+      "step": "1.cli",
+      "kind": "cli",
+      "exit": 1,
+      "stdout": "{\n  \"code\": null,\n  \"message\": \"rpx project config sites must be an array\",\n  \"ok\": false\n}",
+      "body_is_json": false
+    }
+  ]
+}

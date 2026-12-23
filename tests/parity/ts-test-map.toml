@@ -1,0 +1,876 @@
+# Baseline test map (engineer-maintained, validated by `just parity-check-map`).
+#
+# Every file under packages/rpx/test must appear exactly once.
+#   status = "ported"          -> covered_by must name the Rust test / differential case
+#   status = "todo"            -> owner and reason are required
+#   status = "not-applicable"  -> reason is required
+
+[[test]]
+file = "acme-challenge.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["GATE-01", "DAEMON-02"]
+reason = "Gateway fragments, ACME redirect and dedicated listeners need a baseline diff."
+
+[[test]]
+file = "auth.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
+reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+
+[[test]]
+file = "cert-inspect.test.ts"
+status = "todo"
+owner = "phase-3"
+matrix = ["CERT-01"]
+reason = "cert-inspect is not implemented yet."
+
+[[test]]
+file = "change-origin.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
+reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+
+[[test]]
+file = "cleanup.test.ts"
+status = "todo"
+owner = "phase-4"
+matrix = ["PLAT-03", "PLAT-04"]
+reason = "Platform DNS/hosts/systemd behaviour differs by design on Linux and is not documented as a verified divergence yet."
+
+[[test]]
+file = "cli-runtime.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["CLI-01", "CLI-02"]
+reason = "Command surface is largely implemented; the full argument/output/exit-code matrix is not diffed yet."
+
+[[test]]
+file = "cli.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["CLI-01", "CLI-02"]
+reason = "Command surface is largely implemented; the full argument/output/exit-code matrix is not diffed yet."
+
+[[test]]
+file = "config-batch.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["CONFIG-01"]
+reason = "Config discovery/imports/selectors/batch and machine-config validation are implemented but not diffed against the baseline yet."
+
+[[test]]
+file = "config-imports.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["CONFIG-01"]
+reason = "Config discovery/imports/selectors/batch and machine-config validation are implemented but not diffed against the baseline yet."
+
+[[test]]
+file = "config-resolve.test.ts"
+status = "ported"
+matrix = ["CONFIG-01"]
+covered_by = ["crates/rpx/tests/config_resolve.rs"]
+
+[[test]]
+file = "config-select.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["CONFIG-01"]
+reason = "Config discovery/imports/selectors/batch and machine-config validation are implemented but not diffed against the baseline yet."
+
+[[test]]
+file = "config.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["CONFIG-01"]
+reason = "Config discovery/imports/selectors/batch and machine-config validation are implemented but not diffed against the baseline yet."
+
+[[test]]
+file = "cluster.test.ts"
+status = "todo"
+owner = "phase-4"
+matrix = ["EXTRA-01"]
+reason = "Cluster workers (--workers) are not implemented; must be rejected explicitly or implemented before the row can pass."
+
+[[test]]
+file = "daemon-control.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["CTRL-01"]
+reason = "Control protocol v2 is implemented; fingerprint/idempotency/rejection golden comparison is still missing."
+
+[[test]]
+file = "daemon-init-order.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["DAEMON-01"]
+reason = "Daemon lifecycle is covered by Rust integration tests only; no baseline diff yet."
+
+[[test]]
+file = "daemon-log.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["DAEMON-01"]
+reason = "Daemon lifecycle is covered by Rust integration tests only; no baseline diff yet."
+
+[[test]]
+file = "daemon-runner.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["DAEMON-01"]
+reason = "Daemon lifecycle is covered by Rust integration tests only; no baseline diff yet."
+
+[[test]]
+file = "daemon-tls-wiring.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["DAEMON-02"]
+reason = "TLS wiring and SNI context reuse need a handshake-level diff against the baseline."
+
+[[test]]
+file = "daemon-upgrade.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["DAEMON-01"]
+reason = "Daemon lifecycle is covered by Rust integration tests only; no baseline diff yet."
+
+[[test]]
+file = "daemon.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["DAEMON-01"]
+reason = "Daemon lifecycle is covered by Rust integration tests only; no baseline diff yet."
+
+[[test]]
+file = "dashboard-config.test.ts"
+status = "todo"
+owner = "phase-2"
+matrix = ["DASH-01"]
+reason = "Page structure is asserted with string checks today; DOM/CSS/screenshot parity needs the browser suite."
+
+[[test]]
+file = "dashboard-daemon.test.ts"
+status = "todo"
+owner = "phase-2"
+matrix = ["DASH-03"]
+reason = "Site panel API contract is implemented; HTTP-level diffing (methods, SSE frames, error bodies) is still missing."
+
+[[test]]
+file = "dashboard-page.test.ts"
+status = "todo"
+owner = "phase-2"
+matrix = ["DASH-01"]
+reason = "Page structure is asserted with string checks today; DOM/CSS/screenshot parity needs the browser suite."
+
+[[test]]
+file = "dashboard-server.test.ts"
+status = "todo"
+owner = "phase-2"
+matrix = ["DASH-03"]
+reason = "Site panel API contract is implemented; HTTP-level diffing (methods, SSE frames, error bodies) is still missing."
+
+[[test]]
+file = "dashboard-single-proxy.test.ts"
+status = "todo"
+owner = "phase-2"
+matrix = ["DASH-03"]
+reason = "Site panel API contract is implemented; HTTP-level diffing (methods, SSE frames, error bodies) is still missing."
+
+[[test]]
+file = "dashboard-status.test.ts"
+status = "todo"
+owner = "phase-2"
+matrix = ["DASH-02"]
+reason = "Global status.json still lacks listeners/sharedPorts/sites fields compared with buildGlobalStatus."
+
+[[test]]
+file = "dedicated-listeners.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["GATE-01", "DAEMON-02"]
+reason = "Gateway fragments, ACME redirect and dedicated listeners need a baseline diff."
+
+[[test]]
+file = "dependency-edges.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-08"]
+reason = "Dependency env templates exist but still use the self-invented RPX_PORT and lack a baseline diff."
+
+[[test]]
+file = "dependency-env.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-08"]
+reason = "Dependency env templates exist but still use the self-invented RPX_PORT and lack a baseline diff."
+
+[[test]]
+file = "dependency-review-fixes.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-08"]
+reason = "Dependency env templates exist but still use the self-invented RPX_PORT and lack a baseline diff."
+
+[[test]]
+file = "dns.test.ts"
+status = "todo"
+owner = "phase-4"
+matrix = ["PLAT-03", "PLAT-04"]
+reason = "Platform DNS/hosts/systemd behaviour differs by design on Linux and is not documented as a verified divergence yet."
+
+[[test]]
+file = "file-owner.test.ts"
+status = "todo"
+owner = "phase-4"
+matrix = ["PLAT-03", "PLAT-04"]
+reason = "Platform DNS/hosts/systemd behaviour differs by design on Linux and is not documented as a verified divergence yet."
+
+[[test]]
+file = "fork-config-batch-edge.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["CONFIG-01"]
+reason = "Config batch edge cases (cross-file refs, selectors, conflicts) are implemented but not diffed against the baseline."
+
+[[test]]
+file = "fork-daemon-control-edge.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["CTRL-01"]
+reason = "Control protocol v2 is implemented; fingerprint/idempotency/rejection golden comparison is still missing."
+
+[[test]]
+file = "fork-daemon-log-edge.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["DAEMON-01"]
+reason = "Daemon lifecycle is covered by Rust integration tests only; no baseline diff yet."
+
+[[test]]
+file = "fork-dashboard-server-edge.test.ts"
+status = "todo"
+owner = "phase-2"
+matrix = ["DASH-03"]
+reason = "Site panel API contract is implemented; HTTP-level diffing (methods, SSE frames, error bodies) is still missing."
+
+[[test]]
+file = "fork-dashboard-status-edge.test.ts"
+status = "todo"
+owner = "phase-2"
+matrix = ["DASH-02"]
+reason = "Global status.json still lacks listeners/sharedPorts/sites fields compared with buildGlobalStatus."
+
+[[test]]
+file = "fork-dedicated-listeners-edge.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["GATE-01", "DAEMON-02"]
+reason = "Gateway fragments, ACME redirect and dedicated listeners need a baseline diff."
+
+[[test]]
+file = "fork-dependency-env-edge.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-08"]
+reason = "Dependency env templates exist but still use the self-invented RPX_PORT and lack a baseline diff."
+
+[[test]]
+file = "fork-deps-edge.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-08"]
+reason = "Dependency env templates exist but still use the self-invented RPX_PORT and lack a baseline diff."
+
+[[test]]
+file = "fork-managed-site-edge.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
+reason = "Managed start, route ports and discovery are implemented but still diverge from the baseline (discovery conditions, multi-port error, route portEnv, RPX_PORT)."
+
+[[test]]
+file = "fork-misc-edge.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["CLI-01"]
+reason = "Shared helpers and edge cases; needs mapping to the Rust equivalents before it can be marked ported."
+
+[[test]]
+file = "fork-open-server-edge.test.ts"
+status = "todo"
+owner = "phase-3"
+matrix = ["PROJECT-01"]
+reason = "projectViews/projectOpen are not implemented yet."
+
+[[test]]
+file = "fork-process-resources-edge.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-09"]
+reason = "Process supervision exists; state machine, idle reap and crash recovery are not compared with the baseline."
+
+[[test]]
+file = "fork-project-exec-edge.test.ts"
+status = "todo"
+owner = "phase-3"
+matrix = ["PROJECT-01"]
+reason = "projectViews/projectOpen are not implemented yet."
+
+[[test]]
+file = "fork-project-view-boot.test.ts"
+status = "todo"
+owner = "phase-3"
+matrix = ["PROJECT-01"]
+reason = "projectViews/projectOpen are not implemented yet."
+
+[[test]]
+file = "fork-project-view-model-edge.test.ts"
+status = "todo"
+owner = "phase-3"
+matrix = ["PROJECT-01"]
+reason = "projectViews/projectOpen are not implemented yet."
+
+[[test]]
+file = "fork-project-view-mount.test.ts"
+status = "todo"
+owner = "phase-3"
+matrix = ["PROJECT-01"]
+reason = "projectViews/projectOpen are not implemented yet."
+
+[[test]]
+file = "fork-project-view-server-edge.test.ts"
+status = "todo"
+owner = "phase-3"
+matrix = ["PROJECT-01"]
+reason = "projectViews/projectOpen are not implemented yet."
+
+[[test]]
+file = "fork-selectors-edge.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["CLI-01"]
+reason = "Shared helpers and edge cases; needs mapping to the Rust equivalents before it can be marked ported."
+
+[[test]]
+file = "fork-service-commands-edge.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-08"]
+reason = "Dependency env templates exist but still use the self-invented RPX_PORT and lack a baseline diff."
+
+[[test]]
+file = "fork-service-selector-edge2.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-08"]
+reason = "Dependency env templates exist but still use the self-invented RPX_PORT and lack a baseline diff."
+
+[[test]]
+file = "fork-small-files-edge.test.ts"
+status = "todo"
+owner = "phase-3"
+matrix = ["IMGX-01"]
+reason = "imgx transformations are not implemented yet."
+
+[[test]]
+file = "fork-systemd-edge.test.ts"
+status = "todo"
+owner = "phase-4"
+matrix = ["PLAT-03", "PLAT-04"]
+reason = "Platform DNS/hosts/systemd behaviour differs by design on Linux and is not documented as a verified divergence yet."
+
+[[test]]
+file = "fork-systemd-runtime-edge.test.ts"
+status = "todo"
+owner = "phase-4"
+matrix = ["PLAT-03", "PLAT-04"]
+reason = "Platform DNS/hosts/systemd behaviour differs by design on Linux and is not documented as a verified divergence yet."
+
+[[test]]
+file = "fork-utils-edge.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["CLI-01"]
+reason = "Shared helpers and edge cases; needs mapping to the Rust equivalents before it can be marked ported."
+
+[[test]]
+file = "gateway.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["GATE-01", "DAEMON-02"]
+reason = "Gateway fragments, ACME redirect and dedicated listeners need a baseline diff."
+
+[[test]]
+file = "header-modification.test.ts"
+status = "not-applicable"
+matrix = ["PROXY-02"]
+reason = "The TS test exercises a copy of a normalizeHeaders helper, not a production call path; the real contract is fixed forwarding headers + changeOrigin, covered by PROXY-02."
+
+[[test]]
+file = "host-match.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
+reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+
+[[test]]
+file = "host-routes.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
+reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+
+[[test]]
+file = "hosts.test.ts"
+status = "todo"
+owner = "phase-4"
+matrix = ["PLAT-03", "PLAT-04"]
+reason = "Platform DNS/hosts/systemd behaviour differs by design on Linux and is not documented as a verified divergence yet."
+
+[[test]]
+file = "https.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["TLS-01"]
+reason = "CA/leaf issuance and SNI selection exist; certificate attribute parity is not diffed."
+
+[[test]]
+file = "imgx.test.ts"
+status = "todo"
+owner = "phase-3"
+matrix = ["IMGX-01"]
+reason = "imgx transformations are not implemented yet."
+
+[[test]]
+file = "inspect.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["CLI-01", "CLI-02"]
+reason = "Command surface is largely implemented; the full argument/output/exit-code matrix is not diffed yet."
+
+[[test]]
+file = "integration.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["CLI-01"]
+reason = "Shared helpers and edge cases; needs mapping to the Rust equivalents before it can be marked ported."
+
+[[test]]
+file = "launcher-resolution.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["CLI-01", "CLI-02"]
+reason = "Command surface is largely implemented; the full argument/output/exit-code matrix is not diffed yet."
+
+[[test]]
+file = "launcher.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["CLI-01", "CLI-02"]
+reason = "Command surface is largely implemented; the full argument/output/exit-code matrix is not diffed yet."
+
+[[test]]
+file = "linux-user-daemon-lifecycle.test.ts"
+status = "todo"
+owner = "phase-4"
+matrix = ["PLAT-03", "PLAT-04"]
+reason = "Platform DNS/hosts/systemd behaviour differs by design on Linux and is not documented as a verified divergence yet."
+
+[[test]]
+file = "linux-user-systemd.test.ts"
+status = "todo"
+owner = "phase-4"
+matrix = ["PLAT-03", "PLAT-04"]
+reason = "Platform DNS/hosts/systemd behaviour differs by design on Linux and is not documented as a verified divergence yet."
+
+[[test]]
+file = "load-balancer.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
+reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+
+[[test]]
+file = "local-ca.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["TLS-01"]
+reason = "CA/leaf issuance and SNI selection exist; certificate attribute parity is not diffed."
+
+[[test]]
+file = "log-tail.test.ts"
+status = "todo"
+owner = "phase-2"
+matrix = ["DASH-03"]
+reason = "Log tail/QR helpers exist but are not compared with the baseline."
+
+[[test]]
+file = "machine-config.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["CONFIG-01"]
+reason = "Config discovery/imports/selectors/batch and machine-config validation are implemented but not diffed against the baseline yet."
+
+[[test]]
+file = "managed-site.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
+reason = "Managed start, route ports and discovery are implemented but still diverge from the baseline (discovery conditions, multi-port error, route portEnv, RPX_PORT)."
+
+[[test]]
+file = "multi-proxy.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
+reason = "Managed start, route ports and discovery are implemented but still diverge from the baseline (discovery conditions, multi-port error, route portEnv, RPX_PORT)."
+
+[[test]]
+file = "on-demand.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
+reason = "Managed start, route ports and discovery are implemented but still diverge from the baseline (discovery conditions, multi-port error, route portEnv, RPX_PORT)."
+
+[[test]]
+file = "origin-guard.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
+reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+
+[[test]]
+file = "package-release.test.ts"
+status = "not-applicable"
+matrix = ["CLI-01"]
+reason = "Asserts npm packaging metadata of the TypeScript package, which the Rust binary does not publish."
+
+[[test]]
+file = "port-manager.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-01", "RUNTIME-03", "RUNTIME-04", "RUNTIME-05"]
+reason = "Discovery exists with helper-level unit tests only; process-tree, probe timeout and multi-port semantics are not diffed."
+
+[[test]]
+file = "proc-tree.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-01", "RUNTIME-03", "RUNTIME-04", "RUNTIME-05"]
+reason = "Discovery exists with helper-level unit tests only; process-tree, probe timeout and multi-port semantics are not diffed."
+
+[[test]]
+file = "process-manager.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-09"]
+reason = "Process supervision exists; state machine, idle reap and crash recovery are not compared with the baseline."
+
+[[test]]
+file = "process-resources.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-09"]
+reason = "Process supervision exists; state machine, idle reap and crash recovery are not compared with the baseline."
+
+[[test]]
+file = "project-open-server.test.ts"
+status = "todo"
+owner = "phase-3"
+matrix = ["PROJECT-01"]
+reason = "projectViews/projectOpen are not implemented yet."
+
+[[test]]
+file = "project-view-client.test.ts"
+status = "todo"
+owner = "phase-3"
+matrix = ["PROJECT-01"]
+reason = "projectViews/projectOpen are not implemented yet."
+
+[[test]]
+file = "project-view-config.test.ts"
+status = "todo"
+owner = "phase-3"
+matrix = ["PROJECT-01"]
+reason = "projectViews/projectOpen are not implemented yet."
+
+[[test]]
+file = "project-view-exec.test.ts"
+status = "todo"
+owner = "phase-3"
+matrix = ["PROJECT-01"]
+reason = "projectViews/projectOpen are not implemented yet."
+
+[[test]]
+file = "project-view-model.test.ts"
+status = "todo"
+owner = "phase-3"
+matrix = ["PROJECT-01"]
+reason = "projectViews/projectOpen are not implemented yet."
+
+[[test]]
+file = "project-view-page.test.ts"
+status = "todo"
+owner = "phase-3"
+matrix = ["PROJECT-01"]
+reason = "projectViews/projectOpen are not implemented yet."
+
+[[test]]
+file = "project-view-scope.test.ts"
+status = "todo"
+owner = "phase-3"
+matrix = ["PROJECT-01"]
+reason = "projectViews/projectOpen are not implemented yet."
+
+[[test]]
+file = "project-view-server.test.ts"
+status = "todo"
+owner = "phase-3"
+matrix = ["PROJECT-01"]
+reason = "projectViews/projectOpen are not implemented yet."
+
+[[test]]
+file = "proxy-handler-lb.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
+reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+
+[[test]]
+file = "proxy-handler.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
+reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+
+[[test]]
+file = "proxy-listener-options.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
+reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+
+[[test]]
+file = "proxy-no-route.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
+reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+
+[[test]]
+file = "proxy-pool-edge.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
+reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+
+[[test]]
+file = "proxy-pool.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
+reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+
+[[test]]
+file = "qrcode.test.ts"
+status = "todo"
+owner = "phase-2"
+matrix = ["DASH-03"]
+reason = "Log tail/QR helpers exist but are not compared with the baseline."
+
+[[test]]
+file = "redirect.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
+reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+
+[[test]]
+file = "registry.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["REG-01"]
+reason = "Registry schema, locator, locking and transactions are implemented; byte-level and concurrency diffing is still missing."
+
+[[test]]
+file = "rpx.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["CLI-01"]
+reason = "Shared helpers and edge cases; needs mapping to the Rust equivalents before it can be marked ported."
+
+[[test]]
+file = "service-commands-dependencies.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-08"]
+reason = "Dependency env templates exist but still use the self-invented RPX_PORT and lack a baseline diff."
+
+[[test]]
+file = "service-commands.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-08"]
+reason = "Dependency env templates exist but still use the self-invented RPX_PORT and lack a baseline diff."
+
+[[test]]
+file = "service-dependencies.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-08"]
+reason = "Dependency env templates exist but still use the self-invented RPX_PORT and lack a baseline diff."
+
+[[test]]
+file = "service-identity.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["REG-01"]
+reason = "Registry schema, locator, locking and transactions are implemented; byte-level and concurrency diffing is still missing."
+
+[[test]]
+file = "service-selector-dependencies.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-08"]
+reason = "Dependency env templates exist but still use the self-invented RPX_PORT and lack a baseline diff."
+
+[[test]]
+file = "service-selector.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-08"]
+reason = "Dependency env templates exist but still use the self-invented RPX_PORT and lack a baseline diff."
+
+[[test]]
+file = "single-port.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
+reason = "Managed start, route ports and discovery are implemented but still diverge from the baseline (discovery conditions, multi-port error, route portEnv, RPX_PORT)."
+
+[[test]]
+file = "site-resolver.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
+reason = "Managed start, route ports and discovery are implemented but still diverge from the baseline (discovery conditions, multi-port error, route portEnv, RPX_PORT)."
+
+[[test]]
+file = "site-splash.test.ts"
+status = "todo"
+owner = "phase-2"
+matrix = ["DASH-05"]
+reason = "Starting/failed/paused splashes exist but are only string-asserted; browser-level parity pending."
+
+[[test]]
+file = "site-supervisor-dependencies.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
+reason = "Managed start, route ports and discovery are implemented but still diverge from the baseline (discovery conditions, multi-port error, route portEnv, RPX_PORT)."
+
+[[test]]
+file = "site-supervisor.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
+reason = "Managed start, route ports and discovery are implemented but still diverge from the baseline (discovery conditions, multi-port error, route portEnv, RPX_PORT)."
+
+[[test]]
+file = "sni-fallback.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["TLS-01"]
+reason = "CA/leaf issuance and SNI selection exist; certificate attribute parity is not diffed."
+
+[[test]]
+file = "sni-memory.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["TLS-01"]
+reason = "CA/leaf issuance and SNI selection exist; certificate attribute parity is not diffed."
+
+[[test]]
+file = "sni.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["TLS-01"]
+reason = "CA/leaf issuance and SNI selection exist; certificate attribute parity is not diffed."
+
+[[test]]
+file = "socket-discovery.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-01", "RUNTIME-03", "RUNTIME-04", "RUNTIME-05"]
+reason = "Discovery exists with helper-level unit tests only; process-tree, probe timeout and multi-port semantics are not diffed."
+
+[[test]]
+file = "start-lb-passthrough.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
+reason = "Managed start, route ports and discovery are implemented but still diverge from the baseline (discovery conditions, multi-port error, route portEnv, RPX_PORT)."
+
+[[test]]
+file = "start-on-demand.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
+reason = "Managed start, route ports and discovery are implemented but still diverge from the baseline (discovery conditions, multi-port error, route portEnv, RPX_PORT)."
+
+[[test]]
+file = "start-single-proxy-production-certs.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
+reason = "Managed start, route ports and discovery are implemented but still diverge from the baseline (discovery conditions, multi-port error, route portEnv, RPX_PORT)."
+
+[[test]]
+file = "start.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
+reason = "Managed start, route ports and discovery are implemented but still diverge from the baseline (discovery conditions, multi-port error, route portEnv, RPX_PORT)."
+
+[[test]]
+file = "static-files.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
+reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+
+[[test]]
+file = "types.test.ts"
+status = "not-applicable"
+matrix = ["CLI-02"]
+reason = "Compile-time type assertions only; there is no runtime behaviour to compare."
+
+[[test]]
+file = "upload-limit.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
+reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+
+[[test]]
+file = "utils.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["CLI-01"]
+reason = "Shared helpers and edge cases; needs mapping to the Rust equivalents before it can be marked ported."
+
+[[test]]
+file = "version.test.ts"
+status = "ported"
+matrix = ["CLI-01"]
+covered_by = ["crates/rpx/tests/cli.rs::version_and_skill_commands"]
+
+[[test]]
+file = "websocket-proxy.test.ts"
+status = "todo"
+owner = "phase-1"
+matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
+reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."

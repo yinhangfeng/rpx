@@ -1,0 +1,71 @@
+{
+  "case": "dashboard-global-status",
+  "matrix": "DASH-02",
+  "generated_from": "typescript-baseline",
+  "observations": [
+    {
+      "step": "1.cli",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "rpx daemon started (pid=<PID>) — logs: <RPX_DIR>/daemon.log; stop with `rpx daemon:stop`",
+      "body_is_json": false
+    },
+    {
+      "step": "wait-console",
+      "kind": "wait_http",
+      "status": 200,
+      "headers": [
+        [
+          "cache-control",
+          "no-store"
+        ],
+        [
+          "connection",
+          "close"
+        ],
+        [
+          "content-length",
+          "399"
+        ],
+        [
+          "content-type",
+          "application/json; charset=utf-8"
+        ]
+      ],
+      "body": "{\"daemon\":{\"instanceId\":\"<UUID>\",\"version\":\"<VERSION>\",\"pid\":<PID>,\"hostname\":\"127.0.0.1\",<DURATION>,\"rpxDir\":\"<RPX_DIR>\"},\"services\":[],\"listeners\":[],\"sharedPorts\":[],\"dashboard\":{\"sitePath\":\"/__rpx__\",\"management\":{\"urls\":[\"http://localhost:<PORT_DASHBOARD>\"]},\"ca\":{\"url\":\"/ca.crt\"},\"tailLines\":20}}",
+      "body_is_json": true
+    },
+    {
+      "step": "status",
+      "kind": "http",
+      "status": 200,
+      "headers": [
+        [
+          "cache-control",
+          "no-store"
+        ],
+        [
+          "connection",
+          "close"
+        ],
+        [
+          "content-length",
+          "399"
+        ],
+        [
+          "content-type",
+          "application/json; charset=utf-8"
+        ]
+      ],
+      "body": "{\"daemon\":{\"instanceId\":\"<UUID>\",\"version\":\"<VERSION>\",\"pid\":<PID>,\"hostname\":\"127.0.0.1\",<DURATION>,\"rpxDir\":\"<RPX_DIR>\"},\"services\":[],\"listeners\":[],\"sharedPorts\":[],\"dashboard\":{\"sitePath\":\"/__rpx__\",\"management\":{\"urls\":[\"http://localhost:<PORT_DASHBOARD>\"]},\"ca\":{\"url\":\"/ca.crt\"},\"tailLines\":20}}",
+      "body_is_json": true
+    },
+    {
+      "step": "4.cli",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "rpx daemon pid=<PID> stopped",
+      "body_is_json": false
+    }
+  ]
+}

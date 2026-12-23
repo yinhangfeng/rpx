@@ -1,0 +1,47 @@
+{
+  "case": "cli-register-conflict-and-force",
+  "matrix": "REG-01",
+  "generated_from": "typescript-baseline",
+  "observations": [
+    {
+      "step": "1.cli",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "{\n  \"action\": \"registered\",\n  \"changedFields\": [\n    \"kind\",\n    \"id\",\n    \"to\",\n    \"from\"\n  ],\n  \"code\": null,\n  \"id\": \"app\",\n  \"localUrl\": null,\n  \"ok\": true,\n  \"pid\": null,\n  \"publicUrl\": null,\n  \"skipSpawn\": true,\n  \"state\": null,\n  \"uid\": \"<UID>\",\n  \"verb\": \"register\"\n}",
+      "body_is_json": false
+    },
+    {
+      "step": "2.cli",
+      "kind": "cli",
+      "exit": 1,
+      "stdout": "{\n  \"changedFields\": null,\n  \"code\": \"claim_conflict\",\n  \"id\": \"app\",\n  \"localUrl\": null,\n  \"message\": \"claim_conflict\",\n  \"ok\": false,\n  \"pid\": null,\n  \"publicUrl\": null,\n  \"skipSpawn\": true,\n  \"state\": null,\n  \"uid\": null,\n  \"verb\": \"register\"\n}",
+      "body_is_json": false
+    },
+    {
+      "step": "3.cli",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "{\n  \"action\": \"registered\",\n  \"changedFields\": [\n    \"to\",\n    \"from\"\n  ],\n  \"code\": null,\n  \"id\": \"app\",\n  \"localUrl\": null,\n  \"ok\": true,\n  \"pid\": null,\n  \"publicUrl\": null,\n  \"skipSpawn\": true,\n  \"state\": null,\n  \"uid\": \"<UID>\",\n  \"verb\": \"register\"\n}",
+      "body_is_json": false
+    },
+    {
+      "step": "sites",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "[\n  {\n    \"activeConnections\": null,\n    \"cwd\": null,\n    \"cwdKey\": null,\n    \"dependsOn\": null,\n    \"dependsOnSelector\": null,\n    \"envResolved\": null,\n    \"id\": \"app\",\n    \"idleTimeoutMs\": null,\n    \"kind\": \"static\",\n    \"listen\": null,\n    \"localUrl\": null,\n    \"persistence\": \"persistent\",\n    \"pid\": null,\n    \"publicUrl\": null,\n    \"state\": null,\n    \"to\": \"other.test\",\n    \"uid\": \"<UID>\",\n    \"upstream\": null\n  }\n]",
+      "stderr": "warning: runtime unavailable; ephemeral services omitted (daemon is offline or does not support service status)",
+      "body_is_json": false
+    },
+    {
+      "step": "registry-files",
+      "kind": "snapshot",
+      "body_is_json": false,
+      "files": [
+        {
+          "path": "registry.d/23180ff45868914c1ddd2f32da39db24.json",
+          "content": "{\n  \"id\": \"app\",\n  \"to\": \"other.test\",\n  \"from\": \"http://127.0.0.1:4020\",\n  \"uid\": \"<UID>\",\n  \"kind\": \"static\",\n  \"persistence\": \"persistent\",\n  \"generation\": 2,\n  \"createdAt\": \"<TIMESTAMP>\"\n}"
+        }
+      ]
+    }
+  ]
+}
