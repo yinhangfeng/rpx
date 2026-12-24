@@ -9,6 +9,8 @@
 
 ### 对齐
 
+- 新增 gateway LAN 本地 CA 模式：`--local-ca-dir` 复用/创建 `rpx-root-ca.crt/key`，按 `--local-ca-hosts`/`--local-ca-ips` 签发覆盖 DNS 与 IP SAN 的 `rpx-local-host.crt/key`，作为 default TLS context（无 SNI 的 IP 直连可用）；`--install-trust` 在 Linux 写入 `/usr/local/share/ca-certificates` 并执行 `update-ca-certificates`；`--max-tls-contexts` 限制动态 SNI 证书缓存。
+
 - 实现 `imgx` 图像变换管线：`w/h/fit/crop/ar/dpr/q/fm/auto/lossless/blur/sharp/greyscale/bri/sat/hue/tint/rot/flip/flop/bg` 参数解析与归一化、`x-rpx-imgx: hit|miss` 有界 LRU 缓存、`auto=format` 的 `Vary: accept` 协商、gzip/deflate/br 图像解码，静态与代理响应均接入；与 `ts-images` 的状态码/契约头/输出格式/尺寸/PNG 像素差分通过（编码字节差异登记 DIV-004）。
 
 - Rust 管理台、站点面板、`/trust` 与 CA 页面按 TS 基线完整对齐：内联基线 CSS 与逐字 `APP_SCRIPT`、图标与 toast、13 列服务表、站点详情/依赖/日志/搜索/复制/启停/重启交互、`window.__RPX__` bootstrap 安全转义、`cache-control: no-store`。

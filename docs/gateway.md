@@ -47,6 +47,7 @@
 - 上游请求超时由 `RPX_UPSTREAM_TIMEOUT` 控制（**秒**；未设置/`0`/非法值禁用，超时返回 504）；入站 TLS 握手超时由 `RPX_TLS_HANDSHAKE_TIMEOUT` 控制（毫秒，默认 10000）；
 - 转发时附带 `X-Forwarded-For` / `X-Real-IP` / `X-Forwarded-Host` / `X-Forwarded-Proto`（恒为 `https` 语义）；`changeOrigin` 时将 `Host`/`Origin` 对齐上游；
 - `cleanUrls` 将 `/x.html` 301 到相对 `/x`（保留 query）；`dotfiles` 默认允许，仅显式 `deny` 拒绝；通配符主机按精确 → 最长后缀选路（不匹配裸 apex）；
+- LAN 本地 CA 模式：`--local-ca-dir` 下的 `rpx-root-ca.crt/key` 首次自动生成并复用，按 `--local-ca-hosts`/`--local-ca-ips` 签发一张多 SAN 叶证书 `rpx-local-host.crt/key`，同时作为 default TLS context（IP 直连不带 SNI 也能完成握手）；`--install-trust` 在 Linux 写入系统信任库（需要 root），`--max-tls-contexts` 限制动态 SNI 证书缓存；
 - fragment 每 2 秒自动刷新，支持优雅退出（SIGINT/SIGTERM）。
 
 命令行：
@@ -55,4 +56,6 @@
 rpx gateway --sites-dir /etc/rpx/sites.d --certs-dir /etc/rpx/certs \
   --http-port 80 --https-port 443
 rpx gateway --http-port 8080 --no-https
+rpx gateway --local-ca-dir /etc/rpx/local-ca \
+  --local-ca-hosts pi-stacks.local --local-ca-ips 192.168.1.20 --install-trust
 ```

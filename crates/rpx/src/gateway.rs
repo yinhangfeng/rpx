@@ -3,8 +3,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
+use std::fs;
+use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
@@ -43,6 +46,19 @@ pub(crate) const DEFAULT_GATEWAY_CERTS_DIR: &str = "/etc/rpx/certs";
 const RESERVED_DASHBOARD_PATH: &str = "/__rpx__";
 
 type GatewayBody = BoxBody<Bytes, BoxError>;
+
+/// CLI options for the production LAN local-CA mode.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LocalCaOptions {
+    /// Directory holding the Root CA and the local leaf.
+    pub dir: Option<PathBuf>,
+    /// DNS names the leaf must cover.
+    pub hosts: Vec<String>,
+    /// IP addresses the leaf must cover.
+    pub ips: Vec<String>,
+    /// Install the Root CA into the system trust store.
+    pub install_trust: bool,
+}
 
 #[derive(Debug, Clone)]
 struct GatewayRoute {
@@ -132,7 +148,7 @@ fn fragment_route(object: &serde_json::Map<String, Value>, file: &str) -> Option
 
 #[allow(clippy::too_many_lines)]
 fn load_snapshot(sites_dir: &Path, fallback_certs_dir: &Path) -> Result<GatewaySnapshot> {
-    let mut files: Vec<PathBuf> = match std::fs::read_dir(sites_dir) {
+    let mut files: Vec<PathBuf> = match fs::read_dir(sites_dir) {
         Ok(entries) => entries
             .filter_map(std::result::Result::ok)
             .map(|entry| entry.path())
@@ -158,7 +174,7 @@ fn load_snapshot(sites_dir: &Path, fallback_certs_dir: &Path) -> Result<GatewayS
     for file in files {
         let display =
             file.file_name().and_then(|name| name.to_str()).unwrap_or("fragment.json").to_owned();
-        let raw = match std::fs::read_to_string(&file) {
+        let raw = match fs::read_to_string(&file) {
             Ok(raw) => raw,
             Err(error) => {
                 eprintln!("[rpx gateway] SKIPPING malformed fragment {}: {error}", file.display());
@@ -316,7 +332,7 @@ fn load_snapshot(sites_dir: &Path, fallback_certs_dir: &Path) -> Result<GatewayS
     for (domain, cert_path, key_path) in explicit_domains {
         cert_files.insert(domain, (cert_path, key_path));
     }
-    if let Ok(entries) = std::fs::read_dir(&certs_dir) {
+    if let Ok(entries) = fs::read_dir(&certs_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -363,6 +379,8 @@ struct GatewayTls {
     route_hosts: RwLock<HashSet<String>>,
     allowed_suffixes: RwLock<Vec<String>>,
     ca: LocalCa,
+    local: RwLock<Option<Arc<rustls::sign::CertifiedKey>>>,
+    max_contexts: usize,
 }
 
 impl std::fmt::Debug for GatewayTls {
@@ -372,14 +390,22 @@ impl std::fmt::Debug for GatewayTls {
 }
 
 impl GatewayTls {
-    fn new(ca: LocalCa) -> Arc<Self> {
+    fn new(ca: LocalCa, max_contexts: Option<usize>) -> Arc<Self> {
         Arc::new(Self {
             certs: RwLock::new(HashMap::new()),
             issued: Mutex::new(HashMap::new()),
             route_hosts: RwLock::new(HashSet::new()),
             allowed_suffixes: RwLock::new(Vec::new()),
             ca,
+            local: RwLock::new(None),
+            max_contexts: max_contexts.unwrap_or(ISSUED_LEAF_CAPACITY).max(1),
         })
+    }
+
+    fn set_local(&self, key: Arc<rustls::sign::CertifiedKey>) {
+        if let Ok(mut guard) = self.local.write() {
+            *guard = Some(key);
+        }
     }
 
     fn reload(
@@ -451,22 +477,26 @@ impl GatewayTls {
         if !routed && !suffix_allowed {
             return None;
         }
-        let pair = self.ca.issue_leaf(std::slice::from_ref(&name)).ok()?;
-        let certs = crate::tls::parse_certs(&pair.cert).ok()?;
-        let key = crate::tls::parse_key(&pair.key).ok()?;
-        let provider = crate::tls::crypto_provider();
-        let signing_key = provider.key_provider.load_private_key(key).ok()?;
-        let certified = Arc::new(rustls::sign::CertifiedKey::new(certs, signing_key));
-        if let Ok(mut cache) = self.issued.lock() {
-            if cache.len() >= ISSUED_LEAF_CAPACITY {
-                cache.clear();
+        let pair = self.ca.issue_leaf(std::slice::from_ref(&name)).ok();
+        if let Some(pair) = pair
+            && let (Ok(certs), Ok(key)) =
+                (crate::tls::parse_certs(&pair.cert), crate::tls::parse_key(&pair.key))
+            && let Ok(signing_key) =
+                crate::tls::crypto_provider().key_provider.load_private_key(key)
+        {
+            let certified = Arc::new(rustls::sign::CertifiedKey::new(certs, signing_key));
+            if let Ok(mut cache) = self.issued.lock() {
+                if cache.len() >= self.max_contexts {
+                    cache.clear();
+                }
+                cache.insert(
+                    name,
+                    CachedLeaf { key: Arc::clone(&certified), expires_at: leaf_cache_deadline() },
+                );
             }
-            cache.insert(
-                name,
-                CachedLeaf { key: Arc::clone(&certified), expires_at: leaf_cache_deadline() },
-            );
+            return Some(certified);
         }
-        Some(certified)
+        self.local.read().ok().and_then(|guard| guard.clone())
     }
 }
 
@@ -475,7 +505,10 @@ impl rustls::server::ResolvesServerCert for GatewayTls {
         &self,
         client_hello: rustls::server::ClientHello<'_>,
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        client_hello.server_name().and_then(|name| self.resolve_host(name))
+        client_hello
+            .server_name()
+            .and_then(|name| self.resolve_host(name))
+            .or_else(|| self.local.read().ok().and_then(|guard| guard.clone()))
     }
 }
 
@@ -525,18 +558,130 @@ impl GatewayState {
     }
 }
 
+fn unique_hosts(hosts: &[String]) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for raw in hosts {
+        let host = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() {
+            continue;
+        }
+        if host.starts_with('*')
+            || host.contains('/')
+            || host.contains(':')
+            || host.contains(' ')
+            || host.parse::<IpAddr>().is_ok()
+        {
+            bail!(
+                "localCa.hosts entry {host:?} is not a hostname (wildcards are not supported; put IP addresses in --local-ca-ips)"
+            );
+        }
+        if !out.contains(&host) {
+            out.push(host);
+        }
+    }
+    if out.is_empty() {
+        bail!("--local-ca-dir needs at least one --local-ca-hosts entry");
+    }
+    Ok(out)
+}
+
+fn unique_ips(ips: &[String]) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for raw in ips {
+        let ip = raw.trim();
+        if ip.is_empty() {
+            continue;
+        }
+        ip.parse::<IpAddr>()
+            .with_context(|| format!("localCa.ips entry {ip:?} is not an IP address"))?;
+        if !out.iter().any(|seen| seen == ip) {
+            out.push(ip.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(target_os = "linux")]
+fn install_trust_store(ca_cert_path: &Path) -> Result<()> {
+    let dir = Path::new("/usr/local/share/ca-certificates");
+    if let Err(error) = fs::create_dir_all(dir) {
+        bail!("--install-trust needs write access to {} ({error}); rerun as root", dir.display());
+    }
+    let destination = dir.join("rpx-local-ca.crt");
+    fs::copy(ca_cert_path, &destination).with_context(|| {
+        format!(
+            "--install-trust could not copy {} to {}; rerun as root",
+            ca_cert_path.display(),
+            destination.display()
+        )
+    })?;
+    let status = Command::new("update-ca-certificates")
+        .status()
+        .context("--install-trust could not run update-ca-certificates")?;
+    if !status.success() {
+        bail!("update-ca-certificates failed with {status}");
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn install_trust_store(_ca_cert_path: &Path) -> Result<()> {
+    bail!("--install-trust is only supported on Linux in this build")
+}
+
+/// Load the Root CA under `dir`, mint the multi-SAN leaf and optionally install trust.
+fn prepare_local_ca(
+    options: &LocalCaOptions,
+    rpx_dir: &Path,
+) -> Result<Option<(Arc<rustls::sign::CertifiedKey>, PathBuf)>> {
+    let Some(dir) = options.dir.as_deref() else {
+        if !options.hosts.is_empty() || !options.ips.is_empty() || options.install_trust {
+            bail!("--local-ca-hosts / --local-ca-ips / --install-trust need --local-ca-dir");
+        }
+        return Ok(None);
+    };
+    let hosts = unique_hosts(&options.hosts)?;
+    let ips = unique_ips(&options.ips)?;
+    fs::create_dir_all(dir)
+        .with_context(|| format!("failed to create local CA dir {}", dir.display()))?;
+    let ca = crate::tls::load_or_create_shared_ca(dir, rpx_dir)?;
+    let mut sans = hosts.clone();
+    sans.extend(ips.iter().cloned());
+    let pair = ca.issue_leaf(&sans)?;
+    let cert_path = dir.join("rpx-local-host.crt");
+    let key_path = dir.join("rpx-local-host.key");
+    fs::write(&cert_path, pair.cert.as_bytes())
+        .with_context(|| format!("write {}", cert_path.display()))?;
+    fs::write(&key_path, pair.key.as_bytes())
+        .with_context(|| format!("write {}", key_path.display()))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod {}", key_path.display()))?;
+    }
+    let key = certified_key_from_files(&cert_path, &key_path)?;
+    let ca_path = rpx_core::state::root_ca_cert_path(dir);
+    if options.install_trust {
+        install_trust_store(&ca_path)?;
+    }
+    Ok(Some((key, ca_path)))
+}
+
 /// Entry point for `rpx gateway`.
 ///
 /// # Errors
 ///
 /// Returns an error when binding fails or no listener is enabled.
 #[allow(clippy::similar_names)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_gateway_command(
     sites_dir: Option<PathBuf>,
     certs_dir: Option<PathBuf>,
     no_https: bool,
     http_port: Option<u16>,
     https_port: Option<u16>,
+    local_ca: LocalCaOptions,
+    max_tls_contexts: Option<usize>,
     verbose: bool,
 ) -> Result<()> {
     let sites_dir = sites_dir.unwrap_or_else(|| PathBuf::from(DEFAULT_GATEWAY_SITES_DIR));
@@ -548,7 +693,16 @@ pub(crate) fn run_gateway_command(
         let rpx_dir = crate::registry_store::default_rpx_dir();
         let ssl_dir = crate::tls::ssl_dir();
         let ca = crate::tls::load_or_create_shared_ca(&ssl_dir, &rpx_dir)?;
-        let tls = GatewayTls::new(ca);
+        let tls = GatewayTls::new(ca, max_tls_contexts);
+        if let Some((local, ca_path)) = prepare_local_ca(&local_ca, &rpx_dir)? {
+            tls.set_local(local);
+            eprintln!(
+                "[rpx gateway] local CA leaf ready at {} (root {})",
+                local_ca.dir.as_deref().unwrap_or(Path::new("")).display(),
+                ca_path.display()
+            );
+        }
+
         let http_enabled = http_port > 0;
         let https_enabled = !no_https && https_port > 0;
         if !http_enabled && !https_enabled {
@@ -946,7 +1100,7 @@ async fn gateway_static(
         spa,
         flat,
     });
-    let mut chosen: Option<(PathBuf, std::fs::Metadata)> = None;
+    let mut chosen: Option<(PathBuf, fs::Metadata)> = None;
     for candidate in candidates {
         let full = base.join(&candidate);
         let Ok(canonical) = tokio::fs::canonicalize(&full).await else {
@@ -1372,9 +1526,9 @@ mod tests {
 
     fn write(path: &Path, content: &str) {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("mkdir");
+            fs::create_dir_all(parent).expect("mkdir");
         }
-        std::fs::write(path, content).expect("write");
+        fs::write(path, content).expect("write");
     }
 
     #[test]
@@ -1696,7 +1850,7 @@ mod tests {
         let key_path = dir.path().join("app.key");
         write(&cert_path, &pair.cert);
         write(&key_path, &pair.key);
-        let tls = GatewayTls::new(ca);
+        let tls = GatewayTls::new(ca, None);
         let mut cert_files = HashMap::new();
         cert_files.insert("app.test".to_owned(), (cert_path.clone(), key_path.clone()));
         cert_files.insert("*.wild.test".to_owned(), (cert_path, key_path));
@@ -1732,5 +1886,61 @@ mod tests {
             certified_key_from_files(&dir.path().join("missing"), &dir.path().join("missing"))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn local_ca_validates_hosts_and_ips() {
+        assert_eq!(
+            unique_hosts(&["Pi.Local.".to_owned(), "pi.local".to_owned()]).expect("hosts"),
+            ["pi.local"]
+        );
+        assert!(unique_hosts(&[]).is_err());
+        assert!(unique_hosts(&["192.168.1.10".to_owned()]).is_err());
+        assert!(unique_hosts(&["*.lan".to_owned()]).is_err());
+        assert_eq!(
+            unique_ips(&["127.0.0.1".to_owned(), "::1".to_owned()]).expect("ips"),
+            ["127.0.0.1", "::1"]
+        );
+        assert!(unique_ips(&["not-an-ip".to_owned()]).is_err());
+        let error = prepare_local_ca(
+            &LocalCaOptions { install_trust: true, ..LocalCaOptions::default() },
+            Path::new("/tmp"),
+        )
+        .expect_err("missing dir");
+        assert!(error.to_string().contains("need --local-ca-dir"));
+        assert!(
+            prepare_local_ca(&LocalCaOptions::default(), Path::new("/tmp"))
+                .expect("disabled")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn prepare_local_ca_writes_a_multi_san_leaf() {
+        let dir = TempDir::new().expect("tempdir");
+        let local_dir = dir.path().join("local-ca");
+        let rpx_dir = dir.path().join("rpx");
+        let options = LocalCaOptions {
+            dir: Some(local_dir.clone()),
+            hosts: vec!["Pi.Stacks.Local".to_owned()],
+            ips: vec!["192.168.1.20".to_owned()],
+            install_trust: false,
+        };
+        let (key, ca_path) =
+            prepare_local_ca(&options, &rpx_dir).expect("local ca").expect("enabled");
+        assert!(Arc::strong_count(&key) >= 1);
+        assert!(ca_path.exists());
+        let cert_path = local_dir.join("rpx-local-host.crt");
+        let key_path = local_dir.join("rpx-local-host.key");
+        assert!(cert_path.exists());
+        assert!(key_path.exists());
+        let pem = fs::read_to_string(&cert_path).expect("cert");
+        assert_eq!(crate::tls::parse_certs(&pem).expect("chain").len(), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&key_path).expect("key metadata").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }

@@ -306,6 +306,21 @@ struct GatewayArgs {
     /// Shared HTTPS port (default 443)
     #[arg(long = "https-port")]
     https_port: Option<u16>,
+    /// LAN production mode: directory for a local Root CA and its leaf
+    #[arg(long = "local-ca-dir")]
+    local_ca_dir: Option<PathBuf>,
+    /// Comma-separated LAN hostnames the local leaf must cover
+    #[arg(long = "local-ca-hosts")]
+    local_ca_hosts: Option<String>,
+    /// Comma-separated IP addresses the local leaf must cover
+    #[arg(long = "local-ca-ips")]
+    local_ca_ips: Option<String>,
+    /// Install the local Root CA into the system trust store (needs root)
+    #[arg(long = "install-trust")]
+    install_trust: bool,
+    /// Maximum number of SNI certificate contexts retained
+    #[arg(long = "max-tls-contexts")]
+    max_tls_contexts: Option<usize>,
     /// Verbose logging
     #[arg(long)]
     verbose: bool,
@@ -437,6 +452,13 @@ pub fn run() -> Result<()> {
             args.no_https,
             args.http_port,
             args.https_port,
+            gateway::LocalCaOptions {
+                dir: args.local_ca_dir,
+                hosts: split_list(args.local_ca_hosts.as_deref()),
+                ips: split_list(args.local_ca_ips.as_deref()),
+                install_trust: args.install_trust,
+            },
+            args.max_tls_contexts,
             args.verbose,
         ),
         Command::DaemonStart(args) => run_daemon_start(&args),
@@ -457,6 +479,13 @@ pub fn run() -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn split_list(raw: Option<&str>) -> Vec<String> {
+    raw.map(|value| {
+        value.split(',').map(str::trim).filter(|item| !item.is_empty()).map(str::to_owned).collect()
+    })
+    .unwrap_or_default()
 }
 
 fn paths_for(rpx_dir: Option<&PathBuf>, registry_dir: Option<&PathBuf>) -> (PathBuf, PathBuf) {
