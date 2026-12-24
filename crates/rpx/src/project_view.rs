@@ -8,12 +8,14 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use http::{Method, StatusCode};
-use rpx_core::config_resolve::ResolvedConfigSite;
+use rpx_core::config_resolve::{ConfigSiteDefinition, ResolvedConfigSite};
 use serde_json::{Value, json};
 
+use crate::dependency::{SelectorKind, parse_dependency_value};
 use crate::http_util::{RespBody, full_body, json_response};
 use crate::project_open::{Definitions, OpenFailure};
 
@@ -363,10 +365,9 @@ pub(crate) trait ViewBackend: Send + Sync {
     fn load(&self, config: &Path) -> Result<Definitions, OpenFailure>;
     fn resolve(&self, definitions: &Definitions) -> Result<Vec<ResolvedConfigSite>, OpenFailure>;
     fn canonical(&self, path: &Path) -> Option<PathBuf>;
-    /// The management console's `services` DTOs, re-sampled for an action
-    /// response. Tests return an empty list.
-    fn live(&self) -> Vec<Value> {
-        Vec::new()
+    /// The management console's live status sample. Tests return an empty one.
+    fn live(&self) -> LiveView {
+        LiveView::default()
     }
 
     /// Run one lifecycle verb through the CLI; `Ok(uid)` on success.
@@ -536,18 +537,386 @@ fn in_scope(backend: &dyn ViewBackend, root: &Path, cwd: &str) -> bool {
     canonical_equals(backend, root) && canonical_equals(backend, cwd) && inside(root, cwd)
 }
 
-/// Build one `ProjectViewState` from resolved sites and the live status DTOs.
-#[allow(clippy::too_many_lines)]
-pub(crate) fn state_json(
-    descriptor: &Descriptor,
-    sites: &[ResolvedConfigSite],
-    live: &[Value],
-    failure: Option<&'static str>,
-    backend: &dyn ViewBackend,
-) -> Value {
-    let root = &descriptor.root;
-    // The baseline only trusts a uid that appears exactly once, on a supported
-    // kind and persistence.
+/// A live status sample: the management console's service DTOs plus the site
+/// panel path they publish.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LiveView {
+    /// Service DTOs in status order.
+    pub(crate) services: Vec<Value>,
+    /// Dashboard site path from the same status envelope.
+    pub(crate) site_path: String,
+}
+
+impl LiveView {
+    fn panel_path(&self) -> &str {
+        if self.site_path.starts_with('/') { &self.site_path } else { DEFAULT_SITE_PATH }
+    }
+}
+
+/// One ephemeral binding: a config ref that a `start` action just registered.
+#[derive(Debug, Clone)]
+pub(crate) struct Binding {
+    pub(crate) uid: String,
+    pub(crate) identity: String,
+}
+
+/// One project's cached model, like the baseline's `models` entry.
+pub(crate) struct ModelEntry {
+    pub(crate) descriptor: Descriptor,
+    pub(crate) definitions: Vec<ConfigSiteDefinition>,
+    pub(crate) bindings: HashMap<String, Binding>,
+    pub(crate) last_used: Instant,
+}
+
+const MODEL_IDLE: Duration = Duration::from_secs(10 * 60);
+const MODEL_CAP: usize = 128;
+
+/// Per-handler model cache: descriptor + config definitions + ephemeral
+/// bindings survive between requests for ten idle minutes, capped at 128
+/// projects.
+#[derive(Default)]
+pub(crate) struct ModelCache {
+    entries: std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<ModelEntry>>>>,
+}
+
+impl ModelCache {
+    fn key(descriptor: &Descriptor) -> String {
+        format!("{}\u{0}{}", descriptor.config_path.display(), descriptor.root.display())
+    }
+
+    /// Look a model up, creating it with `make` when absent. Expired entries are
+    /// dropped on every access; the oldest goes when the cap is reached.
+    fn get<F>(&self, key: &str, make: F) -> Result<Arc<std::sync::Mutex<ModelEntry>>, OpenFailure>
+    where
+        F: FnOnce() -> Result<ModelEntry, OpenFailure>,
+    {
+        let now = Instant::now();
+        let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries.retain(|_, entry| {
+            entry.lock().is_ok_and(|entry| now.duration_since(entry.last_used) <= MODEL_IDLE)
+        });
+        if let Some(entry) = entries.get(key) {
+            if let Ok(mut entry) = entry.lock() {
+                entry.last_used = now;
+            }
+            return Ok(Arc::clone(entry));
+        }
+        if entries.len() >= MODEL_CAP
+            && let Some(oldest) = entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.lock().map_or(now, |entry| entry.last_used))
+                .map(|(key, _)| key.clone())
+        {
+            entries.remove(&oldest);
+        }
+        let entry = Arc::new(std::sync::Mutex::new(make()?));
+        entries.insert(key.to_owned(), Arc::clone(&entry));
+        Ok(entry)
+    }
+}
+
+fn definition_fingerprint(definition: &ConfigSiteDefinition) -> String {
+    json!([
+        definition.ref_name,
+        definition.cwd,
+        serde_json::to_value(&definition.cwd_key).unwrap_or(Value::Null),
+        definition.id,
+        definition.to,
+        serde_json::to_value(&definition.listen).unwrap_or(Value::Null),
+        definition.depends_on,
+    ])
+    .to_string()
+}
+
+fn definition_is_ephemeral(definition: &ConfigSiteDefinition) -> bool {
+    definition.id.is_none() && definition.to.is_none() && definition.cwd_key.is_unset()
+}
+
+/// `uidOf`: ephemeral refs resolve through a live binding only while the
+/// definition they were bound to is unchanged.
+fn uid_of(
+    site: &ResolvedConfigSite,
+    definitions: &[ConfigSiteDefinition],
+    bindings: &HashMap<String, Binding>,
+) -> Option<String> {
+    if site.uid.is_some() || site.persistence != "ephemeral" {
+        return site.uid.clone();
+    }
+    let reference = site.ref_name.as_deref()?;
+    let binding = bindings.get(reference)?;
+    let definition = definitions.iter().find(|item| item.ref_name.as_deref() == Some(reference))?;
+    (definition_fingerprint(definition) == binding.identity).then(|| binding.uid.clone())
+}
+
+/// A dependency record as `resolveSelector` sees it: either a live DTO or a
+/// config candidate that has not been registered yet.
+#[derive(Debug, Clone)]
+struct Candidate {
+    uid: Option<String>,
+    id: Option<String>,
+    to: Option<String>,
+    cwd: Option<String>,
+    cwd_key: Option<String>,
+    port: Option<u16>,
+}
+
+impl Candidate {
+    fn from_service(service: &Value) -> Self {
+        let registration = service.get("registration");
+        Self {
+            uid: json_str(service, "uid").map(str::to_owned),
+            id: registration
+                .and_then(|value| json_str(value, "id"))
+                .or_else(|| json_str(service, "id"))
+                .map(str::to_owned),
+            to: registration
+                .and_then(|value| json_str(value, "to"))
+                .or_else(|| json_str(service, "to").or_else(|| json_str(service, "host")))
+                .map(str::to_owned),
+            cwd: json_str(service, "cwd").map(str::to_owned),
+            cwd_key: registration.and_then(|value| json_str(value, "cwdKey")).map(str::to_owned),
+            port: service
+                .pointer("/listener/resolvedPort")
+                .and_then(Value::as_u64)
+                .and_then(|port| u16::try_from(port).ok())
+                .or_else(|| {
+                    registration
+                        .and_then(|value| value.pointer("/listen/resolvedPort"))
+                        .and_then(Value::as_u64)
+                        .and_then(|port| u16::try_from(port).ok())
+                }),
+        }
+    }
+
+    fn from_site(site: &ResolvedConfigSite, uid: Option<String>) -> Self {
+        Self {
+            uid,
+            id: site.id.clone(),
+            to: site.to.clone(),
+            cwd: Some(site.cwd.clone()),
+            cwd_key: site.cwd_key.clone(),
+            port: None,
+        }
+    }
+}
+
+fn matches_candidate(kind: &SelectorKind, candidate: &Candidate) -> bool {
+    match kind {
+        SelectorKind::Uid(prefix) => candidate.uid.as_deref().is_some_and(|uid| {
+            if prefix.len() == 32 {
+                uid == prefix
+            } else {
+                prefix.len() >= 4 && uid.starts_with(prefix.as_str())
+            }
+        }),
+        SelectorKind::Id(id) => candidate.id.as_deref() == Some(id.as_str()),
+        SelectorKind::Host(host) => candidate.to.as_deref() == Some(host.as_str()),
+        SelectorKind::Port(port) => candidate.port == Some(*port),
+        SelectorKind::Cwd { path, key } => {
+            candidate.cwd.as_deref() == Some(path.as_str())
+                && key.as_ref().is_none_or(|key| candidate.cwd_key.as_deref() == Some(key.as_str()))
+        }
+        SelectorKind::Ref(_) | SelectorKind::Config { .. } => false,
+    }
+}
+
+fn unique_candidate<'a>(candidates: &'a [Candidate], kind: &SelectorKind) -> Option<&'a Candidate> {
+    let matches: Vec<&Candidate> =
+        candidates.iter().filter(|candidate| matches_candidate(kind, candidate)).collect();
+    match matches.as_slice() {
+        [candidate] if candidate.uid.is_some() => Some(*candidate),
+        _ => None,
+    }
+}
+
+/// The parts of a project model the scope checks need.
+struct Scope<'a> {
+    backend: &'a dyn ViewBackend,
+    root: &'a Path,
+    config_path: &'a Path,
+    definitions: &'a [ConfigSiteDefinition],
+    sites: &'a [ResolvedConfigSite],
+    live: &'a [Value],
+    bindings: &'a HashMap<String, Binding>,
+}
+
+impl Scope<'_> {
+    fn records(&self) -> Vec<Candidate> {
+        self.live.iter().map(Candidate::from_service).collect()
+    }
+
+    fn service(&self, uid: &str) -> Option<&Value> {
+        self.live.iter().find(|service| json_str(service, "uid") == Some(uid))
+    }
+
+    /// Resolve a parsed selector, canonicalizing `cwd:` against the config file
+    /// and refusing paths outside the project.
+    fn selector(&self, kind: &SelectorKind) -> Result<SelectorKind, &'static str> {
+        if let SelectorKind::Cwd { path, key } = kind {
+            let base = self.config_path.parent().unwrap_or_else(|| Path::new("/"));
+            let resolved = base.join(path);
+            if !in_scope(self.backend, self.root, &resolved.to_string_lossy()) {
+                return Err("outside-project");
+            }
+            return Ok(SelectorKind::Cwd {
+                path: resolved.to_string_lossy().into_owned(),
+                key: key.clone(),
+            });
+        }
+        Ok(kind.clone())
+    }
+
+    /// `registryScope`: every dependency edge out of a live service must resolve
+    /// inside the project, recursively.
+    fn registry_scope(&self, uid: &str, visited: &mut HashSet<String>) -> Result<(), &'static str> {
+        if !visited.insert(uid.to_owned()) {
+            return Ok(());
+        }
+        let Some(service) = self.service(uid) else {
+            return Err("invalid-config");
+        };
+        let cwd = json_str(service, "cwd").unwrap_or_default();
+        if !valid_path(cwd) || !in_scope(self.backend, self.root, cwd) {
+            return Err("outside-project");
+        }
+        let Some(registration) = service.get("registration").filter(|value| value.is_object())
+        else {
+            return Ok(());
+        };
+        let edges = registration.get("dependsOn").and_then(Value::as_array);
+        let selectors = registration.get("dependsOnSelector").and_then(Value::as_array);
+        let (Some(edges), Some(selectors)) = (edges, selectors) else {
+            return Err("invalid-config");
+        };
+        let mut targets = HashSet::new();
+        for edge in edges {
+            let Some(target) = edge.get("uid").and_then(Value::as_str) else {
+                return Err("invalid-config");
+            };
+            if !rpx_core::registry::is_service_uid(target) {
+                return Err("invalid-config");
+            }
+            targets.insert(target.to_owned());
+        }
+        let records = self.records();
+        for edge in selectors {
+            let Some(raw) = edge.get("selector").and_then(Value::as_str) else {
+                return Err("invalid-config");
+            };
+            if unsafe_text(raw) {
+                return Err("invalid-config");
+            }
+            let parsed = parse_dependency_value(raw).map_err(|_| "invalid-config")?;
+            let kind = self.selector(&parsed.selector)?;
+            let Some(candidate) = unique_candidate(&records, &kind) else {
+                return Err("invalid-config");
+            };
+            let Some(target) = candidate.uid.clone() else {
+                return Err("invalid-config");
+            };
+            targets.insert(target);
+        }
+        for target in targets {
+            if self.service(&target).is_none() {
+                return Err("invalid-config");
+            }
+            self.registry_scope(&target, visited)?;
+        }
+        Ok(())
+    }
+
+    /// `startScope`: a config `start` may wake its whole ref closure; every
+    /// unresolved selector and out-of-project directory blocks it.
+    fn start_scope(&self, site: &ResolvedConfigSite) -> Result<(), &'static str> {
+        let mut selected = Vec::new();
+        let mut seen = HashSet::new();
+        self.collect(site, &mut selected, &mut seen);
+        let mut virtual_records: Vec<Candidate> =
+            self.live.iter().map(Candidate::from_service).collect();
+        for item in &selected {
+            if !in_scope(self.backend, self.root, &item.cwd) {
+                return Err("outside-project");
+            }
+            let uid = uid_of(item, self.definitions, self.bindings);
+            let existing = uid.as_deref().and_then(|uid| self.service(uid));
+            if uid.is_some() && existing.is_none() {
+                return Err("unknown-service");
+            }
+            if let Some(service) = existing {
+                let cwd = json_str(service, "cwd").unwrap_or_default();
+                if json_str(service, "kind") == Some("static")
+                    || cwd != item.cwd
+                    || !in_scope(self.backend, self.root, cwd)
+                {
+                    return Err(if json_str(service, "kind") == Some("static") {
+                        "invalid-request"
+                    } else {
+                        "outside-project"
+                    });
+                }
+            }
+            if let Some(uid) = &uid
+                && let Some(index) = virtual_records
+                    .iter()
+                    .position(|candidate| candidate.uid.as_deref() == Some(uid))
+            {
+                virtual_records.remove(index);
+            }
+            virtual_records.push(Candidate::from_site(item, uid));
+        }
+        for item in &selected {
+            for raw in &item.depends_on {
+                let parsed = parse_dependency_value(raw).map_err(|_| "invalid-config")?;
+                if matches!(parsed.selector, SelectorKind::Ref(_)) {
+                    continue;
+                }
+                let kind = self.selector(&parsed.selector)?;
+                let Some(candidate) = unique_candidate(&virtual_records, &kind) else {
+                    return Err("invalid-config");
+                };
+                let Some(cwd) = candidate.cwd.clone() else {
+                    return Err("invalid-config");
+                };
+                if !in_scope(self.backend, self.root, &cwd) {
+                    return Err("outside-project");
+                }
+                if let Some(uid) = candidate.uid.clone()
+                    && self.service(&uid).is_some()
+                {
+                    self.registry_scope(&uid, &mut HashSet::new())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn collect(
+        &self,
+        site: &ResolvedConfigSite,
+        selected: &mut Vec<ResolvedConfigSite>,
+        seen: &mut HashSet<String>,
+    ) {
+        if !seen.insert(format!("config:{}", site.index)) {
+            return;
+        }
+        selected.push(site.clone());
+        for raw in &site.depends_on {
+            let Ok(parsed) = parse_dependency_value(raw) else {
+                continue;
+            };
+            if let SelectorKind::Ref(reference) = parsed.selector
+                && let Some(target) = self
+                    .sites
+                    .iter()
+                    .find(|item| item.ref_name.as_deref() == Some(reference.as_str()))
+            {
+                self.collect(target, selected, seen);
+            }
+        }
+    }
+}
+
+fn usable_services(live: &[Value]) -> Vec<&Value> {
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for service in live {
         if let Some(uid) =
@@ -556,24 +925,47 @@ pub(crate) fn state_json(
             *counts.entry(uid).or_default() += 1;
         }
     }
-    let usable: Vec<&Value> = live
-        .iter()
+    live.iter()
         .filter(|service| {
             let Some(uid) = json_str(service, "uid") else { return false };
             counts.get(uid) == Some(&1)
                 && matches!(json_str(service, "kind"), Some("managed" | "static"))
                 && matches!(json_str(service, "persistence"), Some("persistent" | "ephemeral"))
         })
-        .collect();
+        .collect()
+}
+
+/// Build one `ProjectViewState` from resolved sites and the live status DTOs.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn state_json(
+    backend: &dyn ViewBackend,
+    descriptor: &Descriptor,
+    definitions: &[ConfigSiteDefinition],
+    sites: &[ResolvedConfigSite],
+    live: &LiveView,
+    failure: Option<&'static str>,
+    bindings: &HashMap<String, Binding>,
+) -> Value {
+    let root = &descriptor.root;
+    let usable = usable_services(&live.services);
     let by_uid: HashMap<&str, &Value> = usable
         .iter()
         .filter_map(|service| json_str(service, "uid").map(|uid| (uid, *service)))
         .collect();
-    let site_path = DEFAULT_SITE_PATH;
+    let scope = Scope {
+        backend,
+        root,
+        config_path: &descriptor.config_path,
+        definitions,
+        sites,
+        live: &live.services,
+        bindings,
+    };
+    let site_path = live.panel_path();
     let mut used = HashSet::new();
     let mut rows = Vec::new();
     for site in sites {
-        let uid = site.uid.clone();
+        let uid = uid_of(site, definitions, bindings);
         let service = uid.as_deref().and_then(|uid| by_uid.get(uid).copied());
         if let Some(uid) = &uid {
             used.insert(uid.clone());
@@ -591,27 +983,41 @@ pub(crate) fn state_json(
                 str::to_owned,
             );
         let mut actions = Vec::new();
-        if scoped
-            && service.and_then(|service| json_str(service, "kind")).unwrap_or("managed")
-                == "managed"
-        {
+        let kind = service.and_then(|service| json_str(service, "kind")).unwrap_or("managed");
+        if scoped && kind == "managed" {
             let can_start = service.is_none_or(|service| {
                 service.pointer("/capabilities/canStart").and_then(Value::as_bool) == Some(true)
             });
-            if (site.ref_name.is_some() || service.is_some()) && can_start {
-                actions.push("start");
-            }
-            if service
+            let can_stop = service
                 .and_then(|service| service.pointer("/capabilities/canStop"))
                 .and_then(Value::as_bool)
-                == Some(true)
-            {
-                actions.push("stop");
-            }
-            if service
+                == Some(true);
+            let can_restart = service
                 .and_then(|service| service.pointer("/capabilities/canRestart"))
                 .and_then(Value::as_bool)
-                == Some(true)
+                == Some(true);
+            if (site.ref_name.is_some() || service.is_some()) && can_start {
+                let allowed = if site.ref_name.is_some() {
+                    scope.start_scope(site).is_ok()
+                } else {
+                    service.is_none_or(|service| {
+                        json_str(service, "uid").is_some_and(|uid| {
+                            scope.registry_scope(uid, &mut HashSet::new()).is_ok()
+                        })
+                    })
+                };
+                if allowed {
+                    actions.push("start");
+                }
+            }
+            if can_stop {
+                actions.push("stop");
+            }
+            if can_restart
+                && service.is_some_and(|service| {
+                    json_str(service, "uid")
+                        .is_some_and(|uid| scope.registry_scope(uid, &mut HashSet::new()).is_ok())
+                })
             {
                 actions.push("restart");
             }
@@ -633,10 +1039,7 @@ pub(crate) fn state_json(
         row.insert("name".to_owned(), json!(name));
         row.insert("directory".to_owned(), json!(relative_path(root, Path::new(&site.cwd))));
         row.insert("source".to_owned(), json!("config"));
-        row.insert(
-            "kind".to_owned(),
-            json!(service.and_then(|service| json_str(service, "kind")).unwrap_or("managed")),
-        );
+        row.insert("kind".to_owned(), json!(kind));
         row.insert("persistence".to_owned(), json!(site.persistence));
         row.insert("registered".to_owned(), json!(registered));
         row.insert("state".to_owned(), json!(state));
@@ -679,13 +1082,18 @@ pub(crate) fn state_json(
         }
         let mut actions = Vec::new();
         if json_str(service, "kind") == Some("managed") {
-            if service.pointer("/capabilities/canStart").and_then(Value::as_bool) == Some(true) {
+            let scoped = scope.registry_scope(uid, &mut HashSet::new()).is_ok();
+            if service.pointer("/capabilities/canStart").and_then(Value::as_bool) == Some(true)
+                && scoped
+            {
                 actions.push("start");
             }
             if service.pointer("/capabilities/canStop").and_then(Value::as_bool) == Some(true) {
                 actions.push("stop");
             }
-            if service.pointer("/capabilities/canRestart").and_then(Value::as_bool) == Some(true) {
+            if service.pointer("/capabilities/canRestart").and_then(Value::as_bool) == Some(true)
+                && scoped
+            {
                 actions.push("restart");
             }
         }
@@ -761,24 +1169,6 @@ pub(crate) fn state_json(
     Value::Object(state)
 }
 
-/// One `/state` request: load, resolve, project.
-pub(crate) fn state_for(
-    backend: &dyn ViewBackend,
-    config: &Path,
-    root: Option<&str>,
-    live: &[Value],
-) -> Result<Value, OpenFailure> {
-    let descriptor = backend.descriptor(config, root)?;
-    let definitions = backend.load(&descriptor.config_path)?;
-    if definitions.sites.is_empty() {
-        return Ok(state_json(&descriptor, &[], live, Some("invalid-config"), backend));
-    }
-    match backend.resolve(&definitions) {
-        Ok(sites) => Ok(state_json(&descriptor, &sites, live, None, backend)),
-        Err(failure) => Ok(state_json(&descriptor, &[], live, Some(failure.code), backend)),
-    }
-}
-
 fn common_headers(response: &mut http::Response<RespBody>) {
     let headers = response.headers_mut();
     headers.insert(http::header::CACHE_CONTROL, http::HeaderValue::from_static("no-store"));
@@ -850,11 +1240,106 @@ fn failure_body(failure: &OpenFailure, state: Option<Value>) -> Value {
     Value::Object(body)
 }
 
+fn model_payload(entry: &ModelEntry) -> Definitions {
+    Definitions {
+        config_path: entry.descriptor.config_path.display().to_string(),
+        sites: entry.definitions.clone(),
+    }
+}
+
+fn new_model(backend: &dyn ViewBackend, descriptor: Descriptor) -> Result<ModelEntry, OpenFailure> {
+    let definitions = backend.load(&descriptor.config_path)?;
+    Ok(ModelEntry {
+        descriptor,
+        definitions: definitions.sites,
+        bindings: HashMap::new(),
+        last_used: Instant::now(),
+    })
+}
+
+/// `refresh`: reload the config file and drop bindings whose definition
+/// changed, keeping the descriptor and still-valid bindings.
+fn reload_model(backend: &dyn ViewBackend, entry: &mut ModelEntry) -> Result<(), OpenFailure> {
+    let definitions = backend.load(&entry.descriptor.config_path)?;
+    entry.bindings.retain(|reference, binding| {
+        definitions.sites.iter().any(|definition| {
+            definition.ref_name.as_deref() == Some(reference.as_str())
+                && definition_is_ephemeral(definition)
+                && definition_fingerprint(definition) == binding.identity
+        })
+    });
+    entry.definitions = definitions.sites;
+    Ok(())
+}
+
+fn resolve_sites(
+    backend: &dyn ViewBackend,
+    entry: &ModelEntry,
+) -> (Vec<ResolvedConfigSite>, Option<&'static str>) {
+    if entry.definitions.is_empty() {
+        return (Vec::new(), Some("invalid-config"));
+    }
+    match backend.resolve(&model_payload(entry)) {
+        Ok(sites) => (sites, None),
+        Err(failure) => (Vec::new(), Some(failure.code)),
+    }
+}
+
+/// One `/state` request through the project model cache.
+pub(crate) fn state_for(
+    backend: &dyn ViewBackend,
+    cache: &ModelCache,
+    config: &Path,
+    root: Option<&str>,
+    refresh: bool,
+    live: &LiveView,
+) -> Result<Value, OpenFailure> {
+    let descriptor = backend.descriptor(config, root)?;
+    let model = cache.get(&ModelCache::key(&descriptor), || new_model(backend, descriptor))?;
+    let mut entry = model.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if refresh {
+        reload_model(backend, &mut entry)?;
+    }
+    let (sites, failure) = resolve_sites(backend, &entry);
+    Ok(state_json(
+        backend,
+        &entry.descriptor,
+        &entry.definitions,
+        &sites,
+        live,
+        failure,
+        &entry.bindings,
+    ))
+}
+
+fn refreshed_state(
+    backend: &dyn ViewBackend,
+    cache: &ModelCache,
+    descriptor: &Descriptor,
+    live: &LiveView,
+) -> Option<Value> {
+    let model =
+        cache.get(&ModelCache::key(descriptor), || new_model(backend, descriptor.clone())).ok()?;
+    let mut entry = model.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    reload_model(backend, &mut entry).ok()?;
+    let (sites, failure) = resolve_sites(backend, &entry);
+    Some(state_json(
+        backend,
+        &entry.descriptor,
+        &entry.definitions,
+        &sites,
+        live,
+        failure,
+        &entry.bindings,
+    ))
+}
+
 /// Run one action and answer with the refreshed state, like the baseline's
 /// model: a failed operation still carries the state it observed afterwards.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn action_for(
     backend: &dyn ViewBackend,
+    cache: &ModelCache,
     config: &Path,
     root: Option<&str>,
     target_ref: Option<&str>,
@@ -872,25 +1357,67 @@ pub(crate) fn action_for(
         Ok(descriptor) => descriptor,
         Err(failure) => return (failure_body(&failure, None), failure.status()),
     };
+    let live = backend.live();
     let key = descriptor.root.display().to_string();
     if !locked(&key) {
         return (failure_body(&OpenFailure::new("busy"), None), StatusCode::CONFLICT);
     }
     let mut ran = false;
-    let outcome = (|| -> Result<String, OpenFailure> {
-        let definitions = backend.load(&descriptor.config_path)?;
-        let sites = backend.resolve(&definitions)?;
-        let state = state_json(&descriptor, &sites, &backend.live(), None, backend);
-        let services = state["services"].as_array().cloned().unwrap_or_default();
-        let row = services.iter().find(|row| {
-            if let Some(reference) = target_ref {
-                row["ref"] == json!(reference)
-            } else {
-                row["uid"] == json!(target_uid)
-            }
+    let outcome = (|| -> Result<(String, Value), OpenFailure> {
+        let model =
+            cache.get(&ModelCache::key(&descriptor), || new_model(backend, descriptor.clone()))?;
+        let mut entry = model.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        reload_model(backend, &mut entry)?;
+        let (sites, failure) = resolve_sites(backend, &entry);
+        let usable = usable_services(&live.services);
+        let by_uid: HashMap<&str, &Value> = usable
+            .iter()
+            .filter_map(|service| json_str(service, "uid").map(|uid| (uid, *service)))
+            .collect();
+        let site = target_ref.and_then(|reference| {
+            sites.iter().find(|site| site.ref_name.as_deref() == Some(reference))
         });
+        if target_ref.is_some() && site.is_none() {
+            return Err(OpenFailure::new(failure.unwrap_or("unknown-service")));
+        }
+        let uid = site.map_or_else(
+            || target_uid.map(str::to_owned),
+            |site| uid_of(site, &entry.definitions, &entry.bindings),
+        );
+        let service = uid.as_deref().and_then(|uid| by_uid.get(uid).copied());
+        let row = if let Some(site) = site {
+            let state = state_json(
+                backend,
+                &entry.descriptor,
+                &entry.definitions,
+                &sites,
+                &live,
+                failure,
+                &entry.bindings,
+            );
+            state["services"].as_array().and_then(|rows| {
+                rows.iter().find(|row| row["ref"] == json!(site.ref_name)).cloned()
+            })
+        } else {
+            let state = state_json(
+                backend,
+                &entry.descriptor,
+                &entry.definitions,
+                &sites,
+                &live,
+                failure,
+                &entry.bindings,
+            );
+            state["services"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["uid"] == json!(uid)).cloned())
+        };
         let Some(row) = row else {
-            return Err(OpenFailure::new("unknown-service"));
+            return Err(OpenFailure::new(if service.is_some() {
+                "outside-project"
+            } else {
+                "unknown-service"
+            }));
         };
         if row["outsideProject"] == json!(true) {
             return Err(OpenFailure::new("outside-project"));
@@ -898,46 +1425,99 @@ pub(crate) fn action_for(
         if row["kind"] == json!("static") {
             return Err(OpenFailure::new("invalid-request"));
         }
+        let scope = Scope {
+            backend,
+            root: &entry.descriptor.root,
+            config_path: &entry.descriptor.config_path,
+            definitions: &entry.definitions,
+            sites: &sites,
+            live: &live.services,
+            bindings: &entry.bindings,
+        };
+        if let Some(site) = site.filter(|_| verb == "start") {
+            let config_path = &entry.descriptor.config_path;
+            let directory = config_path.parent().unwrap_or_else(|| Path::new("/"));
+            if !valid_path(&config_path.to_string_lossy())
+                || !inside(&entry.descriptor.root, config_path)
+                || !in_scope(backend, &entry.descriptor.root, &directory.to_string_lossy())
+            {
+                return Err(OpenFailure::new("outside-project"));
+            }
+            if let Err(reason) = scope.start_scope(site) {
+                return Err(OpenFailure::new(reason));
+            }
+        } else {
+            let Some(service) = service else {
+                return Err(OpenFailure::new("unknown-service"));
+            };
+            let Some(uid) = uid.as_deref() else {
+                return Err(OpenFailure::new("unknown-service"));
+            };
+            let cwd = json_str(service, "cwd").unwrap_or_default();
+            if !valid_path(cwd) || !in_scope(backend, &entry.descriptor.root, cwd) {
+                return Err(OpenFailure::new("outside-project"));
+            }
+            if verb != "stop"
+                && let Err(reason) = scope.registry_scope(uid, &mut HashSet::new())
+            {
+                return Err(OpenFailure::new(reason));
+            }
+        }
         let actions = row["actions"].as_array().cloned().unwrap_or_default();
         if !actions.iter().any(|action| action == verb) {
             return Err(OpenFailure::new("invalid-request"));
         }
-        let uid = if let Some(reference) = target_ref {
-            if verb != "start" {
-                return Err(OpenFailure::new("invalid-request"));
-            }
-            ran = true;
+        ran = true;
+        let outcome_uid = if let Some(site) = site.filter(|_| verb == "start") {
             backend.run(
                 "start",
-                Some((descriptor.config_path.as_path(), reference)),
+                Some((
+                    entry.descriptor.config_path.as_path(),
+                    site.ref_name.as_deref().unwrap_or_default(),
+                )),
                 None,
-                &descriptor.root,
+                &entry.descriptor.root,
             )?
         } else {
-            ran = true;
-            backend.run(verb, None, target_uid, &descriptor.root)?
+            backend.run(verb, None, uid.as_deref(), &entry.descriptor.root)?
         };
+        if !rpx_core::registry::is_service_uid(&outcome_uid)
+            || uid.as_deref().is_some_and(|uid| uid != outcome_uid)
+            || site.and_then(|site| site.uid.as_deref()).is_some_and(|uid| uid != outcome_uid)
+        {
+            return Err(OpenFailure::new("invalid-output"));
+        }
+        let binding = site
+            .filter(|site| site.persistence == "ephemeral" && verb == "start")
+            .and_then(|site| site.ref_name.as_deref())
+            .and_then(|reference| {
+                entry
+                    .definitions
+                    .iter()
+                    .find(|definition| definition.ref_name.as_deref() == Some(reference))
+                    .map(|definition| (reference.to_owned(), definition_fingerprint(definition)))
+            });
+        if let Some((reference, identity)) = binding {
+            entry.bindings.insert(reference, Binding { uid: outcome_uid.clone(), identity });
+        }
+        reload_model(backend, &mut entry)?;
+        let (sites, failure) = resolve_sites(backend, &entry);
         let state = state_json(
-            &descriptor,
-            &backend.resolve(&backend.load(&descriptor.config_path)?)?,
-            &backend.live(),
-            None,
             backend,
+            &entry.descriptor,
+            &entry.definitions,
+            &sites,
+            &live,
+            failure,
+            &entry.bindings,
         );
-        Ok(serde_json::to_string(&json!({ "ok": true, "uid": uid, "state": state }))
-            .unwrap_or_default())
+        Ok((outcome_uid, state))
     })();
     unlock(&key);
     match outcome {
-        Ok(body) => (
-            serde_json::from_str(&body)
-                .unwrap_or_else(|_| failure_body(&OpenFailure::new("invalid-output"), None)),
-            StatusCode::OK,
-        ),
+        Ok((uid, state)) => (json!({ "ok": true, "uid": uid, "state": state }), StatusCode::OK),
         Err(failure) => {
-            let state = ran
-                .then(|| state_for(backend, &descriptor.config_path, root, &backend.live()).ok())
-                .flatten();
+            let state = ran.then(|| refreshed_state(backend, cache, &descriptor, &live)).flatten();
             (failure_body(&failure, state), failure.status())
         }
     }
@@ -957,8 +1537,10 @@ pub(crate) struct ActionHeaders {
 pub(crate) struct PageDeps<'a> {
     pub(crate) backend: &'a dyn ViewBackend,
     pub(crate) site_path: &'a str,
-    /// The management console's `services` DTOs, already filtered by status.
-    pub(crate) live: &'a [Value],
+    /// The management console's live status sample for this request.
+    pub(crate) live: &'a LiveView,
+    /// Per-handler project model cache.
+    pub(crate) models: &'a ModelCache,
 }
 
 /// Serve one `/config…` request; `None` when the path is not this page.
@@ -1154,6 +1736,7 @@ pub(crate) fn project_view_response(
         }
         let (result, status) = action_for(
             deps.backend,
+            deps.models,
             Path::new(config),
             values.get("root").map(String::as_str),
             reference,
@@ -1164,8 +1747,10 @@ pub(crate) fn project_view_response(
     }
     let state = match state_for(
         deps.backend,
+        deps.models,
         Path::new(config),
         values.get("root").map(String::as_str),
+        values.get("refresh").map(String::as_str) == Some("1"),
         deps.live,
     ) {
         Ok(state) => state,
@@ -1202,6 +1787,7 @@ fn query_encode(value: &str) -> String {
 pub(crate) struct DaemonViewBackend {
     pub(crate) runtime: Arc<crate::runtime::Runtime>,
     pub(crate) registry_dir: PathBuf,
+    pub(crate) site_path: String,
 }
 
 impl DaemonViewBackend {
@@ -1236,10 +1822,10 @@ impl ViewBackend for DaemonViewBackend {
         std::fs::canonicalize(path).ok()
     }
 
-    fn live(&self) -> Vec<Value> {
+    fn live(&self) -> LiveView {
         // Called from the action path, which already runs on a blocking thread;
         // sampling the supervisor needs the async lock.
-        tokio::runtime::Handle::try_current().map_or_else(
+        let services = tokio::runtime::Handle::try_current().map_or_else(
             |_| Vec::new(),
             |handle| {
                 let statuses = handle.block_on(self.runtime.statuses());
@@ -1257,7 +1843,8 @@ impl ViewBackend for DaemonViewBackend {
                     })
                     .collect()
             },
-        )
+        );
+        LiveView { services, site_path: self.site_path.clone() }
     }
 
     fn run(
@@ -1308,12 +1895,12 @@ impl ViewBackend for DaemonViewBackend {
             let _ = stderr.by_ref().take(Self::BUDGET as u64 + 1).read_to_end(&mut buffer);
             buffer
         });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
                 }
                 _ => {
                     let _ = child.kill();
@@ -1483,7 +2070,15 @@ mod tests {
             name: "proj".to_owned(),
             branch: None,
         };
-        let state = state_json(&descriptor, &sites, &[], None, &backend);
+        let state = state_json(
+            &backend,
+            &descriptor,
+            &[],
+            &sites,
+            &LiveView::default(),
+            None,
+            &HashMap::new(),
+        );
         let row = &state["services"][0];
         assert_eq!(row["key"], json!("app"));
         assert_eq!(row["state"], json!("unregistered"));

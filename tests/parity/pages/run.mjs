@@ -139,6 +139,7 @@ async function capture(scenario, side) {
     await scenario.settle?.(sandbox)
     const responses = {}
     for (const entry of scenario.requests) {
+      entry.before?.(sandbox)
       const response = await send(entry.url(sandbox), {
         method: entry.method,
         headers: entry.headers,

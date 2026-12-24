@@ -758,6 +758,8 @@ struct DashboardState {
     allow_hosts: Vec<String>,
     /// Published management URLs, mirrored for the `/trust` page.
     management_urls: StdMutex<Vec<String>>,
+    /// `/config` project models (definitions + ephemeral bindings).
+    project_models: Arc<crate::project_view::ModelCache>,
 }
 
 struct ManagementStarted {
@@ -831,6 +833,7 @@ async fn start_management_listener(
         listen_host: listen_host.clone(),
         allow_hosts: allow_hosts.clone(),
         management_urls: StdMutex::new(Vec::new()),
+        project_models: Arc::new(crate::project_view::ModelCache::default()),
     });
 
     let acceptor = if tls {
@@ -2390,10 +2393,11 @@ async fn dashboard_route(
         let backend = Arc::new(crate::project_view::DaemonViewBackend {
             runtime: Arc::clone(&runtime),
             registry_dir: runtime.registry_dir.clone(),
+            site_path: site_path.clone(),
         });
         let statuses = runtime.statuses().await;
         let records = runtime.records().unwrap_or_default();
-        let live: Vec<Value> = records
+        let services: Vec<Value> = records
             .iter()
             .map(|record| {
                 crate::dashboard::site_dto(
@@ -2405,6 +2409,8 @@ async fn dashboard_route(
                 )
             })
             .collect();
+        let live = crate::project_view::LiveView { services, site_path: site_path.clone() };
+        let models = Arc::clone(&state.project_models);
         if is_action {
             let (_, body) = request.into_parts();
             let limited = http_body_util::Limited::new(body, 64 * 1024);
@@ -2418,6 +2424,7 @@ async fn dashboard_route(
                     backend: backend.as_ref(),
                     site_path: &site_path,
                     live: &live,
+                    models: &models,
                 };
                 crate::project_view::project_view_response(
                     &method,
@@ -2438,6 +2445,7 @@ async fn dashboard_route(
                 backend: backend.as_ref(),
                 site_path: &site_path,
                 live: &live,
+                models: &models,
             };
             crate::project_view::project_view_response(
                 &method,

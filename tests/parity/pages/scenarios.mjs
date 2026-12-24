@@ -14,6 +14,12 @@ import { join } from 'node:path'
 import { dashboardConfig } from '../browser/lib/sandbox.mjs'
 
 /** Management-console config used by the console scenarios. */
+/** A config with one persistent site per ref. */
+function projectConfig(refs) {
+  const sites = refs.map(ref => `    { ref: '${ref}', id: '${ref}', to: '${ref}.test', cwd: '.', command: ['python3', '-c', 'pass'] },`)
+  return ['export default {', '  sites: [', ...sites, '  ],', '}', ''].join('\n')
+}
+
 function writeConfig(sandbox, { maxAutoStartServices = 3, startupTimeoutMs = 8000 } = {}) {
   const base = dashboardConfig({ dashboardPort: sandbox.dashboardPort })
   sandbox.writeJson('state/config.json', {
@@ -499,6 +505,28 @@ export const SCENARIOS = [
         { name: 'style', headers: JSON_HEADERS, url: sandbox => view(sandbox, '/style.css') },
         { name: 'client', headers: JSON_HEADERS, url: sandbox => view(sandbox, '/client.js') },
         { name: 'state', headers: JSON_HEADERS, url: sandbox => view(sandbox, '/state') },
+      ]
+    })(),
+  },
+  {
+    name: 'project-view-refresh',
+    title: 'project service page keeps cached definitions until refresh=1',
+    async fixture(sandbox) {
+      writeConfig(sandbox)
+      sandbox.write('project/rpx.config.ts', projectConfig(['app']))
+    },
+    requests: (() => {
+      const config = sandbox => encodeURIComponent(`${sandbox.project}/rpx.config.ts`)
+      const view = (sandbox, suffix = '') => `${sandbox.dashboardURL}/config${suffix}?path=${config(sandbox)}`
+      return [
+        { name: 'state', headers: JSON_HEADERS, url: sandbox => view(sandbox, '/state') },
+        {
+          name: 'state-after-change',
+          headers: JSON_HEADERS,
+          before: sandbox => sandbox.write('project/rpx.config.ts', projectConfig(['app', 'api'])),
+          url: sandbox => view(sandbox, '/state'),
+        },
+        { name: 'state-refresh', headers: JSON_HEADERS, url: sandbox => `${view(sandbox, '/state')}&refresh=1` },
       ]
     })(),
   },
