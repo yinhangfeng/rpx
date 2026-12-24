@@ -475,6 +475,74 @@ export const SCENARIOS = [
     })(),
   },
   {
+    name: 'project-view-page',
+    title: 'project service page, its assets and state',
+    async fixture(sandbox) {
+      writeConfig(sandbox)
+      sandbox.write('project/rpx.config.ts', [
+        'export default {',
+        '  sites: [',
+        "    { ref: 'app', id: 'app', to: 'app.test', cwd: '.', command: ['python3', '-c', 'pass'] },",
+        "    { ref: 'api', id: 'api', to: 'api.test', cwd: '.', command: ['python3', '-c', 'pass'] },",
+        '  ],',
+        '}',
+        '',
+      ].join('\n'))
+    },
+    requests: (() => {
+      const config = sandbox => encodeURIComponent(`${sandbox.project}/rpx.config.ts`)
+      const view = (sandbox, suffix = '') => `${sandbox.dashboardURL}/config${suffix}?path=${config(sandbox)}`
+      return [
+        { name: 'page', headers: JSON_HEADERS, url: sandbox => view(sandbox) },
+        { name: 'page-en-dark', headers: JSON_HEADERS, url: sandbox => `${view(sandbox)}&theme=dark&lang=en` },
+        { name: 'page-embed', headers: JSON_HEADERS, url: sandbox => `${view(sandbox)}&embed=1` },
+        { name: 'style', headers: JSON_HEADERS, url: sandbox => view(sandbox, '/style.css') },
+        { name: 'client', headers: JSON_HEADERS, url: sandbox => view(sandbox, '/client.js') },
+        { name: 'state', headers: JSON_HEADERS, url: sandbox => view(sandbox, '/state') },
+      ]
+    })(),
+  },
+  {
+    name: 'project-view-state',
+    title: 'project service page state with registered services',
+    async fixture(sandbox) {
+      writeConfig(sandbox)
+      await register(sandbox, quietServer(sandbox))
+      await registerApi(sandbox)
+      sandbox.write('project/rpx.config.ts', [
+        'export default {',
+        '  sites: [',
+        "    { ref: 'app', id: 'app', to: 'app.test', cwd: '.', command: ['python3', '-c', 'pass'] },",
+        "    { ref: 'api', id: 'api', cwd: 'api', command: ['python3', '-c', 'pass'] },",
+        '  ],',
+        '}',
+        '',
+      ].join('\n'))
+    },
+    requests: (() => {
+      const config = sandbox => encodeURIComponent(`${sandbox.project}/rpx.config.ts`)
+      const view = (sandbox, suffix = '') => `${sandbox.dashboardURL}/config${suffix}?path=${config(sandbox)}`
+      const action = (name, body, headers = { ...ACTION_HEADERS, 'content-type': 'application/json' }) => ({
+        name,
+        method: 'POST',
+        headers,
+        body: () => JSON.stringify(body),
+        url: sandbox => view(sandbox, '/action'),
+      })
+      return [
+        { name: 'state', headers: JSON_HEADERS, url: sandbox => view(sandbox, '/state') },
+        action('action-no-header', { action: 'stop', ref: 'app' }, JSON_HEADERS),
+        { name: 'action-get', headers: JSON_HEADERS, url: sandbox => view(sandbox, '/action') },
+        action('action-unknown-ref', { action: 'start', ref: 'missing' }),
+        action('action-unknown-uid', { action: 'start', uid: 'f'.repeat(32) }),
+        action('action-bogus-verb', { action: 'bogus', ref: 'app' }),
+        action('action-extra-key', { action: 'start', ref: 'app', extra: 1 }),
+        action('action-both-targets', { action: 'start', ref: 'app', uid: 'a'.repeat(32) }),
+        action('action-bad-type', { action: 'stop', ref: 'app' }, { ...ACTION_HEADERS, 'content-type': 'text/plain' }),
+      ]
+    })(),
+  },
+  {
     name: 'site-deps-panel',
     title: 'site panel with a bound dependency',
     async fixture(sandbox) {

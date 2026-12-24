@@ -23,6 +23,7 @@ import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createHash } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const repo = resolve(here, '../../..')
@@ -321,6 +322,31 @@ asset('splash-starting-log.html', startingLog, 'packages/rpx/src/site-splash.ts 
 asset('splash-failed-empty.html', failedEmpty, 'packages/rpx/src/site-splash.ts · renderFailedPage empty logBlock')
 asset('splash-failed-log.html', failedLog, 'packages/rpx/src/site-splash.ts · renderFailedPage logBlock')
 
+// --- project-view-page.ts --------------------------------------------------
+
+const projectViewPage = source('project-view-page.ts')
+const projectViewTemplate = source('project-view.stx')
+const projectViewStyle = source('project-view.css')
+const projectViewClient = source('project-view-client.ts')
+
+/**
+ * The baseline serves the browser bundle Bun's transpiler produces. Reproduce it
+ * with the same transpiler instead of hand-porting 650 lines of client code: the
+ * response body is then the baseline's own bytes, not a copy of its source.
+ */
+function transpileClient(sourceText) {
+  return execFileSync('bun', ['-e', `
+    const source = await Bun.stdin.text()
+    process.stdout.write(new Bun.Transpiler({ loader: 'ts', target: 'browser' }).transformSync(source))
+  `], { input: sourceText, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
+}
+
+const projectViewClientJs = transpileClient(projectViewClient)
+
+asset('project-view.stx', projectViewTemplate, 'packages/rpx/src/project-view.stx')
+asset('project-view.css', projectViewStyle, 'packages/rpx/src/project-view.css')
+asset('project-view-client.js', projectViewClientJs, 'packages/rpx/src/project-view-client.ts · Bun.Transpiler({ loader: ts, target: browser })')
+
 // --- write or check --------------------------------------------------------
 
 const header = (provenance) => `<!--
@@ -363,7 +389,7 @@ for (const [name, { content, provenance }] of [...assets].sort(([a], [b]) => a.l
 
 manifest._baseline = {
   root: baselineRoot,
-  files: ['packages/rpx/src/dashboard-page.ts', 'packages/rpx/src/dashboard-icon.ts', 'packages/rpx/src/site-splash.ts'],
+  files: ['packages/rpx/src/dashboard-page.ts', 'packages/rpx/src/dashboard-icon.ts', 'packages/rpx/src/site-splash.ts', 'packages/rpx/src/project-view.stx', 'packages/rpx/src/project-view.css', 'packages/rpx/src/project-view-client.ts'],
 }
 
 if (check) {

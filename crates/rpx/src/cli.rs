@@ -399,6 +399,15 @@ struct DashboardArgs {
     /// Open the management console in the default browser
     #[arg(long)]
     open: bool,
+    /// Print the /config page URL with this file as its path query parameter
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Explicit checkout root for project scope and relative paths
+    #[arg(long = "project-root")]
+    project_root: Option<PathBuf>,
+    /// Return the compact project page without global navigation
+    #[arg(long)]
+    embed: bool,
     /// Emit machine-readable JSON
     #[arg(long)]
     json: bool,
@@ -3059,6 +3068,30 @@ fn run_dns_reconcile(args: &DnsReconcileArgs) {
 fn run_dashboard(args: &DashboardArgs) -> Result<()> {
     let (rpx_dir, registry_dir) =
         paths_for(args.common.rpx_dir.as_ref(), args.common.registry_dir.as_ref());
+    if let Some(config) = &args.config {
+        let cwd = std::env::current_dir().context("failed to determine current directory")?;
+        let prepared = prepare_project_dashboard(
+            &rpx_dir,
+            &absolute_path(&cwd, config),
+            args.project_root.as_ref().map(|root| absolute_path(&cwd, root)).as_deref(),
+            args.embed,
+        )?;
+        let url =
+            prepared.pointer("/project/url").and_then(Value::as_str).unwrap_or_default().to_owned();
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&prepared)?);
+        } else {
+            println!("rpx project dashboard:\n  {url}");
+        }
+        if args.open {
+            let command = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+            let _ = std::process::Command::new(command).arg(&url).spawn();
+        }
+        return Ok(());
+    }
+    if args.project_root.is_some() || args.embed {
+        bail!("project dashboard options require --config");
+    }
     let raw = std::fs::read_to_string(rpx_dir.join("dashboard.json")).context(
         "rpx dashboard is not available — start the daemon (`rpx daemon:start`) or check dashboard config",
     )?;
@@ -3114,6 +3147,77 @@ fn run_dashboard(args: &DashboardArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `prepareProjectDashboard`: the project page URL, without registering or
+/// loading the project config.
+fn prepare_project_dashboard(
+    rpx_dir: &Path,
+    config: &Path,
+    root: Option<&Path>,
+    embed: bool,
+) -> Result<Value> {
+    let raw = std::fs::read_to_string(rpx_dir.join("dashboard.json")).context("unavailable")?;
+    let publication: Value = serde_json::from_str(&raw).context("unavailable")?;
+    let state = read_daemon_state(rpx_dir).context("unavailable")?;
+    if !state.on_demand
+        || !is_pid_alive(state.pid)
+        || publication.get("daemonInstanceId").and_then(Value::as_str)
+            != Some(state.instance_id.as_str())
+        || publication.pointer("/projectViews/schemaVersion").and_then(Value::as_u64) != Some(2)
+        || publication.pointer("/projectViews/path").and_then(Value::as_str) != Some("/config")
+    {
+        bail!("unavailable");
+    }
+    let urls: Vec<String> = publication
+        .pointer("/management/urls")
+        .and_then(Value::as_array)
+        .map(|urls| {
+            urls.iter()
+                .filter_map(Value::as_str)
+                .filter(|url| {
+                    url::Url::parse(url).is_ok_and(|parsed| {
+                        matches!(parsed.scheme(), "http" | "https")
+                            && parsed.username().is_empty()
+                            && parsed.password().is_none()
+                    })
+                })
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if urls.is_empty() {
+        bail!("unavailable");
+    }
+    let config_path =
+        crate::project_open::resolve_config_path(config.to_str().context("unavailable")?)
+            .map_err(|_| anyhow::anyhow!("unavailable"))?;
+    let descriptor = crate::project_view::Descriptor::describe(
+        &config_path,
+        root.and_then(|root| root.to_str()),
+    )
+    .map_err(|_| anyhow::anyhow!("unavailable"))?;
+    let mut url = url::Url::parse(&urls[0]).context("unavailable")?;
+    url.set_path("/config");
+    {
+        let mut query = url.query_pairs_mut();
+        query.append_pair("path", &descriptor.config_path.to_string_lossy());
+        if root.is_some() {
+            query.append_pair("root", &descriptor.root.to_string_lossy());
+        }
+        if embed {
+            query.append_pair("embed", "1");
+        }
+    }
+    Ok(json!({
+        "management": { "urls": urls },
+        "project": {
+            "url": url.as_str(),
+            "expiresAt": Value::Null,
+            "name": descriptor.name,
+            "branch": descriptor.branch,
+        },
+    }))
 }
 
 fn block_on<F: Future>(future: F) -> F::Output {

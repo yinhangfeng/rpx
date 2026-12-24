@@ -11,6 +11,7 @@ pub mod http_util;
 pub mod net;
 mod port_discovery;
 mod project_open;
+mod project_view;
 pub mod proxy;
 pub mod registry_store;
 pub mod runtime;

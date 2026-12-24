@@ -260,6 +260,18 @@
       "provenance": "packages/rpx/src/dashboard-page.ts · const APP_SCRIPT",
       "sha256": "b293a8994e3a8692d70a761e1cff4579dba70998cc06076f39d7b4ccfa28e57d"
     },
+    "project-view-client.js": {
+      "provenance": "packages/rpx/src/project-view-client.ts · Bun.Transpiler({ loader: ts, target: browser })",
+      "sha256": "148659701b3b36a6438335cdee9281a68ce44c1146d3197882601066a4b1d598"
+    },
+    "project-view.css": {
+      "provenance": "packages/rpx/src/project-view.css",
+      "sha256": "09976a784223b6d13bbab4fe4f6b5e847c8da10a2460926c5c3be1f2c529963b"
+    },
+    "project-view.stx": {
+      "provenance": "packages/rpx/src/project-view.stx",
+      "sha256": "d441a4c8a09e5a003b9990034f42145376ef66e359396c78988c6907fb51544c"
+    },
     "splash-autostart-paused.html": {
       "provenance": "packages/rpx/src/site-splash.ts · renderAutoStartPausedPage body",
       "sha256": "d7bdf4136d6516b1500e5b3ad0a25ee31c7d90e3fff744dbb0d4a5bc9a24a988"

@@ -52,7 +52,6 @@ impl OpenFailure {
         match self.code {
             "invalid-request" | "invalid-config" => StatusCode::BAD_REQUEST,
             "expired" => StatusCode::GONE,
-            "unavailable" => StatusCode::SERVICE_UNAVAILABLE,
             "unknown-service" => StatusCode::NOT_FOUND,
             "outside-project" => StatusCode::FORBIDDEN,
             "busy" => StatusCode::CONFLICT,
@@ -111,7 +110,7 @@ fn absolute_argument(value: &str) -> Result<PathBuf, OpenFailure> {
 
 /// `resolveProjectConfigPath`: a missing file is still describable when its
 /// directory exists (a config may be generated later); a missing parent is not.
-fn resolve_config_path(value: &str) -> Result<PathBuf, OpenFailure> {
+pub(crate) fn resolve_config_path(value: &str) -> Result<PathBuf, OpenFailure> {
     let path = absolute_argument(value)?;
     match std::fs::canonicalize(&path) {
         Ok(canonical) => {
@@ -139,7 +138,7 @@ pub(crate) fn in_project_root(root: &Path, candidate: &Path) -> bool {
 }
 
 /// Run git in `directory` with a hard timeout; `None` on any failure.
-fn git_output(directory: &Path, args: &[&str]) -> Option<String> {
+pub(crate) fn git_output(directory: &Path, args: &[&str]) -> Option<String> {
     let mut child = std::process::Command::new("git")
         .arg("-C")
         .arg(directory)
@@ -177,7 +176,7 @@ fn git_output(directory: &Path, args: &[&str]) -> Option<String> {
 
 /// `describeProjectConfig` root: the explicit directory, else the git top level
 /// of the config's directory, else that directory.
-fn describe_root(config: &Path, explicit: Option<&str>) -> Result<PathBuf, OpenFailure> {
+pub(crate) fn describe_root(config: &Path, explicit: Option<&str>) -> Result<PathBuf, OpenFailure> {
     if let Some(value) = explicit {
         if !Path::new(value).is_absolute() {
             return Err(OpenFailure::new("invalid-request"));
@@ -267,7 +266,7 @@ fn parse_query(query: Option<&str>) -> Vec<(String, String)> {
 }
 
 /// `application/x-www-form-urlencoded` decoding (plus → space, `%XX` bytes).
-fn percent_decode(value: &str) -> String {
+pub(crate) fn percent_decode(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -279,15 +278,12 @@ fn percent_decode(value: &str) -> String {
             }
             b'%' if index + 2 < bytes.len() => {
                 let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
-                match hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
-                    Some(byte) => {
-                        out.push(byte);
-                        index += 3;
-                    }
-                    None => {
-                        out.push(b'%');
-                        index += 1;
-                    }
+                if let Some(byte) = hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+                    out.push(byte);
+                    index += 3;
+                } else {
+                    out.push(b'%');
+                    index += 1;
                 }
             }
             byte => {
@@ -309,6 +305,7 @@ fn unknown_service(report: &ConfigResolveReport) -> http::Response<RespBody> {
 }
 
 /// Serve one `/open` request. `None` when the path is not this entry.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn project_open_response(
     method: &Method,
     host: &str,
@@ -337,14 +334,11 @@ pub(crate) fn project_open_response(
             "Provide an absolute configuration file path in path and a config ref in ref.",
         )));
     };
-    let target = match normalize_open_target(values.get("target").map(String::as_str)) {
-        Ok(target) => target,
-        Err(_) => {
-            return Some(failure_response(&OpenFailure::with_message(
-                "invalid-request",
-                "target must be a site-relative path such as /orders?status=open.",
-            )));
-        }
+    let Ok(target) = normalize_open_target(values.get("target").map(String::as_str)) else {
+        return Some(failure_response(&OpenFailure::with_message(
+            "invalid-request",
+            "target must be a site-relative path such as /orders?status=open.",
+        )));
     };
     let config_path = match resolve_config_path(config) {
         Ok(path) => path,
@@ -357,7 +351,7 @@ pub(crate) fn project_open_response(
     // `local` is validated where the baseline does it — after registration, so a
     // bad `local` on a config that cannot even be read reports the config error.
     let local_flag = match values.get("local").map(String::as_str) {
-        None | Some("0") | Some("1") => values.get("local").map(String::as_str),
+        None | Some("0" | "1") => values.get("local").map(String::as_str),
         Some(_) => {
             return Some(failure_response(&OpenFailure::with_message(
                 "invalid-request",
@@ -377,9 +371,8 @@ pub(crate) fn project_open_response(
     let find = |report: &ConfigResolveReport, reference: &str| -> Option<ResolvedConfigSite> {
         report.sites.iter().find(|site| site.ref_name.as_deref() == Some(reference)).cloned()
     };
-    let mut site = match find(&report, reference) {
-        Some(site) => site,
-        None => return Some(unknown_service(&report)),
+    let Some(mut site) = find(&report, reference) else {
+        return Some(unknown_service(&report));
     };
     if !site.registered {
         if site.persistence == "ephemeral" {
@@ -450,6 +443,9 @@ pub(crate) struct DaemonOpenBackend {
 }
 
 impl DaemonOpenBackend {
+    /// Output budget for the `register` child process.
+    const BUDGET: usize = 256 * 1024;
+
     /// Run the CLI with a hard budget, bounded output and a reason on failure.
     fn execute_register(
         &self,
@@ -487,17 +483,16 @@ impl DaemonOpenBackend {
         let mut child = command.spawn().map_err(|_| OpenFailure::new("unavailable"))?;
         let mut stdout = child.stdout.take().ok_or_else(|| OpenFailure::new("unavailable"))?;
         let mut stderr = child.stderr.take().ok_or_else(|| OpenFailure::new("unavailable"))?;
-        const BUDGET: usize = 256 * 1024;
         let stdout_reader = std::thread::spawn(move || {
             use std::io::Read as _;
             let mut buffer = Vec::new();
-            let _ = stdout.by_ref().take(BUDGET as u64 + 1).read_to_end(&mut buffer);
+            let _ = stdout.by_ref().take(Self::BUDGET as u64 + 1).read_to_end(&mut buffer);
             buffer
         });
         let stderr_reader = std::thread::spawn(move || {
             use std::io::Read as _;
             let mut buffer = Vec::new();
-            let _ = stderr.by_ref().take(BUDGET as u64 + 1).read_to_end(&mut buffer);
+            let _ = stderr.by_ref().take(Self::BUDGET as u64 + 1).read_to_end(&mut buffer);
             buffer
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -518,7 +513,7 @@ impl DaemonOpenBackend {
         };
         let stdout = stdout_reader.join().unwrap_or_default();
         let stderr = stderr_reader.join().unwrap_or_default();
-        if stdout.len() > BUDGET || stderr.len() > BUDGET {
+        if stdout.len() > Self::BUDGET || stderr.len() > Self::BUDGET {
             return Err(OpenFailure::new("invalid-output"));
         }
         // The baseline parses the JSON before it looks at the exit code, so a
@@ -716,7 +711,8 @@ mod tests {
     fn query(path: &str, target: Option<&str>) -> String {
         let mut query = format!("path={}&ref=web", encode(path));
         if let Some(target) = target {
-            query.push_str(&format!("&target={}", encode(target)));
+            query.push_str("&target=");
+            query.push_str(&encode(target));
         }
         query
     }

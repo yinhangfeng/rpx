@@ -60,7 +60,7 @@ const SPLASH_FAILED_EMPTY: &str = include_str!("../templates/splash-failed-empty
 const SPLASH_PAUSED: &str = include_str!("../templates/splash-autostart-paused.html");
 
 /// An asset's bytes, without the extractor's provenance header.
-fn template_body(asset: &'static str) -> &'static str {
+pub(crate) fn template_body(asset: &'static str) -> &'static str {
     let rest = asset
         .strip_prefix(TEMPLATE_HEADER)
         .unwrap_or_else(|| panic!("template asset is missing its provenance header"));
@@ -77,7 +77,7 @@ fn template_body(asset: &'static str) -> &'static str {
 /// mistaken for a placeholder. An unknown or unterminated placeholder panics:
 /// the templates come from the baseline, so a mismatch is a port bug that must
 /// stop the build rather than render wrong bytes.
-fn fill_template(asset: &'static str, vars: &[(&str, &str)]) -> String {
+pub(crate) fn fill_template(asset: &'static str, vars: &[(&str, &str)]) -> String {
     let body = template_body(asset);
     let mut out = String::with_capacity(body.len() + 256);
     let mut rest = body;

@@ -514,7 +514,9 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
                     updated_at: now_iso(),
                     daemon_instance_id: instance_id.clone(),
                     site_path: dashboard_options.site_path.clone(),
-                    project_views: None,
+                    project_views: runtime.on_demand.then(|| {
+                        json!({ "schemaVersion": 2, "path": crate::project_view::PROJECT_VIEW_PATH })
+                    }),
                     project_open: runtime.on_demand.then(|| {
                         json!({ "schemaVersion": 1, "path": crate::project_open::PROJECT_OPEN_PATH })
                     }),
@@ -2359,6 +2361,101 @@ async fn dashboard_route(
         }
     }
 
+    if path == crate::project_view::PROJECT_VIEW_PATH
+        || path.starts_with(&format!("{}/", crate::project_view::PROJECT_VIEW_PATH))
+    {
+        let method = method.clone();
+        let path = path.to_owned();
+        let query = request.uri().query().map(str::to_owned);
+        let site_path = state.site_path.clone();
+        let header = |request: &Request<Incoming>, name: &str| {
+            request.headers().get(name).and_then(|value| value.to_str().ok()).map(str::to_owned)
+        };
+        let scheme = state
+            .management_urls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .first()
+            .and_then(|url| url.split("://").next().map(str::to_owned))
+            .unwrap_or_else(|| "https".to_owned());
+        let action_headers = crate::project_view::ActionHeaders {
+            action: header(&request, "x-rpx-action"),
+            origin: header(&request, "origin"),
+            request_origin: header(&request, "host").map(|host| format!("{scheme}://{host}")),
+            content_type: header(&request, "content-type"),
+        };
+        let is_action = path
+            .strip_prefix(crate::project_view::PROJECT_VIEW_PATH)
+            .is_some_and(|suffix| suffix == "/action");
+        let backend = Arc::new(crate::project_view::DaemonViewBackend {
+            runtime: Arc::clone(&runtime),
+            registry_dir: runtime.registry_dir.clone(),
+        });
+        let statuses = runtime.statuses().await;
+        let records = runtime.records().unwrap_or_default();
+        let live: Vec<Value> = records
+            .iter()
+            .map(|record| {
+                crate::dashboard::site_dto(
+                    record,
+                    statuses.iter().find(|status| status.uid == record.uid),
+                    &statuses,
+                    &records,
+                    None,
+                )
+            })
+            .collect();
+        if is_action {
+            let (_, body) = request.into_parts();
+            let limited = http_body_util::Limited::new(body, 64 * 1024);
+            let body = limited
+                .collect()
+                .await
+                .map(|collected| collected.to_bytes().to_vec())
+                .unwrap_or_default();
+            let outcome = tokio::task::spawn_blocking(move || {
+                let deps = crate::project_view::PageDeps {
+                    backend: backend.as_ref(),
+                    site_path: &site_path,
+                    live: &live,
+                };
+                crate::project_view::project_view_response(
+                    &method,
+                    &path,
+                    query.as_deref(),
+                    &body,
+                    &action_headers,
+                    &deps,
+                )
+            })
+            .await
+            .ok()
+            .flatten();
+            return outcome.unwrap_or_else(|| not_found_json("not found"));
+        }
+        let outcome = tokio::task::spawn_blocking(move || {
+            let deps = crate::project_view::PageDeps {
+                backend: backend.as_ref(),
+                site_path: &site_path,
+                live: &live,
+            };
+            crate::project_view::project_view_response(
+                &method,
+                &path,
+                query.as_deref(),
+                &[],
+                &action_headers,
+                &deps,
+            )
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(response) = outcome {
+            return response;
+        }
+    }
+
     // Shared global status JSON used by `/api/status` and the TS-compat
     // `/status.json` route: the baseline's `buildGlobalStatus` envelope.
     let global_status = |statuses: &[crate::runtime::ServiceStatus],
@@ -2463,13 +2560,13 @@ async fn dashboard_route(
                 // The baseline resolves an action against the supervisor, not the
                 // registry, so an unknown uid is a failed operation (500 with the
                 // uid), while reads answer 404 `unknown service`.
-                if let Some(verb) = tail.strip_prefix("action/") {
-                    if matches!(verb, "start" | "stop" | "restart") {
-                        return json_response(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            &json!({"error": format!("unknown service uid: {uid}")}),
-                        );
-                    }
+                if let Some(verb) = tail.strip_prefix("action/")
+                    && matches!(verb, "start" | "stop" | "restart")
+                {
+                    return json_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &json!({"error": format!("unknown service uid: {uid}")}),
+                    );
                 }
                 return not_found_json("unknown service");
             };
