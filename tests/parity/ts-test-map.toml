@@ -373,7 +373,7 @@ file = "fork-small-files-edge.test.ts"
 status = "todo"
 owner = "phase-3"
 matrix = ["IMGX-01"]
-reason = "imgx transformations are not implemented yet."
+reason = "imgx fits are covered by the parity imgx scenario; the splash/config/process cases in this mixed file are not mapped yet."
 
 [[test]]
 file = "fork-systemd-edge.test.ts"
@@ -439,10 +439,12 @@ reason = "CA/leaf issuance and SNI selection exist; certificate attribute parity
 
 [[test]]
 file = "imgx.test.ts"
-status = "todo"
-owner = "phase-3"
+status = "ported"
 matrix = ["IMGX-01"]
-reason = "imgx transformations are not implemented yet."
+covered_by = [
+  "crates/rpx/src/imgx.rs::tests",
+  "tests/parity/pages/scenarios.mjs::imgx",
+]
 
 [[test]]
 file = "inspect.test.ts"
