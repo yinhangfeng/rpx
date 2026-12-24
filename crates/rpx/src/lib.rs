@@ -10,6 +10,7 @@ pub mod gateway;
 pub mod http_util;
 pub mod net;
 mod port_discovery;
+mod project_open;
 pub mod proxy;
 pub mod registry_store;
 pub mod runtime;

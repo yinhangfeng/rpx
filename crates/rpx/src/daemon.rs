@@ -515,7 +515,9 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
                     daemon_instance_id: instance_id.clone(),
                     site_path: dashboard_options.site_path.clone(),
                     project_views: None,
-                    project_open: None,
+                    project_open: runtime.on_demand.then(|| {
+                        json!({ "schemaVersion": 1, "path": crate::project_open::PROJECT_OPEN_PATH })
+                    }),
                     management: PublishedManagement {
                         protocol: started.protocol,
                         host: started.host,
@@ -1298,7 +1300,11 @@ async fn reconcile_listeners(inner: &Arc<DaemonInner>) {
                 listener.abort();
             }
         }
-        inner.listener_order.lock().unwrap_or_else(PoisonError::into_inner).retain(|uid| listeners.contains_key(uid));
+        inner
+            .listener_order
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|uid| listeners.contains_key(uid));
     }
     // Publish listener snapshot JSON for status.
     let snapshot: Vec<Value> = {
@@ -2318,6 +2324,40 @@ async fn dashboard_route(
         .filter(|rest| rest.is_empty() || rest.starts_with('/'))
         .unwrap_or(&raw_path);
     let path = if path.is_empty() { "/" } else { path };
+
+    if path == crate::project_open::PROJECT_OPEN_PATH {
+        let host = request
+            .headers()
+            .get(http::header::HOST)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let query = request.uri().query().map(str::to_owned);
+        let method = method.clone();
+        let path = path.to_owned();
+        let backend = Arc::new(crate::project_open::DaemonOpenBackend {
+            runtime: Arc::clone(&runtime),
+            rpx_dir: runtime.rpx_dir.clone(),
+            registry_dir: runtime.registry_dir.clone(),
+            cli: Vec::new(),
+        });
+        // Registration shells out to the CLI, so keep it off the reactor.
+        let outcome = tokio::task::spawn_blocking(move || {
+            crate::project_open::project_open_response(
+                &method,
+                &host,
+                &path,
+                query.as_deref(),
+                backend.as_ref(),
+            )
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(response) = outcome {
+            return response;
+        }
+    }
 
     // Shared global status JSON used by `/api/status` and the TS-compat
     // `/status.json` route: the baseline's `buildGlobalStatus` envelope.

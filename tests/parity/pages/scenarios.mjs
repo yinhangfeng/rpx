@@ -441,6 +441,40 @@ export const SCENARIOS = [
     requests: [{ name: 'status', headers: JSON_HEADERS, url: sandbox => `${sandbox.dashboardURL}/status.json` }],
   },
   {
+    name: 'project-open',
+    title: 'project open redirect entry',
+    async fixture(sandbox) {
+      writeConfig(sandbox)
+      await register(sandbox, quietServer(sandbox))
+      await registerApi(sandbox)
+      sandbox.write('project/rpx.config.ts', [
+        'export default {',
+        '  sites: [',
+        "    { ref: 'app', id: 'app', to: 'app.test', cwd: '.', command: ['python3', '-c', 'pass'] },",
+        "    { ref: 'api', id: 'api', to: 'api.test', cwd: '.', command: ['python3', '-c', 'pass'] },",
+        '  ],',
+        '}',
+        '',
+      ].join('\n'))
+    },
+    requests: (() => {
+      const config = sandbox => encodeURIComponent(`${sandbox.project}/rpx.config.ts`)
+      const open = (sandbox, suffix) => `${sandbox.dashboardURL}/open?path=${config(sandbox)}&${suffix}`
+      return [
+        { name: 'site-root', headers: JSON_HEADERS, url: sandbox => open(sandbox, 'ref=app') },
+        { name: 'target', headers: JSON_HEADERS, url: sandbox => open(sandbox, `ref=app&target=${encodeURIComponent('/orders?status=open')}`) },
+        { name: 'unknown-ref', headers: JSON_HEADERS, url: sandbox => open(sandbox, 'ref=missing') },
+        { name: 'missing-ref', headers: JSON_HEADERS, url: sandbox => `${sandbox.dashboardURL}/open?path=${config(sandbox)}` },
+        { name: 'bad-target', headers: JSON_HEADERS, url: sandbox => open(sandbox, 'ref=app&target=%2F%2Fevil.test%2Fx') },
+        { name: 'unknown-query', headers: JSON_HEADERS, url: sandbox => open(sandbox, 'ref=app&embed=1') },
+        { name: 'post', method: 'POST', headers: JSON_HEADERS, url: sandbox => open(sandbox, 'ref=app') },
+        { name: 'bad-local', headers: JSON_HEADERS, url: sandbox => open(sandbox, 'ref=app&local=2') },
+        { name: 'local-zero', headers: JSON_HEADERS, url: sandbox => open(sandbox, 'ref=app&local=0') },
+        { name: 'root-outside', headers: JSON_HEADERS, url: sandbox => open(sandbox, 'ref=app&root=%2F') },
+      ]
+    })(),
+  },
+  {
     name: 'site-deps-panel',
     title: 'site panel with a bound dependency',
     async fixture(sandbox) {

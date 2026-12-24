@@ -514,10 +514,7 @@ async fn site_panel_response(
         "/deps" => json_panel(StatusCode::METHOD_NOT_ALLOWED, &json!({"error": "POST required"})),
         "/log" if request.method() == http::Method::GET => {
             if record.kind == rpx_core::registry::RecordKind::Static {
-                json_panel(
-                    StatusCode::NOT_FOUND,
-                    &json!({"error": "this service has no log"}),
-                )
+                json_panel(StatusCode::NOT_FOUND, &json!({"error": "this service has no log"}))
             } else {
                 let tail_lines = options.tail_lines as usize;
                 let log_path =
