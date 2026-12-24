@@ -8,7 +8,7 @@
 //! *is* the artifact. Nothing here needs a browser, and nothing here looks at
 //! pixels.
 
-import { readdirSync, readFileSync } from 'node:fs'
+import { appendFileSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { dashboardConfig } from '../browser/lib/sandbox.mjs'
@@ -416,6 +416,18 @@ export const SCENARIOS = [
       { name: 'action-no-header', method: 'POST', headers: JSON_HEADERS, url: sandbox => `${panelURL(sandbox)}action/start` },
       { name: 'action-unknown', method: 'POST', headers: ACTION_HEADERS, url: sandbox => `${panelURL(sandbox)}action/bogus` },
       { name: 'log-stream', stream: true, headers: { accept: 'text/event-stream' }, url: sandbox => `${panelURL(sandbox)}log` },
+      {
+        name: 'log-append',
+        stream: true,
+        headers: { accept: 'text/event-stream' },
+        url: sandbox => `${panelURL(sandbox)}log`,
+        // Appended after the stream connected: both tails poll at 250ms, so the
+        // frame has to arrive inside the idle window the capture waits out.
+        onConnect: (sandbox) => {
+          const path = `${sandbox.state}/sites/${uidOf(sandbox, 'app')}.log`
+          setTimeout(() => appendFileSync(path, 'gamma\n'), 100)
+        },
+      },
     ],
   },
   {

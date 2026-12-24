@@ -59,7 +59,7 @@ if (flag('list')) {
  * frames in the same order, and neither waits for a heartbeat.
  */
 function send(url, options = {}) {
-  const { method = 'GET', headers = {}, body, stream = false, idleMs = 600 } = options
+  const { method = 'GET', headers = {}, body, stream = false, idleMs = 600, onConnect } = options
   const payload = body === undefined ? undefined : Buffer.from(body)
   return new Promise((resolvePromise, reject) => {
     let settled = false
@@ -77,6 +77,9 @@ function send(url, options = {}) {
         ...headers,
       },
     }, (response) => {
+      // A streaming scenario may need to mutate the fixture after the response
+      // started (append to a log and watch the tail deliver it).
+      onConnect?.()
       const chunks = []
       let idle
       const collected = () => ({
@@ -141,6 +144,7 @@ async function capture(scenario, side) {
         headers: entry.headers,
         body: entry.body?.(sandbox),
         stream: entry.stream,
+        onConnect: entry.onConnect ? () => entry.onConnect(sandbox) : undefined,
       })
       responses[entry.name] = {
         status: response.status,

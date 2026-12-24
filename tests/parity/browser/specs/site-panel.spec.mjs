@@ -11,6 +11,7 @@ import { expect, test } from '@playwright/test'
 import { scenario } from '../lib/parity.mjs'
 import { collectSite } from '../lib/snapshot.mjs'
 import {
+  actionRequest,
   clickAction,
   depsRequest,
   panelURL,
@@ -62,4 +63,32 @@ test.describe('site panel', () => {
       },
     })
   })
+  test('panel Start action wakes the service', async () => {
+    await scenario({
+      name: 'site-panel-start',
+      fixture: async (sandbox) => {
+        writeConfig(sandbox)
+        await registerListenerService(sandbox, quietServer(sandbox))
+      },
+      run: async ({ page, sandbox }) => {
+        stepLog('goto')
+        const response = await page.goto(panelURL(sandbox), { waitUntil: 'load' })
+        expect(response?.status(), 'panel status').toBe(200)
+        await page.waitForFunction(() => !!document.querySelector('[data-field="state"] .dot'))
+        stepLog('state:present')
+        const initial = await collectSite(page)
+
+        await clickAction(page, '[data-region="actions"] button[data-action="start"]')
+        stepLog('clicked:start')
+        await waitRequestFinished(page, actionRequest('start'))
+        stepLog('start:request-finished')
+        await page.waitForFunction(
+          () => (document.querySelector('[data-field="state"] .dot')?.className ?? '') === 'dot running')
+        stepLog('state:running')
+        const after = await collectSite(page)
+        return { initial, after }
+      },
+    })
+  })
+
 })
