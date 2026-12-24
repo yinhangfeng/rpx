@@ -114,6 +114,12 @@ pub(crate) fn read_registry_identities(registry_dir: &Path) -> Result<Vec<Regist
         }
         records.push(record);
     }
+    // The baseline lists records by `id ?? uid` (`sortRecords` in registry.ts),
+    // not by file name: the file name is a minted uid, so a directory order
+    // would put registrations in an order the baseline never shows.
+    records.sort_by(|left, right| {
+        left.id.as_deref().unwrap_or(&left.uid).cmp(right.id.as_deref().unwrap_or(&right.uid))
+    });
     Ok(records)
 }
 
@@ -181,6 +187,12 @@ pub(crate) fn read_registry_records(registry_dir: &Path) -> Result<Vec<Persisten
         }
         records.push(record);
     }
+    // The baseline lists records by `id ?? uid` (`sortRecords` in registry.ts),
+    // not by file name: the file name is a minted uid, so a directory order
+    // would put registrations in an order the baseline never shows.
+    records.sort_by(|left, right| {
+        left.id.as_deref().unwrap_or(&left.uid).cmp(right.id.as_deref().unwrap_or(&right.uid))
+    });
     Ok(records)
 }
 

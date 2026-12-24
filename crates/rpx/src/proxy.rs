@@ -514,7 +514,10 @@ async fn site_panel_response(
         "/deps" => json_panel(StatusCode::METHOD_NOT_ALLOWED, &json!({"error": "POST required"})),
         "/log" if request.method() == http::Method::GET => {
             if record.kind == rpx_core::registry::RecordKind::Static {
-                text_response(StatusCode::NOT_FOUND, "this service has no log\n".to_owned())
+                json_panel(
+                    StatusCode::NOT_FOUND,
+                    &json!({"error": "this service has no log"}),
+                )
             } else {
                 let tail_lines = options.tail_lines as usize;
                 let log_path =
@@ -1085,6 +1088,12 @@ async fn site_action_response(
             &json!({"error": "static service has no managed process"}),
         );
     }
+    if verb != "stop" && runtime.is_starting(&record.uid).await {
+        return json_panel(
+            StatusCode::CONFLICT,
+            &json!({"error": "service operation in progress"}),
+        );
+    }
     let outcome = match verb {
         "start" => runtime.ensure_started(record).await.map(|_| ()),
         "stop" => runtime.stop_service(&record.uid).await.map(|_| ()),
@@ -1096,10 +1105,15 @@ async fn site_action_response(
     };
     match outcome {
         Ok(()) => json_panel(StatusCode::OK, &json!({"ok": true})),
-        Err(error) => json_panel(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &json!({"code": "action-failed", "error": error.to_string()}),
-        ),
+        Err(error) => {
+            let message = error.to_string();
+            let status = if message.to_ascii_lowercase().contains("in progress") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            json_panel(status, &json!({"error": message}))
+        }
     }
 }
 

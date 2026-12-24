@@ -8,6 +8,9 @@
 //! *is* the artifact. Nothing here needs a browser, and nothing here looks at
 //! pixels.
 
+import { readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+
 import { dashboardConfig } from '../browser/lib/sandbox.mjs'
 
 /** Management-console config used by the console scenarios. */
@@ -136,6 +139,42 @@ const panelURL = sandbox => `http://127.0.0.1:${sandbox.listenPortStart}/__rpx__
  * sandbox cannot bind.
  */
 const serviceURL = (sandbox, path) => `http://127.0.0.1:${sandbox.listenPortStart}${path}`
+
+/** The uid of the record registered under `id`, read from the registry. */
+function uidOf(sandbox, id) {
+  const dir = join(sandbox.state, 'registry.d')
+  for (const file of readdirSync(dir)) {
+    const record = JSON.parse(readFileSync(join(dir, file), 'utf8'))
+    if (record.id === id)
+      return record.uid
+  }
+  throw new Error(`no record with id ${id}`)
+}
+
+/** A second managed record, so a dependency selector has a target. */
+async function registerApi(sandbox) {
+  sandbox.writeJson('project/api/package.json', { name: 'api', private: true })
+  const result = await sandbox.cli([
+    'register',
+    '--cwd', `${sandbox.project}/api`,
+    '--id', 'api',
+    '--listen-port', String(sandbox.listenPortStart + 40),
+    '--listen-address', '127.0.0.1',
+    '--listen-protocol', 'http',
+    '--skip-spawn',
+    '--json',
+    '--',
+    'python3', '-c', 'pass',
+  ])
+  if (result.code !== 0)
+    throw new Error(`register api failed: ${result.stderr || result.stdout}`)
+}
+
+/** Request headers a JSON API call carries. */
+const JSON_HEADERS = { accept: 'application/json' }
+
+/** A mutating panel request: the header the dashboard sends. */
+const ACTION_HEADERS = { ...JSON_HEADERS, 'x-rpx-action': '1' }
 
 /**
  * One scenario: a fixture, then the requests whose responses are compared.
@@ -353,4 +392,93 @@ export const SCENARIOS = [
     },
     requests: [{ name: 'ca', url: sandbox => `${sandbox.dashboardURL}/ca.crt` }],
   },
+  {
+    name: 'site-api-sleeping',
+    title: 'site panel JSON API, sleeping service',
+    async fixture(sandbox) {
+      writeConfig(sandbox)
+      await register(sandbox, quietServer(sandbox))
+      await registerApi(sandbox)
+      // A log the panel can tail before the service ever started.
+      sandbox.write('state/sites/' + uidOf(sandbox, 'app') + '.log', 'alpha\nbeta\n')
+    },
+    requests: [
+      { name: 'status', headers: JSON_HEADERS, url: sandbox => `${panelURL(sandbox)}status.json` },
+      { name: 'resources', headers: JSON_HEADERS, url: sandbox => `${panelURL(sandbox)}resources.json` },
+      { name: 'deps-get', headers: JSON_HEADERS, url: sandbox => `${panelURL(sandbox)}deps` },
+      { name: 'deps-no-header', method: 'POST', headers: JSON_HEADERS, body: () => JSON.stringify({ alias: 'db', selector: 'id:api' }), url: sandbox => `${panelURL(sandbox)}deps` },
+      { name: 'deps-bad-alias', method: 'POST', headers: ACTION_HEADERS, body: () => JSON.stringify({ alias: 'bad alias', selector: 'id:api' }), url: sandbox => `${panelURL(sandbox)}deps` },
+      { name: 'deps-config', method: 'POST', headers: ACTION_HEADERS, body: () => JSON.stringify({ alias: 'db', selector: 'config:../other.json' }), url: sandbox => `${panelURL(sandbox)}deps` },
+      { name: 'deps-bind', method: 'POST', headers: ACTION_HEADERS, body: () => JSON.stringify({ alias: 'db', selector: 'id:api' }), url: sandbox => `${panelURL(sandbox)}deps` },
+      { name: 'deps-same', method: 'POST', headers: ACTION_HEADERS, body: () => JSON.stringify({ alias: 'db', selector: 'id:api' }), url: sandbox => `${panelURL(sandbox)}deps` },
+      { name: 'deps-unbind', method: 'POST', headers: ACTION_HEADERS, body: () => JSON.stringify({ alias: 'db', selector: '' }), url: sandbox => `${panelURL(sandbox)}deps` },
+      { name: 'action-get', headers: JSON_HEADERS, url: sandbox => `${panelURL(sandbox)}action/start` },
+      { name: 'action-no-header', method: 'POST', headers: JSON_HEADERS, url: sandbox => `${panelURL(sandbox)}action/start` },
+      { name: 'action-unknown', method: 'POST', headers: ACTION_HEADERS, url: sandbox => `${panelURL(sandbox)}action/bogus` },
+      { name: 'log-stream', stream: true, headers: { accept: 'text/event-stream' }, url: sandbox => `${panelURL(sandbox)}log` },
+    ],
+  },
+  {
+    name: 'global-multi',
+    title: 'global console with two sleeping services',
+    async fixture(sandbox) {
+      writeConfig(sandbox)
+      await register(sandbox, quietServer(sandbox))
+      await registerApi(sandbox)
+    },
+    requests: [{ name: 'status', headers: JSON_HEADERS, url: sandbox => `${sandbox.dashboardURL}/status.json` }],
+  },
+  {
+    name: 'site-deps-panel',
+    title: 'site panel with a bound dependency',
+    async fixture(sandbox) {
+      writeConfig(sandbox)
+      await registerApi(sandbox)
+      sandbox.writeJson('project/package.json', { name: 'app', private: true })
+      const result = await sandbox.cli([
+        'register',
+        '--cwd', sandbox.project,
+        '--id', 'app',
+        '--listen-port', String(sandbox.listenPortStart),
+        '--listen-address', '127.0.0.1',
+        '--listen-protocol', 'http',
+        '--skip-spawn',
+        '--depends-on', 'db=id:api',
+        '--json',
+        '--',
+        ...quietServer(sandbox),
+      ])
+      if (result.code !== 0)
+        throw new Error(`register app failed: ${result.stderr || result.stdout}`)
+    },
+    requests: [
+      { name: 'panel', url: sandbox => panelURL(sandbox) },
+      { name: 'status', headers: JSON_HEADERS, url: sandbox => `${panelURL(sandbox)}status.json` },
+    ],
+  },
+  {
+    name: 'management-static',
+    title: 'management site API for a static route',
+    async fixture(sandbox) {
+      writeConfig(sandbox)
+      const result = await sandbox.cli([
+        'register',
+        '--id', 'static',
+        '--to', 'static.localhost',
+        '--from', `http://127.0.0.1:${sandbox.listenPortStart + 50}`,
+        '--skip-spawn',
+        '--json',
+      ])
+      if (result.code !== 0)
+        throw new Error(`register static failed: ${result.stderr || result.stdout}`)
+    },
+    requests: [
+      { name: 'status', headers: JSON_HEADERS, url: sandbox => `${sandbox.dashboardURL}/api/sites/${uidOf(sandbox, 'static')}/status.json` },
+      { name: 'log', headers: JSON_HEADERS, url: sandbox => `${sandbox.dashboardURL}/api/sites/${uidOf(sandbox, 'static')}/log` },
+      { name: 'action', method: 'POST', headers: ACTION_HEADERS, url: sandbox => `${sandbox.dashboardURL}/api/sites/${uidOf(sandbox, 'static')}/action/start` },
+      { name: 'deps', method: 'POST', headers: ACTION_HEADERS, body: () => JSON.stringify({ alias: 'db', selector: 'id:static' }), url: sandbox => `${sandbox.dashboardURL}/api/sites/${uidOf(sandbox, 'static')}/deps` },
+      { name: 'unknown-status', headers: JSON_HEADERS, url: sandbox => `${sandbox.dashboardURL}/api/sites/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/status.json` },
+    ],
+  },
+
 ]

@@ -50,13 +50,36 @@ if (flag('list')) {
   process.exit(0)
 }
 
-/** One HTTP GET that keeps the body as bytes. */
-function get(url, headers) {
+/**
+ * One HTTP request that keeps the body as bytes.
+ *
+ * `stream: true` is for SSE: the response never ends, so the capture stops once
+ * the stream has been idle for `idleMs` and the bytes received up to that point
+ * are compared. That keeps a log tail deterministic — both sides emit the same
+ * frames in the same order, and neither waits for a heartbeat.
+ */
+function send(url, options = {}) {
+  const { method = 'GET', headers = {}, body, stream = false, idleMs = 600 } = options
+  const payload = body === undefined ? undefined : Buffer.from(body)
   return new Promise((resolvePromise, reject) => {
-    const request = httpRequest(url, { method: 'GET', headers: { ...BASE_HEADERS, ...headers } }, (response) => {
+    let settled = false
+    const finish = (value) => {
+      if (settled)
+        return
+      settled = true
+      resolvePromise(value)
+    }
+    const request = httpRequest(url, {
+      method,
+      headers: {
+        ...BASE_HEADERS,
+        ...(payload ? { 'content-length': String(payload.length) } : {}),
+        ...headers,
+      },
+    }, (response) => {
       const chunks = []
-      response.on('data', chunk => chunks.push(chunk))
-      response.on('end', () => resolvePromise({
+      let idle
+      const collected = () => ({
         status: response.statusCode,
         headers: Object.fromEntries(
           COMPARED_HEADERS
@@ -64,13 +87,36 @@ function get(url, headers) {
             .map(name => [name, String(response.headers[name])]),
         ),
         body: Buffer.concat(chunks),
-      }))
-      response.on('error', reject)
+      })
+      if (stream) {
+        const arm = () => {
+          clearTimeout(idle)
+          idle = setTimeout(() => {
+            finish(collected())
+            request.destroy()
+          }, idleMs)
+        }
+        arm()
+        response.on('data', (chunk) => {
+          chunks.push(chunk)
+          arm()
+        })
+      }
+      else {
+        response.on('data', chunk => chunks.push(chunk))
+        response.on('end', () => finish(collected()))
+      }
+      response.on('error', error => finish(collected()))
     })
     request.setTimeout(30_000, () => {
       request.destroy(new Error(`timeout fetching ${url}`))
     })
-    request.on('error', reject)
+    request.on('error', (error) => {
+      if (!settled)
+        reject(error)
+    })
+    if (payload)
+      request.write(payload)
     request.end()
   })
 }
@@ -90,7 +136,12 @@ async function capture(scenario, side) {
     await scenario.settle?.(sandbox)
     const responses = {}
     for (const entry of scenario.requests) {
-      const response = await get(entry.url(sandbox), entry.headers)
+      const response = await send(entry.url(sandbox), {
+        method: entry.method,
+        headers: entry.headers,
+        body: entry.body?.(sandbox),
+        stream: entry.stream,
+      })
       responses[entry.name] = {
         status: response.status,
         headers: response.headers,

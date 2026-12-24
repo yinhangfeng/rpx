@@ -394,11 +394,15 @@ pub(crate) fn render_auto_start_paused_page(
 /// their relative order after the listed ones.
 const RECORD_KEY_ORDER: &[&str] = &[
     "id",
+    "to",
+    "from",
     "cwd",
     "command",
     "serviceType",
     "idleTimeoutMs",
     "listen",
+    "dependsOn",
+    "dependsOnSelector",
     "uid",
     "kind",
     "persistence",
@@ -407,7 +411,6 @@ const RECORD_KEY_ORDER: &[&str] = &[
     "sleepingSinceAt",
     // Runtime fields the baseline appends when a site is published.
     "pid",
-    "from",
     "pathRewrites",
 ];
 

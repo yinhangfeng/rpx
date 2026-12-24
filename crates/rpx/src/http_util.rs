@@ -269,6 +269,10 @@ pub(crate) fn html_response(status: StatusCode, body: String) -> Response<RespBo
 }
 
 /// Build a JSON response.
+///
+/// Every JSON body the baseline serves (console API, panel API, action and
+/// dependency answers) is uncacheable; `json_response` carries that header so a
+/// call site cannot forget it.
 #[must_use]
 pub(crate) fn json_response(status: StatusCode, value: &serde_json::Value) -> Response<RespBody> {
     // HTTP bodies are compact (`JSON.stringify`); only CLI stdout is pretty.
@@ -279,6 +283,9 @@ pub(crate) fn json_response(status: StatusCode, value: &serde_json::Value) -> Re
         http::header::CONTENT_TYPE,
         HeaderValue::from_static("application/json; charset=utf-8"),
     );
+    response
+        .headers_mut()
+        .insert(http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 

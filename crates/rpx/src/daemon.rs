@@ -357,6 +357,12 @@ struct DaemonInner {
     #[allow(clippy::option_option)]
     shared_gateway_port: Option<Option<u16>>,
     listeners: StdMutex<HashMap<String, ActiveListener>>,
+    /// Insertion order of `listeners`.
+    ///
+    /// The baseline publishes dedicated listeners in the order their handles
+    /// entered the registry Map, so a `HashMap` iteration order would make
+    /// `/status.json` change between runs of the same binary.
+    listener_order: StdMutex<Vec<String>>,
     reconcile_lock: tokio::sync::Mutex<()>,
     listener_errors: StdMutex<HashMap<String, String>>,
     stop: tokio::sync::watch::Sender<bool>,
@@ -481,6 +487,7 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
         shared_ports: shared_ports.clone(),
         shared_gateway_port,
         listeners: StdMutex::new(HashMap::new()),
+        listener_order: StdMutex::new(Vec::new()),
         reconcile_lock: tokio::sync::Mutex::new(()),
         listener_errors: StdMutex::new(HashMap::new()),
         stop: stop_tx.clone(),
@@ -605,6 +612,7 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
         for (_, listener) in listeners.drain() {
             listener.abort();
         }
+        inner.listener_order.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
     for task in dashboard_tasks {
         task.abort();
@@ -1170,6 +1178,11 @@ async fn reconcile_listeners(inner: &Arc<DaemonInner>) {
         {
             let mut listeners = inner.listeners.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(old) = listeners.remove(&record.uid) {
+                inner
+                    .listener_order
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .retain(|uid| uid != &record.uid);
                 old.abort();
             }
         }
@@ -1246,7 +1259,7 @@ async fn reconcile_listeners(inner: &Arc<DaemonInner>) {
         };
         {
             let mut listeners = inner.listeners.lock().unwrap_or_else(PoisonError::into_inner);
-            listeners.insert(
+            let replaced = listeners.insert(
                 record.uid.clone(),
                 ActiveListener {
                     protocol: protocol.as_str().to_owned(),
@@ -1257,6 +1270,14 @@ async fn reconcile_listeners(inner: &Arc<DaemonInner>) {
                     alias_task,
                 },
             );
+            drop(listeners);
+            if replaced.is_none() {
+                inner
+                    .listener_order
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(record.uid.clone());
+            }
         }
         inner.listener_errors.lock().unwrap_or_else(PoisonError::into_inner).remove(&record.uid);
         let alias_suffix = bound_alias
@@ -1277,12 +1298,15 @@ async fn reconcile_listeners(inner: &Arc<DaemonInner>) {
                 listener.abort();
             }
         }
+        inner.listener_order.lock().unwrap_or_else(PoisonError::into_inner).retain(|uid| listeners.contains_key(uid));
     }
     // Publish listener snapshot JSON for status.
     let snapshot: Vec<Value> = {
         let listeners = inner.listeners.lock().unwrap_or_else(PoisonError::into_inner);
-        listeners
+        let order = inner.listener_order.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        order
             .iter()
+            .filter_map(|uid| listeners.get(uid).map(|listener| (uid, listener)))
             .map(|(uid, listener)| {
                 {
                     // Optional keys are omitted, not nulled: the baseline's
@@ -2239,8 +2263,20 @@ async fn site_action_response(
             &json!({ "error": format!("missing {ACTION_HEADER} header") }),
         );
     }
+    if record.kind != rpx_core::registry::RecordKind::Managed {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "error": "static service has no managed process" }),
+        );
+    }
     if matches!(verb, "start" | "restart") {
         reconcile_listeners(daemon).await;
+    }
+    if verb != "stop" && runtime.is_starting(&record.uid).await {
+        return json_response(
+            StatusCode::CONFLICT,
+            &json!({"error": "service operation in progress"}),
+        );
     }
     let outcome = match verb {
         "start" => runtime.ensure_started(record).await.map(|_| ()),
@@ -2253,10 +2289,15 @@ async fn site_action_response(
     };
     match outcome {
         Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
-        Err(error) => json_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &json!({ "code": "action-failed", "error": error.to_string() }),
-        ),
+        Err(error) => {
+            let message = error.to_string();
+            let status = if message.to_ascii_lowercase().contains("in progress") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            json_response(status, &json!({ "error": message }))
+        }
     }
 }
 
@@ -2379,6 +2420,17 @@ async fn dashboard_route(
             };
             let records = runtime.records().unwrap_or_default();
             let Some(record) = records.iter().find(|item| item.uid == uid).cloned() else {
+                // The baseline resolves an action against the supervisor, not the
+                // registry, so an unknown uid is a failed operation (500 with the
+                // uid), while reads answer 404 `unknown service`.
+                if let Some(verb) = tail.strip_prefix("action/") {
+                    if matches!(verb, "start" | "stop" | "restart") {
+                        return json_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            &json!({"error": format!("unknown service uid: {uid}")}),
+                        );
+                    }
+                }
                 return not_found_json("unknown service");
             };
             match tail {
@@ -2409,9 +2461,9 @@ async fn dashboard_route(
                 }
                 "log" if method == Method::GET => {
                     if record.kind == rpx_core::registry::RecordKind::Static {
-                        return text_response(
+                        return json_response(
                             StatusCode::NOT_FOUND,
-                            "this service has no log\n".to_owned(),
+                            &json!({"error": "this service has no log"}),
                         );
                     }
                     let tail_lines = match &runtime.machine_config().dashboard {

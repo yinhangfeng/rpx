@@ -1242,14 +1242,29 @@ fn dashboard_ts_compat_routes_status_resources_sites_actions_trust() {
         ),
     );
     assert_eq!(no_header.status, 403);
-    let ok = http_request(
+    // A static record has no process to start: the baseline answers 400, not ok.
+    let static_start = http_request(
         dashboard_port,
         &format!(
             "POST /api/sites/{uid}/action/start HTTP/1.1\r\nHost: localhost\r\nX-Rpx-Action: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         ),
     );
-    assert_eq!(ok.status, 200);
-    assert_eq!(ok.json()["ok"], true);
+    assert_eq!(static_start.status, 400);
+    assert_eq!(static_start.json()["error"], "static service has no managed process");
+    // An unknown uid fails inside the operation, so the answer carries the uid.
+    let unknown_start = http_request(
+        dashboard_port,
+        &format!(
+            "POST /api/sites/{missing}/action/start HTTP/1.1\r\nHost: localhost\r\nX-Rpx-Action: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert_eq!(unknown_start.status, 500);
+    assert_eq!(unknown_start.json()["error"], format!("unknown service uid: {missing}"));
+    // The static log route answers JSON, not plain text.
+    let no_log = get(dashboard_port, &format!("/api/sites/{uid}/log"));
+    assert_eq!(no_log.status, 404);
+    assert_eq!(no_log.json()["error"], "this service has no log");
+    assert_eq!(no_log.header("cache-control"), Some("no-store"));
 
     // CA cert carries no-store; trust page is escaped HTML.
     let ca = get(dashboard_port, "/ca.crt");

@@ -878,6 +878,14 @@ impl Runtime {
         elapsed > Duration::from_millis(config.daemon.reap_idle_definitions_after_ms)
     }
 
+    /// Whether a boot is in flight for this uid.
+    ///
+    /// The dashboard action rejects a second start/restart while one is running
+    /// (`startingServices` in the baseline) instead of coalescing into it.
+    pub(crate) async fn is_starting(&self, uid: &str) -> bool {
+        self.starting.lock().await.contains(uid)
+    }
+
     /// Current implicit-start gate, or `None` when the cap is disabled (0) or
     /// not reached. Counts services that are running or still booting, matching
     /// the TS `autoStartGate` contract.
