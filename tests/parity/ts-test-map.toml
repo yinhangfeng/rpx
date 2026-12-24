@@ -108,10 +108,9 @@ reason = "Control protocol v2 is implemented; fingerprint/idempotency/rejection 
 
 [[test]]
 file = "daemon-init-order.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "not-applicable"
 matrix = ["DAEMON-01"]
-reason = "Daemon lifecycle is covered by Rust integration tests only; no baseline diff yet."
+reason = "Regression guard for a TypeScript module-initialization order bug; the Rust daemon has no hoisted module bindings to order."
 
 [[test]]
 file = "daemon-log.test.ts"
@@ -229,11 +228,12 @@ covered_by = [
 
 [[test]]
 file = "file-owner.test.ts"
-status = "todo"
-owner = "phase-4"
-matrix = ["PLAT-03", "PLAT-04"]
-reason = "Platform DNS/hosts/systemd behaviour differs by design on Linux and is not documented as a verified divergence yet."
-
+status = "ported"
+matrix = ["GATE-01"]
+covered_by = [
+  "crates/rpx/src/file_owner.rs::tests::selects_the_original_sudo_uid_and_gid_only_for_a_root_linux_process",
+  "crates/rpx/src/file_owner.rs::tests::rejects_missing_root_and_malformed_sudo_identities",
+]
 [[test]]
 file = "fork-config-batch-edge.test.ts"
 status = "todo"
@@ -417,10 +417,12 @@ reason = "The TS test exercises a copy of a normalizeHeaders helper, not a produ
 
 [[test]]
 file = "host-match.test.ts"
-status = "todo"
-owner = "phase-1"
-matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
-reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+status = "ported"
+matrix = ["GATE-01"]
+covered_by = [
+  "crates/rpx/src/http_util.rs::tests::host_pattern_exact_and_longest_suffix_wildcard_match",
+  "crates/rpx/src/gateway.rs::tests::gateway_route_selection_prefers_exact_then_deepest_wildcard",
+]
 
 [[test]]
 file = "host-routes.test.ts"
@@ -461,24 +463,21 @@ reason = "Command surface is largely implemented; the full argument/output/exit-
 
 [[test]]
 file = "integration.test.ts"
-status = "todo"
-owner = "phase-1"
-matrix = ["CLI-01"]
-reason = "Shared helpers and edge cases; needs mapping to the Rust equivalents before it can be marked ported."
+status = "not-applicable"
+matrix = ["PKG-01"]
+reason = "Asserts the published TypeScript package's module exports; the Rust binary exposes the same behavior through the CLI and has no JS export surface."
 
 [[test]]
 file = "launcher-resolution.test.ts"
-status = "todo"
-owner = "phase-1"
-matrix = ["CLI-01", "CLI-02"]
-reason = "Command surface is largely implemented; the full argument/output/exit-code matrix is not diffed yet."
+status = "not-applicable"
+matrix = ["PKG-01"]
+reason = "Resolves optional platform packages beside the TypeScript launcher; Rust has no optional platform package layout."
 
 [[test]]
 file = "launcher.test.ts"
-status = "todo"
-owner = "phase-1"
-matrix = ["CLI-01", "CLI-02"]
-reason = "Command surface is largely implemented; the full argument/output/exit-code matrix is not diffed yet."
+status = "not-applicable"
+matrix = ["PKG-01"]
+reason = "Selects the TypeScript launcher's platform binary package; Rust ships a single native executable."
 
 [[test]]
 file = "linux-user-daemon-lifecycle.test.ts"
@@ -553,8 +552,8 @@ reason = "Proxy/gateway behaviour exists; header, status and streaming parity is
 [[test]]
 file = "package-release.test.ts"
 status = "not-applicable"
-matrix = ["CLI-01"]
-reason = "Asserts npm packaging metadata of the TypeScript package, which the Rust binary does not publish."
+matrix = ["PKG-01"]
+reason = "Checks the npm tarball layout and optionalDependencies; Rust release packaging is covered by its own build, not a JS package manifest."
 
 [[test]]
 file = "port-manager.test.ts"
@@ -704,10 +703,9 @@ reason = "Registry schema, locator, locking and transactions are implemented; by
 
 [[test]]
 file = "rpx.test.ts"
-status = "todo"
-owner = "phase-1"
-matrix = ["CLI-01"]
-reason = "Shared helpers and edge cases; needs mapping to the Rust equivalents before it can be marked ported."
+status = "not-applicable"
+matrix = ["PKG-01"]
+reason = "Asserts the TypeScript package default export (startProxies); the Rust crate is a binary/library with a different API surface."
 
 [[test]]
 file = "service-commands-dependencies.test.ts"
@@ -732,10 +730,13 @@ reason = "Dependency env templates render route portEnv plus RPX_SITE_HOST/RPX_S
 
 [[test]]
 file = "service-identity.test.ts"
-status = "todo"
-owner = "phase-1"
-matrix = ["REG-01"]
-reason = "Registry schema, locator, locking and transactions are implemented; byte-level and concurrency diffing is still missing."
+status = "ported"
+matrix = ["REG-01", "CFG-01"]
+covered_by = [
+  "crates/rpx-core/src/registry.rs::tests::uid_generation_is_valid",
+  "crates/rpx-core/src/config.rs::tests::service_identity_normalizes_hostnames_and_encodes_cwd_markers",
+  "crates/rpx-core/src/registry.rs::tests::conflicts_cover_id_hostname_cwd_key_and_listener",
+]
 
 [[test]]
 file = "service-selector-dependencies.test.ts"

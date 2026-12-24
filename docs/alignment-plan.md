@@ -1,7 +1,7 @@
 # Rust 版 rpx 与 TS 基线系统性对齐方案
 
-> 状态：Phase 0/1 已落地（`tests/parity/` + `just parity-*`）；当前 28 条差分用例
-> 27 条通过、1 条为已登记 DIV-001（`cli-unregister-unknown` 的基线自身 TypeError）；
+> 状态：Phase 0/1 已落地（`tests/parity/` + `just parity-*`）；当前 29 条差分用例
+> 28 条通过、1 条为已登记 DIV-001（`cli-unregister-unknown` 的基线自身 TypeError）；
 > `tests/parity/divergences.json` 共 4 条登记差异。Phase 2 的覆盖项仍在持续补齐。
 > 基线：`/home/yinhf/work/rpx-main-baseline/packages/rpx`（`@vuact/rpx@0.13.0`）
 > Rust 仓库：`/home/yinhf/work/rpx`，分支 `rust`；当前以 `git log -1` 为准

@@ -2032,6 +2032,46 @@ mod tests {
         }));
     }
 
+    fn route_with_host(host: &str) -> GatewayRoute {
+        GatewayRoute {
+            id: None,
+            to: host.to_owned(),
+            path: "/".to_owned(),
+            from: Value::Null,
+            r#static: None,
+            redirect: None,
+            auth: None,
+            clean_urls: false,
+            change_origin: false,
+            path_rewrites: None,
+            load_balancer: None,
+        }
+    }
+
+    #[test]
+    fn gateway_route_selection_prefers_exact_then_deepest_wildcard() {
+        let routes = vec![
+            route_with_host("*.example.com"),
+            route_with_host("*.api.example.com"),
+            route_with_host("api.example.com"),
+        ];
+        assert_eq!(
+            select_gateway_route(&routes, "api.example.com", "/").unwrap().to,
+            "api.example.com"
+        );
+        assert_eq!(
+            select_gateway_route(&routes, "v1.api.example.com", "/").unwrap().to,
+            "*.api.example.com"
+        );
+        assert_eq!(
+            select_gateway_route(&routes, "foo.example.com", "/").unwrap().to,
+            "*.example.com"
+        );
+        assert!(select_gateway_route(&routes, "example.com", "/").is_none());
+        assert!(select_gateway_route(&routes, "evil.com", "/").is_none());
+        assert!(select_gateway_route(&[], "anything.com", "/").is_none());
+    }
+
     #[test]
     fn gateway_tls_resolves_exact_wildcard_routed_and_suffix_hosts() {
         let dir = TempDir::new().expect("tempdir");

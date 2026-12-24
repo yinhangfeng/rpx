@@ -971,6 +971,33 @@ mod tests {
     }
 
     #[test]
+    fn service_identity_normalizes_hostnames_and_encodes_cwd_markers() {
+        assert_eq!(normalize_hostname("Demo.LOCALHOST.").unwrap(), "demo.localhost");
+        assert_eq!(normalize_hostname("my--app.localhost").unwrap(), "my--app.localhost");
+        assert_eq!(normalize_hostname("XN--fsqu00a.localhost").unwrap(), "xn--fsqu00a.localhost");
+        for invalid in ["-demo.localhost", "demo-.localhost", "demo..localhost"] {
+            assert!(
+                normalize_hostname(invalid)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("invalid hostname label"),
+                "{invalid}"
+            );
+        }
+
+        assert_eq!(normalize_cwd_key("/workspace/demo", None), None);
+        assert_eq!(
+            normalize_cwd_key("/workspace/demo", Some(None)).as_deref(),
+            Some("/workspace/demo")
+        );
+        let ambiguous_left = normalize_cwd_key("/workspace::demo", Some(Some("marker"))).unwrap();
+        let ambiguous_right = normalize_cwd_key("/workspace", Some(Some("demo::marker"))).unwrap();
+        assert_ne!(ambiguous_left, ambiguous_right);
+        assert_eq!(ambiguous_left, r#"[16,"/workspace::demo","marker"]"#);
+        assert_eq!(ambiguous_right, r#"[10,"/workspace","demo::marker"]"#);
+    }
+
+    #[test]
     fn conflict_validation_checks_id_hostname_cwd_key_and_listener() {
         let duplicate_id = normalize(&json!({"sites": [
             {"cwd": "./a", "command": "true", "id": "same"},

@@ -231,3 +231,81 @@ http = { method = "GET", url = "http://127.0.0.1:${gateway}/other", headers = { 
 [[case.steps]]
 cli = ["daemon:stop"]
 
+
+[[case]]
+id = "proxy-upload-limit"
+matrix = "PROXY-01"
+title = "a request body over RPX_MAX_REQUEST_BODY_SIZE is rejected with 413"
+description = "The daemon-level limit applies to proxied request bodies and the rejection is byte-identical to the baseline."
+ts_evidence = [
+  "packages/rpx/src/proxy-handler.ts",
+  "packages/rpx/test/upload-limit.test.ts",
+]
+
+[[case.ports]]
+name = "site"
+[[case.ports]]
+name = "upstream"
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{
+  "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": false }, "tailLines": 40 },
+  "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 12000, "checkCwdOnIdle": false, "reapIdleDefinitions": false, "maxAutoStartServices": 3 }
+}
+"""
+
+[[case.files]]
+path = "project/echo.py"
+content = """
+import http.server, socketserver
+PORT = ${upstream}
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def do_POST(self):
+        length = int(self.headers.get("content-length") or 0)
+        body = self.rfile.read(length)
+        self.send_response(200)
+        self.send_header("content-type", "text/plain")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(("127.0.0.1", PORT), H) as server:
+    server.serve_forever()
+"""
+
+[[case.steps]]
+cli = [
+  "daemon:start",
+  "--http-port", "0",
+  "--https-port", "0",
+  "--hostname", "127.0.0.1",
+  "--listen-port-start", "${alloc_start}",
+]
+env = { RPX_MAX_REQUEST_BODY_SIZE = "16" }
+[[case.steps]]
+sleep_ms = 1200
+[[case.steps]]
+name = "start"
+cli = [
+  "start",
+  "--cwd", "${project}",
+  "--id", "echo",
+  "--listen-port", "${site}",
+  "--listen-address", "127.0.0.1",
+  "--listen-protocol", "http",
+  "--upstream-port", "${upstream}",
+  "--", "python3", "echo.py", "${upstream}",
+]
+[[case.steps]]
+name = "under"
+http = { method = "POST", url = "http://127.0.0.1:${site}/upload", body = "0123456789", headers = { "Content-Type" = "text/plain" } }
+[[case.steps]]
+name = "over"
+http = { method = "POST", url = "http://127.0.0.1:${site}/upload", body = "012345678901234567890123456789", headers = { "Content-Type" = "text/plain" } }
+[[case.steps]]
+cli = ["daemon:stop"]

@@ -39,7 +39,7 @@ Rust 实现不会向旧版共享 JSON 写入未知字段；新增状态使用单
 - **管理台安全**：管理台仪表盘、站点面板与 `/trust` 页对 uid/host/url/状态等插值做 HTML 转义，内联脚本值额外做 JS 字符串转义；`Host` 放行集由显式 `management.host`（含 `localhost` 别名）、回环名/地址、本机接口 IP 与 `allowHosts` 组成；`allowHosts` 仅用于 Host 守卫，不再发布到 `dashboard.json` 的 URL 列表。
 - **Host 匹配**：回环/通配形态（`127.0.0.x`、`0.0.0.0`、`::`、`[::]`、`::1`、`[::1]`、`*.localhost`）按规范解析；其余按严格 IP 解析与主机名比较，有意不采用 TS 的 `127.` 字符串前缀匹配，避免 `127.evil.com` 被误判为本机回环。
 - **上游超时**：`RPX_UPSTREAM_TIMEOUT` 以**秒**为单位解析并作为请求超时；未设置、`0`、负数或非法值表示禁用超时（与旧版秒制及 `<= 0` 语义一致）。连接超时与响应体空闲超时分别由 `RPX_TLS_HANDSHAKE_TIMEOUT`/`RPX_RESPONSE_BODY_TIMEOUT`（毫秒）控制。
-- **响应体**：不再对上游响应施加 100MB 截断上限，响应体流式透传（仅有每帧空闲超时），对非 HEAD/204/304 响应统一去掉 `content-length` 并以 chunked 输出（含 HTTP/1.0 上游，与基线的 `Response` 流一致）；请求体仍受 `RPX_MAX_REQUEST_BODY_SIZE` 限制。
+- **响应体**：不再对上游响应施加 100MB 截断上限，响应体流式透传（仅有每帧空闲超时）。普通上游响应去掉 `content-length` 并以 chunked 输出；HTTP/1.0 上游在 `content-length` 可缓冲且首帧已就绪时保留 `content-length`，imgx 变换与压缩产生的已缓冲响应同样保留 `content-length`，与基线 Bun `Response` 的分帧一致。请求体仍受 `RPX_MAX_REQUEST_BODY_SIZE` 限制。
 - **上游连接池**：使用 `hyper-util` legacy client 的连接池复用 keep-alive 上游连接（30s idle、每 host 256 个 idle），不再每个请求手写 TCP/TLS handshake；请求级超时、`RPX_MAX_UPSTREAM_CONNS` 准入与 503 `retry-after: 1` 语义保持不变。
 - **Dashboard QR**：`qrcode` crate 负责字节模式编码与纠错，mask 选择按 `qrcode-terminal` 的 `QRUtil.getLostPoint`（含 test-mode 格式信息清零）复算；`rpx dashboard` 的终端 QR 与基线逐字节一致。
 - **WebSocket**：透传隧道无固定总时长/空闲硬超时；出站过滤只保留必需的升级头（`Upgrade`、`Connection`、`Sec-WebSocket-*`），并剥离其他 hop-by-hop 头（含 `proxy-connection`）。与 TS 的“终结式 WebSocket 客户端”不同，Rust 保持原始握手透明隧道。
