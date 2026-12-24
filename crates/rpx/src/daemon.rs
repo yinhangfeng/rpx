@@ -617,18 +617,11 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
         match TcpListener::bind((hostname.as_str(), shared_http_port)).await {
             Ok(listener) => {
                 let ctx_clone = Arc::clone(&ctx);
-                let mode = if shared_https_port > 0 {
-                    RouteMode::RedirectHttps { port: shared_https_port }
-                } else {
-                    RouteMode::SharedHost
-                };
+                let mode = RouteMode::RedirectHttps;
                 tokio::spawn(async move {
                     let _ = serve_http(listener, ctx_clone, mode).await;
                 });
                 shared_ports.push(shared_http_port);
-                if shared_gateway_port.is_none() || shared_gateway_port == Some(None) {
-                    shared_gateway_port = Some(Some(shared_http_port));
-                }
                 runtime.log(format!("shared HTTP gateway listening on {hostname}:{shared_http_port}"));
             }
             Err(error) => runtime.log(format!(

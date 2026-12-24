@@ -331,7 +331,7 @@ fn daemon_lifecycle_dashboard_proxy_logs_ps_and_restart() {
 
     let old_pid = state["pid"].as_u64().expect("pid");
     let old_instance = state["instanceId"].as_str().expect("instance").to_owned();
-    let restarted_daemon = env.run_ok(&["daemon:restart", "--hostname", "127.0.0.1"]);
+    let restarted_daemon = env.run_ok(&["daemon:restart"]);
     assert!(String::from_utf8_lossy(&restarted_daemon.stdout).contains("restarted"));
     let new_state: Value = serde_json::from_str(
         &std::fs::read_to_string(env.rpx_dir().join("daemon.state.json")).expect("state"),
@@ -1317,7 +1317,7 @@ fn dashboard_explicit_localhost_host_stays_localhost_in_publication() {
 }
 
 #[test]
-fn shared_gateway_routes_by_hostname() {
+fn shared_http_redirects_to_https_like_the_baseline() {
     let env = TempEnv::new();
     let dashboard_port = free_port();
     write_machine_config(&env, dashboard_port);
@@ -1381,21 +1381,17 @@ fn shared_gateway_routes_by_hostname() {
     let _cleanup = DaemonCleanup { env: &env };
     assert!(wait_port(shared_http, Duration::from_secs(5)));
 
-    let alpha = http_request(
-        shared_http,
-        "GET / HTTP/1.1\r\nHost: alpha.test\r\nConnection: close\r\n\r\n",
-    );
-    assert_eq!(alpha.status, 200);
-    assert!(alpha.text().contains("alpha-upstream"));
-    let beta =
-        http_request(shared_http, "GET / HTTP/1.1\r\nHost: beta.test\r\nConnection: close\r\n\r\n");
-    assert_eq!(beta.status, 200);
-    assert!(beta.text().contains("beta-upstream"));
-    let missing = http_request(
-        shared_http,
-        "GET / HTTP/1.1\r\nHost: missing.test\r\nConnection: close\r\n\r\n",
-    );
-    assert_eq!(missing.status, 404);
+    // The baseline daemon's shared HTTP listener is redirect-only; hostname
+    // routing happens on the HTTPS listener. The redirect drops any custom
+    // https port because `handleHttpRedirect` builds `https://${host}`.
+    for host in ["alpha.test", "beta.test", "missing.test"] {
+        let response = http_request(
+            shared_http,
+            &format!("GET /path?q=1 HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+        );
+        assert_eq!(response.status, 301, "{host}");
+        assert_eq!(response.header("location"), Some(format!("https://{host}/path?q=1").as_str()));
+    }
 }
 
 #[test]

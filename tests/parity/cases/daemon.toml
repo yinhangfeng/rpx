@@ -111,3 +111,45 @@ cli = [
 
 [[case.steps]]
 cli = ["daemon:stop"]
+
+
+[[case]]
+id = "daemon-http-redirects-to-https"
+matrix = "DAEMON-02"
+title = "the shared HTTP listener is redirect-only"
+description = "With a shared HTTP port and HTTPS disabled, the daemon must answer 301 to `https://<host><path><query>` (no port suffix) for every Host instead of proxying."
+ts_evidence = [
+  "packages/rpx/src/daemon.ts:587",
+  "packages/rpx/src/daemon.ts:2029",
+]
+
+[[case.ports]]
+name = "gateway"
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{
+  "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": false }, "tailLines": 40 },
+  "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 12000, "checkCwdOnIdle": false, "reapIdleDefinitions": false, "maxAutoStartServices": 3 }
+}
+"""
+
+[[case.steps]]
+cli = [
+  "daemon:start",
+  "--http-port", "${gateway}",
+  "--https-port", "0",
+  "--hostname", "127.0.0.1",
+  "--listen-port-start", "${alloc_start}",
+]
+[[case.steps]]
+sleep_ms = 1200
+[[case.steps]]
+name = "host-route"
+http = { method = "GET", url = "http://127.0.0.1:${gateway}/a/b?x=1", headers = { Host = "app.test" } }
+[[case.steps]]
+name = "missing-host"
+http = { method = "GET", url = "http://127.0.0.1:${gateway}/", headers = { Host = "missing.test" } }
+[[case.steps]]
+cli = ["daemon:stop"]

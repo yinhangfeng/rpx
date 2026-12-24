@@ -32,10 +32,11 @@ http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
 image.workspace = true
-md-5.workspace = true
 qrcode.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+if-addrs.workspace = true
+htpasswd-verify.workspace = true
 rcgen.workspace = true
 rpx-core = { path = "../rpx-core", version = "0.14.0-alpha.2" }
 rpx-storage = { path = "../rpx-storage", version = "0.14.0-alpha.2" }
@@ -47,7 +48,6 @@ semver.workspace = true
 serde_yaml.workspace = true
 sha2.workspace = true
 socket2.workspace = true
-sha1.workspace = true
 time.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
@@ -58,3 +58,4 @@ x509-parser.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+sha1.workspace = true

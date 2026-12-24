@@ -1543,7 +1543,7 @@ async fn proxy_gateway_upstream(
     {
         response
     } else {
-        crate::http_util::streamed_response_body(response)
+        crate::http_util::framed_response_body(response).await
     };
     crate::upstream_admission::hold_slot(response, slot)
 }

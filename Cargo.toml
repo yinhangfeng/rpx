@@ -38,6 +38,8 @@ image = { version = "0.25", default-features = false, features = [
   "avif",
 ] }
 hyper = { version = "1", features = ["server", "client", "http1", "http2"] }
+if-addrs = "0.13"
+htpasswd-verify = "0.3"
 hyper-util = { version = "0.1", features = [
   "tokio",
   "server",
@@ -46,8 +48,6 @@ hyper-util = { version = "0.1", features = [
   "http1",
   "http2",
 ] }
-mime_guess = "2"
-md-5 = "0.10"
 qrcode = { version = "0.14", default-features = false }
 rcgen = { version = "0.13", default-features = false, features = [
   "crypto",

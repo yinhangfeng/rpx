@@ -51,7 +51,7 @@ impl DnsServer {
                     break;
                 };
                 let query = &buffer[..len];
-                let Some((id, name, qtype, question_end)) = parse_query(query) else {
+                let Some((id, name, qtype, qclass)) = parse_query(query) else {
                     continue;
                 };
                 let name = name.to_ascii_lowercase();
@@ -61,9 +61,9 @@ impl DnsServer {
                     .any(|domain| name == *domain || name.ends_with(&format!(".{domain}")));
                 drop(configured);
                 let response = if should_handle && (qtype == 1 || qtype == 28) {
-                    build_answer(id, query, question_end, &name, qtype)
+                    build_answer(id, &name, qtype, qclass)
                 } else {
-                    build_nxdomain(id, query, question_end)
+                    build_nxdomain(id, &name, qtype, qclass)
                 };
                 if verbose {
                     crate::daemon_error!(
@@ -104,7 +104,7 @@ impl Drop for DnsServer {
     }
 }
 
-fn parse_query(packet: &[u8]) -> Option<(u16, String, u16, usize)> {
+fn parse_query(packet: &[u8]) -> Option<(u16, String, u16, u16)> {
     if packet.len() < 12 {
         return None;
     }
@@ -118,7 +118,8 @@ fn parse_query(packet: &[u8]) -> Option<(u16, String, u16, usize)> {
         return None;
     }
     let qtype = u16::from_be_bytes([packet[offset], packet[offset + 1]]);
-    Some((id, name, qtype, offset + 4))
+    let qclass = u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]);
+    Some((id, name, qtype, qclass))
 }
 
 fn parse_name(packet: &[u8], offset: usize, depth: usize) -> Option<(String, usize)> {
@@ -179,10 +180,11 @@ fn header(id: u16, flags: u16, answers: u16) -> Vec<u8> {
     out
 }
 
-fn build_answer(id: u16, query: &[u8], question_end: usize, name: &str, qtype: u16) -> Vec<u8> {
+fn build_answer(id: u16, name: &str, qtype: u16, qclass: u16) -> Vec<u8> {
     let mut out = header(id, 0x8180, 1);
-    // Echo the original question bytes verbatim (name + type + class).
-    out.extend_from_slice(&query[12..question_end]);
+    out.extend_from_slice(&encode_name(name));
+    out.extend_from_slice(&qtype.to_be_bytes());
+    out.extend_from_slice(&qclass.to_be_bytes());
     out.extend_from_slice(&encode_name(name));
     out.extend_from_slice(&qtype.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes());
@@ -196,14 +198,16 @@ fn build_answer(id: u16, query: &[u8], question_end: usize, name: &str, qtype: u
             out.extend_from_slice(&16u16.to_be_bytes());
             out.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
         }
-        _ => return build_nxdomain(id, query, question_end),
+        _ => return build_nxdomain(id, name, qtype, qclass),
     }
     out
 }
 
-fn build_nxdomain(id: u16, query: &[u8], question_end: usize) -> Vec<u8> {
+fn build_nxdomain(id: u16, name: &str, qtype: u16, qclass: u16) -> Vec<u8> {
     let mut out = header(id, 0x8183, 0);
-    out.extend_from_slice(&query[12..question_end]);
+    out.extend_from_slice(&encode_name(name));
+    out.extend_from_slice(&qtype.to_be_bytes());
+    out.extend_from_slice(&qclass.to_be_bytes());
     out
 }
 

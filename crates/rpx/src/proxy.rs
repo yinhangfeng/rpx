@@ -73,10 +73,7 @@ pub(crate) enum RouteMode {
     /// Shared gateway selected by Host/SNI.
     SharedHost,
     /// Shared HTTP listener redirecting to HTTPS.
-    RedirectHttps {
-        /// HTTPS gateway port.
-        port: u16,
-    },
+    RedirectHttps,
     /// Dedicated listener bound for a specific service uid.
     Dedicated {
         /// Service uid.
@@ -222,15 +219,14 @@ async fn handle_request(
     is_https: bool,
 ) -> Result<Response<RespBody>> {
     let ctx = &ctx;
-    if let RouteMode::RedirectHttps { port } = &mode {
+    if matches!(&mode, RouteMode::RedirectHttps) {
         let host = request_host(&request);
         let hostname = host.split(':').next().unwrap_or(&host);
-        let port_suffix = if *port == 443 { String::new() } else { format!(":{port}") };
         let path = request.uri().path();
         let query = request.uri().query().map(|query| format!("?{query}")).unwrap_or_default();
-        let location = format!("https://{hostname}{port_suffix}{path}{query}");
+        let location = format!("https://{hostname}{path}{query}");
         let mut response = Response::new(full_body(Bytes::new()));
-        *response.status_mut() = StatusCode::PERMANENT_REDIRECT;
+        *response.status_mut() = StatusCode::MOVED_PERMANENTLY;
         response.headers_mut().insert(
             http::header::LOCATION,
             HeaderValue::from_str(&location).context("redirect location")?,
@@ -240,7 +236,7 @@ async fn handle_request(
     let records = ctx.runtime.records()?;
     let record = match &mode {
         RouteMode::Dedicated { uid } => records.iter().find(|record| record.uid == *uid),
-        RouteMode::SharedHost | RouteMode::RedirectHttps { .. } => {
+        RouteMode::SharedHost | RouteMode::RedirectHttps => {
             let host = request_host(&request);
             select_host_record(&records, &host, request.uri().path())
         }
@@ -697,7 +693,7 @@ async fn proxy_http(
 
     pool_guard.success();
     let (parts, incoming) = response.into_parts();
-    let mut response_builder = Response::builder().status(parts.status);
+    let mut response_builder = Response::builder().status(parts.status).version(parts.version);
     if let Some(response_headers) = response_builder.headers_mut() {
         for (name, value) in &parts.headers {
             if !is_hop_by_hop(name) {
@@ -730,7 +726,7 @@ async fn proxy_http(
     {
         response
     } else {
-        crate::http_util::streamed_response_body(response)
+        crate::http_util::framed_response_body(response).await
     };
     Ok(crate::upstream_admission::hold_slot(response, slot))
 }

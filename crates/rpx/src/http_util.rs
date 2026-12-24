@@ -17,14 +17,13 @@ use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Uri};
-use http_body::Frame;
+use http_body::{Body as _, Frame};
 use http_body_util::{BodyExt as _, Full, StreamBody, combinators::BoxBody};
 use hyper::body::Incoming;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rpx_core::registry::AuthConfig;
-use sha1::Digest as _;
 use std::io::Write;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -603,8 +602,6 @@ pub(crate) fn check_basic_auth(
     constant_time_eq(stored.as_bytes(), password.as_bytes())
 }
 
-const ITOA64: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-
 /// Verify a plaintext password against one htpasswd hash field: bcrypt,
 /// Apache apr1 MD5, `{SHA}` SHA-1, or plaintext.
 fn verify_htpasswd_hash(password: &str, hash: &str) -> bool {
@@ -622,88 +619,21 @@ fn verify_htpasswd_hash(password: &str, hash: &str) -> bool {
         let mut parts = hash.split('$');
         let _ = parts.next();
         let _ = parts.next();
-        let salt = parts.next().unwrap_or("");
-        return constant_time_eq(apr1_crypt(password, salt).as_bytes(), hash.as_bytes());
+        let Some(salt) = parts.next() else {
+            return false;
+        };
+        if parts.next().is_none() {
+            return false;
+        }
+        let encoded = htpasswd_verify::md5::md5_apr1_encode(password, salt);
+        let expected = htpasswd_verify::md5::format_hash(&encoded, salt);
+        return constant_time_eq(expected.as_bytes(), hash.as_bytes());
     }
-    if let Some(sha) = hash.strip_prefix("{SHA}") {
-        let digest = sha1::Sha1::digest(password.as_bytes());
-        let expected = base64::engine::general_purpose::STANDARD.encode(digest);
-        return constant_time_eq(expected.as_bytes(), sha.as_bytes());
+    if hash.starts_with("{SHA}") {
+        let entry = format!("user:{hash}");
+        return htpasswd_verify::Htpasswd::from(entry.as_str()).check("user", password);
     }
     constant_time_eq(password.as_bytes(), hash.as_bytes())
-}
-
-/// Apache apr1 (`$apr1$`) MD5 crypt, the format `openssl passwd -apr1` emits.
-fn apr1_crypt(password: &str, salt: &str) -> String {
-    let md5 = |data: &[u8]| -> [u8; 16] {
-        use md5::Digest as _;
-        md5::Md5::digest(data).into()
-    };
-    let pw = password.as_bytes();
-    let salt = salt.as_bytes();
-    let mut initial = Vec::with_capacity(pw.len() * 2 + salt.len());
-    initial.extend_from_slice(pw);
-    initial.extend_from_slice(b"$apr1$");
-    initial.extend_from_slice(salt);
-    let first = {
-        let mut data = Vec::with_capacity(pw.len() * 2 + salt.len());
-        data.extend_from_slice(pw);
-        data.extend_from_slice(salt);
-        data.extend_from_slice(pw);
-        md5(&data)
-    };
-    let mut remaining = pw.len();
-    while remaining > 0 {
-        initial.extend_from_slice(&first[..remaining.min(16)]);
-        remaining = remaining.saturating_sub(16);
-    }
-    let mut bits = pw.len();
-    while bits > 0 {
-        if bits & 1 == 1 {
-            initial.push(0);
-        } else {
-            initial.push(pw[0]);
-        }
-        bits >>= 1;
-    }
-    let mut digest = md5(&initial);
-    for round in 0..1000 {
-        let mut data = Vec::new();
-        if round & 1 == 1 {
-            data.extend_from_slice(pw);
-        } else {
-            data.extend_from_slice(&digest);
-        }
-        if round % 3 != 0 {
-            data.extend_from_slice(salt);
-        }
-        if round % 7 != 0 {
-            data.extend_from_slice(pw);
-        }
-        if round & 1 == 1 {
-            data.extend_from_slice(&digest);
-        } else {
-            data.extend_from_slice(pw);
-        }
-        digest = md5(&data);
-    }
-    let to64 = |mut value: u32, count: usize| {
-        let mut out = String::new();
-        for _ in 0..count {
-            out.push(ITOA64[(value & 0x3F) as usize] as char);
-            value >>= 6;
-        }
-        out
-    };
-    let p = digest;
-    let mut encoded = String::new();
-    encoded.push_str(&to64((u32::from(p[0]) << 16) | (u32::from(p[6]) << 8) | u32::from(p[12]), 4));
-    encoded.push_str(&to64((u32::from(p[1]) << 16) | (u32::from(p[7]) << 8) | u32::from(p[13]), 4));
-    encoded.push_str(&to64((u32::from(p[2]) << 16) | (u32::from(p[8]) << 8) | u32::from(p[14]), 4));
-    encoded.push_str(&to64((u32::from(p[3]) << 16) | (u32::from(p[9]) << 8) | u32::from(p[15]), 4));
-    encoded.push_str(&to64((u32::from(p[4]) << 16) | (u32::from(p[10]) << 8) | u32::from(p[5]), 4));
-    encoded.push_str(&to64(u32::from(p[11]), 2));
-    format!("$apr1${}${encoded}", String::from_utf8_lossy(salt))
 }
 
 /// Collect upstream origins from a `from` value: a plain string, or an array
@@ -1104,6 +1034,79 @@ where
 /// with `transfer-encoding: chunked`, like the baseline's streamed proxy
 /// `Response`. Bodyless statuses and HEAD are handled by the caller.
 #[must_use]
+/// Match the baseline's response framing. Bun hands an HTTP/1.0 body with a
+/// complete `content-length` back as one byte buffer, so it emits a
+/// `content-length` response; streaming it here would add a chunked frame the
+/// baseline never sends. Larger and HTTP/1.1 bodies stay streamed.
+pub(crate) async fn framed_response_body(response: Response<RespBody>) -> Response<RespBody> {
+    const MAX_BUFFERED: u64 = 8 * 1024 * 1024;
+    let (parts, mut body) = response.into_parts();
+    let content_length = parts
+        .headers
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    // imgx transforms and compression produce one buffered body; the baseline
+    // hands those bytes to `Response`, so the client sees `content-length`
+    // instead of a chunked frame. Plain upstream bodies stay streamed even
+    // when hyper knows their length.
+    let buffered_transform = parts.headers.contains_key("x-rpx-imgx")
+        || parts.headers.contains_key(http::header::CONTENT_ENCODING);
+    if buffered_transform
+        && content_length.is_some_and(|length| length <= MAX_BUFFERED)
+        && body.size_hint().exact() == content_length
+    {
+        return Response::from_parts(parts, body);
+    }
+    if parts.version == http::Version::HTTP_10
+        && content_length.is_some_and(|length| length <= MAX_BUFFERED)
+    {
+        // Mirror the baseline's buffered fast path: when the upstream body is
+        // already readable together with the headers, Bun hands the bytes to
+        // `Response` directly and the client sees `content-length`. Polling once
+        // distinguishes that from a body that still has to arrive, which the
+        // baseline streams (and therefore frames as chunked).
+        let first = {
+            let waker = std::task::Waker::noop();
+            let mut cx = TaskContext::from_waker(waker);
+            Pin::new(&mut body).poll_frame(&mut cx)
+        };
+        match first {
+            Poll::Ready(Some(Ok(frame))) => {
+                let mut bytes = Vec::new();
+                if let Some(data) = frame.data_ref() {
+                    bytes.extend_from_slice(data);
+                }
+                match body.collect().await {
+                    Ok(collected) => bytes.extend_from_slice(&collected.to_bytes()),
+                    Err(_) => return bad_gateway_body(),
+                }
+                return Response::from_parts(
+                    parts,
+                    Full::new(Bytes::from(bytes)).map_err(|never| match never {}).boxed(),
+                );
+            }
+            Poll::Ready(Some(Err(_))) => return bad_gateway_body(),
+            Poll::Ready(None) => {
+                return Response::from_parts(
+                    parts,
+                    Full::new(Bytes::new()).map_err(|never| match never {}).boxed(),
+                );
+            }
+            Poll::Pending => {}
+        }
+    }
+    streamed_response_body(Response::from_parts(parts, body))
+}
+
+fn bad_gateway_body() -> Response<RespBody> {
+    let mut response = Response::new(
+        Full::new(Bytes::from_static(b"Bad Gateway\n")).map_err(|never| match never {}).boxed(),
+    );
+    *response.status_mut() = StatusCode::BAD_GATEWAY;
+    response
+}
+
 pub(crate) fn streamed_response_body(response: Response<RespBody>) -> Response<RespBody> {
     let (mut parts, body) = response.into_parts();
     parts.headers.remove(http::header::CONTENT_LENGTH);
@@ -1448,6 +1451,7 @@ mod tests {
     use http::HeaderName;
     use rpx_core::registry::AuthConfig;
     use serde_json::json;
+    use sha1::Digest as _;
     use tempfile::TempDir;
 
     fn auth_headers(value: &str) -> HeaderMap {

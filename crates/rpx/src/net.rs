@@ -64,38 +64,26 @@ fn is_virtual_interface(name: &str) -> bool {
 
 /// Enumerate non-loopback IPv4 addresses of physical-looking interfaces.
 ///
-/// `/sys`-based enumeration is intentionally avoided; on Linux `ip -4 -o addr`
-/// provides interface names and addresses in one line, with a UDP-route
-/// fallback everywhere else.
+/// `if-addrs` provides the platform interface table on Linux, macOS and
+/// Windows; virtual bridge/container interfaces are filtered by name so the
+/// automatic LAN address matches what a browser on the host would use.
 #[must_use]
 pub(crate) fn local_machine_ips() -> Vec<String> {
     let mut ips = Vec::new();
-    if let Ok(output) = std::process::Command::new("ip")
-        .args(["-4", "-o", "addr", "show", "scope", "global"])
-        .output()
-        && output.status.success()
-    {
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            let Some((index_part, rest)) = line.split_once(':') else {
-                continue;
-            };
-            let _ = index_part;
-            let name = rest.split_whitespace().next().unwrap_or("");
-            if name.is_empty() || is_virtual_interface(name) {
+    if let Ok(interfaces) = if_addrs::get_if_addrs() {
+        for interface in interfaces {
+            if is_virtual_interface(&interface.name) {
                 continue;
             }
-            let mut tokens = rest.split_whitespace();
-            while let Some(token) = tokens.next() {
-                if token == "inet" {
-                    if let Some(address) = tokens.next()
-                        && let Some(ip) = address.split('/').next()
-                        && ip.parse::<std::net::Ipv4Addr>().is_ok()
-                        && !ips.iter().any(|existing| existing == ip)
-                    {
-                        ips.push(ip.to_owned());
-                    }
-                    break;
-                }
+            let if_addrs::IfAddr::V4(address) = interface.addr else {
+                continue;
+            };
+            if address.ip.is_loopback() {
+                continue;
+            }
+            let ip = address.ip.to_string();
+            if !ips.contains(&ip) {
+                ips.push(ip);
             }
         }
     }

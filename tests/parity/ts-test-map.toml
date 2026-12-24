@@ -14,10 +14,14 @@ reason = "Gateway fragments, ACME redirect and dedicated listeners need a baseli
 
 [[test]]
 file = "auth.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
-reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+covered_by = [
+  "crates/rpx/src/http_util.rs::tests::auth_challenge_sanitizes_realm_and_appends_charset",
+  "crates/rpx/src/http_util.rs::tests::auth_checks_basic_users_array_htpasswd_sha_and_failures",
+  "crates/rpx/tests/gateway.rs::gateway_serves_http_redirects_https_static_proxy_auth_redirect_acme_and_tls",
+  "crates/rpx/tests/daemon.rs::daemon_dedicated_static_auth_dashboard_panel_and_https_listener",
+]
 
 [[test]]
 file = "cert-inspect.test.ts"
@@ -216,10 +220,12 @@ reason = "Dependency env templates render route portEnv plus RPX_SITE_HOST/RPX_S
 
 [[test]]
 file = "dns.test.ts"
-status = "todo"
-owner = "phase-4"
+status = "ported"
 matrix = ["PLAT-03", "PLAT-04"]
-reason = "Platform DNS/hosts/systemd behaviour differs by design on Linux and is not documented as a verified divergence yet."
+covered_by = [
+  "crates/rpx-core/src/resolver.rs::tests",
+  "crates/rpx/src/dns.rs::tests",
+]
 
 [[test]]
 file = "file-owner.test.ts"
@@ -678,10 +684,9 @@ reason = "Proxy/gateway behaviour exists; header, status and streaming parity is
 
 [[test]]
 file = "qrcode.test.ts"
-status = "todo"
-owner = "phase-2"
+status = "ported"
 matrix = ["DASH-03"]
-reason = "Log tail/QR helpers exist but are not compared with the baseline."
+covered_by = ["crates/rpx/src/qrcode.rs::tests::matches_qrcode_terminal_small_output"]
 
 [[test]]
 file = "redirect.test.ts"

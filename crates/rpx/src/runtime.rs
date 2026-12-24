@@ -1227,10 +1227,17 @@ impl Runtime {
     }
 
     /// Stop every running service.
-    pub(crate) async fn stop_all(&self) {
+    pub(crate) async fn stop_all(self: &Arc<Self>) {
         let uids: Vec<String> = self.services.lock().await.keys().cloned().collect();
+        let mut tasks = Vec::with_capacity(uids.len());
         for uid in uids {
-            let _ = self.stop_service(&uid).await;
+            let runtime = Arc::clone(self);
+            tasks.push(tokio::spawn(async move {
+                let _ = runtime.stop_service(&uid).await;
+            }));
+        }
+        for task in tasks {
+            let _ = task.await;
         }
     }
 

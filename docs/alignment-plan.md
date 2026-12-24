@@ -1,10 +1,10 @@
 # Rust 版 rpx 与 TS 基线系统性对齐方案
 
-> 状态：Phase 0 已落地（`tests/parity/` + `just parity-*`）；Phase 1 第一轮已落地
-> （RUNTIME-01/02/07、CLI-01/02、DAEMON-01、REG-01、DASH-02/04/06 差分全绿，1 条已登记
-> 差异 DIV-001），Phase 2 起待执行。
+> 状态：Phase 0/1 已落地（`tests/parity/` + `just parity-*`）；当前 28 条差分用例
+> 27 条通过、1 条为已登记 DIV-001（`cli-unregister-unknown` 的基线自身 TypeError）；
+> `tests/parity/divergences.json` 共 4 条登记差异。Phase 2 的覆盖项仍在持续补齐。
 > 基线：`/home/yinhf/work/rpx-main-baseline/packages/rpx`（`@vuact/rpx@0.13.0`）
-> Rust 仓库：`/home/yinhf/work/rpx`，分支 `rust`，当前 HEAD `6847510`，保留上一轮未提交改动
+> Rust 仓库：`/home/yinhf/work/rpx`，分支 `rust`；当前以 `git log -1` 为准
 > 原则：先建立可重复的 TS 差分基线，再修行为；本文不修改生产代码，不 commit/push/publish
 
 ---

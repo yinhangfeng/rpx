@@ -396,14 +396,6 @@ struct DaemonStopArgs {
 struct DaemonRestartArgs {
     #[command(flatten)]
     common: DaemonCommonArgs,
-    #[arg(long = "https-port")]
-    https_port: Option<u16>,
-    #[arg(long = "http-port")]
-    http_port: Option<u16>,
-    #[arg(long)]
-    hostname: Option<String>,
-    #[arg(long = "listen-port-start")]
-    listen_port_start: Option<u16>,
 }
 
 #[derive(Debug, Args)]
@@ -1723,7 +1715,7 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&json!(rows))?);
         } else {
             for record in &output_records {
-                print_record_summary(record, verb == "start", false);
+                print_record_summary(record, verb == "start", false, true);
             }
         }
         return Ok(());
@@ -1816,7 +1808,7 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
                 .render();
                 println!("{}", serde_json::to_string_pretty(&row)?);
             } else {
-                print_record_summary(&updated, true, false);
+                print_record_summary(&updated, true, false, false);
             }
         }
         return Ok(());
@@ -2056,12 +2048,17 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
         if !changed.is_empty() {
             println!("changed fields: {}", changed.join(", "));
         }
-        print_record_summary(&output_record, verb == "start", args.skip_spawn);
+        print_record_summary(&output_record, verb == "start", args.skip_spawn, true);
     }
     Ok(())
 }
 
-fn print_record_summary(record: &PersistentServiceRecord, started: bool, skip_spawn: bool) {
+fn print_record_summary(
+    record: &PersistentServiceRecord,
+    started: bool,
+    skip_spawn: bool,
+    show_target: bool,
+) {
     let uid = record.uid.get(..8).unwrap_or(&record.uid);
     let target = record.to.as_deref().map_or_else(
         || match &record.listen {
@@ -2087,7 +2084,7 @@ fn print_record_summary(record: &PersistentServiceRecord, started: bool, skip_sp
     );
     let state = if started { "started" } else { "registered" };
     let id = record.id.as_deref().map(|id| format!(" ({id})")).unwrap_or_default();
-    let target = if skip_spawn { String::new() } else { format!(" {target}") };
+    let target = if skip_spawn || !show_target { String::new() } else { format!(" {target}") };
     let skipped = if skip_spawn { " (daemon spawn skipped)" } else { "" };
     println!("{state} {uid}{id}{target}{skipped}");
 }
@@ -3239,18 +3236,6 @@ fn run_daemon_restart(args: &DaemonRestartArgs) -> Result<()> {
         paths_for(args.common.rpx_dir.as_ref(), args.common.registry_dir.as_ref());
     let _ = block_on(stop_daemon(&rpx_dir, 5000, true))?;
     let mut extra = Vec::new();
-    if let Some(host) = &args.hostname {
-        extra.extend(["--hostname".to_owned(), host.clone()]);
-    }
-    if let Some(port) = args.http_port {
-        extra.extend(["--http-port".to_owned(), port.to_string()]);
-    }
-    if let Some(port) = args.https_port {
-        extra.extend(["--https-port".to_owned(), port.to_string()]);
-    }
-    if let Some(port) = args.listen_port_start {
-        extra.extend(["--listen-port-start".to_owned(), port.to_string()]);
-    }
     if args.common.verbose {
         extra.push("--verbose".to_owned());
     }

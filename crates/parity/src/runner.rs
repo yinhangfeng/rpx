@@ -721,14 +721,14 @@ fn http_request(
     // keep-alive upstream may hold the socket open after a complete body, so
     // waiting for EOF would false-timeout on a valid response.
     let mut raw = Vec::new();
-    let mut expected: Option<usize> = None;
+    let mut mode: Option<ReadMode> = None;
     loop {
         let mut chunk = [0u8; 8192];
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(count) => {
                 raw.extend_from_slice(&chunk[..count]);
-                if expected.is_none()
+                if mode.is_none()
                     && let Some(head_end) = raw.windows(4).position(|window| window == b"\r\n\r\n")
                 {
                     let head = String::from_utf8_lossy(&raw[..head_end]);
@@ -739,31 +739,20 @@ fn http_request(
                             .flatten()
                     });
                     if let Some(length) = declared {
-                        expected = Some(head_end + 4 + length);
+                        mode = Some(ReadMode::Length(head_end + 4 + length));
                     } else if head.lines().any(|line| {
                         line.split_once(':').is_some_and(|(name, value)| {
                             name.eq_ignore_ascii_case("transfer-encoding")
                                 && value.trim().eq_ignore_ascii_case("chunked")
                         })
                     }) {
-                        // Keep-alive chunked response: the zero-length chunk is
-                        // the terminator; waiting for EOF would false-timeout.
-                        expected = Some(head_end + 4);
+                        mode = Some(ReadMode::Chunked);
                     }
                 }
-                if let Some(total) = expected {
-                    if total
-                        == raw
-                            .windows(4)
-                            .position(|w| w == b"\r\n\r\n")
-                            .map_or(0, |head_end| head_end + 4)
-                        && raw.ends_with(b"0\r\n\r\n")
-                    {
-                        break;
-                    }
-                    if raw.len() >= total && !raw.ends_with(b"0\r\n\r\n") {
-                        break;
-                    }
+                match mode {
+                    Some(ReadMode::Length(total)) if raw.len() >= total => break,
+                    Some(ReadMode::Chunked) if raw.ends_with(b"0\r\n\r\n") => break,
+                    _ => {}
                 }
             }
             Err(error) => return Err(error).context("read response"),
@@ -785,6 +774,11 @@ fn connection_reason(error: &anyhow::Error) -> &'static str {
         }
     }
     "unknown"
+}
+
+enum ReadMode {
+    Length(usize),
+    Chunked,
 }
 
 fn parse_response(raw: &[u8]) -> Result<HttpResponse> {
