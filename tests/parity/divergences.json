@@ -1,33 +1,6 @@
 {
   "divergences": [
     {
-      "id": "DIV-001",
-      "matrix": "REG-01",
-      "case": "cli-unregister-unknown",
-      "title": "unregistering an unknown selector reproduces a baseline crash message",
-      "reason": "The baseline throws a TypeError while rendering the failure row for an unknown selector (`undefined is not an object (evaluating 'service.uid')`), so the only way to match it byte for byte would be to print a JavaScript engine message from Rust. Rust reports `no service matches selector \"<token>\"` instead: same exit code, same envelope, actionable text. Recorded as a deliberate divergence until the baseline is fixed upstream.",
-      "owner": "phase-1",
-      "test": "crates/parity/cases/cli.toml::cli-unregister-unknown"
-    },
-    {
-      "id": "DIV-002",
-      "matrix": "DASH-01",
-      "case": "dashboard-global-service-running",
-      "title": "`sleepingSinceAt` is dropped from the *disk* record on a CLI wake in Rust only",
-      "reason": "The baseline clears `sleepingSinceAt` when the *daemon* publishes a running service (`daemon.ts:1541`, `updatePersistentRuntime`) but not when the service is woken through `rpx start`, so the persisted record keeps the field; Rust clears it in `runtime.rs` `update_record_runtime`. The rendered DTO no longer differs: Rust mirrors the baseline's in-memory view (a per-uid overlay in `Runtime::records()` refills the value a publish has dropped), so the panel and `/status.json` are byte identical. What remains is only the on-disk JSON after a CLI wake, which this entry records instead of hiding.",
-      "owner": "phase-2",
-      "test": "tests/parity/pages/scenarios.mjs::global-running (DTO bytes) + registry record after `rpx start`"
-    },
-    {
-      "id": "DIV-003",
-      "matrix": "DASH-03",
-      "case": "site-panel",
-      "title": "readiness probing asks the managed server a different number of times",
-      "reason": "The baseline probes every candidate port of a site on each readiness round and only returns once all of them answer (`site-supervisor.ts:890-896`), while the Rust runtime stops at the first port that answers (`runtime.rs` `ensure_started`). Both wait for the same condition, but a managed dev server that logs its requests prints one line per probe, so an access log can hold a different number of lines. The parity fixtures therefore run a server that does not log requests, and this entry records why: the difference is in the probing strategy, not in what the panel renders.",
-      "owner": "phase-2",
-      "test": "tests/parity/browser/specs/site-panel.spec.mjs::running service"
-    },
-    {
       "id": "DIV-004",
       "matrix": "IMGX-01",
       "case": "imgx",

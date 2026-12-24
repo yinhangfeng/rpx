@@ -1,0 +1,117 @@
+# Multi-backend route templates: readiness gates and path rewrites.
+
+[[case]]
+id = "routes-multi-backend"
+matrix = "ROUTE-01"
+title = "a multi-backend site gates on the default route and proxies its path routes"
+description = "A managed definition with `/` and `/api` routes must export both ports, publish `pathRewrites`, and serve the api backend under its prefix on the dedicated listener."
+ts_evidence = [
+  "packages/rpx/src/site-supervisor.ts:880",
+  "packages/rpx/src/site-supervisor.ts:910",
+  "packages/rpx/src/daemon.ts:1505",
+]
+
+[[case.ports]]
+name = "dashboard"
+
+[[case.ports]]
+name = "listen"
+
+[[case.ports]]
+name = "web"
+
+[[case.ports]]
+name = "api"
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{
+  "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": true, "host": "127.0.0.1", "port": ${dashboard} }, "tailLines": 20 },
+  "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 8000, "checkCwdOnIdle": false, "reapIdleDefinitions": false, "maxAutoStartServices": 3 }
+}
+"""
+
+[[case.files]]
+path = "project/serve.py"
+content = """
+import http.server, os, threading
+
+class Web(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def do_GET(self):
+        body = f"web:{self.path}".encode()
+        self.send_response(200)
+        self.send_header("content-type", "text/plain")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+class Api(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def do_GET(self):
+        body = f"api:{self.path}".encode()
+        self.send_response(200)
+        self.send_header("content-type", "text/plain")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+api = http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT_API"])), Api)
+threading.Thread(target=api.serve_forever, daemon=True).start()
+http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["PORT"])), Web).serve_forever()
+"""
+
+[[case.files]]
+path = "state/registry.d/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json"
+content = """
+{
+  "uid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "kind": "managed",
+  "persistence": "persistent",
+  "id": "multi",
+  "cwd": "${work}/project",
+  "command": ["python3", "serve.py"],
+  "serviceType": "web",
+  "idleTimeoutMs": 900000,
+  "routes": [
+    { "path": "/", "portEnv": "PORT", "defaultPort": ${web} },
+    { "path": "/api", "portEnv": "PORT_API", "defaultPort": ${api}, "stripPrefix": true }
+  ],
+  "listen": {
+    "protocol": "http",
+    "address": "127.0.0.1",
+    "port": ${listen},
+    "resolvedAddress": "127.0.0.1",
+    "resolvedPort": ${listen}
+  },
+  "generation": 1,
+  "createdAt": "2026-01-01T00:00:00.000Z"
+}
+"""
+
+[[case.steps]]
+name = "daemon-start"
+cli = ["daemon:start", "--http-port", "0", "--https-port", "0", "--hostname", "127.0.0.1"]
+
+[[case.steps]]
+name = "start"
+cli = ["start", "multi"]
+
+[[case.steps]]
+name = "root"
+http = { method = "GET", url = "http://127.0.0.1:${listen}/" }
+
+[[case.steps]]
+name = "api"
+http = { method = "GET", url = "http://127.0.0.1:${listen}/api/hello" }
+
+[[case.steps]]
+name = "sites"
+cli = ["sites", "--json"]
+
+[[case.steps]]
+name = "daemon-stop"
+cli = ["daemon:stop"]

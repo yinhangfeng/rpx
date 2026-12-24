@@ -30,7 +30,7 @@ content = """
 [[case.files]]
 path = "project/server.py"
 content = """
-import http.server, socketserver
+import http.server, socketserver, time
 PORT = ${upstream}
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -39,6 +39,7 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_header("content-type", "text/plain")
         self.send_header("content-length", str(len(body)))
         self.end_headers()
+        time.sleep(0.05)
         self.wfile.write(body)
     def log_message(self, *args):
         pass

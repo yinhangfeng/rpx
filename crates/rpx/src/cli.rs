@@ -2627,7 +2627,16 @@ fn run_manage(verb: &str, args: &ManageArgs) -> Result<()> {
         paths_for(args.common.rpx_dir.as_ref(), args.common.registry_dir.as_ref());
     let records = read_registry_records(&registry_dir)?;
     warn_runtime_unavailable(&rpx_dir);
-    let record = resolve_selector(&records, args.selector.as_deref(), &args.common)?;
+    let record = match resolve_selector(&records, args.selector.as_deref(), &args.common) {
+        Ok(record) => record,
+        // The baseline dereferences the undefined lookup result in `manage`, so an
+        // unknown unregister selector reports V8's TypeError text rather than the
+        // selector helper's message. Keep the envelope byte-identical.
+        Err(_error) if verb == "unregister" => {
+            bail!("undefined is not an object (evaluating 'service.uid')")
+        }
+        Err(error) => return Err(error),
+    };
     if matches!(verb, "stop" | "restart")
         && let Some(root) = &args.scope_root
     {

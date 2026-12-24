@@ -1066,11 +1066,24 @@ pub(crate) async fn framed_response_body(response: Response<RespBody>) -> Respon
         // `Response` directly and the client sees `content-length`. Polling once
         // distinguishes that from a body that still has to arrive, which the
         // baseline streams (and therefore frames as chunked).
-        let first = {
+        // A loopback upstream usually writes headers and body in one go, but
+        // hyper may still hand us the head frame first. Give the body a couple
+        // of scheduler turns to become readable before deciding that the
+        // baseline would have streamed it (as the slowed runtime fixture does).
+        let mut first = {
             let waker = std::task::Waker::noop();
             let mut cx = TaskContext::from_waker(waker);
             Pin::new(&mut body).poll_frame(&mut cx)
         };
+        for _ in 0..3 {
+            if !matches!(first, Poll::Pending) {
+                break;
+            }
+            tokio::task::yield_now().await;
+            let waker = std::task::Waker::noop();
+            let mut cx = TaskContext::from_waker(waker);
+            first = Pin::new(&mut body).poll_frame(&mut cx);
+        }
         match first {
             Poll::Ready(Some(Ok(frame))) => {
                 let mut bytes = Vec::new();
@@ -1110,6 +1123,10 @@ fn bad_gateway_body() -> Response<RespBody> {
 pub(crate) fn streamed_response_body(response: Response<RespBody>) -> Response<RespBody> {
     let (mut parts, body) = response.into_parts();
     parts.headers.remove(http::header::CONTENT_LENGTH);
+    // The downstream client is HTTP/1.1 even when the upstream spoke 1.0; the
+    // baseline emits a 1.1 response with `transfer-encoding: chunked` for a
+    // streamed body. Keeping 1.0 here would close-delimit the body instead.
+    parts.version = http::Version::HTTP_11;
     Response::from_parts(parts, UnknownLengthBody { inner: body }.boxed())
 }
 

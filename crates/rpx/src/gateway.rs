@@ -156,7 +156,7 @@ fn normalize_fragment_host(raw: &str) -> Option<String> {
     if value.is_empty() { None } else { Some(value) }
 }
 
-fn normalize_path_prefix(raw: Option<&str>) -> String {
+pub(crate) fn normalize_path_prefix(raw: Option<&str>) -> String {
     let Some(value) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
         return "/".to_owned();
     };
@@ -1104,22 +1104,30 @@ fn select_gateway_route<'a>(
     let path_matches = |route: &GatewayRoute| {
         route.path == "/" || path == route.path || path.starts_with(&format!("{}/", route.path))
     };
-    let mut candidates: Vec<&GatewayRoute> = routes
+    // Stable sort on the route index, reversed, means a later declaration wins
+    // an equal-path collision exactly like `buildHostRoutes` in the baseline.
+    let mut candidates: Vec<(usize, &GatewayRoute)> = routes
         .iter()
-        .filter(|route| route_host(route).eq_ignore_ascii_case(host))
-        .filter(|route| path_matches(route))
+        .enumerate()
+        .filter(|(_, route)| route_host(route).eq_ignore_ascii_case(host))
+        .filter(|(_, route)| path_matches(route))
         .collect();
     if candidates.is_empty() {
-        let mut wild: Vec<&GatewayRoute> = routes
+        candidates = routes
             .iter()
-            .filter(|route| host_pattern_matches(route_host(route), host))
-            .filter(|route| path_matches(route))
+            .enumerate()
+            .filter(|(_, route)| host_pattern_matches(route_host(route), host))
+            .filter(|(_, route)| path_matches(route))
             .collect();
-        wild.sort_by_key(|route| std::cmp::Reverse(route_host(route).len()));
-        candidates = wild;
+        candidates.sort_by_key(|(index, route)| {
+            (std::cmp::Reverse(route_host(route).len()), std::cmp::Reverse(*index))
+        });
+    } else {
+        candidates.sort_by_key(|(index, route)| {
+            (std::cmp::Reverse(route.path.len()), std::cmp::Reverse(*index))
+        });
     }
-    candidates.sort_by_key(|route| std::cmp::Reverse(route.path.len()));
-    candidates.first().copied()
+    candidates.first().map(|(_, route)| *route)
 }
 
 /// ACME tokens are a single base64url path segment.
@@ -2032,11 +2040,11 @@ mod tests {
         }));
     }
 
-    fn route_with_host(host: &str) -> GatewayRoute {
+    fn route_with_path(host: &str, path: &str) -> GatewayRoute {
         GatewayRoute {
             id: None,
             to: host.to_owned(),
-            path: "/".to_owned(),
+            path: path.to_owned(),
             from: Value::Null,
             r#static: None,
             redirect: None,
@@ -2046,6 +2054,10 @@ mod tests {
             path_rewrites: None,
             load_balancer: None,
         }
+    }
+
+    fn route_with_host(host: &str) -> GatewayRoute {
+        route_with_path(host, "/")
     }
 
     #[test]
@@ -2070,6 +2082,41 @@ mod tests {
         assert!(select_gateway_route(&routes, "example.com", "/").is_none());
         assert!(select_gateway_route(&routes, "evil.com", "/").is_none());
         assert!(select_gateway_route(&[], "anything.com", "/").is_none());
+    }
+
+    #[test]
+    fn gateway_route_paths_match_only_on_segment_boundaries() {
+        let routes = vec![
+            route_with_path("stacksjs.com", "/"),
+            route_with_path("stacksjs.com", "/api"),
+            route_with_path("stacksjs.com", "/docs"),
+        ];
+        let pick = |path: &str| {
+            select_gateway_route(&routes, "stacksjs.com", path).map(|r| r.path.as_str())
+        };
+        assert_eq!(pick("/api"), Some("/api"));
+        assert_eq!(pick("/api/users/1"), Some("/api"));
+        assert_eq!(pick("/docs/guide"), Some("/docs"));
+        assert_eq!(pick("/apidocs"), Some("/"));
+        assert_eq!(pick("/about"), Some("/"));
+        assert!(select_gateway_route(&routes, "other.com", "/api").is_none());
+
+        let no_default = vec![route_with_path("h.com", "/api")];
+        assert_eq!(
+            select_gateway_route(&no_default, "h.com", "/api/x").map(|r| r.path.as_str()),
+            Some("/api")
+        );
+        assert!(select_gateway_route(&no_default, "h.com", "/other").is_none());
+
+        let collision = vec![route_with_path("a.com", "/x"), {
+            let mut later = route_with_path("a.com", "/x");
+            later.from = Value::String("second".to_owned());
+            later
+        }];
+        assert_eq!(
+            select_gateway_route(&collision, "a.com", "/x").map(|r| r.from.as_str()),
+            Some(Some("second"))
+        );
     }
 
     #[test]

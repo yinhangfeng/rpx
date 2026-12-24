@@ -134,7 +134,6 @@ cli = ["inspect"]
 [[case]]
 id = "cli-unregister-unknown"
 matrix = "REG-01"
-divergence = "DIV-001"
 title = "unregistering an unknown service fails cleanly"
 description = "Removing a service that is not registered must fail with the baseline error envelope and leave the registry untouched."
 ts_evidence = ["packages/rpx/bin/cli.ts:833", "packages/rpx/test/cli.test.ts"]

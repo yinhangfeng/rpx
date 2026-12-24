@@ -754,6 +754,7 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
     control_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     reconcile_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    let mut shutdown_signal = Box::pin(wait_for_shutdown_signal());
     loop {
         tokio::select! {
             _ = control_tick.tick() => {
@@ -769,7 +770,7 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
                 #[cfg(target_os = "macos")]
                 inner.runtime.sync_development_dns().await;
             }
-            () = wait_for_shutdown_signal() => {
+            () = &mut shutdown_signal => {
                 break;
             }
             changed = stop_rx.changed() => {
@@ -1477,7 +1478,7 @@ fn reconcile_hosts(runtime: &Runtime, startup: bool, gateway_available: bool) {
     if desired == content {
         return;
     }
-    let _lock = match acquire_hosts_lock(Duration::from_secs(5)) {
+    let _lock = match acquire_hosts_lock(Duration::from_millis(250)) {
         Ok(lock) => lock,
         Err(error) => {
             crate::daemon_error!("warning: could not acquire hosts lock: {error}");

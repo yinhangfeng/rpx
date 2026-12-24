@@ -31,9 +31,8 @@ function writeConfig(sandbox, { maxAutoStartServices = 3, startupTimeoutMs = 800
 /**
  * A dev server that answers HTTP and prints nothing.
  *
- * The running/starting fixtures must not put *probe* traffic in their own log:
- * the two daemons probe for readiness differently (DIV-003), so an access log
- * would make the panel depend on how many probe rounds readiness took.
+ * The running/starting fixtures keep probe traffic out of their own log so the
+ * panel does not depend on how many readiness rounds either side needed.
  */
 function quietServer(sandbox, rel = 'project/serve.py') {
   sandbox.write(rel, [

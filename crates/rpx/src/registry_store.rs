@@ -407,8 +407,13 @@ pub(crate) fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    if Path::new(&format!("/proc/{pid}")).exists() {
-        return true;
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        // A zombie still owns `/proc/<pid>` but can never run again. Treating
+        // it as alive made `daemon:stop` wait out its timeout and SIGKILL an
+        // already-exited process, printing `(SIGKILL)` where the baseline
+        // printed a plain `stopped`.
+        let state = stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().next());
+        return state != Some("Z");
     }
     std::process::Command::new("kill")
         .arg("-0")

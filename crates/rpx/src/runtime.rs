@@ -15,7 +15,8 @@ use time;
 use anyhow::{Context, Result, bail};
 use rpx_core::machine_config::MachineConfig;
 use rpx_core::registry::{
-    ListenValue, ListenerProtocol, Persistence, PersistentServiceRecord, RecordKind,
+    ListenValue, ListenerProtocol, PathRewriteConfig, Persistence, PersistentServiceRecord,
+    RecordKind,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt as _;
@@ -1243,7 +1244,14 @@ impl Runtime {
 
     /// Fold a just-published child back into its durable record: `pid`, plus —
     /// for managed services — the loopback `from` address the daemon routes to.
-    fn publish_record_runtime(&self, uid: &str, pid: Option<u32>, port: u16, managed: bool) {
+    fn publish_record_runtime(
+        &self,
+        uid: &str,
+        pid: Option<u32>,
+        port: u16,
+        managed: bool,
+        path_rewrites: Option<Vec<PathRewriteConfig>>,
+    ) {
         let records = self.records_or_default();
         let Some(mut record) = records.iter().find(|record| record.uid == uid).cloned() else {
             return;
@@ -1252,6 +1260,9 @@ impl Runtime {
         record.sleeping_since_at = None;
         if managed {
             record.from = Some(serde_json::json!(format!("127.0.0.1:{port}")));
+        }
+        if path_rewrites.is_some() {
+            record.path_rewrites = path_rewrites;
         }
         if self.registry.write_record(&record).is_ok() {
             self.invalidate_records_cache();
@@ -1459,6 +1470,19 @@ impl Runtime {
             }
         }
         let injected_port = ports.first().map(|(_, port)| *port);
+        // The baseline gates readiness on every route whose `readyGate` is true,
+        // defaulting to the host default (`/`) route; only when no route opts in
+        // does it wait for every injected port (`makeGateProbe`).
+        let mut gate_ports: Vec<u16> = routes
+            .iter()
+            .filter(|route| route.ready_gate.unwrap_or(route.path == "/"))
+            .filter_map(|route| {
+                ports.iter().find(|(name, _)| *name == route.port_env).map(|(_, port)| *port)
+            })
+            .collect();
+        if gate_ports.is_empty() {
+            gate_ports.extend(ports.iter().map(|(_, port)| *port));
+        }
         let records = self.records_or_default();
         let mut env = HashMap::new();
         for (name, port) in &ports {
@@ -1556,11 +1580,18 @@ impl Runtime {
                         last_discovery_error = Some(error.to_string());
                     }
                 }
-            } else if let Some(injected) = injected_port
-                && dial_ready(injected).await
-            {
-                ready_port = Some(injected);
-                break;
+            } else if !gate_ports.is_empty() {
+                let mut all_ready = true;
+                for gate in &gate_ports {
+                    if !dial_ready(*gate).await {
+                        all_ready = false;
+                        break;
+                    }
+                }
+                if all_ready {
+                    ready_port = injected_port;
+                    break;
+                }
             }
             if Instant::now() >= deadline {
                 break;
@@ -1601,6 +1632,7 @@ impl Runtime {
                 latest.uid
             ));
         }
+        let path_rewrites = build_path_rewrites(&routes, &ports);
         self.spawning_pids.lock().await.remove(&latest.uid);
         {
             let mut services = self.services.lock().await;
@@ -1634,7 +1666,13 @@ impl Runtime {
         // The baseline's `publishRuntime` folds the live child back into the
         // durable record: `from` becomes the loopback upstream and `pid` the live
         // process, so the next boot (or a CLI read) sees the same route.
-        self.publish_record_runtime(&latest.uid, pid, port, latest.kind == RecordKind::Managed);
+        self.publish_record_runtime(
+            &latest.uid,
+            pid,
+            port,
+            latest.kind == RecordKind::Managed,
+            path_rewrites,
+        );
         self.log(format!("started service {} pid={pid:?} port={port}", latest.uid));
         Ok(port)
     }
@@ -1709,12 +1747,40 @@ impl Runtime {
     }
 }
 
+/// Build the baseline's `pathRewrites` for a multi-backend site: every route
+/// other than the host default becomes a `from` prefix pointing at its own port.
+fn build_path_rewrites(
+    routes: &[RoutePortPlan],
+    ports: &[(String, u16)],
+) -> Option<Vec<PathRewriteConfig>> {
+    let default_index = routes.iter().position(|route| route.path == "/").unwrap_or(0);
+    let mut rewrites = Vec::new();
+    for (index, route) in routes.iter().enumerate() {
+        if index == default_index {
+            continue;
+        }
+        let Some((_, port)) = ports.iter().find(|(name, _)| *name == route.port_env) else {
+            continue;
+        };
+        rewrites.push(PathRewriteConfig {
+            from: Some(route.path.clone()),
+            to: Some(format!("127.0.0.1:{port}")),
+            strip_prefix: Some(route.strip_prefix),
+            extra: serde_json::Map::new(),
+        });
+    }
+    (!rewrites.is_empty()).then_some(rewrites)
+}
+
 /// One route template reduced to what spawning needs: the env name its port is
 /// exported as and the port to start scanning from.
 #[derive(Debug, Clone)]
 struct RoutePortPlan {
     port_env: String,
     default_port: u16,
+    path: String,
+    ready_gate: Option<bool>,
+    strip_prefix: bool,
 }
 
 fn record_route_plan(record: &PersistentServiceRecord) -> Vec<RoutePortPlan> {
@@ -1729,9 +1795,20 @@ fn record_route_plan(record: &PersistentServiceRecord) -> Vec<RoutePortPlan> {
                     .and_then(Value::as_u64)
                     .and_then(|value| u16::try_from(value).ok())
                     .unwrap_or(fallback),
+                path: crate::gateway::normalize_path_prefix(
+                    route.get("path").and_then(Value::as_str),
+                ),
+                ready_gate: route.get("readyGate").and_then(Value::as_bool),
+                strip_prefix: route.get("stripPrefix").and_then(Value::as_bool).unwrap_or(false),
             })
             .collect(),
-        _ => vec![RoutePortPlan { port_env: "PORT".to_owned(), default_port: fallback }],
+        _ => vec![RoutePortPlan {
+            port_env: "PORT".to_owned(),
+            default_port: fallback,
+            path: "/".to_owned(),
+            ready_gate: None,
+            strip_prefix: false,
+        }],
     }
 }
 
@@ -2795,6 +2872,59 @@ mod tests {
         assert_eq!(evaluate_gate(2, 2, 0), Some(AutoStartGate { limit: 2, running: 2 }));
         // Reached when running + starting meet the limit.
         assert_eq!(evaluate_gate(2, 1, 1), Some(AutoStartGate { limit: 2, running: 2 }));
+    }
+
+    #[test]
+    fn path_rewrites_follow_the_host_default_and_route_order() {
+        let routes = vec![
+            RoutePortPlan {
+                port_env: "PORT_API".to_owned(),
+                default_port: 3001,
+                path: "/api".to_owned(),
+                ready_gate: Some(true),
+                strip_prefix: true,
+            },
+            RoutePortPlan {
+                port_env: "PORT".to_owned(),
+                default_port: 3000,
+                path: "/".to_owned(),
+                ready_gate: None,
+                strip_prefix: false,
+            },
+            RoutePortPlan {
+                port_env: "PORT_DOCS".to_owned(),
+                default_port: 3002,
+                path: "/docs".to_owned(),
+                ready_gate: Some(false),
+                strip_prefix: false,
+            },
+        ];
+        let ports = vec![
+            ("PORT_API".to_owned(), 4101),
+            ("PORT".to_owned(), 4100),
+            ("PORT_DOCS".to_owned(), 4102),
+        ];
+        let rewrites = build_path_rewrites(&routes, &ports).expect("rewrites");
+        assert_eq!(rewrites.len(), 2);
+        assert_eq!(rewrites[0].from.as_deref(), Some("/api"));
+        assert_eq!(rewrites[0].to.as_deref(), Some("127.0.0.1:4101"));
+        assert_eq!(rewrites[0].strip_prefix, Some(true));
+        assert_eq!(rewrites[1].from.as_deref(), Some("/docs"));
+        assert_eq!(rewrites[1].to.as_deref(), Some("127.0.0.1:4102"));
+        assert_eq!(rewrites[1].strip_prefix, Some(false));
+    }
+
+    #[test]
+    fn path_rewrites_are_absent_for_a_single_default_route() {
+        let routes = vec![RoutePortPlan {
+            port_env: "PORT".to_owned(),
+            default_port: 3000,
+            path: "/".to_owned(),
+            ready_gate: None,
+            strip_prefix: false,
+        }];
+        let ports = vec![("PORT".to_owned(), 4100)];
+        assert!(build_path_rewrites(&routes, &ports).is_none());
     }
 
     #[tokio::test]

@@ -1065,7 +1065,7 @@ while True:
 
     let response = http_request(
         http_listen,
-        "POST /api/users/42?q=1 HTTP/1.1\r\nHost: public.test\r\nX-Custom: yes\r\nX-Forwarded-For: 9.9.9.9\r\nX-Real-IP: 9.9.9.9\r\nX-Forwarded-Host: evil.test\r\nX-Forwarded-Proto: https\r\nContent-Length: 7\r\nConnection: close\r\n\r\npayload",
+        "POST /api/users/42?q=1 HTTP/1.1\r\nHost: public.test\r\nOrigin: http://public.test\r\nX-Custom: yes\r\nX-Forwarded-For: 9.9.9.9\r\nX-Real-IP: 9.9.9.9\r\nX-Forwarded-Host: evil.test\r\nX-Forwarded-Proto: https\r\nContent-Length: 7\r\nConnection: close\r\n\r\npayload",
     );
     assert_eq!(response.status, 200);
     let echo = response.json();
@@ -1074,6 +1074,7 @@ while True:
     assert_eq!(echo["body"], "payload");
     assert_eq!(echo["headers"]["host"], format!("127.0.0.1:{echo_port}"));
     assert_eq!(echo["headers"]["x-custom"], "yes");
+    assert_eq!(echo["headers"]["origin"], format!("http://127.0.0.1:{echo_port}"));
     assert_eq!(echo["headers"]["x-forwarded-proto"], "https");
     assert_eq!(echo["headers"]["x-real-ip"], "127.0.0.1");
     assert_eq!(echo["headers"]["x-forwarded-for"], "127.0.0.1");

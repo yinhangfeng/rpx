@@ -32,10 +32,11 @@ reason = "cert-inspect is not implemented yet."
 
 [[test]]
 file = "change-origin.test.ts"
-status = "todo"
-owner = "phase-1"
-matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
-reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+status = "ported"
+matrix = ["PROXY-01", "GATE-01"]
+covered_by = [
+  "crates/rpx/tests/daemon.rs::daemon_proxy_rewrites_headers_and_tunnels_websocket",
+]
 
 [[test]]
 file = "cleanup.test.ts"
@@ -294,8 +295,8 @@ reason = "Dependency env templates render route portEnv plus RPX_SITE_HOST/RPX_S
 file = "fork-managed-site-edge.test.ts"
 status = "todo"
 owner = "phase-1"
-matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
-reason = "Managed start, route ports and discovery match the baseline for the covered paths (runtime-route-env, runtime-vite-default-port, runtime-two-http-ports-rejected, runtime-fixed-upstream-async-boot); the remaining cases in this file are not mapped to a diff case yet."
+matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07", "ROUTE-01"]
+reason = "Managed start, route ports, readiness gates and path rewrites match the baseline for the covered paths (runtime-route-env, runtime-vite-default-port, runtime-two-http-ports-rejected, runtime-fixed-upstream-async-boot, routes-multi-backend); the remaining cases in this file are not mapped to a diff case yet."
 
 [[test]]
 file = "fork-misc-edge.test.ts"
@@ -426,10 +427,13 @@ covered_by = [
 
 [[test]]
 file = "host-routes.test.ts"
-status = "todo"
-owner = "phase-1"
-matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
-reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+status = "ported"
+matrix = ["GATE-01"]
+covered_by = [
+  "crates/rpx/src/gateway.rs::tests::host_and_path_prefix_normalization",
+  "crates/rpx/src/gateway.rs::tests::gateway_route_paths_match_only_on_segment_boundaries",
+  "crates/rpx/src/gateway.rs::tests::gateway_route_selection_prefers_exact_then_deepest_wildcard",
+]
 
 [[test]]
 file = "hosts.test.ts"
@@ -530,10 +534,12 @@ reason = "Managed start, route ports and discovery match the baseline for the co
 
 [[test]]
 file = "multi-proxy.test.ts"
-status = "todo"
-owner = "phase-1"
-matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
-reason = "Managed start, route ports and discovery match the baseline for the covered paths (runtime-route-env, runtime-vite-default-port, runtime-two-http-ports-rejected, runtime-fixed-upstream-async-boot); the remaining cases in this file are not mapped to a diff case yet."
+status = "ported"
+matrix = ["PROXY-01", "GATE-01"]
+covered_by = [
+  "crates/rpx/tests/daemon.rs::daemon_proxy_rewrites_headers_and_tunnels_websocket",
+  "crates/rpx/src/gateway.rs::tests::fragment_route_requires_target_and_normalizes_fields",
+]
 
 [[test]]
 file = "on-demand.test.ts"
@@ -689,10 +695,12 @@ covered_by = ["crates/rpx/src/qrcode.rs::tests::matches_qrcode_terminal_small_ou
 
 [[test]]
 file = "redirect.test.ts"
-status = "todo"
-owner = "phase-1"
-matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
-reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+status = "ported"
+matrix = ["PROXY-01", "GATE-01"]
+covered_by = [
+  "crates/rpx/src/http_util.rs::tests::redirect_parts_preserves_proxy_vs_gateway_policies",
+  "crates/rpx/src/gateway.rs::tests::gateway_redirects_handle_relative_external_preserve_and_bad_status",
+]
 
 [[test]]
 file = "registry.test.ts"
