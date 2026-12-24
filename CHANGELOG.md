@@ -9,6 +9,8 @@
 
 ### 对齐
 
+- 实现 daemon 集群 worker 模式：`--workers N` / `RPX_WORKERS` 由 coordinator 派生 N 个隐藏 `--worker` 子进程，用 `SO_REUSEPORT` 共享 HTTPS 监听；worker 崩溃按秒级监督重启，coordinator 继续负责控制面、HTTP→HTTPS、dashboard 与 hosts/DNS；`--workers > 1` 拒绝按需模式和关闭 HTTPS，文案与基线一致。
+
 - 新增 gateway LAN 本地 CA 模式：`--local-ca-dir` 复用/创建 `rpx-root-ca.crt/key`，按 `--local-ca-hosts`/`--local-ca-ips` 签发覆盖 DNS 与 IP SAN 的 `rpx-local-host.crt/key`，作为 default TLS context（无 SNI 的 IP 直连可用）；`--install-trust` 在 Linux 写入 `/usr/local/share/ca-certificates` 并执行 `update-ca-certificates`；`--max-tls-contexts` 限制动态 SNI 证书缓存。
 
 - 实现 `imgx` 图像变换管线：`w/h/fit/crop/ar/dpr/q/fm/auto/lossless/blur/sharp/greyscale/bri/sat/hue/tint/rot/flip/flop/bg` 参数解析与归一化、`x-rpx-imgx: hit|miss` 有界 LRU 缓存、`auto=format` 的 `Vary: accept` 协商、gzip/deflate/br 图像解码，静态与代理响应均接入；与 `ts-images` 的状态码/契约头/输出格式/尺寸/PNG 像素差分通过（编码字节差异登记 DIV-004）。

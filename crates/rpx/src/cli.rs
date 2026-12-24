@@ -364,6 +364,12 @@ struct DaemonStartArgs {
     /// Legacy plain-proxy mode: no service control channel
     #[arg(long = "no-on-demand")]
     no_on_demand: bool,
+    /// Serve HTTPS through N worker processes (requires --no-on-demand)
+    #[arg(long)]
+    workers: Option<usize>,
+    /// Internal: run as a cluster worker process
+    #[arg(long, hide = true)]
+    worker: bool,
 }
 
 #[derive(Debug, Args)]
@@ -2934,6 +2940,10 @@ fn run_daemon_start(args: &DaemonStartArgs) -> Result<()> {
         listen_port_start: args.listen_port_start,
         foreground: args.foreground,
         no_on_demand: args.no_on_demand,
+        workers: args
+            .workers
+            .or_else(|| std::env::var("RPX_WORKERS").ok().and_then(|raw| raw.trim().parse().ok())),
+        worker: args.worker,
         verbose: args.common.verbose,
         certs_dir: args.certs_dir.clone(),
     };
@@ -2958,6 +2968,9 @@ fn run_daemon_start(args: &DaemonStartArgs) -> Result<()> {
     }
     if args.no_on_demand {
         extra.push("--no-on-demand".to_owned());
+    }
+    if let Some(workers) = args.workers {
+        extra.extend(["--workers".to_owned(), workers.to_string()]);
     }
     if args.common.verbose {
         extra.push("--verbose".to_owned());

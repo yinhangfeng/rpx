@@ -23,7 +23,7 @@ Rust 实现不会向旧版共享 JSON 写入未知字段；新增状态使用单
 - macOS 运行期 DNS：不监听 UDP 15353、不写 `/etc/resolver/*`，仅保留 `dns:reconcile` 清理；开发域名依赖 `/etc/hosts`。
 - Linux 用户级 systemd 守护生命周期（`linux-user-systemd.ts`）：只保留 unit 文本渲染，不自动安装/启用；daemon 使用 detach 后台进程模型。
 - 管理台/站点面板的 HTML/CSS/JS 是从 TS 基线**逐字抽取**的静态模板（`crates/rpx/templates/`，Rust 侧 `include_str!` 只做占位符填充），响应体与基线逐字节一致（仅 uid/pid/时间戳/端口/版本等动态值不同），交互语义（搜索/复制/日志/依赖/启停/重启）在两侧一致；并实现 `status.json`、`resources.json`（仅 live pid 返回 200，否则 409 `target-unavailable`）、`log`（静态站点 404；managed 站点通过 SSE 推送日志尾）、`POST /api/sites/<uid>/action/<start|stop|restart>`（要求 `X-RPX-Action: 1`，未知动作 404、非 POST 405、缺头 403）与依赖编辑 `POST /deps`、`/api/sites/<uid>/deps`（alias 校验、selector 解析、dangling 保留、同 alias 替换、环检测、generation+1、无变化返回 `changed:false`；同样要求 `X-RPX-Action: 1`）。
-- 集群 worker 模式（`--workers` / `RPX_WORKERS*`）：未实现。
+- 集群 worker 模式已实现：`daemon:start --workers N --no-on-demand`（或 `RPX_WORKERS=N`）由 coordinator 启动 N 个 `--worker` 子进程，用 `SO_REUSEPORT` 共享 HTTPS 端口；worker 崩溃自动重启，coordinator 保留控制面、HTTP 重定向、dashboard 与主机名解析。`--workers > 1` 与按需管理/关闭 HTTPS 互斥，报错文案与基线一致。
 - `--no-on-demand` 仅关闭 daemon 的按需休眠语义，不提供旧版独立的纯代理监督路径。
 - 生产 gateway LAN 本地 CA 模式已实现 CLI 入口 `--local-ca-dir`/`--local-ca-hosts`/`--local-ca-ips`/`--install-trust`/`--max-tls-contexts`（`--install-trust` 仅在 Linux 写入系统信任库，需要 root；fragment `localCa` 未接入）。`stop/restart --scope-root` 与完整项目范围隔离仍不提供（`register --scope-root` 仅做参数校验，定义仍需 `--config`）。
 - 负载均衡主动/被动健康检查：未实现，仅轮询选上游。

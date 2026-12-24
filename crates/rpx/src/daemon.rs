@@ -2,7 +2,9 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write as _;
+use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,6 +27,8 @@ use rpx_core::state::{
 use rpx_storage::state::write_json_atomic;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use tokio::process::Command as TokioCommand;
+use tokio::sync::watch;
 
 use crate::control::{pending_request_files, quarantine_request, request_fingerprint};
 use crate::proxy::{
@@ -38,6 +42,7 @@ use crate::tls::{DynamicSniResolver, SingleCertResolver, server_config_with_reso
 /// Options for running the daemon.
 #[derive(Debug, Clone, Default)]
 #[allow(dead_code)]
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct DaemonOptions {
     /// Override state directory.
     pub rpx_dir: Option<PathBuf>,
@@ -55,6 +60,10 @@ pub(crate) struct DaemonOptions {
     pub foreground: bool,
     /// Disable on-demand service control.
     pub no_on_demand: bool,
+    /// Worker-process count for the shared HTTPS listener.
+    pub workers: Option<usize>,
+    /// Internal cluster-worker mode.
+    pub worker: bool,
     /// Verbose logs.
     pub verbose: bool,
     /// Production certs dir.
@@ -231,9 +240,9 @@ pub(crate) async fn ensure_daemon_running(
         .arg(rpx_dir)
         .arg("--registry-dir")
         .arg(registry_dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -287,8 +296,8 @@ pub(crate) async fn stop_daemon(
     let status = std::process::Command::new("kill")
         .arg("-TERM")
         .arg(pid.to_string())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status();
     if let Ok(status) = status
         && !status.success()
@@ -308,8 +317,8 @@ pub(crate) async fn stop_daemon(
         let _ = std::process::Command::new("kill")
             .arg("-KILL")
             .arg(pid.to_string())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status();
         forced = true;
         for _ in 0..80 {
@@ -365,7 +374,7 @@ struct DaemonInner {
     listener_order: StdMutex<Vec<String>>,
     reconcile_lock: tokio::sync::Mutex<()>,
     listener_errors: StdMutex<HashMap<String, String>>,
-    stop: tokio::sync::watch::Sender<bool>,
+    stop: watch::Sender<bool>,
     active_listeners_json: StdMutex<Vec<Value>>,
 }
 
@@ -376,6 +385,9 @@ struct DaemonInner {
 /// Returns an error when setup/binding fails fatally.
 #[allow(clippy::too_many_lines, clippy::similar_names)]
 pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
+    if options.worker {
+        return run_cluster_worker(options).await;
+    }
     let (rpx_dir, registry_dir) = resolve_dirs(&options);
     std::fs::create_dir_all(&rpx_dir)?;
     std::fs::create_dir_all(&registry_dir)?;
@@ -400,6 +412,19 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
         .or(daemon_cfg.listen_port_start)
         .unwrap_or(crate::runtime::DEFAULT_PORT_SCAN_START);
     let on_demand = !options.no_on_demand;
+    let workers = options.workers.unwrap_or(1);
+    if workers == 0 {
+        bail!("invalid workers: 0");
+    }
+    let cluster = workers > 1;
+    if cluster && shared_https_port == 0 {
+        bail!(
+            "rpx daemon: https: false is not supported with workers > 1 (the cluster shares the HTTPS port only); run a single process"
+        );
+    }
+    if cluster && on_demand {
+        bail!("rpx daemon: on-demand process management requires workers=1");
+    }
 
     let ssl_dir = crate::tls::ssl_dir();
     let runtime = Runtime::new(
@@ -422,12 +447,12 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
     // The daemon instance id is a UUID in the baseline; keep the same shape so
     // state files, controls and the console agree on its format.
     let instance_id = uuid_from_hex(&rpx_core::registry::generate_service_uid());
-    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let (stop_tx, mut stop_rx) = watch::channel(false);
 
     // Shared gateway listeners.
     let mut shared_ports = Vec::new();
     let mut shared_gateway_port: Option<Option<u16>> = Some(None);
-    if shared_https_port > 0 {
+    if shared_https_port > 0 && !cluster {
         match TcpListener::bind((hostname.as_str(), shared_https_port)).await {
             Ok(listener) => {
                 let resolver = Arc::new(DynamicSniResolver::new_with_certs_dir(
@@ -451,6 +476,13 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
                 "warning: could not bind shared HTTPS on :{shared_https_port} ({error}); dedicated listeners are unaffected"
             )),
         }
+    }
+    if cluster {
+        shared_ports.push(shared_https_port);
+        shared_gateway_port = Some(Some(shared_https_port));
+        runtime.log(format!(
+            "shared HTTPS gateway :{shared_https_port} served by {workers} worker processes"
+        ));
     }
     if shared_http_port > 0 {
         match TcpListener::bind((hostname.as_str(), shared_http_port)).await {
@@ -578,6 +610,19 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
         runtime.stamp_sleeping_since_for_managed(&now_iso());
     }
     reconcile_hosts(&runtime, true, gateway_available);
+    let worker_supervisor = if cluster {
+        Some(tokio::spawn(supervise_cluster_workers(
+            options.clone(),
+            rpx_dir.clone(),
+            registry_dir.clone(),
+            hostname.clone(),
+            shared_https_port,
+            workers,
+            stop_rx.clone(),
+        )))
+    } else {
+        None
+    };
 
     let mut control_tick = tokio::time::interval(Duration::from_millis(50));
     let mut reconcile_tick = tokio::time::interval(Duration::from_millis(250));
@@ -609,6 +654,9 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
     }
 
     let _ = stop_tx.send(true);
+    if let Some(handle) = worker_supervisor {
+        let _ = handle.await;
+    }
     inner.runtime.log("shutting down rpx daemon");
     // Stop dedicated listeners.
     {
@@ -638,6 +686,182 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
     let _ = std::fs::remove_file(ephemeral_claims_path(&rpx_dir));
     if let Some(path) = inner.ctx.ssl_dir.parent() {
         let _ = path;
+    }
+    Ok(())
+}
+
+fn cluster_worker_command(
+    options: &DaemonOptions,
+    rpx_dir: &Path,
+    registry_dir: &Path,
+    hostname: &str,
+    https_port: u16,
+) -> TokioCommand {
+    let executable = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rpx"));
+    let mut command = TokioCommand::new(executable);
+    command
+        .arg("daemon:start")
+        .arg("--foreground")
+        .arg("--worker")
+        .arg("--rpx-dir")
+        .arg(rpx_dir)
+        .arg("--registry-dir")
+        .arg(registry_dir)
+        .arg("--https-port")
+        .arg(https_port.to_string())
+        .arg("--hostname")
+        .arg(hostname)
+        .arg("--no-on-demand");
+    if let Some(certs_dir) = &options.certs_dir {
+        command.arg("--certs-dir").arg(certs_dir);
+    }
+    if options.verbose {
+        command.arg("--verbose");
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    command
+}
+
+fn spawn_cluster_worker(
+    options: &DaemonOptions,
+    rpx_dir: &Path,
+    registry_dir: &Path,
+    hostname: &str,
+    https_port: u16,
+) -> Option<tokio::process::Child> {
+    match cluster_worker_command(options, rpx_dir, registry_dir, hostname, https_port).spawn() {
+        Ok(child) => Some(child),
+        Err(error) => {
+            eprintln!("[rpx daemon] failed to spawn HTTPS worker: {error}");
+            None
+        }
+    }
+}
+
+async fn supervise_cluster_workers(
+    options: DaemonOptions,
+    rpx_dir: PathBuf,
+    registry_dir: PathBuf,
+    hostname: String,
+    https_port: u16,
+    workers: usize,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut children: Vec<tokio::process::Child> = Vec::new();
+    for _ in 0..workers {
+        if let Some(child) =
+            spawn_cluster_worker(&options, &rpx_dir, &registry_dir, &hostname, https_port)
+        {
+            children.push(child);
+        }
+    }
+    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    break;
+                }
+            }
+            _ = ticker.tick() => {
+                let mut index = 0;
+                while index < children.len() {
+                    match children[index].try_wait() {
+                        Ok(Some(status)) => {
+                            eprintln!("[rpx daemon] HTTPS worker exited ({status}); respawning");
+                            children.remove(index);
+                        }
+                        Ok(None) => index += 1,
+                        Err(_) => {
+                            children.remove(index);
+                        }
+                    }
+                }
+                while children.len() < workers {
+                    match spawn_cluster_worker(&options, &rpx_dir, &registry_dir, &hostname, https_port) {
+                        Some(child) => children.push(child),
+                        None => break,
+                    }
+                }
+            }
+        }
+    }
+    for child in &mut children {
+        let _ = child.kill().await;
+    }
+}
+
+fn bind_reuse_port(hostname: &str, port: u16) -> Result<TcpListener> {
+    let address = format!("{hostname}:{port}")
+        .to_socket_addrs()
+        .with_context(|| format!("resolve {hostname}:{port}"))?
+        .next()
+        .context("no socket address")?;
+    let domain = socket2::Domain::for_address(address);
+    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))
+        .context("create worker socket")?;
+    socket.set_reuse_address(true)?;
+    #[cfg(unix)]
+    socket.set_reuse_port(true)?;
+    socket.bind(&address.into()).with_context(|| format!("bind worker {address}"))?;
+    socket.listen(1024)?;
+    socket.set_nonblocking(true)?;
+    TcpListener::from_std(socket.into()).context("register worker listener")
+}
+
+async fn run_cluster_worker(options: DaemonOptions) -> Result<()> {
+    let (rpx_dir, registry_dir) = resolve_dirs(&options);
+    std::fs::create_dir_all(&rpx_dir)?;
+    std::fs::create_dir_all(&registry_dir)?;
+    let machine = match FsConfigSource.load_machine_config(&rpx_dir) {
+        Ok(config) => config,
+        Err(error) => bail!("{error}"),
+    };
+    let daemon_cfg = machine.daemon.clone();
+    let hostname = options.hostname.clone().unwrap_or_else(|| "0.0.0.0".to_owned());
+    let https_port = options.https_port.unwrap_or(daemon_cfg.https_port);
+    if https_port == 0 {
+        bail!("cluster worker requires a shared HTTPS port");
+    }
+    let listen_port_start = options
+        .listen_port_start
+        .or(daemon_cfg.listen_port_start)
+        .unwrap_or(crate::runtime::DEFAULT_PORT_SCAN_START);
+    let ssl_dir = crate::tls::ssl_dir();
+    let runtime = Runtime::new(
+        rpx_dir.clone(),
+        registry_dir.clone(),
+        ssl_dir.clone(),
+        hostname.clone(),
+        options.http_port.unwrap_or(daemon_cfg.http_port),
+        https_port,
+        listen_port_start,
+        daemon_cfg.startup_timeout_ms,
+        options.verbose,
+        false,
+    )?;
+    let ctx = Arc::new(ProxyContext {
+        runtime: Arc::clone(&runtime),
+        ssl_dir: ssl_dir.clone(),
+        connector: Arc::new(crate::http_util::DefaultUpstreamConnector),
+    });
+    let listener = bind_reuse_port(&hostname, https_port)?;
+    let resolver = Arc::new(DynamicSniResolver::new_with_certs_dir(
+        runtime.ca.clone(),
+        options.certs_dir.as_deref(),
+    ));
+    let config = server_config_with_resolver(resolver)?;
+    runtime.log(format!("worker pid={} serving shared HTTPS :{https_port}", std::process::id()));
+    tokio::select! {
+        result = serve_https_with_config(listener, ctx, RouteMode::SharedHost, config) => {
+            result?;
+        }
+        () = wait_for_shutdown_signal() => {}
     }
     Ok(())
 }
@@ -2938,5 +3162,37 @@ mod tests {
 
         std::fs::write(&path, "{bad").expect("write");
         assert!(matches!(classify_execution(&path, "inst", "req-1"), ExecutionState::Stale));
+    }
+
+    #[test]
+    fn cluster_worker_command_carries_the_worker_contract() {
+        let options = DaemonOptions {
+            verbose: true,
+            certs_dir: Some(PathBuf::from("/certs")),
+            ..DaemonOptions::default()
+        };
+        let command = cluster_worker_command(
+            &options,
+            Path::new("/state"),
+            Path::new("/registry"),
+            "127.0.0.1",
+            8443,
+        );
+        let args: Vec<String> =
+            command.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert_eq!(args[0], "daemon:start");
+        assert!(args.iter().any(|arg| arg == "--worker"));
+        assert!(args.iter().any(|arg| arg == "--no-on-demand"));
+        assert!(args.windows(2).any(|pair| pair == ["--https-port", "8443"]));
+        assert!(args.windows(2).any(|pair| pair == ["--registry-dir", "/registry"]));
+        assert!(args.windows(2).any(|pair| pair == ["--certs-dir", "/certs"]));
+    }
+
+    #[tokio::test]
+    async fn cluster_workers_can_share_one_https_port() {
+        let first = bind_reuse_port("127.0.0.1", 0).expect("first");
+        let port = first.local_addr().expect("addr").port();
+        let second = bind_reuse_port("127.0.0.1", port).expect("second");
+        assert_eq!(second.local_addr().expect("addr").port(), port);
     }
 }
