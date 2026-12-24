@@ -2658,6 +2658,7 @@ fn live_statuses(rpx_dir: &Path) -> Vec<runtime::ServiceStatus> {
                     .unwrap_or(0),
                 uptime_seconds: 0,
                 idle_ms: 0,
+                last_access_ms: 0,
                 error: service.get("error").and_then(Value::as_str).map(str::to_owned),
             })
         })
@@ -3501,6 +3502,7 @@ mod tests {
             active_connections: 2,
             uptime_seconds: 10,
             idle_ms: 0,
+            last_access_ms: 0,
             ports: vec![("PORT".to_owned(), 8123)],
             error: None,
         };

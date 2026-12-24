@@ -197,7 +197,7 @@ fn global_dashboard_panel_matches_baseline_structure_and_contract() {
     env.run_ok(&["daemon:stop"]);
 }
 
-fn seed_record(env: &TempEnv, uid: &str, value: serde_json::Value) {
+fn seed_record(env: &TempEnv, uid: &str, value: Value) {
     std::fs::create_dir_all(env.registry_dir()).expect("registry dir");
     std::fs::write(env.registry_dir().join(format!("{uid}.json")), value.to_string())
         .expect("seed record");
@@ -239,8 +239,8 @@ fn site_panel_routes_follow_ts_contract_and_method_guards() {
     assert_eq!(panel.status, 200);
     let panel_body = panel.text();
     assert!(panel_body.contains("id=\"detail-container\""));
-    // Legacy probe marker retained as an invisible comment.
-    assert!(panel_body.contains("rpx · "));
+    // The DTO travels in the inline bootstrap, exactly like the baseline.
+    assert!(panel_body.contains("window.__RPX__ = "));
 
     // Per-site status DTO.
     let status = get(panel_listen_port, "/__rpx__/status.json");
@@ -354,7 +354,7 @@ fn dependency_post_edits_persist_across_console_and_site_panel() {
     assert_eq!(added.status, 200, "{}", added.text());
     assert_eq!(added.json(), json!({"ok": true, "changed": true}));
     let record_path = env.registry_dir().join(format!("{uid}.json"));
-    let stored: serde_json::Value =
+    let stored: Value =
         serde_json::from_str(&std::fs::read_to_string(&record_path).expect("record"))
             .expect("record json");
     assert_eq!(stored["generation"], 2);
@@ -366,7 +366,7 @@ fn dependency_post_edits_persist_across_console_and_site_panel() {
         post_json(dashboard_port, &route, true, r#"{"alias":"api","selector":"id:dep-target"}"#);
     assert_eq!(repeat.status, 200);
     assert_eq!(repeat.json(), json!({"ok": true, "changed": false}));
-    let stored: serde_json::Value =
+    let stored: Value =
         serde_json::from_str(&std::fs::read_to_string(&record_path).expect("record"))
             .expect("record json");
     assert_eq!(stored["generation"], 2);
@@ -375,7 +375,7 @@ fn dependency_post_edits_persist_across_console_and_site_panel() {
     let removed = post_json(dashboard_port, &route, true, r#"{"alias":"api","selector":""}"#);
     assert_eq!(removed.status, 200, "{}", removed.text());
     assert_eq!(removed.json(), json!({"ok": true, "changed": true}));
-    let stored: serde_json::Value =
+    let stored: Value =
         serde_json::from_str(&std::fs::read_to_string(&record_path).expect("record"))
             .expect("record json");
     assert_eq!(stored["generation"], 3);
@@ -396,7 +396,7 @@ fn dependency_post_edits_persist_across_console_and_site_panel() {
     assert_eq!(panel_add.status, 200, "{}", panel_add.text());
     assert_eq!(panel_add.json(), json!({"ok": true, "changed": true}));
     let panel_record_path = env.registry_dir().join(format!("{panel_uid}.json"));
-    let panel_stored: serde_json::Value =
+    let panel_stored: Value =
         serde_json::from_str(&std::fs::read_to_string(&panel_record_path).expect("record"))
             .expect("record json");
     assert_eq!(panel_stored["generation"], 2);
@@ -548,7 +548,7 @@ fn on_demand_web_service_serves_boot_panel_and_starting_splash_then_app() {
     .json();
     assert_eq!(stopped_status["uid"], json!(uid));
     assert_eq!(stopped_status["state"], "sleeping");
-    assert_eq!(stopped_status["pid"], serde_json::Value::Null);
+    assert_eq!(stopped_status["pid"], Value::Null);
     let stopped_resources = common::https_request(
         listen_port,
         "localhost",

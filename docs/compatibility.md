@@ -22,7 +22,7 @@ Rust 实现不会向旧版共享 JSON 写入未知字段；新增状态使用单
 
 - macOS 运行期 DNS：不监听 UDP 15353、不写 `/etc/resolver/*`，仅保留 `dns:reconcile` 清理；开发域名依赖 `/etc/hosts`。
 - Linux 用户级 systemd 守护生命周期（`linux-user-systemd.ts`）：只保留 unit 文本渲染，不自动安装/启用；daemon 使用 detach 后台进程模型。
-- 项目视图元数据（`projectViews`/`projectOpen`）：未实现。管理台/站点面板已按 TS 基线对齐完整页面与交互（内联 CSS/JS、搜索/复制/日志/依赖/启停/重启），并实现 `status.json`、`resources.json`（仅 live pid 返回 200，否则 409 `target-unavailable`）、`log`（静态站点 404；managed 站点通过 SSE 推送日志尾）、`POST /api/sites/<uid>/action/<start|stop|restart>`（要求 `X-RPX-Action: 1`，未知动作 404、非 POST 405、缺头 403）与依赖编辑 `POST /deps`、`/api/sites/<uid>/deps`（alias 校验、selector 解析、dangling 保留、同 alias 替换、环检测、generation+1、无变化返回 `changed:false`；同样要求 `X-RPX-Action: 1`）。
+- 项目视图元数据（`projectViews`/`projectOpen`）：未实现。管理台/站点面板的 HTML/CSS/JS 是从 TS 基线**逐字抽取**的静态模板（`crates/rpx/templates/`，Rust 侧 `include_str!` 只做占位符填充），响应体与基线逐字节一致（仅 uid/pid/时间戳/端口/版本等动态值不同），交互语义（搜索/复制/日志/依赖/启停/重启）在两侧一致；并实现 `status.json`、`resources.json`（仅 live pid 返回 200，否则 409 `target-unavailable`）、`log`（静态站点 404；managed 站点通过 SSE 推送日志尾）、`POST /api/sites/<uid>/action/<start|stop|restart>`（要求 `X-RPX-Action: 1`，未知动作 404、非 POST 405、缺头 403）与依赖编辑 `POST /deps`、`/api/sites/<uid>/deps`（alias 校验、selector 解析、dangling 保留、同 alias 替换、环检测、generation+1、无变化返回 `changed:false`；同样要求 `X-RPX-Action: 1`）。
 - 集群 worker 模式（`--workers` / `RPX_WORKERS*`）：未实现。
 - `--no-on-demand` 仅关闭 daemon 的按需休眠语义，不提供旧版独立的纯代理监督路径。
 - 生产 gateway LAN 本地 CA 模式（`--local-ca-dir`/`--local-ca-hosts`/`--local-ca-ips`、fragment `localCa`）、`--install-trust`、`--max-tls-contexts`、`stop/restart --scope-root` 与完整项目范围隔离（`register --scope-root` 仅做参数校验，定义仍需 `--config`）：未实现。
@@ -34,6 +34,7 @@ Rust 实现不会向旧版共享 JSON 写入未知字段；新增状态使用单
 
 ## 协议与转发行为对齐（Rust 实现）
 
+- **管理台页面模板**：仪表盘、站点面板（boot/starting/failed/paused/ready）、`/trust` 与三个占位页由 TS 基线模板**逐字复制**而来（`tests/parity/tools/extract-templates.mjs` 按运行时求值抽取，避免转义折叠产生差异；资产 23 个 + `manifest.json`，头部 provenance 注释在渲染前剥离），模板哈希纳入 `baseline.lock.json`，`just parity-templates` 在基线漂移时失败。Rust 侧只做单趟占位符替换（插入值不重扫、未知占位符 panic），手写 HTML/CSS/JS 常量已全部删除。验收方式是响应体字节比对（`just parity-pages`：同 fixture 取两侧原始字节，只规范化真正的动态值；bootstrap JSON 走结构比较且字段集合必须一致），不再使用截图 golden / 像素阈值 / DOM digest / computed style。
 - **管理台安全**：管理台仪表盘、站点面板与 `/trust` 页对 uid/host/url/状态等插值做 HTML 转义，内联脚本值额外做 JS 字符串转义；`Host` 放行集由显式 `management.host`（含 `localhost` 别名）、回环名/地址、本机接口 IP 与 `allowHosts` 组成；`allowHosts` 仅用于 Host 守卫，不再发布到 `dashboard.json` 的 URL 列表。
 - **Host 匹配**：回环/通配形态（`127.0.0.x`、`0.0.0.0`、`::`、`[::]`、`::1`、`[::1]`、`*.localhost`）按规范解析；其余按严格 IP 解析与主机名比较，有意不采用 TS 的 `127.` 字符串前缀匹配，避免 `127.evil.com` 被误判为本机回环。
 - **上游超时**：`RPX_UPSTREAM_TIMEOUT` 以**秒**为单位解析并作为请求超时；未设置、`0`、负数或非法值表示禁用超时（与旧版秒制及 `<= 0` 语义一致）。连接超时与响应体空闲超时分别由 `RPX_TLS_HANDSHAKE_TIMEOUT`/`RPX_RESPONSE_BODY_TIMEOUT`（毫秒）控制。

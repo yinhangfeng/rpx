@@ -56,7 +56,7 @@
 | TS 基线差分 / golden | 基本没有；Rust 测试只断言 Rust 当前输出 | oracle 是 Rust 自己，偏差会被绿灯掩盖 | 黑盒差分 harness：同一 fixture 同时跑 TS 与 Rust，比较标准化 stdout/stderr/JSON/HTTP/FS/进程 |
 | TS 测试逐文件移植 | Rust 只有 7 个测试文件、约 272 个测试；未与 125 个 TS 测试文件建立映射 | 只挑了容易写的 helper/局部场景，漏掉默认路径、错误分支、边界与回归 | 建立 125 文件 manifest，逐文件映射到 Rust 测试/差分用例/已批准差异，CI 拒绝未映射文件 |
 | 真实项目 E2E | 1 个真实 Vite `#[ignore]`，依赖仓库外 `/home/yinhf/work/rpx-vite-test` | 不进入门禁；没有多端口/多路由/SSE/WS/上传/TLS 项目 | 仓库内 fixture 项目 + CI 必跑：Vite dev/build/preview/HMR、多路由、多端口、SSE/WS、大响应、上传 |
-| 浏览器 E2E / 视觉回归 | 只有 HTTP 字符串断言 | 不能证明 CSS/布局/按钮/表单可用，无法发现样式不一致 | Playwright：DOM、computed style、截图对比、点击启停/重启/复制/搜索/依赖编辑/日志滚动 |
+| 页面验收（HTTP 响应体 + 交互） | 只有 HTTP 字符串断言、且断言的是 Rust 自己的输出 | 服务端渲染模板被重写，字节级差异（转义/空白/属性顺序）无人发现 | 模板逐字移植 + 响应体字节比对（`just parity-pages`）；Playwright 只做交互语义（请求序列 + DOM 状态迁移） |
 | 默认配置与默认命令 | 多为显式 `upstreamPort`/显式 python 命令 | Vite 故障正是默认命令路径 | 默认 `rpx start -- <dev cmd>`、默认 managed 路由、无 `upstreamPort`、无 `routes`、`selfRegisters` |
 | 端口/进程生命周期 | 有少量 restart/idle 测试 | 缺多端口冲突、候选含注入端口、子进程树、线程 children、daemon 自身 listener、失效 socket、超时/早退/重试 | 启动流程级集成测试 + 进程/seam 注入双轨 |
 | 多平台 | Linux 本地跑；macOS 仅解析 helper | `ps`/`lsof` 和系统信任只存在于代码，不在 CI | Linux + macOS CI；unsupported 平台显式错误测试；平台差异记录 |
@@ -83,7 +83,7 @@
 
 1. TS 基线源码：`/home/yinhf/work/rpx-main-baseline/packages/rpx/bin/cli.ts`、`src/*.ts`；
 2. TS 基线测试：`/home/yinhf/work/rpx-main-baseline/packages/rpx/test/*.test.ts`；
-3. 同一基线在 Linux（主）与 macOS（平台相关路径）上的真实运行行为：HTTP 状态/头/体、CLI exit code/stdout/stderr、文件、进程、页面 DOM/CSS/截图。
+3. 同一基线在 Linux（主）与 macOS（平台相关路径）上的真实运行行为：HTTP 状态/头/体（含页面响应体逐字节）、CLI exit code/stdout/stderr、文件、进程、交互后的请求序列与 DOM 状态。
 
 裁决顺序：
 
@@ -112,7 +112,7 @@
 - **Runtime**：启动条件、路由端口分配（`portEnv`/`defaultPort` 共享规则）、注入 env（含 `RPX_SITE_HOST`/`RPX_SITE_URL`，无自造 `RPX_PORT`）、端口发现（Linux `/proc` 全线程 children；macOS `ps`/`lsof` 部分 stdout 容错；单次 500ms HTTP 探活，4xx/5xx 也算 HTTP）、多端口错误、轮询 deadline/错误文案、fixed `upstreamPort` 与异步 boot/starting/placeholder、selfRegisters、依赖 env 模板、启动状态机 starting/failed/running/sleeping、auto-start cap、idle/reap、早退/重启。
 - **Proxy / Gateway**：Host 匹配、path 选择与 `pathRewrites`/`stripPrefix`/`cleanUrls`、静态文件规则/404/301、请求转发头（`host`、`x-forwarded-for`、`x-real-ip`、`x-forwarded-proto`、`x-forwarded-host`、`origin`/`changeOrigin`、hop-by-hop 剥离）、响应头/状态码/流式行为、gzip 触发条件与头处理、WebSocket/SSE/长连接、上传大小限制、超时、上游池/负载均衡健康语义、ACME challenge、短链/重定向。
 - **TLS/CA/hosts/trust**：Root CA 文件路径与复用、leaf 签发 SAN/CN/有效期/缓存、`--certs-dir` 覆盖、SNI 选择、证书指纹/信任判定、`--install-trust`/自动修复的 Linux 核心路径与失败输出、`/etc/hosts` 标记/清理/原子性、macOS resolver 与 dns-state（平台相关）。
-- **Dashboard / 站点面板 / trust 页面**：HTTP 路由、method/status、`cache-control: no-store`、JSON DTO 全字段（含 `listeners`/`sharedPorts`/`sites`/`activity`/`capabilities`/`registration`/关系/错误）、HTML 结构、CSS 计算样式、内联脚本、交互行为、视觉截图、安全转义、Host/Origin 守卫、日志 SSE、依赖编辑、动作接口。
+- **Dashboard / 站点面板 / trust 页面**：HTTP 路由、method/status、`cache-control: no-store`、JSON DTO 全字段（含 `listeners`/`sharedPorts`/`sites`/`activity`/`capabilities`/`registration`/关系/错误）、**HTML 响应体逐字节等同**（模板逐字移植，只规范化真正动态的值）、交互语义（同操作同请求 + 同 DOM 状态迁移）、安全转义、Host/Origin 守卫、日志 SSE、依赖编辑、动作接口。
 - **高级功能**：`projectViews`/`projectOpen` 元数据与 `/config`、`/open` 行为；`imgx` 参数解析/变换/缓存/头/静态；`cert-inspect`；站点 activity 统计与日志 SSE；API 服务 `apiStartupFailure` JSON。
 - **错误契约**：所有失败路径必须给出与 TS 相同类别、相同状态码/退出码、相同机器可读 code/JSON 结构；不在失败时返回无关的 HTML 占位页或静默降级。
 
@@ -211,11 +211,11 @@ verification: 对应测试或 gate 规则
 
 | ID | 对齐项 | TS 证据 | 当前 Rust 状态 | 优先级 | 验收方式 |
 | --- | --- | --- | --- | --- | --- |
-| DASH-01 | 全局 Dashboard HTML 结构、内联 CSS/JS、全部 id/class、表格列、按钮、搜索/复制/日志/依赖编辑、空态/错误态、响应式与视觉 | `src/dashboard-page.ts`（全局模板/CSS/交互）、`test/dashboard-page.test.ts`（50+ 场景） | Rust `dashboard.rs` + `dashboard_script.rs`；`dashboard_ui.rs` 只做字符串/HTML 片段断言；无浏览器/视觉验证；用户已反馈样式/操作不一致 | P0 | Playwright：DOM 快照 + 所有交互脚本 + computed style 关键属性 + 截图对比（TS 基线生成 golden）；覆盖 boot/global/site/trust 页面 |
+| DASH-01 | 全局 Dashboard HTML 结构、内联 CSS/JS、全部 id/class、表格列、按钮、搜索/复制/日志/依赖编辑、空态/错误态、响应式（响应体字节等同 + 交互语义） | `src/dashboard-page.ts`（全局模板/CSS/交互）、`test/dashboard-page.test.ts`（50+ 场景） | Rust `dashboard.rs` + `dashboard_script.rs`；`dashboard_ui.rs` 只做字符串/HTML 片段断言；无浏览器/视觉验证；用户已反馈样式/操作不一致 | P0 | 模板逐字移植（`crates/rpx/templates/`，`parity-templates --check` 锁基线）+ 响应体字节比对（`just parity-pages`）；Playwright 只验证交互语义（请求序列 + DOM 状态迁移）；覆盖 boot/global/site/trust 页面 |
 | DASH-02 | 全局 `/status.json` 契约：`buildGlobalStatus` 的 `daemon`/`services`/`listeners`/`sharedPorts`/`dashboard` 及每站点 `activity`/`capabilities`/relationship/registration 等完整字段 | `src/dashboard-status.ts:287-390,366-376`、`dashboard-server.ts:301,477-525`；`test/dashboard-status.test.ts`、`test/dashboard-server.test.ts`、`test/dashboard-daemon.test.ts` | 兼容文档称 Rust 保留旧兼容形，`listeners`/`sharedPorts`/`sites` 等未完整补齐 | P0 | golden JSON（字段顺序/类型/可选字段省略规则）+ 多服务/多 listener/static/managed/failed/starting 状态矩阵；旧字段若保留必须作为额外兼容层且不破坏 TS schema |
 | DASH-03 | 站点面板 API：`/status.json`、`/resources.json`（live pid 200 / 无 pid 409）、`/log` 日志 SSE、`/deps` POST、`action/start|stop|restart`（method/`X-RPX-Action`/404/405/403/400）、`/ca.crt`/`/trust`、`/favicon.ico` 吸收 | `src/dashboard-server.ts:48-125,144-215,263-360,477-557`；`test/dashboard-server.test.ts`、`test/fork-dashboard-server-edge.test.ts` | Rust 已实现多数路由与依赖编辑；日志内容/SSE 帧格式/错误体/字段/方法守卫与 TS 未差分；`/resources.json` 细节需核对 | P0 | HTTP 契约差分：所有路由×方法×头×状态×body；SSE 事件帧与首帧日志尾；依赖编辑持久化与 generation；`cache-control: no-store` |
 | DASH-04 | `serviceType: api` 非 WebSocket 请求在启动失败/限流时返回 TS JSON `apiStartupFailure`（502 + `{error:"service_startup_failed",message,dashboardUrl?}`），不返回 HTML 占位页 | `src/daemon.ts:892-945,977-1005,1558-1600`；`test/daemon.test.ts`（on-demand/api 相关）、`test/start-on-demand.test.ts` | Rust 当前 API 服务走同步等待，失败回退 `render_failed_page` HTML；未实现 JSON 分支 | P0 | 集成/HTTP 测试：api 服务失败、限流、无路由、WebSocket upgrade 例外（保持原行为）、dashboardUrl 拼接与转义；与 TS body 逐字对比 |
-| DASH-05 | 站点 boot 模式面板、starting/failed/paused 占位页、`returnTo`、自动刷新 `Retry-After`、日志尾、超时/失败重试 | `src/site-splash.ts`、`dashboard-page.ts`、`daemon.ts:892-945`；`test/site-splash.test.ts`、`test/dashboard-page.test.ts` | Rust 已有 panels/占位页，但由字符串测试覆盖：启动/失败/暂停的 HTML/CSS/交互需浏览器级验证 | P0 | 真实 on-demand 慢启动/失败/限流场景浏览器测试，DOM + 截图 + 自动重试网络流程 |
+| DASH-05 | 站点 boot 模式面板、starting/failed/paused 占位页、`returnTo`、自动刷新 `Retry-After`、日志尾、超时/失败重试 | `src/site-splash.ts`、`dashboard-page.ts`、`daemon.ts:892-945`；`test/site-splash.test.ts`、`test/dashboard-page.test.ts` | Rust 已有 panels/占位页；HTML/CSS 已改为逐字模板，由字节比对覆盖 | P0 | 真实 on-demand 慢启动/失败/限流场景：响应体字节比对（`just parity-pages` 的 splash/boot-panel 场景）+ 自动重试网络流程的交互语义断言 |
 | DASH-06 | 认证/Origin/Host 守卫、management listener 发布 `dashboard.json`、`trust` 页面说明、CA 下载头 | `src/dashboard-server.ts:263-285`、`daemon.ts:1380-1420,2100-2150`；`test/dashboard-single-proxy.test.ts`、`test/dashboard-daemon.test.ts`、`test/origin-guard.test.ts` | Rust 已有 Host/Origin 校验与 CA no-store；多 listener host 白名单/允许转发头/单代理模式需差分 | P1 | Host/Origin 矩阵、403 体/头、`dashboard.json` 字段、`/trust` HTML 转义、`/ca.crt` 头 |
 
 ### 3.6 Project Views / Activity / imgx / cert / 高级能力
@@ -279,7 +279,9 @@ tests/parity/
     capture-fs.*
     capture-process.*
   browser/
-    parity.spec.ts            # Playwright DOM/CSS/交互/截图
+    parity.spec.ts            # Playwright 交互语义（请求序列 + DOM 状态迁移）
+    pages/                    # 无浏览器：模板响应体字节比对
+    tools/extract-templates.mjs  # TS 模板 -> crates/rpx/templates/
   cases/
     *.toml                    # 用例声明与期望类型
 ```
@@ -314,7 +316,7 @@ tests/parity/
 3. **Daemon/control 差分**：启动/停止/重启/升级、control v2 request/result、幂等/fingerprint/拒绝、崩溃恢复、stale pid/lock。
 4. **Runtime/端口差分**：discovery 条件、多端口、线程 children、探活 500ms、超时/错误文案、多路由端口/env、`selfRegisters`、固定 `upstreamPort` 异步 boot、依赖 env、idle/reap/auto-start。
 5. **Proxy/gateway/TLS 差分**：路由矩阵、头转发/changeOrigin、静态/cleanUrls/pathRewrites、gzip/SSE/WS/上传/超时、ACME/证书/SNI。
-6. **Dashboard/API 差分**：global/site `/status.json`、`/resources.json`、`/log` SSE、`/deps`、action、`/trust`/`/ca.crt`、API `apiStartupFailure`、HTML/DOM/CSS/截图/交互。
+6. **Dashboard/API 差分**：global/site `/status.json`、`/resources.json`、`/log` SSE、`/deps`、action、`/trust`/`/ca.crt`、API `apiStartupFailure`、页面响应体字节比对（`just parity-pages`）、交互语义（`just parity-browser`）。
 7. **Project/imgx/cert 差分**：projectViews/Open、activity 计数、imgx 图像属性/headers/缓存、cert-inspect/trust 安装。
 8. **平台差分/CI**：Linux `/proc` 真实场景；macOS `ps`/`lsof` 真实场景；unsupported 平台错误；平台 divergence 对照。
 
@@ -337,7 +339,7 @@ tests/parity/
 | Daemon / 控制 | `daemon.test.ts`、`daemon-control.test.ts`、`daemon-init-order.test.ts`、`daemon-log.test.ts`、`daemon-runner.test.ts`、`daemon-upgrade.test.ts`、`daemon-tls-wiring.test.ts`、`dashboard-daemon.test.ts`、`dashboard-single-proxy.test.ts`、`dedicated-listeners.test.ts`、`https.test.ts`、`sni*.test.ts`、`single-port.test.ts`、`multi-proxy.test.ts`、`start*.test.ts`、`proxy-listener-options.test.ts`、`fork-daemon-*`、`fork-systemd*.test.ts`、`linux-user-*.test.ts`、`cluster.test.ts` | `tests/daemon.rs` + daemon/control E2E differential | 真实生命周期/control golden/系统级差异/集群与 systemd 未覆盖 |
 | Runtime / 端口 / 依赖 | `site-supervisor.test.ts`、`site-supervisor-dependencies.test.ts`、`socket-discovery.test.ts`、`proc-tree.test.ts`、`site-resolver.test.ts`、`site-splash.test.ts`、`start-on-demand.test.ts`、`on-demand.test.ts`、`port-manager.test.ts`、`process-manager.test.ts`、`process-resources.test.ts`、`fork-managed-site-edge.test.ts`、`fork-process-resources-edge.test.ts`、`fork-utils-edge.test.ts` | 新 `tests/port_discovery.rs`、`tests/runtime_launch.rs` + differential | 缺默认 Vite、线程 children、多端口/多路由/env、500ms、错误文案、固定端口异步、依赖 env |
 | Proxy / Gateway / 静态 | `proxy-handler.test.ts`、`proxy-handler-lb.test.ts`、`proxy-pool.test.ts`、`proxy-pool-edge.test.ts`、`proxy-no-route.test.ts`、`start-lb-passthrough.test.ts`、`change-origin.test.ts`、`header-modification.test.ts`（helper-only）、`gateway.test.ts`、`host-routes.test.ts`、`host-match.test.ts`、`hosts.test.ts`、`static-files.test.ts`、`redirect.test.ts`、`cleanup.test.ts`、`auth.test.ts`、`origin-guard.test.ts`、`websocket-proxy.test.ts`、`upload-limit.test.ts`、`acme-challenge.test.ts`、`load-balancer.test.ts` | `tests/gateway.rs` + proxy differential + `crates/rpx/src/gateway.rs` 单测 | 缺口径/头/gzip/WS/SSE/上传/ACME/负载均衡差分；头测试需澄清非任意 header API |
-| Dashboard / UI / API | `dashboard-page.test.ts`、`dashboard-server.test.ts`、`dashboard-status.test.ts`、`dashboard-config.test.ts`、`fork-dashboard-server-edge.test.ts`、`fork-dashboard-status-edge.test.ts`、`dashboard-single-proxy.test.ts`、`dashboard-daemon.test.ts` | `tests/dashboard_ui.rs` + Playwright + API golden | 缺浏览器 DOM/CSS/截图/交互、完整 status JSON、API startupFailure |
+| Dashboard / UI / API | `dashboard-page.test.ts`、`dashboard-server.test.ts`、`dashboard-status.test.ts`、`dashboard-config.test.ts`、`fork-dashboard-server-edge.test.ts`、`fork-dashboard-status-edge.test.ts`、`dashboard-single-proxy.test.ts`、`dashboard-daemon.test.ts` | `tests/dashboard_ui.rs` + `tests/parity/pages`（字节比对）+ Playwright（交互语义）+ API golden | 已覆盖页面模板字节等同与主要交互；仍缺部分交互场景与 API startupFailure 断言 |
 | Project views / open | `project-view-client.test.ts`、`project-view-config.test.ts`、`project-view-exec.test.ts`、`project-view-model.test.ts`、`project-view-page.test.ts`、`project-view-scope.test.ts`、`project-view-server.test.ts`、`project-open-server.test.ts`、`fork-project-*.test.ts`、`fork-open-server-edge.test.ts` | 新 `tests/project_view.rs` + project differential | 整块未实现 |
 | Images / cert / trust | `imgx.test.ts`、`cert-inspect.test.ts`、`fork-small-files-edge.test.ts`（imgx 相关）、`macos-trust` 相关（按实际文件核对） | 新 `tests/imgx.rs`、`tests/cert_trust.rs` + image/cert fixture | 整块未实现/仅 TLS 基础 |
 | 其余边界/发布 | `package-release.test.ts`、`upload-limit.test.ts`、`fork-misc-edge.test.ts`、`fork-files-edge.test.ts`、`fork-deps-edge.test.ts`、`fork-utils-edge.test.ts`、`test/integration.test.ts`、`rpx.test.ts`、`types.test.ts` | 对应差分/发布门禁 | 需在 manifest 中逐一落位，不能以“边缘/杂项”豁免 |
@@ -364,22 +366,24 @@ tests/parity/
 
 真实 Vite ignored E2E（现有 `RPX_VITE_PROJECT=/home/yinhf/work/rpx-vite-test cargo test -p rpx-cli --test vite_compat vite_real_project_config_start_hmr_stop_restart_build_preview -- --ignored --nocapture`）保留为发布门禁的一部分，但**不得替代仓库内 fixture**；发布前必须两者都跑。
 
-### 4.6 浏览器测试（Dashboard / 项目页 / Trust / 占位页）
+### 4.6 页面验收：模板逐字移植 + 字节比对（Dashboard / Trust / 占位页）
 
-用 Playwright（Chromium，可加 WebKit）驱动同一组页面：
+**结论先行：管理台、站点面板、`/trust` 与 starting/failed/paused 占位页都是服务端渲染的固定模板，验收标准是响应体字节等同，不是"看起来一样"。**
 
-- **TS 基线运行**在独立端口/目录启动，采集：
-  - 完整 DOM 快照（角色/属性/文本，排除动态时间/pid/端口）；
-  - 关键元素 computed style（布局盒尺寸、字体、颜色、间距、overflow、display、grid/flex、z-index、响应式断点）；
-  - 截图（不同视口：桌面 1440×900、窄屏 390×844；boot/global/site/trust/项目页）；
-  - 交互脚本结果：点击启停/重启/复制/搜索/依赖编辑/日志展开/资源轮询/返回/链接跳转，捕获网络请求与 DOM 变化。
-- **Rust 运行**执行同一脚本并对比：
-  - DOM 结构/属性/文本（标准化动态字段）；
-  - computed style 关键集合完全相等；
-  - 截图 perceptual diff（建议阈值极严：像素差比例与绝对通道差同时设阈值；首次允许 0，稳定后固定基线；任何差异必须人工审阅并更新 TS golden）；
-  - 交互后状态与请求序列相等；按钮禁用态/错误提示/loading 态一致。
-- 覆盖页面：全局 Dashboard、站点 Dashboard、boot 模式站点面板、starting/failed/paused 占位页、`/trust`、projectViews 页面、projectOpen 重定向落地、移动端视口。
-- 提供 `just parity-browser` 和失败产物（截图 diff、DOM diff）上传 CI artifact。
+早期版本曾按"浏览器外观近似"设计（DOM 快照 + computed style 关键属性 + 截图 perceptual diff + golden 图像），该路线已废弃，原因：
+
+1. **模板本来就不该有自由度**。这些页面由 `dashboard-page.ts`（`STYLE`/`APP_SCRIPT`/`renderDashboardHtml`/`renderTrustPage`）与 `site-splash.ts`（`STYLE`/`page()`/三个 renderer）里的固定字面量渲染，同一份 DTO 的输出只有一种正确字节序列。任何"重写等价结构"都会引入真实差异，而像素阈值/DOM digest 恰好会把这些差异模糊掉。
+2. **外观近似会掩盖契约破坏**。属性顺序、注释、空白、转义形式、`<style>` 内的换行都属于响应体契约的一部分（下游会 grep / 快照 / 代理改写）；截图看不出这些，但它能让整页 diff 恒绿。
+3. **像素比对的成本与脆弱性都高**：需要特权端口、真实证书、无头浏览器字体渲染，还要为每个视口维护 golden 图像；一旦平台字体版本变化就整片飘红，与代码对错无关。
+4. **字节比对可定位**。差异会直接给出首个不同字节和两侧上下文，能立刻区分"动态值规范化不足"与"Rust 端口缺陷"。
+
+现行机制：
+
+- **模板逐字移植**：`tests/parity/tools/extract-templates.mjs` 从 TS 基线**按运行时求值**抽取模板字面量（不是抄源文本——响应体是求值后的字节，转义折叠必须一起固化），落地为 `crates/rpx/templates/` 下的 23 个静态资产（`dashboard.html/.css/.js`、站点面板片段、`splash-*.html`、`splash.css`、`trust*.html`、`dashboard-icon.svg` 等）。每个资产带 provenance 头（来源文件 + 重生成命令），Rust 侧 `include_str!` + `fill_template()` 只做占位符填充；资产生成结果纳入 `baseline.lock.json` 的 `templates` 字段哈希，`just parity-templates`（`--check`）在 TS 模板变化时直接失败，提示同步而不是静默漂移。
+- **响应体字节比对**：`tests/parity/pages/run.mjs` 在隔离 `HOME`、同端口下顺序启动两侧，用 `node:http` 取原始字节，比较 status + `content-type`/`cache-control`/`retry-after`/`location` + 归一化后的 body；归一化只用 `normalize.mjs` 里逐条登记、逐条写明理由的动态值规则（uid、pid、instanceId、ISO 时间、版本、`lastAccess`、duration/resource 采样、PEM 证书体、隔离 HOME 路径），其余**逐字节比较**。内嵌的 bootstrap JSON 走结构比较，但**字段集合必须完全一致**（键序差异单独报告，因为数据对象的键序与标记无关）。
+- **交互语义留给 Playwright**：`tests/parity/browser` 只断言"同一操作在两侧发出相同请求（method/path/body）并迁移到相同 DOM 状态"，断言基于选择器与文本（必要时比较归一化后的 `outerHTML` 结构），不再比较像素、DOM digest 或 computed style。
+- 覆盖页面：全局 Dashboard（空/休眠/运行）、站点面板（休眠/运行/失败/启动中 + boot 模式）、starting/failed/paused 占位页与 splash、`/trust`、`/ca.crt`。
+- 入口：`just parity-templates`、`just parity-pages`、`just parity-browser`；失败产物（两侧原始 body + 归一化 body + `report.json`）在 `target/parity/browser/artifacts/pages/`。
 
 ### 4.7 CI 与失败门禁
 
@@ -393,7 +397,9 @@ just parity-runtime         # runtime/端口/多路由/生命周期差分，Linu
 just parity-http            # proxy/gateway/TLS/SSE/WS/imgx/cert HTTP 差分
 just parity-dashboard       # DTO/API/HTML 契约 + SSE
 just parity-e2e             # 仓库内 Vite/多路由/SSE/WS/上传/TLS E2E（必跑，不再 ignored-only）
-just parity-browser         # Playwright DOM/CSS/截图/交互
+just parity-templates       # 模板资产与 TS 基线一致（--check）
+just parity-pages           # 页面响应体字节比对（无需浏览器/特权端口）
+just parity-browser         # Playwright 交互语义（请求序列 + DOM 状态迁移）
 just parity-macos           # macOS runner：ps/lsof/证书/平台路径
 just parity-report          # 生成矩阵覆盖报告，校验 divergences 与文档
 just release-gate           # 聚合以上 + fmt/lint/test/doc/typos/taplo + cargo 1.89 + deny 缓存/重试
@@ -438,18 +444,21 @@ just release-gate           # 聚合以上 + fmt/lint/test/doc/typos/taplo + car
   - 不再存在无记录的 P0 差异；任何找不到 TS 依据的自造行为删除并补测试。
 - 风险控制：发现行为与 TS 基线冲突时先按 TS 实现并记录；单个 PR 完成后立即跑全量差分，禁止积压未验证改动。
 
-### Phase 2：Dashboard/UI、站点面板与浏览器级对齐（P0/P1，约 7–10 人日）
+### Phase 2：Dashboard/UI、站点面板与页面字节级对齐（P0/P1，约 7–10 人日）
 
 - 范围：
-  - 获取/嵌入与 TS 一致的 CSS/HTML 结构（不是只复用脚本）；补全 DOM/交互差异；
-  - 全局/站点页面所有按钮、复制、搜索、日志、依赖编辑、资源轮询、boot banner、错误/空态；
+  - **模板逐字移植**：从 `dashboard-page.ts`/`site-splash.ts`/`dashboard-server.ts` 抽取全局 Dashboard、站点面板（boot/starting/failed/paused/ready）、trust 页与三个占位页 renderer 的 HTML/CSS/JS 字面量，原样落成 Rust 侧 `include_str!` 静态资产（空白、换行、属性顺序、注释全保留），只替换占位符；
+  - 模板资产纳入 `baseline.lock.json` 哈希校验，TS 侧模板变化时 `just parity-templates` 直接失败并提示同步；
   - `/resources.json`、`/log` SSE、`/deps`、action 的 method/header/status/body 逐项差分；
-  - Playwright + 截图 golden（桌面/移动端）；
+  - **响应体字节比对**（`just parity-pages`）：同 fixture 取两侧完整 body，只规范化真正动态的值，其余逐字节比较；bootstrap JSON 走结构比较且字段集合必须完全一致；
+  - **Playwright 只做交互语义**：点击、表单、搜索、依赖编辑、日志 SSE、自动刷新在两侧发出相同请求（method/path/body）并产生相同 DOM 状态迁移；断言基于选择器与文本；
   - trust 页面、CA 下载、Host/Origin 守卫。
 - 验收：
-  - DASH-01/03/05/06 全部通过；TS `dashboard-page.test.ts` 的每个场景在浏览器/DOM 测试中有对应断言；
-  - 截图 diff 为 0（首次建立 golden 后），或仅有已审阅并登记的渲染平台差异；
-  - 用户可实际点击完成启停/重启/复制/依赖编辑/日志查看，不再出现“样式/操作不一致”。
+  - DASH-01/03/05/06 全部通过；TS `dashboard-page.test.ts` 的每个场景在字节比对或交互语义用例中有对应断言；
+  - **页面用例字节级全绿**：无截图 golden、无像素阈值、无 DOM digest、无 computed style 断言；仍存差异必须归因到「动态值规范化不足」（补规则）或 Rust 缺陷（改代码），不允许放宽比较；
+  - 交互套件只保留最小集（Start / Restart / Stop / deps bind 四条，等「目标请求完成 + 选择器状态变化」，不断言 toast/动画/耗时），连续三次稳定通过；`just parity-all` 全绿，`cargo nextest` + `fmt`/`clippy` + MSRV 1.89 同时绿；
+  - 本轮之后的剩余交互项（starting/failed 中间态按钮可用性、面板 Start/Stop/Restart、依赖 unbind 与候选展示、日志 SSE、自动刷新周期、toast、多服务排序、WebKit）记入 Phase 2 待办，不再扩张本轮范围；
+  - 用户可实际点击完成启停/重启/复制/依赖编辑/日志查看，不再出现「样式/操作不一致」。
 
 ### Phase 3：P1 功能补齐（约 10–15 人日，可并行子包）
 
@@ -530,7 +539,7 @@ PR 模板强制勾选：
 2. `cargo +1.89.0 check --workspace --all-targets --all-features`；
 3. `just parity-lock-check`、`parity-ts-map-check`、全部 `parity-*` suite；
 4. 真实 Vite ignored E2E（外部项目 + 仓库内 fixture）；
-5. Playwright DOM/CSS/截图/交互；
+5. Playwright 交互语义（请求序列 + DOM 状态迁移）；页面本身由 `tests/parity/pages` 做响应体字节比对；
 6. Linux + macOS 平台 suite；
 7. `cargo deny`（advisory-db 缓存/重试；任何无法解释的失败阻断，不能默认跳过）；
 8. 矩阵报告：P0/P1 无未登记差异、无未映射 TS 测试、文档校验通过。
@@ -548,7 +557,7 @@ PR 模板强制勾选：
 - 每个线上/用户反馈回归必须先加进差分/golden fixture，再修代码；禁止只修 Rust 测试。
 - TS 基线升级走单独 PR，重跑全量 golden 并人工审阅；升级导致的差异进入矩阵/分歧评审。
 - 每周/每版本查看 `divergences.json` 到期项；到期未关闭则阻断对应功能发布或升级为 P0。
-- CI 失败 artifact 保留：差异 diff、截图、日志、临时目录快照，便于定位，不靠人工记忆。
+- CI 失败 artifact 保留：字节差异定位（两侧原始 body + 归一化 body + `report.json`）、交互请求序列差异、日志、临时目录快照，便于定位，不靠人工记忆。
 
 ---
 

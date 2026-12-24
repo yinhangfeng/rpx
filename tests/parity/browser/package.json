@@ -2,11 +2,9 @@
   "name": "rpx-parity-browser",
   "private": true,
   "type": "module",
-  "description": "Playwright parity suite: renders the TS baseline and the Rust build side by side and compares DOM, computed style and pixels.",
+  "description": "Playwright parity suite: drives the TS baseline and the Rust build side by side and compares the interaction semantics (request sequence + DOM state).",
   "devDependencies": {
-    "@playwright/test": "1.66.1",
-    "pixelmatch": "7.1.0",
-    "pngjs": "7.0.0"
+    "@playwright/test": "1.66.1"
   },
   "scripts": {
     "test": "playwright test",

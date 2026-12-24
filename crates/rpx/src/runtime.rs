@@ -152,6 +152,17 @@ pub(crate) struct Runtime {
     services: Mutex<HashMap<String, RunningService>>,
     connections: Mutex<HashMap<String, Arc<AtomicU64>>>,
     last_activity: Mutex<HashMap<String, Arc<StdMutex<Instant>>>>,
+    /// `sleepingSinceAt` values the daemon has seen for each service.
+    ///
+    /// The baseline patches the *disk* record when a site publishes (dropping the
+    /// key) but keeps reading its in-memory entry, so the console still shows
+    /// "sleeping since" for a service that is now running. Mirroring that view
+    /// keeps the panel's Registration block identical while the on-disk record
+    /// stays byte-identical to the baseline's.
+    sleeping_stamps: StdMutex<HashMap<String, String>>,
+    /// Epoch-ms companion of `last_activity`: the page shows the absolute stamp
+    /// (`activity.lastAccess`), which a monotonic `Instant` cannot produce.
+    last_access_ms: Mutex<HashMap<String, u64>>,
     /// UIDs with an in-flight startup; guards against duplicate spawns.
     starting: Mutex<HashSet<String>>,
     /// Pids of children that were spawned but have not reached ready yet.
@@ -332,6 +343,12 @@ pub(crate) struct ServiceStatus {
     pub uptime_seconds: u64,
     /// Milliseconds since the last request touched this service.
     pub idle_ms: u64,
+    /// Wall-clock epoch milliseconds of that same touch (TS `activity.lastAccess`).
+    ///
+    /// Serialized out of `/status.json` on purpose: the baseline reports it inside
+    /// the per-site DTO the panel inlines, which is built separately.
+    #[serde(skip)]
+    pub last_access_ms: u64,
     /// Last boot failure message, when state is `failed`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -456,7 +473,9 @@ impl Runtime {
             on_demand,
             services: Mutex::new(HashMap::new()),
             connections: Mutex::new(HashMap::new()),
+            sleeping_stamps: StdMutex::new(HashMap::new()),
             last_activity: Mutex::new(HashMap::new()),
+            last_access_ms: Mutex::new(HashMap::new()),
             starting: Mutex::new(HashSet::new()),
             spawning_pids: Mutex::new(HashMap::new()),
             boot_failures: Mutex::new(HashMap::new()),
@@ -549,7 +568,20 @@ impl Runtime {
                 return Ok(Arc::clone(&cached.records));
             }
         }
-        let records = Arc::new(self.registry.read_records()?);
+        let mut records = self.registry.read_records()?;
+        {
+            // Learn every stamp the disk still carries, then fill in the ones a
+            // publish has since dropped — the baseline's in-memory view keeps them.
+            let mut stamps = self.sleeping_stamps.lock().unwrap_or_else(poison_inner);
+            for record in &mut records {
+                if let Some(stamp) = &record.sleeping_since_at {
+                    stamps.insert(record.uid.clone(), stamp.clone());
+                } else if let Some(stamp) = stamps.get(&record.uid).cloned() {
+                    record.sleeping_since_at = Some(stamp);
+                }
+            }
+        }
+        let records = Arc::new(records);
         let mut cache = self.records_cache.lock().unwrap_or_else(poison_inner);
         *cache = Some(RecordsCache {
             dir_mtime,
@@ -670,6 +702,32 @@ impl Runtime {
         self.round_robin.fetch_add(1, Ordering::Relaxed) % len
     }
 
+    /// Record that `uid` was touched just now, the way the baseline's
+    /// `state.lastAccess = now()` does on every lifecycle-driving request.
+    pub(crate) async fn touch_activity(&self, uid: &str) {
+        {
+            let mut activity = self.last_activity.lock().await;
+            let entry = Arc::clone(
+                activity
+                    .entry(uid.to_owned())
+                    .or_insert_with(|| Arc::new(StdMutex::new(Instant::now()))),
+            );
+            if let Ok(mut instant) = entry.lock() {
+                *instant = Instant::now();
+            }
+        }
+        self.stamp_last_access(uid).await;
+    }
+
+    /// The epoch-ms half of [`Self::touch_activity`].
+    async fn stamp_last_access(&self, uid: &str) {
+        let millis = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+        let mut stamps = self.last_access_ms.lock().await;
+        stamps.insert(uid.to_owned(), millis);
+    }
+
     /// Track a request connection for a service; decrements on drop.
     pub(crate) async fn track_connection(self: &Arc<Self>, uid: &str) -> ConnectionGuard {
         let counter = {
@@ -691,6 +749,7 @@ impl Runtime {
             entry
         };
         counter.fetch_add(1, Ordering::Relaxed);
+        self.stamp_last_access(uid).await;
         ConnectionGuard { counter, last_activity }
     }
 
@@ -837,6 +896,7 @@ impl Runtime {
         let services = self.services.lock().await;
         let connections = self.connections.lock().await;
         let activity = self.last_activity.lock().await;
+        let last_access = self.last_access_ms.lock().await.clone();
         records
             .iter()
             .map(|record| {
@@ -848,6 +908,7 @@ impl Runtime {
                     .get(&record.uid)
                     .and_then(|instant| instant.lock().ok().map(|at| at.elapsed()))
                     .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+                let last_access_ms = last_access.get(&record.uid).copied().unwrap_or(0);
                 if let Some(running) = services.get(&record.uid) {
                     ServiceStatus {
                         uid: record.uid.clone(),
@@ -858,6 +919,7 @@ impl Runtime {
                         active_connections: active,
                         uptime_seconds: running.started_at.elapsed().as_secs(),
                         idle_ms,
+                        last_access_ms,
                         error: None,
                     }
                 } else if starting.contains(&record.uid) {
@@ -870,6 +932,7 @@ impl Runtime {
                         active_connections: active,
                         uptime_seconds: 0,
                         idle_ms,
+                        last_access_ms,
                         error: None,
                     }
                 } else if let Some(error) = failures.get(&record.uid) {
@@ -882,6 +945,7 @@ impl Runtime {
                         active_connections: active,
                         uptime_seconds: 0,
                         idle_ms,
+                        last_access_ms,
                         error: Some(error.clone()),
                     }
                 } else {
@@ -903,6 +967,7 @@ impl Runtime {
                         active_connections: active,
                         uptime_seconds: 0,
                         idle_ms,
+                        last_access_ms,
                         error: None,
                     }
                 }
@@ -1022,6 +1087,9 @@ impl Runtime {
         if !reserved {
             return self.wait_for_inflight_start(&record.uid).await;
         }
+        // The baseline stamps `lastAccess` when the site's state is created, i.e.
+        // as the boot starts; a panel opened mid-boot shows the boot time, not 0.
+        self.touch_activity(&record.uid).await;
         let outcome = self.spawn_service(record).await;
         self.starting.lock().await.remove(&record.uid);
         self.finish_boot_attempt(&record.uid, &outcome).await;
@@ -1325,6 +1393,7 @@ impl Runtime {
                 .entry(latest.uid.clone())
                 .or_insert_with(|| Arc::new(StdMutex::new(Instant::now())));
         }
+        self.stamp_last_access(&latest.uid).await;
         // The baseline's `publishRuntime` folds the live child back into the
         // durable record: `from` becomes the loopback upstream and `pid` the live
         // process, so the next boot (or a CLI read) sees the same route.
@@ -1966,6 +2035,7 @@ mod tests {
             idle_ms: 0,
             ports: vec![("PORT".to_owned(), 3100)],
             error: None,
+            last_access_ms: 0,
         };
         let merged = service_json(&record, Some(&status));
         assert_eq!(merged["state"], "running");
@@ -1982,6 +2052,7 @@ mod tests {
             idle_ms: 0,
             ports: Vec::new(),
             error: None,
+            last_access_ms: 0,
         };
         let merged = service_json(&record, Some(&sleeping));
         assert!(merged["pid"].is_null());

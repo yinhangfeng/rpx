@@ -412,7 +412,8 @@ fn max_auto_start_cap_returns_503_until_a_service_stops() {
     let refused = get(services[2].1, "/");
     assert_eq!(refused.status, 503);
     assert_eq!(refused.header("cache-control"), Some("no-store"));
-    assert!(refused.text().contains("auto-start paused"));
+    // TS copy for the paused splash (`renderAutoStartPausedPage`).
+    assert!(refused.text().contains("did not boot this site automatically"));
 
     let stopped = env.run_json(&["stop", "--id", "app-0", "--json"]);
     // `stop` echoes the state it saw before the control request.
@@ -842,7 +843,9 @@ fn daemon_dedicated_static_auth_dashboard_panel_and_https_listener() {
     // Reserved site panel bypasses static auth and exposes its JSON bootstrap.
     let panel = get(http_port, "/__rpx__");
     assert_eq!(panel.status, 200);
-    assert!(panel.text().contains("rpx · "));
+    // The panel ships its DTO as an inline bootstrap; there is no extra marker
+    // comment in the response body (the baseline has none either).
+    assert!(panel.text().contains("window.__RPX__ = "));
     let panel_json = get(http_port, "/__rpx__/api.json");
     assert_eq!(panel_json.status, 200);
     let panel_json = panel_json.json();

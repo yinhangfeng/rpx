@@ -72,6 +72,20 @@ jobs:
           name: coverage-lcov
           path: lcov.info
 
+  parity-templates:
+    name: page templates match the baseline
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Fetch the pinned baseline
+        run: |
+          git clone --depth 1 --branch v0.13.0 https://github.com/vuact/rpx.git "$RUNNER_TEMP/rpx-baseline"
+          echo "RPX_PARITY_BASELINE=$RUNNER_TEMP/rpx-baseline" >> "$GITHUB_ENV"
+      - run: node tests/parity/tools/extract-templates.mjs --check
+
   hygiene:
     name: deny / typos / taplo
     runs-on: ubuntu-latest

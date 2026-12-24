@@ -1,0 +1,28 @@
+<!--
+  Generated from the pinned TS baseline; do not edit by hand.
+  source: packages/rpx/src/dashboard-page.ts · renderTrustPage body
+  regenerate: node tests/parity/tools/extract-templates.mjs
+-->
+
+  <main class="detail" style="max-width: 720px">
+    <h1>Trust the rpx local CA</h1>
+    {{console_block}}
+    <p>Download the certificate: <a href="{{ca_url}}">{{ca_url}}</a></p>
+    <h2>iOS</h2>
+    <p>Open the link in Safari, allow the profile download, then enable it under
+    Settings → General → VPN &amp; Device Management. Finally turn on full trust
+    under Settings → General → About → Certificate Trust Settings.</p>
+    <h2>Android</h2>
+    <p>Download the PEM, then Settings → Security → Encryption &amp; credentials
+    → Install a certificate → CA certificate. Browsers on Android may still
+    require per-app user-cert opt-in.</p>
+    <h2>macOS</h2>
+    <p>Open the file in Keychain Access, double-click the rpx certificate,
+    expand Trust, set "When using this certificate" to Always Trust.</p>
+    <h2>Linux</h2>
+    <p>On Fedora/RHEL: <code>sudo cp rpx.crt /etc/pki/ca-trust/source/anchors/ &amp;&amp; sudo update-ca-trust extract</code>.
+    On Debian/Ubuntu: copy to <code>/usr/local/share/ca-certificates/</code> and run <code>sudo update-ca-certificates</code>.</p>
+    <h2>Windows</h2>
+    <p><code>certutil -addstore -user Root rpx.crt</code>, or double-click the
+    file → Install Certificate → Current User → Trusted Root Certification Authorities.</p>
+  </main>

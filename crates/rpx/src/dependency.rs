@@ -309,6 +309,21 @@ pub(crate) fn resolve_raw_selector<'a>(
     }
 }
 
+/// Whether an unresolvable selector matched more than one record.
+///
+/// The dashboard reports an unresolved dependency as `ambiguous` or `missing`
+/// (`dashboard-status.ts` `DashboardUnresolvedDependency`); collapsing both to
+/// one value would tell the panel something the baseline does not.
+pub(crate) fn raw_selector_is_ambiguous(
+    records: &[PersistentServiceRecord],
+    selector: &str,
+) -> bool {
+    let Ok(parsed) = parse_selector(selector, false) else {
+        return false;
+    };
+    matches!(resolve_selector(records, &parsed.kind), SelectorResolution::Ambiguous(_))
+}
+
 fn effective_dependency_uids(
     owner: &PersistentServiceRecord,
     records: &[PersistentServiceRecord],

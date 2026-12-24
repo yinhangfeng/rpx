@@ -1359,8 +1359,17 @@ async fn listen_port_for(
                 return Some(port);
             }
             let start = inner.runtime.listen_port_start;
+            // Ports another record has *claimed* (explicitly configured or
+            // already resolved) are off limits even when they happen to be free
+            // right now: handing one out makes the other service fail to bind a
+            // moment later. The baseline allocates the same way (`site-supervisor`
+            // skips listeners the registry already names).
+            let claimed = claimed_listen_ports(inner, &record.uid);
             for offset in 0..500u16 {
                 let port = start.saturating_add(offset).max(1024);
+                if claimed.contains(&port) {
+                    continue;
+                }
                 if listener_ports_bindable(address, port, alias).await {
                     return Some(port);
                 }
@@ -1368,6 +1377,26 @@ async fn listen_port_for(
             None
         }
     }
+}
+
+/// Every dedicated-listener port another record already names.
+fn claimed_listen_ports(inner: &Arc<DaemonInner>, uid: &str) -> HashSet<u16> {
+    let mut claimed = HashSet::new();
+    let records = inner.runtime.records().unwrap_or_default();
+    for other in records.iter().filter(|other| other.uid != uid) {
+        let Some(ListenValue::Listener(listen)) = &other.listen else {
+            continue;
+        };
+        if let Some(Value::Number(number)) = &listen.port
+            && let Some(port) = number.as_u64().and_then(|port| u16::try_from(port).ok())
+        {
+            claimed.insert(port);
+        }
+        if let Some(port) = listen.resolved_port {
+            claimed.insert(port);
+        }
+    }
+    claimed
 }
 
 fn persist_resolved_listener(
@@ -1806,7 +1835,9 @@ async fn build_runtime_status(inner: &Arc<DaemonInner>) -> Value {
             crate::dashboard::site_dto(
                 record,
                 statuses.iter().find(|status| status.uid == record.uid),
+                &statuses,
                 &records,
+                None,
             )
         })
         .collect();
@@ -2257,7 +2288,9 @@ async fn dashboard_route(
                 crate::dashboard::site_dto(
                     record,
                     statuses.iter().find(|status| status.uid == record.uid),
+                    statuses,
                     records,
+                    None,
                 )
             })
             .collect();
@@ -2324,7 +2357,9 @@ async fn dashboard_route(
                     crate::dashboard::site_dto(
                         record,
                         statuses.iter().find(|status| status.uid == record.uid),
+                        &statuses,
                         &records,
+                        None,
                     )
                 })
                 .collect();
@@ -2352,7 +2387,9 @@ async fn dashboard_route(
                     let dto = crate::dashboard::site_dto(
                         &record,
                         statuses.iter().find(|status| status.uid == uid),
+                        &statuses,
                         &records,
+                        None,
                     );
                     json_response(StatusCode::OK, &dto)
                 }

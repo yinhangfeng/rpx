@@ -22,6 +22,9 @@ TypeScript 基线与 Rust 二进制，把可观察输出规范化后逐字段比
 | `just parity-update` | 用 TS 基线重生成 golden |
 | `just parity-self-check` | 反向验证：故意改坏观测，确认比较器会失败 |
 | `just parity-report` | 跑全量但 `--report-only`：写 `target/parity/report.json`，不一致也退出 0，用于看整张矩阵 |
+| `just parity-templates` | 校验 `crates/rpx/templates/` 与 TS 基线模板一致（`--check`，漂移退出 1） |
+| `just parity-templates-update` | 从 TS 基线重新抽取模板资产（只有 TS 侧能定义模板） |
+| `just parity-pages` | 页面响应体字节比对（15 个页面状态，无需浏览器/特权端口） |
 
 直接调用二进制时可用 `--filter <子串>`（可重复）、`--list`、`--baseline <dir>`
 （或 `RPX_TS_BASELINE`）、`--rpx-bin <path>`（或 `RPX_BIN`）、`--report <path>`、
@@ -67,6 +70,75 @@ baseline 侧由 TS 写入、candidate 侧由 Rust 写入，再用 `as_side = "ts
 
 失败时会在 `target/parity/failures/<case>/` 写入 `baseline.json`、`candidate.json`
 与 `diff.txt`（首处差异 + 上下文行）。
+
+## 页面字节比对（Phase 2）
+
+管理台、站点面板、`/trust` 与 starting/failed/paused 占位页都是**服务端渲染的固定
+模板**，验收标准是响应体字节等同，而不是"渲染出来看着差不多"。因此本目录有三层：
+
+### 1. 模板逐字移植（`crates/rpx/templates/` + `tools/extract-templates.mjs`）
+
+`tools/extract-templates.mjs` 从锁定基线里抽取模板字面量，落地成 Rust 侧
+`include_str!` 的静态资产：
+
+- **按运行时求值抽取**，不是抄源文本。响应体是模板求值后的字节，`\..` 会折叠成
+  `..`、`\u2026` 会变成 `…`，抄源文本会立刻产生字节差异。做法是把 `${expr}` 换成
+  `__RPXPLACEHOLDER<n>__` 标记后求值模板字面量，再把标记替换回 `{{name}}`。
+- 23 个资产 + `manifest.json`，每个资产头部带 provenance 注释（来源文件 + 重生成
+  命令），Rust 侧 `template_body()` 在渲染前剥离，所以注释不进入响应体。
+- 空白、换行、属性顺序、注释一律原样保留；Rust 侧只做**单趟**占位符替换（插入值
+  不重扫，未知或未闭合占位符直接 panic），手写 HTML/CSS/JS 常量已全部删除。
+- 资产哈希写进 `baseline.lock.json` 的 `templates` 字段。TS 模板一改，
+  `just parity-templates` 立即失败并提示重新抽取——基线漂移不会被静默吸收。
+
+### 2. 响应体字节比对（`pages/`）
+
+`pages/run.mjs` 对每个页面状态：同一 fixture、同一组端口、两侧各在隔离 `HOME` 里
+顺序启动，用 `node:http` 取**原始字节**，比较：
+
+- status，以及 `content-type`/`cache-control`/`retry-after`/`location`；
+- body 经 `pages/normalize.mjs` 的动态值规则处理后**逐字节**比较；
+- 内嵌 bootstrap JSON 走结构比较（`window.__RPX__ = {...}`），但**字段集合必须完全
+  一致**；键序不同单独报 `structural-unordered`，因为数据对象的键序与标记无关。
+
+归一化规则逐条登记、逐条写 `why`，且刻意取窄（按 JSON key / `data-field` 上下文，
+不匹配裸数字）：`uid`、`pid`（替换成合法 JSON 字符串，bootstrap 仍可解析）、
+`instanceId`、ISO 时间、`version`/`version-label`、`lastAccess`（只匹配 13 位
+epoch，缺值 `0` 仍会暴露）、`uptimeMs`/`idleMs`、资源采样、PEM 证书体、隔离 HOME
+的 side 路径。**出现新差异时先判断是"真动态值"还是 Rust 缺陷**：前者补规则（必须
+写理由），后者改代码；禁止放宽比较或删断言。
+
+覆盖的页面状态（15 个用例）：全局 Dashboard 空/休眠/运行、站点面板休眠/运行/失败/
+启动中、boot 模式面板 starting/failed/paused、splash starting/failed/paused、
+`/trust`、`/ca.crt`。
+
+失败时把两侧原始 body、归一化 body 写到
+`target/parity/browser/artifacts/pages/<scenario>/`，报告写 `pages/report.json`。
+
+### 3. 交互语义（`browser/`，Playwright）
+
+Playwright 不再比像素、不存截图 golden、不做 DOM digest 或 computed style 断言
+（这些只能证明"外观近似"，会把属性顺序/空白/转义的差异糊掉）。它只验证**交互语义**：
+同一操作在两侧发出相同请求（method/path/body）并到达相同 DOM 状态迁移；断言基于
+选择器与文本，必要时比较归一化后的 `outerHTML` 结构。
+
+本轮只保留 4 条最小交互用例（页面渲染本身已由第 2 层的字节比对覆盖）：
+
+| 用例 | 触发 | 等待条件 |
+| --- | --- | --- |
+| 全局行 Start | `page.evaluate` 派发 `tr.service-row button[data-action="start"]` 的 click | `POST /api/sites/<uid>/action/start`（`X-RPX-Action: 1`）响应完成 → 行 `.dot` 变 `running` |
+| 全局行 Restart | 同上，`[data-action="restart"]` | restart 请求响应完成 |
+| 全局行 Stop | 同上，`[data-action="stop"]` | stop 请求响应完成 → `.dot` 变 `sleeping` |
+| 站点面板 deps bind | 展开编辑器，填 alias/selector，点 `[data-dep-bind]` | `POST /__rpx__/deps`（body `{alias,selector}`）响应完成 → `[data-dep-row="<alias>"]` 出现 |
+
+约定：只等「目标请求完成」+「指定选择器的文本/状态变化」，不断言 toast 出现时机、
+动画或耗时；点击一律用 `page.evaluate` 派发，不用 fake clock、不用 `force: true`。
+单条用例在负载下可能到 1.5min（python `http.server` 起停 + 就绪探测），属机器负载
+而非 flake。
+
+Phase 2 剩余（尚未覆盖）：starting/failed 等中间态的按钮可用性、面板 Start/Stop/
+Restart、依赖 unbind 与候选展示、日志 SSE、自动刷新周期、toast 成功/失败、多服务
+排序、WebKit。
 
 ## 用例结构
 
@@ -120,8 +192,9 @@ baseline 只能观察到 `<NO_CONNECTION: refused>`，无法验证“异步 boot
 ## 基线漂移
 
 `baseline.lock.json` 与基线目录任何一个文件不一致时，harness 会在启动时直接失败。
-升级基线必须单独提交：重跑 `cargo run -p rpx-parity -- --write-lock`、重生成 golden、
-人工审阅 golden diff。禁止在行为修复中夹带基线升级。
+升级基线必须单独提交：重跑 `cargo run -p rpx-parity -- --write-lock`、重跑
+`just parity-templates-update`（页面模板）、重生成 golden、人工审阅这三处的 diff。
+禁止在行为修复中夹带基线升级。
 
 ## 已知环境约束
 

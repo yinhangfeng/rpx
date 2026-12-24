@@ -1,9 +1,12 @@
 //! Playwright configuration for the browser parity suite.
 //!
+//! The suite compares interaction semantics only: the XHR/fetch/SSE request
+//! sequence and the DOM state. Static page bodies are covered byte-for-byte by
+//! the HTTP harness in tests/parity/pages/, so this suite never screenshots
+//! or compares styles.
+//!
 //! Deliberately serial: every test starts two rpx installations and two real
-//! daemons, and the machine's inotify instances are a shared, small quota. Two
-//! workers are enough to hide browser launch latency without turning a quota
-//! problem into a flaky failure.
+//! daemons, and the machine's inotify instances are a shared, small quota.
 
 import { defineConfig, devices } from '@playwright/test'
 
@@ -11,10 +14,10 @@ export default defineConfig({
   testDir: './specs',
   testMatch: '**/*.spec.mjs',
   globalSetup: './lib/global-setup.mjs',
-  // A scenario can legitimately wait ~30s for a daemon to boot; the whole suite
-  // stays well under this even when it fails.
-  timeout: 180_000,
-  expect: { timeout: 10_000 },
+  // A scenario boots two daemons and drives two pages; under heavy load an
+  // action can wait on the daemon's readiness probe before responding.
+  timeout: 300_000,
+  expect: { timeout: 15_000 },
   fullyParallel: false,
   workers: 1,
   retries: 0,

@@ -1,81 +1,58 @@
-//! The parity scenario runner.
+//! The parity scenario runner: drive the same fixture through both implementations.
 //!
-//! One scenario renders the same fixture twice — once through the TypeScript
-//! baseline, once through the Rust build — in the same browser at the same
-//! viewport, and compares what the user sees.
-//!
-//! The TypeScript rendering is the reference: it is written to
-//! `tests/parity/browser/golden/<scenario>-<viewport>/` and committed. The Rust
-//! run is compared against that golden, and the TS run is compared against it
-//! too, so a stale golden is reported as staleness instead of quietly becoming
-//! the new truth.
-//!
-//! Both sides run in sequence (never at once), each in its own `HOME`, and every
-//! scenario owns a watchdog plus an unconditional teardown: a hung daemon must
-//! not be able to leak into the next comparison.
+//! One scenario boots an isolated TypeScript baseline install and an isolated
+//! Rust install, each in its own browser, and runs the same steps against both.
+//! The comparison is on interaction semantics
+//! only: the XHR/fetch/SSE request sequence and the DOM state snapshots. No
+//! screenshots, no computed styles, no golden files — those are handled by the
+//! byte-level HTTP harness in `tests/parity/pages/`.
 
 import { chromium } from '@playwright/test'
 
-import { diffPixels, diffStyles, diffText, saveComparisonInputs } from './compare.mjs'
-import { readGolden, updateRequested, writeGolden } from './golden.mjs'
-import { artifactRoot } from './paths.mjs'
+import { normalizeRequest, normalizeValue } from './dynamic.mjs'
 import { freePort, portRange } from './ports.mjs'
 import { SIDES, Sandbox } from './sandbox.mjs'
-
-/** Viewports every page is rendered at. */
-export const VIEWPORTS = {
-  desktop: { viewport: { width: 1440, height: 900 }, isMobile: false, hasTouch: false, deviceScaleFactor: 1 },
-  mobile: { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 1 },
-}
-
-/**
- * Frozen clock for every page.
- *
- * The console renders relative times ("3s", "12m") and polls on an interval.
- * Installing a paused clock before navigation makes the first paint the only
- * paint: no tick can land between the two sides' screenshots, and a scenario
- * that wants refresh behaviour advances the clock explicitly.
- */
-const FROZEN_TIME = new Date('2026-01-01T00:00:00.000Z')
 
 /** Chromium maps the fixture hostname onto loopback for both sides. */
 const HOST_RULES = '--host-resolver-rules=MAP *.test 127.0.0.1, MAP *.test. 127.0.0.1'
 
-/** Everything one side observed, keyed the way a failure will name it. */
-function describe(value) {
-  if (Buffer.isBuffer(value))
-    return 'pixels'
-  if (typeof value === 'string')
-    return 'text'
-  return 'json'
+/**
+ * XHR/fetch/SSE the console issues.
+ *
+ * Global listener: `/status.json`, `/resources.json`, `/api/sites/<uid>/...`.
+ * Site listener: `/__rpx__/status.json`, `/__rpx__/resources.json`,
+ * `/__rpx__/action/<verb>`, `/__rpx__/deps`, `/__rpx__/log`. Document
+ * navigations, stylesheets, icons and fonts are excluded by the resource-type
+ * check in `isTrackedRequest`.
+ */
+const ENDPOINT_RE = new RegExp(
+  '^(/status\\.json|/resources\\.json'
+  + '|/__rpx__/(status\\.json|resources\\.json|log|action/[a-z]+|deps)'
+  + '|/api/sites/[^/]+/(status\\.json|resources\\.json|log|action/[a-z]+|deps))',
+)
+
+function isTrackedRequest(request) {
+  if (!['xhr', 'fetch', 'eventsource'].includes(request.resourceType()))
+    return false
+  return ENDPOINT_RE.test(new URL(request.url()).pathname)
 }
 
-/** Collect the requests a page issued, path first so ports never appear. */
-export function recordRequests(page) {
+/** Collect the tracked requests one page issues, in firing order. */
+function attachRecorder(page) {
   const requests = []
-  page.on('request', (request) => {
-    const url = new URL(request.url())
-    const body = request.postData() ?? ''
-    requests.push(`${request.method()} ${url.pathname}${url.search}${body ? ` ${body}` : ''}`)
+  page.on('request', (req) => {
+    if (!isTrackedRequest(req))
+      return
+    const url = new URL(req.url())
+    requests.push({
+      method: req.method(),
+      path: url.pathname,
+      query: url.search,
+      body: req.postData(),
+      actionHeader: req.headers()['x-rpx-action'] ?? null,
+    })
   })
-  page.on('response', (response) => {
-    const url = new URL(response.url())
-    requests.push(`<${response.status()}> ${url.pathname}${url.search}`)
-  })
-  return requests
-}
-
-/** Console output that matters: errors and uncaught exceptions. */
-export function recordConsole(page) {
-  const lines = []
-  page.on('console', (message) => {
-    if (message.type() === 'error')
-      lines.push(`console.error: ${message.text()}`)
-  })
-  page.on('pageerror', (error) => {
-    lines.push(`pageerror: ${error.message}`)
-  })
-  return lines
+  return { snapshot: () => requests.map(normalizeRequest) }
 }
 
 /** Ports are allocated once per scenario and shared by both sides. */
@@ -91,198 +68,135 @@ async function scenarioPorts(name) {
   return portCache.get(name)
 }
 
-/** Run one side end to end and return what it observed. */
-async function runSide({ side, label, name, viewport, fixture, run, selectors, masks, requests, timeoutMs }) {
-  const ports = await scenarioPorts(name)
-  if (process.env.RPX_PARITY_DEBUG === '1')
-    console.warn(`[debug] ${label}/${side} dashboard=${ports.dashboardPort} http=${ports.httpPort} listen=${ports.listenPortStart}`)
-  const sandbox = Sandbox.create(side, label, ports)
+/** Run one side end to end and return its observed state and request sequence. */
+async function runSide(config, side) {
+  const { name, fixture, run, ports, timeoutMs } = config
+  const debug = process.env.RPX_PARITY_DEBUG === '1'
+  const mark = stage => { if (debug) console.warn(`[${name}/${side}] ${stage} @${Math.round(performance.now())}`) }
+  const sandbox = Sandbox.create(side, name, ports)
+  mark('launch')
   const browser = await chromium.launch({ args: [HOST_RULES] })
   let watchdog
   try {
-    await fixture(sandbox, { side })
+    mark('fixture')
+    await fixture?.(sandbox, { side })
+    mark('start-daemon')
+    await sandbox.startDaemon()
     const context = await browser.newContext({
-      viewport: viewport.viewport,
-      isMobile: viewport.isMobile,
-      hasTouch: viewport.hasTouch,
-      deviceScaleFactor: viewport.deviceScaleFactor,
       locale: 'en-US',
       timezoneId: 'UTC',
-      colorScheme: 'dark',
-      reducedMotion: 'reduce',
       serviceWorkers: 'block',
       ignoreHTTPSErrors: true,
     })
     const page = await context.newPage()
-    await page.clock.install({ time: FROZEN_TIME })
-    const requestLog = requests ? recordRequests(page) : null
-    const consoleLog = recordConsole(page)
+    const recorder = attachRecorder(page)
+    mark('run')
 
-    await sandbox.startDaemon()
     const observed = await Promise.race([
-      run({ page, sandbox, side, viewport: name, selectors, masks }),
+      run({ page, sandbox, side, recorder }),
       new Promise((_, fail) => {
         watchdog = setTimeout(
-          () => fail(new Error(`${label}/${side}: scenario body timed out after ${timeoutMs}ms`)),
+          () => fail(new Error(`${name}/${side}: scenario timed out after ${timeoutMs}ms`)),
           timeoutMs,
         )
       }),
     ])
-    if (requestLog)
-      observed.requests = `${requestLog.filter(line => !line.includes('/favicon.ico')).join('\n')}\n`
-    observed.console = `${consoleLog.join('\n')}\n`
-    return observed
+    mark('done')
+    return { observed: observed ?? {}, requests: recorder.snapshot() }
   }
   finally {
     clearTimeout(watchdog)
-    // Unconditional teardown: stop the daemon, wait for its ports, kill whatever
-    // is left. A leaked daemon would poison the next scenario's rendering.
+    mark('teardown')
+    // Unconditional teardown: stop the daemon, wait for its ports, kill what is
+    // left. A leaked daemon would poison the next scenario.
     await sandbox.stopDaemon().catch(() => {})
     sandbox.killDaemon()
     await browser.close().catch(() => {})
+    mark('teardown-done')
+  }
+}
+
+/** Background housekeeping polls the console repeats on its intervals. */
+const POLL_RE = /\/(status\.json|resources\.json)$/
+
+/**
+ * Split one side's recorded requests into the operations that carry the
+ * interaction contract (actions, deps, the log stream) and the repeating
+ * status/resource polls.
+ */
+function splitRequests(requests) {
+  const ops = []
+  const polls = []
+  for (const request of requests)
+    (POLL_RE.test(request.path) ? polls : ops).push(request)
+  return { ops, polls }
+}
+
+/** Distinct poll paths a side issued, so poll cadence cannot matter. */
+function pollKinds(requests) {
+  return [...new Set(requests.map(request => `${request.method} ${request.path}`))].sort()
+}
+
+/**
+ * Assert both sides issued the same interaction requests.
+ *
+ * Operations are compared in firing order (method/path/body/header). Repeated
+ * status/resource polls are housekeeping: their cadence depends on when the
+ * daemon answers, so only the set of poll kinds issued on both sides is
+ * compared, never their count or interleaving.
+ */
+function compareRequests(label, tsRequests, rustRequests) {
+  const problems = []
+  const ts = splitRequests(tsRequests)
+  const rust = splitRequests(rustRequests)
+
+  if (ts.ops.length !== rust.ops.length) {
+    problems.push(`operation count: ${ts.ops.length} vs ${rust.ops.length}`)
+  }
+  const opLength = Math.min(ts.ops.length, rust.ops.length)
+  for (let i = 0; i < opLength; i += 1) {
+    const left = JSON.stringify(ts.ops[i])
+    const right = JSON.stringify(rust.ops[i])
+    if (left !== right)
+      problems.push(`operation #${i + 1}:\n    ts:   ${left}\n    rust: ${right}`)
+  }
+
+  const tsPolls = pollKinds(ts.polls)
+  const rustPolls = pollKinds(rust.polls)
+  if (JSON.stringify(tsPolls) !== JSON.stringify(rustPolls))
+    problems.push(`poll kinds differ\n    ts:   ${JSON.stringify(tsPolls)}\n    rust: ${JSON.stringify(rustPolls)}`)
+
+  if (problems.length > 0)
+    throw new Error(`${label}: request sequence differs\n${problems.join('\n')}\n  ts all:   ${JSON.stringify(tsRequests)}\n  rust all: ${JSON.stringify(rustRequests)}`)
+}
+
+/** Assert both sides ended in the same DOM state, after dynamic-value normalization. */
+function compareObserved(label, tsObserved, rustObserved) {
+  const left = normalizeValue(tsObserved)
+  const right = normalizeValue(rustObserved)
+  if (JSON.stringify(left) !== JSON.stringify(right)) {
+    throw new Error(`${label}: DOM state differs\n  ts:   ${JSON.stringify(left, null, 2)}\n  rust: ${JSON.stringify(right, null, 2)}`)
   }
 }
 
 /**
- * Run `run` against both implementations and assert the renderings match.
+ * Run `run` against both implementations and compare the interaction.
  *
- * `fixture(sandbox)` writes the files each side needs; it runs after the ports
- * are reserved, so `sandbox.dashboardPort` is already final.
+ * `fixture(sandbox, { side })` writes the files each side needs (config,
+ * registry, project) before the daemon starts. `run({ page, sandbox, side,
+ * recorder })` navigates and drives the page, returning plain DOM snapshots.
  */
 export async function scenario(config) {
-  const {
-    name,
-    fixture,
-    run,
-    viewports = ['desktop'],
-    selectors = [],
-    masks = [],
-    pixel = {},
-    requests = false,
-    timeoutMs = 120_000,
-  } = config
+  const { name, timeoutMs = 150_000 } = config
+  const ports = await scenarioPorts(name)
+  if (process.env.RPX_PARITY_DEBUG === '1')
+    console.warn(`[debug] ${name} ports=${JSON.stringify(ports)}`)
 
-  for (const viewportName of viewports) {
-    const label = `${name}-${viewportName}`
-    const viewport = VIEWPORTS[viewportName]
-    if (!viewport)
-      throw new Error(`unknown viewport \`${viewportName}\``)
+  const ts = await runSide({ ...config, ports, timeoutMs }, 'ts')
+  const rust = await runSide({ ...config, ports, timeoutMs }, 'rust')
 
-    const common = { label, name, viewport, fixture, run, selectors, masks, requests, timeoutMs }
-
-    // TypeScript first: it is the reference, and in update mode it is the only
-    // side allowed to write the golden.
-    const tsObserved = await runSide({ ...common, side: 'ts' })
-    const golden = readGolden(label)
-    if (updateRequested())
-      writeGolden(label, 'ts', comparable(tsObserved))
-    else if (!golden)
-      throw new Error(`${label}: no golden at tests/parity/browser/golden/${label}. Generate it from the TS baseline with \`just parity-browser-update\`, then review the image.`)
-
-    const rustObserved = await runSide({ ...common, side: 'rust' })
-
-    if (updateRequested() || !golden) {
-      // Freshly written: the TS side *is* the reference for this run.
-      assertSidesMatch(`${label} (rust vs ts)`, tsObserved, rustObserved, { pixel })
-    }
-    else {
-      assertSidesMatch(`${label} (ts vs golden)`, golden, tsObserved, {
-        pixel,
-        hint: 'the TypeScript baseline no longer matches its committed golden — re-run `just parity-browser-update` and review the new image',
-      })
-      assertSidesMatch(`${label} (rust vs golden)`, golden, rustObserved, { pixel })
-    }
-  }
-}
-
-/**
- * Observations kept for a failure report but never compared.
- *
- * Console output and the request log are timing-dependent diagnostics: the same
- * page legitimately issues its polls in a different order run to run, so they
- * explain a failure rather than define one.
- */
-export const DIAGNOSTIC_KEYS = new Set(['console', 'requests'])
-
-/** Drop diagnostics before a render is persisted as a golden. */
-export function comparable(observed) {
-  const result = {}
-  for (const [key, value] of Object.entries(observed)) {
-    if (DIAGNOSTIC_KEYS.has(key))
-      continue
-    result[key] = value
-  }
-  return result
-}
-
-/** Compare one side's observations against the reference and throw located failures. */
-export function assertSidesMatch(label, baseline, candidate, { pixel = {}, hint } = {}) {
-  const failures = []
-  const keys = new Set([...Object.keys(baseline ?? {}), ...Object.keys(candidate ?? {})])
-  for (const key of [...keys].sort()) {
-    if (DIAGNOSTIC_KEYS.has(key))
-      continue
-    const left = baseline?.[key]
-    const right = candidate?.[key]
-    if (left === undefined || right === undefined) {
-      failures.push(`[${key}] present on ${left === undefined ? 'candidate only' : 'baseline only'}`)
-      continue
-    }
-    const kind = describe(left)
-    if (kind === 'pixels') {
-      const diff = diffPixels(left, right, { label: key, name: `${label}-${key}`, ...pixel })
-      if (diff.failed) {
-        const detail = diff.size
-          ? `size ${diff.size.baseline} vs ${diff.size.candidate}`
-          : `${diff.differing}/${diff.total} pixels differ (${(diff.ratio * 100).toFixed(3)}% > ${(diff.maxRatio * 100).toFixed(3)}%), diff: ${diff.diffPath}`
-        failures.push(`[${key}] ${detail}`)
-      }
-      continue
-    }
-    if (kind === 'text') {
-      const diff = diffText(left, right, { label: key })
-      if (diff)
-        failures.push(formatHunks(key, diff.hunks))
-      continue
-    }
-    if (key === 'styles') {
-      const diff = diffStyles(left, right, { label: key })
-      if (diff) {
-        const lines = diff.differences.slice(0, 40).map(entry =>
-          `  ${entry.selector} { ${entry.property} }: ${JSON.stringify(entry.baseline)} vs ${JSON.stringify(entry.candidate)}`)
-        const more = diff.differences.length > 40 ? `\n  … ${diff.differences.length - 40} more` : ''
-        failures.push(`[${key}] ${diff.differences.length} differences\n${lines.join('\n')}${more}`)
-      }
-      continue
-    }
-    const leftJson = `${JSON.stringify(left, null, 2)}\n`
-    const rightJson = `${JSON.stringify(right, null, 2)}\n`
-    const diff = diffText(leftJson, rightJson, { label: key })
-    if (diff)
-      failures.push(formatHunks(key, diff.hunks))
-  }
-
-  if (failures.length > 0) {
-    saveComparisonInputs(label, 'reference', baseline ?? {})
-    saveComparisonInputs(label, 'candidate', candidate ?? {})
-    throw new Error([
-      `${label}: the two renderings differ (${failures.length} comparison${failures.length === 1 ? '' : 's'})`,
-      ...failures,
-      ...(hint ? ['', `hint: ${hint}`] : []),
-      '',
-      `artifacts: ${artifactRoot}/${label}/{reference,candidate}`,
-    ].join('\n'))
-  }
-}
-
-function formatHunks(key, hunks) {
-  const lines = [`[${key}] text differs`]
-  for (const hunk of hunks) {
-    lines.push(`  at line ${hunk.line}:`)
-    lines.push(`    baseline: ${hunk.baseline.map(line => JSON.stringify(line)).join('\n              ')}`)
-    lines.push(`    candidate: ${hunk.candidate.map(line => JSON.stringify(line)).join('\n               ')}`)
-  }
-  return lines.join('\n')
+  compareRequests(`${name} · requests`, ts.requests, rust.requests)
+  compareObserved(`${name} · state`, ts.observed, rust.observed)
 }
 
 export { SIDES }

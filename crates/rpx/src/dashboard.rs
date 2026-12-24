@@ -11,24 +11,117 @@
 use std::fmt::Write as _;
 
 use http::StatusCode;
-use rpx_core::registry::{ListenValue, Persistence, PersistentServiceRecord};
+use rpx_core::registry::{ListenValue, Persistence, PersistentServiceRecord, RecordKind};
 use serde_json::Value;
 
 use crate::http_util::{RespBody, escape_html, html_response};
 use crate::runtime::ServiceStatus;
 
-/// Brand SVG glyph (baseline `dashboard-icon.ts`). White outlines on the rpx
-/// blue tile, kept inline so the panel has no favicon fetch.
-const DASHBOARD_GLYPH: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 48 48\">\n  <rect width=\"48\" height=\"48\" rx=\"8\" fill=\"#2563EB\"/>\n  <g fill=\"#FFFFFF\" fill-rule=\"evenodd\" transform=\"translate(2 14)\">\n    <path d=\"M1 3H7.2C11 3 12.8 5 12.8 7.4C12.8 9.3 11.7 10.7 9.9 11.4L13.8 17H9.7L6.4 12H4.2V17H1Z M4.2 5.8V9.3H7C8.7 9.3 9.5 8.7 9.5 7.55C9.5 6.4 8.7 5.8 7 5.8Z\"/>\n    <path d=\"M15 3H21.5C25.6 3 27.5 5.2 27.5 7.75C27.5 10.5 25.5 12.5 21.4 12.5H18.3V17H15Z M18.3 5.8V9.7H21.1C23.1 9.7 24.1 9.1 24.1 7.75C24.1 6.4 23.1 5.8 21.1 5.8Z\"/>\n    <path d=\"M28.6 3H32.5L35.7 7.8L38.9 3H42.8L37.7 9.8L43.2 17H39.1L35.7 11.9L32.3 17H28.3L33.6 9.8Z\"/>\n  </g>\n</svg>";
+// ---------------------------------------------------------------------------
+// Page templates
+// ---------------------------------------------------------------------------
+//
+// The pages rpx serves are fixed server-rendered templates, so the port does not
+// re-derive them: every asset under `templates/` is copied byte for byte out of
+// the pinned TS baseline by `tests/parity/tools/extract-templates.mjs`, embedded
+// with `include_str!`, and only its `{{name}}` placeholders are filled in.
+//
+// `tests/parity` compares the rendered responses byte for byte, so re-wrapping a
+// line, reordering an attribute, or "fixing" the formatting here is a failure and
+// not a cosmetic change. Re-run the extractor instead of editing an asset.
 
-/// Percent-encode the glyph into a `data:image/svg+xml` URI (baseline encodes
-/// the same string via `encodeURIComponent`).
+/// Provenance header the extractor writes above every asset; it is metadata for
+/// reviewers, never part of the response.
+const TEMPLATE_HEADER: &str =
+    "<!--\n  Generated from the pinned TS baseline; do not edit by hand.\n";
+
+const DASHBOARD_HTML: &str = include_str!("../templates/dashboard.html");
+const DASHBOARD_GLOBAL: &str = include_str!("../templates/dashboard-global.html");
+const DASHBOARD_GLOBAL_VERSION: &str = include_str!("../templates/dashboard-global-version.html");
+const DASHBOARD_SITE_HEADER: &str = include_str!("../templates/dashboard-site-header.html");
+const DASHBOARD_SITE_VERSION: &str = include_str!("../templates/dashboard-site-version.html");
+const DASHBOARD_SITE_HOME_LINK: &str = include_str!("../templates/dashboard-site-home-link.html");
+const DASHBOARD_BOOT_BANNER: &str = include_str!("../templates/dashboard-boot-banner.html");
+const DASHBOARD_STYLE: &str = include_str!("../templates/dashboard.css");
+const DASHBOARD_APP_SCRIPT: &str = include_str!("../templates/dashboard.js");
+const DASHBOARD_GLYPH: &str = include_str!("../templates/dashboard-icon.svg");
+const TRUST_HTML: &str = include_str!("../templates/trust.html");
+const TRUST_BODY: &str = include_str!("../templates/trust-body.html");
+const TRUST_CONSOLE: &str = include_str!("../templates/trust-console.html");
+const TRUST_CONSOLE_LINK: &str = include_str!("../templates/trust-console-link.html");
+const SPLASH_PAGE: &str = include_str!("../templates/splash-page.html");
+const SPLASH_REFRESH: &str = include_str!("../templates/splash-refresh.html");
+const SPLASH_STYLE: &str = include_str!("../templates/splash.css");
+const SPLASH_STARTING: &str = include_str!("../templates/splash-starting.html");
+const SPLASH_STARTING_LOG: &str = include_str!("../templates/splash-starting-log.html");
+const SPLASH_FAILED: &str = include_str!("../templates/splash-failed.html");
+const SPLASH_FAILED_LOG: &str = include_str!("../templates/splash-failed-log.html");
+const SPLASH_FAILED_EMPTY: &str = include_str!("../templates/splash-failed-empty.html");
+const SPLASH_PAUSED: &str = include_str!("../templates/splash-autostart-paused.html");
+
+/// An asset's bytes, without the extractor's provenance header.
+fn template_body(asset: &'static str) -> &'static str {
+    let rest = asset
+        .strip_prefix(TEMPLATE_HEADER)
+        .unwrap_or_else(|| panic!("template asset is missing its provenance header"));
+    let end = rest
+        .find("-->\n")
+        .unwrap_or_else(|| panic!("template asset has an unterminated provenance header"));
+    &rest[end + 4..]
+}
+
+/// Substitute `{{name}}` placeholders in a single left-to-right pass.
+///
+/// Substituted values are appended to the output and never re-scanned, so a
+/// template that embeds CSS, JS or bootstrap JSON cannot have that content
+/// mistaken for a placeholder. An unknown or unterminated placeholder panics:
+/// the templates come from the baseline, so a mismatch is a port bug that must
+/// stop the build rather than render wrong bytes.
+fn fill_template(asset: &'static str, vars: &[(&str, &str)]) -> String {
+    let body = template_body(asset);
+    let mut out = String::with_capacity(body.len() + 256);
+    let mut rest = body;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let end = after
+            .find("}}")
+            .unwrap_or_else(|| panic!("template asset has an unterminated placeholder"));
+        let name = &after[..end];
+        let value = vars.iter().find(|(key, _)| *key == name).map_or_else(
+            || panic!("no value supplied for template placeholder {{{{{name}}}}}"),
+            |(_, value)| *value,
+        );
+        out.push_str(value);
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Percent-encode the baseline glyph into a `data:image/svg+xml` URI.
+///
+/// The baseline calls `encodeURIComponent`, whose unreserved set is
+/// `A-Za-z0-9-_.!~*'()` — the punctuation matters: escaping `(` or `)` produces a
+/// favicon URL the baseline never emits.
 #[must_use]
 pub(crate) fn dashboard_icon() -> String {
-    let mut encoded = String::with_capacity(DASHBOARD_GLYPH.len());
-    for byte in DASHBOARD_GLYPH.bytes() {
+    let glyph = template_body(DASHBOARD_GLYPH);
+    let mut encoded = String::with_capacity(glyph.len());
+    for byte in glyph.bytes() {
         match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'!'
+            | b'~'
+            | b'*'
+            | b'\''
+            | b'('
+            | b')' => {
                 encoded.push(byte as char);
             }
             _ => {
@@ -38,158 +131,6 @@ pub(crate) fn dashboard_icon() -> String {
     }
     format!("data:image/svg+xml,{encoded}")
 }
-
-/// Inline panel stylesheet, verbatim from the TS baseline `STYLE`.
-const DASHBOARD_STYLE: &str = r#"
-  :root { color-scheme: dark }
-  * { box-sizing: border-box }
-  body {
-    margin: 0; min-height: 100vh; padding: 1.25rem;
-    font: 13px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-    background: #0b0c0f; color: #e7e9ee;
-  }
-  h1 { font-size: 1.05rem; margin: 0; font-weight: 600 }
-  h2 { font-size: .85rem; margin: 1.25rem 0 .5rem; color: #9aa1ad; text-transform: uppercase; letter-spacing: .04em }
-  a { color: #8ab4f8; text-decoration: none }
-  code, pre {
-    font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; color: #cbd2dc;
-  }
-  code { background: #16181d; padding: .1rem .35rem; border-radius: 4px }
-  .meta { color: #9aa1ad; margin-top: .25rem }
-  .daemon-version { font-weight: 500 }
-  .site-header { display: inline-flex; align-items: center; gap: .75rem; margin: 0 0 12px }
-  .site-home-link {
-    display: inline-flex; align-items: center; min-height: 32px; padding: 0 12px;
-    border: 1px solid #334155; border-radius: 8px; color: #cbd5e1; text-decoration: none;
-  }
-  .site-home-link:hover { border-color: #64748b; color: #f8fafc }
-  .global-trust-link { margin-left: .5rem; font-size: .9em }
-  .table-wrap { overflow-x: auto; border: 1px solid #23262d; border-radius: 8px }
-  table { border-collapse: collapse; width: 100%; white-space: nowrap }
-  th, td { text-align: left; padding: .45rem .7rem; border-bottom: 1px solid #1c1f26 }
-  th { color: #9aa1ad; font-weight: 500; background: #101216; position: sticky; top: 0 }
-  /* The Uptime/Idle columns tick on every poll. Under the default auto table
-    layout a duration that gains a digit widens its column and shifts every
-    column to its right, so the whole list jumps while the user is reading it.
-    Fixed layout takes column widths from the colgroup and ignores content;
-    tabular numerals keep the digits themselves from jittering. */
-  #services-table { table-layout: fixed }
-  #services-table th, #services-table td { overflow: hidden; text-overflow: ellipsis }
-  #services-table .service-row-link, #services-table .cwd-path {
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
-  #services-table .cwd-path { max-width: 100% }
-  .num { font-variant-numeric: tabular-nums }
-  tr.service-row a { display: block; color: inherit; text-decoration: none }
-  tr.service-row:hover { background: #12151b }
-  .row-actions { display: flex; align-items: center; gap: .3rem }
-  /* Four controls (Start/Restart/Stop + Open + Local) do not fit on one line in
-    a fixed-width column; wrapping keeps the last one clickable. */
-  td.actions-cell { white-space: normal }
-  td.actions-cell .open-service-button { margin-left: .3rem }
-  .row-action { padding: .15rem .45rem; font-size: 11px; white-space: nowrap; border-radius: 5px }
-  .open-service-button {
-    display: inline-flex !important; align-items: center; padding: .2rem .55rem;
-    border: 1px solid #323846; border-radius: 6px; color: #8ab4f8 !important;
-  }
-  .open-service-button:hover { border-color: #4a5264 }
-  .open-service-button.local-link { color: #9aa1ad !important }
-  .url-line { display: block }
-  .url-line.local-url { color: #9aa1ad; font-size: .92em }
-  .meta-local { margin-left: .5rem; color: #9aa1ad }
-  /* Row-action feedback is a fixed overlay so it can never reflow the table. */
-  .toast {
-    position: fixed; right: 1.25rem; bottom: 1.25rem; z-index: 10;
-    max-width: min(60ch, 90vw); padding: .6rem .9rem;
-    background: #16181d; border: 1px solid #323846; border-radius: 8px;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, .45); color: #cbd2dc;
-    overflow-wrap: anywhere;
-  }
-  .toast.error { border-color: #7f2d2d; color: #fca5a5 }
-  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: .4rem }
-  .dot.running, .dot.active { background: #4ade80 }
-  .dot.sleeping { background: #6b7280 }
-  .dot.starting { background: #facc15 }
-  .dot.failed { background: #f87171 }
-  .detail { padding: 1rem; border: 1px solid #23262d; border-radius: 8px; background: #101216; max-width: 980px }
-  .kv { display: grid; grid-template-columns: 130px 1fr; gap: .3rem .75rem; margin: .75rem 0 }
-  .kv dt { color: #9aa1ad }
-  .kv dd { margin: 0; overflow-wrap: anywhere }
-  .back { margin: 0 0 .5rem }
-  .open-link { margin-right: .5rem }
-  .actions { display: flex; gap: .5rem; margin: .75rem 0 }
-  button {
-    background: #1d2230; color: #e7e9ee; border: 1px solid #323846; border-radius: 6px;
-    padding: .35rem .8rem; font: inherit; cursor: pointer;
-  }
-  button:hover { border-color: #4a5264 }
-  button:disabled { opacity: .4; cursor: default }
-  .result { margin: .5rem 0; color: #9aa1ad; min-height: 1.2em }
-  .result.error { color: #f87171 }
-  pre.log {
-    margin: .5rem 0 0; padding: .75rem; height: clamp(360px, 60vh, 800px); overflow: auto;
-    background: #0a0b0e; border: 1px solid #23262d; border-radius: 8px; white-space: pre-wrap;
-  }
-  .env-table td:first-child { color: #8ab4f8 }
-  .relationship-list { margin: .5rem 0; padding: 0; list-style: none }
-  .relationship-row { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .65rem; padding: .4rem 0; border-bottom: 1px solid #1c1f26 }
-  .relationship-row:last-child { border-bottom: 0 }
-  /* .meta is a block caption elsewhere; inside a row it must sit on the
-    same line as the code chips instead of dropping by its margin. */
-  .relationship-row > .meta { margin-top: 0 }
-  .relationship-state { display: inline-flex; align-items: center; color: #9aa1ad; font-size: .9em }
-  .relationship-state .dot { margin-right: .35rem }
-  .relationship-actions { display: inline-flex; gap: .5rem; margin-left: auto }
-  .relationship-unavailable { color: #6b7280; cursor: not-allowed }
-  .dependency-cwd { color: #9aa1ad; max-width: min(46ch, 60vw); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
-  /* Dependency editor: alias | registered service | selector | Bind, with the
-    selector taking the slack. Every control shares one themed look; the grid
-    keeps the row from reflowing as option labels change length. */
-  .deps-editor {
-    display: grid; grid-template-columns: 10ch 22ch minmax(18ch, 1fr) auto auto;
-    gap: .5rem; align-items: center; margin: 0; max-width: 980px;
-  }
-  .deps-editor input, .deps-editor select {
-    width: 100%; min-width: 0; padding: .35rem .55rem;
-    background: #0a0b0e; color: #e7e9ee; font: inherit;
-    border: 1px solid #323846; border-radius: 6px;
-  }
-  .deps-editor input::placeholder { color: #6b7280 }
-  .deps-editor input:focus, .deps-editor select:focus { outline: none; border-color: #4a5264 }
-  .deps-editor button { white-space: nowrap }
-  .deps-hint { margin: 0; font-size: .92em; color: #9aa1ad }
-  .deps-editors-head { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; margin: .6rem 0 0 }
-  .deps-editors-head button { padding: .25rem .6rem; font-size: .95em }
-  [data-dep-rows] { display: grid; gap: .4rem; margin: .5rem 0 0 }
-  @media (max-width: 720px) {
-    .deps-editor { grid-template-columns: 1fr 1fr auto auto }
-    .deps-editor [data-dep-selector] { grid-column: 1 / -1 }
-    .deps-editor [data-dep-alias] { grid-column: 1 / 2 }
-  }
-  .hidden { display: none }
-  /* Boot (interstitial) mode: the dashboard stands in for the app while it
-    starts. A banner carries the boot state; incidental detail rows are hidden
-    via [data-boot-hide], leaving state, actions and the live log. */
-  .boot-banner {
-    display: flex; align-items: center; gap: .75rem; max-width: 980px;
-    margin: 0 0 1rem; padding: .9rem 1rem;
-    border: 1px solid #23262d; border-radius: 8px; background: #101216;
-  }
-  .boot-banner p { margin: 0 }
-  #boot-banner-sub { color: #9aa1ad; margin-top: .15rem }
-  .boot-banner .spinner {
-    width: 16px; height: 16px; flex: none; border-radius: 50%;
-    border: 2px solid #3a3f4b; border-top-color: #8ab4f8;
-    animation: spin .8s linear infinite;
-  }
-  .boot-banner .dot { width: 12px; height: 12px; flex: none; border-radius: 50%; background: #f87171 }
-  .boot-banner.running .dot { background: #4ade80 }
-  .boot-banner.sleeping .dot { background: #6b7280 }
-  @keyframes spin { to { transform: rotate(360deg) } }
-  body.boot-mode [data-boot-hide] { display: none }
-"#;
-
-include!("dashboard_script.rs");
 
 /// Render options for the panel HTML (baseline `RenderDashboardOptions`).
 pub(crate) struct RenderOptions<'a> {
@@ -222,7 +163,7 @@ fn safe_bootstrap_json(value: &Value) -> String {
 /// Build the self-contained panel HTML for either scope (baseline
 /// `renderDashboardHtml`).
 #[must_use]
-#[allow(clippy::too_many_lines, clippy::needless_pass_by_value)]
+#[allow(clippy::needless_pass_by_value)]
 pub(crate) fn render_dashboard_html(options: RenderOptions<'_>) -> String {
     let boot_mode = options.boot && options.scope == "site";
     let status_literal = if options.scope == "global" {
@@ -255,214 +196,100 @@ pub(crate) fn render_dashboard_html(options: RenderOptions<'_>) -> String {
     bootstrap.insert("sitePath".to_owned(), Value::String(options.site_path.to_owned()));
     bootstrap.insert("boot".to_owned(), Value::Bool(boot_mode));
 
-    let boot_banner = if boot_mode {
-        "<div id=\"boot-banner\" class=\"boot-banner starting\"><span class=\"spinner\" data-field=\"boot-icon\"></span><p><strong data-field=\"boot-title\">Starting…</strong><br><span id=\"boot-banner-sub\" data-field=\"boot-sub\"></span></p></div>".to_owned()
-    } else {
-        String::new()
-    };
+    let boot_banner =
+        if boot_mode { template_body(DASHBOARD_BOOT_BANNER).to_owned() } else { String::new() };
 
-    let site_home_link = if options.scope == "site" && !boot_mode && management_url.is_some() {
-        format!(
-            "<a id=\"site-home-link\" class=\"site-home-link\" href=\"{}\">Home</a>",
-            escape_html(&management_url.unwrap_or_default())
-        )
-    } else {
-        String::new()
+    let site_home_link = match (management_url.as_deref(), options.scope, boot_mode) {
+        (Some(url), "site", false) => {
+            fill_template(DASHBOARD_SITE_HOME_LINK, &[("url", &escape_html(url))])
+        }
+        _ => String::new(),
     };
     let version_span = daemon_version
-        .map(|version| {
-            format!(
-                "<span id=\"site-daemon-version\" class=\"daemon-version\">rpx v{}</span>",
-                escape_html(version.as_ref())
-            )
-        })
+        .as_deref()
+        .map(|version| fill_template(DASHBOARD_SITE_VERSION, &[("version", &escape_html(version))]))
         .unwrap_or_default();
-    let site_header = if options.scope == "site"
-        && (!site_home_link.is_empty() || !version_span.is_empty())
-    {
-        format!(
-            "<div id=\"site-header\" class=\"site-header\" aria-label=\"Dashboard navigation\">{site_home_link}{version_span}</div>"
-        )
-    } else {
-        String::new()
-    };
+    let site_header =
+        if options.scope == "site" && !(site_home_link.is_empty() && version_span.is_empty()) {
+            fill_template(
+                DASHBOARD_SITE_HEADER,
+                &[("home_link", &site_home_link), ("version_span", &version_span)],
+            )
+        } else {
+            String::new()
+        };
 
-    let global_daemon_version = options
+    let global_version = options
         .bootstrap
         .pointer("/status/daemon/version")
         .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let global_section = if options.scope == "global" {
-        let version_text = if global_daemon_version.is_empty() {
-            String::new()
-        } else {
-            format!("rpx v{} · ", escape_html(&global_daemon_version))
-        };
-        format!(
-            r#"
-    <h1>rpx dashboard</h1>
-    <p class="meta" id="global-meta"><span id="global-daemon-version" class="daemon-version">{version_text}</span><span id="global-status-meta"></span><span id="global-resources"> · -</span><a id="global-trust-link" class="global-trust-link" href="/trust">证书安装说明</a></p>
-    <h2>Services</h2>
-    <div class="table-wrap">
-      <table id="services-table">
-        <colgroup>
-          <col style="width: 2.5rem">
-          <col style="width: 11rem">
-          <col style="width: 10rem">
-          <col style="width: 16rem">
-          <col style="width: 20rem">
-          <col style="width: 5.5rem">
-          <col style="width: 9rem">
-          <col style="width: 5.5rem">
-          <col style="width: 7.5rem">
-          <col style="width: 7.5rem">
-          <col style="width: 5rem">
-          <col style="width: 12rem">
-          <col style="width: 16rem">
-        </colgroup>
-        <thead><tr><th></th><th>ID</th><th>Host</th><th>Public URL</th><th>CWD</th><th>Kind</th><th>Upstream / port</th><th>PID</th><th>Uptime</th><th>Idle</th><th>HTTP/WS</th><th>Registered</th><th>Actions</th></tr></thead>
-        <tbody id="services-body"></tbody>
-      </table>
-    </div>
-    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-    "#
-        )
+        .filter(|version| !version.is_empty())
+        .map(|version| {
+            fill_template(DASHBOARD_GLOBAL_VERSION, &[("version", &escape_html(version))])
+        })
+        .unwrap_or_default();
+    let section = if options.scope == "global" {
+        fill_template(DASHBOARD_GLOBAL, &[("daemon_version_span", &global_version)])
     } else {
         format!("{site_header}{boot_banner}<div id=\"detail-container\"></div>")
     };
 
     let title = if boot_mode { "Starting service" } else { "rpx dashboard" };
-    let body_class = if boot_mode { " class=\"boot-mode\"" } else { "" };
-    let icon = dashboard_icon();
-
-    format!(
-        r#"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="icon" type="image/svg+xml" href="{icon}">
-<title>{title}</title>
-<style>{style}</style>
-</head>
-<body{body_class}>
-{global_section}
-<!-- status endpoint: {status_literal} -->
-<script>
-window.__RPX__ = {bootstrap_json}
-</script>
-<script>{app_script}</script>
-</body>
-</html>"#,
-        style = DASHBOARD_STYLE,
-        bootstrap_json = safe_bootstrap_json(&Value::Object(bootstrap)),
-        app_script = DASHBOARD_APP_SCRIPT,
+    let boot_class = if boot_mode { " class=\"boot-mode\"" } else { "" };
+    let bootstrap_json = safe_bootstrap_json(&Value::Object(bootstrap));
+    fill_template(
+        DASHBOARD_HTML,
+        &[
+            ("icon", &dashboard_icon()),
+            ("title", title),
+            ("style", template_body(DASHBOARD_STYLE)),
+            ("boot_class", boot_class),
+            ("section", &section),
+            ("status_literal", &escape_html(&status_literal)),
+            ("bootstrap", &bootstrap_json),
+            ("script", template_body(DASHBOARD_APP_SCRIPT)),
+        ],
     )
 }
 
 /// Render the trust instructions page (baseline `renderTrustPage`).
 #[must_use]
 pub(crate) fn render_trust_page(ca_url: &str, management_urls: &[String]) -> String {
-    let urls_html = if management_urls.is_empty() {
+    let console_block = if management_urls.is_empty() {
         String::new()
     } else {
         let links = management_urls
             .iter()
-            .map(|url| format!("<a href=\"{}\">{}</a>", escape_html(url), escape_html(url)))
+            .map(|url| fill_template(TRUST_CONSOLE_LINK, &[("url", &escape_html(url))]))
             .collect::<Vec<_>>()
             .join(" ");
-        format!("<p class=\"meta\">Console: {links}</p>")
+        fill_template(TRUST_CONSOLE, &[("links", &links)])
     };
-    let ca_url_html = escape_html(ca_url);
-    format!(
-        r#"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Trust rpx CA</title>
-<style>{DASHBOARD_STYLE}</style>
-</head>
-<body>
-  <main class="detail" style="max-width: 720px">
-    <h1>Trust the rpx local CA</h1>
-    {urls_html}
-    <p>Download the certificate: <a href="{ca_url_html}">{ca_url_html}</a></p>
-    <h2>iOS</h2>
-    <p>Open the link in Safari, allow the profile download, then enable it under
-    Settings → General → VPN &amp; Device Management. Finally turn on full trust
-    under Settings → General → About → Certificate Trust Settings.</p>
-    <h2>Android</h2>
-    <p>Download the PEM, then Settings → Security → Encryption &amp; credentials
-    → Install a certificate → CA certificate. Browsers on Android may still
-    require per-app user-cert opt-in.</p>
-    <h2>macOS</h2>
-    <p>Open the file in Keychain Access, double-click the rpx certificate,
-    expand Trust, set "When using this certificate" to Always Trust.</p>
-    <h2>Linux</h2>
-    <p>On Fedora/RHEL: <code>sudo cp rpx.crt /etc/pki/ca-trust/source/anchors/ &amp;&amp; sudo update-ca-trust extract</code>.
-    On Debian/Ubuntu: copy to <code>/usr/local/share/ca-certificates/</code> and run <code>sudo update-ca-certificates</code>.</p>
-    <h2>Windows</h2>
-    <p><code>certutil -addstore -user Root rpx.crt</code>, or double-click the
-    file → Install Certificate → Current User → Trusted Root Certification Authorities.</p>
-  </main></body>
-</html>"#
-    )
+    let body = fill_template(
+        TRUST_BODY,
+        &[("console_block", &console_block), ("ca_url", &escape_html(ca_url))],
+    );
+    fill_template(TRUST_HTML, &[("style", template_body(DASHBOARD_STYLE)), ("body", &body)])
 }
 
 // ---------------------------------------------------------------------------
 // Splash placeholders (baseline `site-splash.ts`)
 // ---------------------------------------------------------------------------
 
-const SPLASH_STYLE: &str = r#"
-  :root { color-scheme: light dark }
-  * { box-sizing: border-box }
-  body {
-    margin: 0; min-height: 100vh; display: grid; place-items: center;
-    font: 15px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-    background: #0b0c0f; color: #e7e9ee;
-  }
-  .card { width: min(92vw, 540px); padding: 2.25rem 2.5rem; }
-  .row { display: flex; align-items: center; gap: .75rem; }
-  h1 { font-size: 1.15rem; margin: 0; font-weight: 600; letter-spacing: -.01em }
-  p { margin: .5rem 0 0; color: #9aa1ad }
-  code { color: #cbd2dc; background: #16181d; padding: .1rem .4rem; border-radius: 5px }
-  pre {
-    margin: 1.25rem 0 0; padding: 1rem; max-height: 40vh; overflow: auto;
-    background: #16181d; border: 1px solid #23262d; border-radius: 8px;
-    font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; color: #aeb6c2;
-    white-space: pre-wrap; word-break: break-word;
-  }
-  .spinner {
-    width: 16px; height: 16px; border-radius: 50%;
-    border: 2px solid #3a3f4b; border-top-color: #8ab4f8;
-    animation: spin .8s linear infinite;
-  }
-  .dot { width: 10px; height: 10px; border-radius: 50%; background: #f87171 }
-  @keyframes spin { to { transform: rotate(360deg) } }
-"#;
-
 fn splash_page(title: &str, body: &str, refresh_seconds: u64) -> String {
     let refresh = if refresh_seconds > 0 {
-        format!("<meta http-equiv=\"refresh\" content=\"{refresh_seconds}\">")
+        fill_template(SPLASH_REFRESH, &[("seconds", &refresh_seconds.to_string())])
     } else {
         String::new()
     };
-    format!(
-        r#"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-{refresh}
-<title>{title}</title>
-<style>{style}</style>
-</head>
-<body><main class="card">{body}</main></body>
-</html>"#,
-        title = escape_html(title),
-        style = SPLASH_STYLE,
+    fill_template(
+        SPLASH_PAGE,
+        &[
+            ("refresh_meta", &refresh),
+            ("title", &escape_html(title)),
+            ("style", template_body(SPLASH_STYLE)),
+            ("body", body),
+        ],
     )
 }
 
@@ -485,26 +312,25 @@ fn splash_response(
 
 /// "Starting…" splash: HTTP 503 + `Retry-After`, auto-refreshes until the site
 /// routes go live. Shows the tail of the boot log when present.
-///
 #[must_use]
 pub(crate) fn render_starting_page(
     host: &str,
     since_ms: u64,
     log_tail: Option<&str>,
 ) -> http::Response<RespBody> {
+    // Baseline `Math.round(sinceMs / 1000)` rounds half up, hence the +500.
     let seconds = std::cmp::max(1, since_ms.saturating_add(500) / 1000);
-    let host_html = escape_html(host);
     let log_block = log_tail
         .filter(|tail| !tail.is_empty())
-        .map(|tail| format!("<pre>{}</pre>", escape_html(tail)))
+        .map(|tail| fill_template(SPLASH_STARTING_LOG, &[("log_tail", &escape_html(tail))]))
         .unwrap_or_default();
-    let body = format!(
-        r#"
-    <div class="row"><div class="spinner"></div><h1>Starting {host_html}…</h1></div>
-    <p>rpx is booting this site's dev server on demand. This page reloads itself —
-    it'll switch to the app as soon as it's ready (usually a few seconds).</p>
-    <p>Booting for {seconds}s.</p>
-    {log_block}"#,
+    let body = fill_template(
+        SPLASH_STARTING,
+        &[
+            ("host", &escape_html(host)),
+            ("seconds", &seconds.to_string()),
+            ("log_block", &log_block),
+        ],
     );
     splash_response(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -521,18 +347,13 @@ pub(crate) fn render_failed_page(
     log_tail: &str,
 ) -> http::Response<RespBody> {
     let log_block = if log_tail.is_empty() {
-        "<p>No output was captured.</p>".to_owned()
+        template_body(SPLASH_FAILED_EMPTY).to_owned()
     } else {
-        format!("<pre>{}</pre>", escape_html(log_tail))
+        fill_template(SPLASH_FAILED_LOG, &[("log_tail", &escape_html(log_tail))])
     };
-    let host_html = escape_html(host);
-    let body = format!(
-        r#"
-    <div class="row"><div class="dot"></div><h1>{host_html} failed to start</h1></div>
-    <p>{error_html}</p>
-    {log_block}
-    <p>Fix the cause and reload — rpx retries the boot on the next request.</p>"#,
-        error_html = escape_html(error),
+    let body = fill_template(
+        SPLASH_FAILED,
+        &[("host", &escape_html(host)), ("error", &escape_html(error)), ("log_block", &log_block)],
     );
     splash_response(StatusCode::BAD_GATEWAY, splash_page(&format!("{host} failed"), &body, 5), None)
 }
@@ -545,16 +366,13 @@ pub(crate) fn render_auto_start_paused_page(
     limit: u64,
     running: usize,
 ) -> http::Response<RespBody> {
-    let host_html = escape_html(host);
-    let body = format!(
-        r#"
-    <div class="row"><div class="dot"></div><h1>{host_html} is not running</h1></div>
-    <p>rpx did not boot this site automatically: {running} of {limit} allowed
-    services are already running on this machine.</p>
-    <p>Start it manually with <code>rpx start {host_html}</code>, or open the
-    dashboard and press <strong>Start</strong>. Raise the limit with
-    <code>daemon.maxAutoStartServices</code> in <code>~/.stacks/rpx/config.json</code>.</p>
-    <!-- auto-start paused: {running}/{limit} -->"#,
+    let body = fill_template(
+        SPLASH_PAUSED,
+        &[
+            ("host", &escape_html(host)),
+            ("running", &running.to_string()),
+            ("limit", &limit.to_string()),
+        ],
     );
     splash_response(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -567,11 +385,6 @@ pub(crate) fn render_auto_start_paused_page(
 // TS-shaped site DTO augmentation
 // ---------------------------------------------------------------------------
 
-/// Build the TS `SiteStatusDto` view for one record, layered on top of the
-/// runtime's record projection so the panel script can read `activity` and
-/// `capabilities` the same way it does against the TS baseline.
-#[must_use]
-#[allow(clippy::too_many_lines)] // one field per baseline `buildSiteStatus` line
 /// Record keys in the order the baseline's in-memory entry lists them.
 ///
 /// `serde_json` writes a struct in declaration order, which is the *on-disk*
@@ -632,21 +445,222 @@ pub(crate) fn inject_live_pid(dto: &mut Value, pid: Option<u32>) {
     }
 }
 
+/// The host a record answers on: its route host, else the host of its public URL.
+fn host_of(record: &PersistentServiceRecord, public_url: Option<&str>) -> Option<String> {
+    record.to.clone().filter(|host| !host.is_empty()).or_else(|| {
+        public_url
+            .and_then(|url| url.split_once("://").map(|(_, rest)| rest))
+            .map(|rest| rest.split('/').next().unwrap_or(rest).to_owned())
+    })
+}
+
+/// One dependency target, in the baseline's `DashboardRelationshipTarget` shape.
+///
+/// Field order matters: the panel's dependency rows are rendered from this object
+/// and the page bytes are compared against the baseline (`relationshipTarget`).
+fn relationship_target(
+    record: &PersistentServiceRecord,
+    statuses: &[ServiceStatus],
+    alias: Option<&str>,
+) -> Value {
+    let (public_url, _) = crate::runtime::record_urls(record);
+    let mut object = serde_json::Map::new();
+    object.insert("uid".to_owned(), serde_json::json!(record.uid));
+    if let Some(id) = &record.id {
+        object.insert("id".to_owned(), serde_json::json!(id));
+    }
+    object.insert(
+        "host".to_owned(),
+        host_of(record, public_url.as_deref()).unwrap_or_else(|| record.uid.clone()).into(),
+    );
+    object.insert("state".to_owned(), relationship_state(record, statuses).into());
+    if let Some(url) = &public_url {
+        object.insert("siteUrl".to_owned(), serde_json::json!(url));
+        object.insert(
+            "dashboardUrl".to_owned(),
+            serde_json::json!(format!("{}/__rpx__/", url.trim_end_matches('/'))),
+        );
+    }
+    if let Some(alias) = alias {
+        object.insert("alias".to_owned(), serde_json::json!(alias));
+    }
+    if let Some(cwd) = &record.cwd {
+        object.insert("cwd".to_owned(), serde_json::json!(cwd));
+    }
+    match &record.cwd_key {
+        rpx_core::config::CwdKeyValue::Unset => {}
+        rpx_core::config::CwdKeyValue::Null => {
+            object.insert("cwdKey".to_owned(), Value::Null);
+        }
+        rpx_core::config::CwdKeyValue::Named(key) => {
+            object.insert("cwdKey".to_owned(), serde_json::json!(key));
+        }
+    }
+    Value::Object(object)
+}
+
+/// The dashboard state of a target record: its supervisor state when tracked,
+/// otherwise the resting state implied by its kind.
+fn relationship_state(record: &PersistentServiceRecord, statuses: &[ServiceStatus]) -> String {
+    statuses.iter().find(|status| status.uid == record.uid).map_or_else(
+        || {
+            if record.kind == RecordKind::Static {
+                "active".to_owned()
+            } else {
+                "sleeping".to_owned()
+            }
+        },
+        |status| {
+            let state = status.state.as_str();
+            if state == "ready" { "running".to_owned() } else { state.to_owned() }
+        },
+    )
+}
+
+/// The baseline's `relationships` object: what this service depends on, who
+/// depends on it, and which selectors failed to resolve.
+///
+/// The panel builds its dependency rows from `relationships.dependencies`
+/// (`dashboard.js`), so a bare array here silently degrades the page to "No
+/// dependencies" even though the registry is correct.
+fn relationships_projection(
+    record: &PersistentServiceRecord,
+    records: &[PersistentServiceRecord],
+    statuses: &[ServiceStatus],
+) -> Option<Value> {
+    let mut dependencies = Vec::new();
+    let mut unresolved = Vec::new();
+    let edges = crate::runtime::dependency_projection(record, records);
+    for edge in edges.as_array().into_iter().flatten() {
+        let alias = edge.get("alias").and_then(Value::as_str);
+        if let Some(uid) = edge.get("uid").and_then(Value::as_str) {
+            if let Some(target) = records.iter().find(|candidate| candidate.uid == uid) {
+                dependencies.push(relationship_target(target, statuses, alias));
+            }
+            continue;
+        }
+        let selector = edge.get("selector").and_then(Value::as_str).unwrap_or_default();
+        let mut object = serde_json::Map::new();
+        object.insert("selector".to_owned(), serde_json::json!(selector));
+        if let Some(alias) = alias {
+            object.insert("alias".to_owned(), serde_json::json!(alias));
+        }
+        let ambiguous = crate::dependency::raw_selector_is_ambiguous(records, selector);
+        object.insert(
+            "state".to_owned(),
+            serde_json::json!(if ambiguous { "ambiguous" } else { "missing" }),
+        );
+        unresolved.push(Value::Object(object));
+    }
+    let mut used_by = Vec::new();
+    for other in records.iter().filter(|other| other.uid != record.uid) {
+        let other_edges = crate::runtime::dependency_projection(other, records);
+        let Some(edge) = other_edges
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|edge| edge.get("uid").and_then(Value::as_str) == Some(record.uid.as_str()))
+        else {
+            continue;
+        };
+        let alias = edge.get("alias").and_then(Value::as_str);
+        used_by.push(relationship_target(other, statuses, alias));
+    }
+    if dependencies.is_empty() && used_by.is_empty() && unresolved.is_empty() {
+        return None;
+    }
+    Some(serde_json::json!({
+        "dependencies": dependencies,
+        "usedBy": used_by,
+        "unresolvedDependencies": unresolved,
+    }))
+}
+
+/// Every *other* registered managed service, named the way the CLI would name it.
+///
+/// The panel's dependency editor lists these as one-click additions, so the list —
+/// its order, its labels and the selector syntax — is part of the page contract
+/// (baseline `dependencyCandidatesFor`).
+fn dependency_candidates(
+    owner: &PersistentServiceRecord,
+    records: &[PersistentServiceRecord],
+    statuses: &[ServiceStatus],
+) -> Option<Value> {
+    let managed = |record: &PersistentServiceRecord| {
+        record.kind == RecordKind::Managed && record.persistence == Persistence::Persistent
+    };
+    if !managed(owner) {
+        return None;
+    }
+    let mut candidates = records
+        .iter()
+        .filter(|entry| {
+            !entry.uid.is_empty()
+                && entry.uid != owner.uid
+                && managed(entry)
+                && (entry.cwd_key.named().is_some() || entry.id.is_some())
+        })
+        .map(|entry| {
+            let cwd_key = entry.cwd_key.named().map(str::to_owned);
+            let label = entry
+                .id
+                .clone()
+                .or_else(|| cwd_key.clone())
+                .unwrap_or_else(|| entry.uid.chars().take(8).collect());
+            let selector = match (cwd_key.as_deref(), entry.cwd.as_deref(), entry.id.as_deref()) {
+                (Some(key), Some(cwd), _) => {
+                    crate::dependency::serialize_selector(&crate::dependency::SelectorKind::Cwd {
+                        path: cwd.to_owned(),
+                        key: Some(key.to_owned()),
+                    })
+                }
+                (_, _, Some(id)) => format!("id:{id}"),
+                _ => entry.uid.clone(),
+            };
+            let state = statuses
+                .iter()
+                .find(|status| status.uid == entry.uid)
+                .map_or("sleeping", |status| status.state.as_str());
+            let mut candidate = serde_json::Map::new();
+            candidate.insert("uid".to_owned(), serde_json::json!(entry.uid));
+            candidate.insert("label".to_owned(), serde_json::json!(label));
+            candidate.insert("selector".to_owned(), serde_json::json!(selector));
+            if let Some(cwd) = &entry.cwd {
+                candidate.insert("cwd".to_owned(), serde_json::json!(cwd));
+            }
+            candidate.insert("state".to_owned(), serde_json::json!(state));
+            Value::Object(candidate)
+        })
+        .collect::<Vec<_>>();
+    if candidates.is_empty() {
+        return None;
+    }
+    // Sorted by label, the way the baseline orders the picker.
+    candidates.sort_by(|left, right| {
+        let label =
+            |value: &Value| value.get("label").and_then(Value::as_str).unwrap_or("").to_owned();
+        label(left).cmp(&label(right))
+    });
+    Some(Value::Array(candidates))
+}
+
+/// Build the TS `SiteStatusDto` view for one record, layered on top of the
+/// runtime's record projection so the panel script can read `activity` and
+/// `capabilities` the same way it does against the TS baseline.
+#[must_use]
+#[allow(clippy::too_many_lines)] // one field per baseline `buildSiteStatus` line
 pub(crate) fn site_dto(
     record: &PersistentServiceRecord,
     status: Option<&ServiceStatus>,
+    statuses: &[ServiceStatus],
     records: &[PersistentServiceRecord],
+    wake_blocked: Option<(u64, usize)>,
 ) -> Value {
     // Mirrors the baseline's `buildSiteStatus`: a fixed key order, optional
     // fields only when they exist, and the durable record echoed as
     // `registration` so the panel can show what was registered.
     let (public_url, local_url) = crate::runtime::record_urls(record);
-    let host = record.to.clone().filter(|host| !host.is_empty()).or_else(|| {
-        public_url
-            .as_deref()
-            .and_then(|url| url.split_once("://").map(|(_, rest)| rest))
-            .map(|rest| rest.split('/').next().unwrap_or(rest).to_owned())
-    });
+    let host = host_of(record, public_url.as_deref());
     let kind = record.kind.as_str().to_owned();
     let managed = kind != "static";
     let raw_state = status.map_or_else(
@@ -678,7 +692,7 @@ pub(crate) fn site_dto(
         serde_json::json!({
             "activeHttp": active_connections,
             "activeWebSockets": 0,
-            "lastAccess": 0,
+            "lastAccess": status.map_or(0, |status| status.last_access_ms),
         }),
     );
     object.insert(
@@ -693,20 +707,29 @@ pub(crate) fn site_dto(
     if let Some(id) = &record.id {
         object.insert("id".to_owned(), serde_json::json!(id));
     }
+    // Optional URL fields in `buildSiteStatus` order: public, local, then the
+    // panel link under the site's own origin.
     if let Some(url) = &public_url {
         object.insert("publicUrl".to_owned(), serde_json::json!(url));
-        // The panel link always sits under the site's own origin.
+    }
+    if let Some(url) = &local_url {
+        object.insert("localUrl".to_owned(), serde_json::json!(url));
+    }
+    if let Some(url) = &public_url {
         object.insert(
             "dashboardUrl".to_owned(),
             serde_json::json!(format!("{}/__rpx__/", url.trim_end_matches('/'))),
         );
     }
-    if let Some(url) = &local_url {
-        object.insert("localUrl".to_owned(), serde_json::json!(url));
-    }
-    let relationships = crate::runtime::dependency_projection(record, records);
-    if relationships.as_array().is_some_and(|edges| !edges.is_empty()) {
-        object.insert("relationships".to_owned(), relationships);
+    if let Some((limit, running)) = wake_blocked {
+        object.insert(
+            "wakeBlocked".to_owned(),
+            serde_json::json!({
+                "reason": "auto-start-limit",
+                "limit": limit,
+                "running": running,
+            }),
+        );
     }
     if record.persistence == Persistence::Persistent {
         let mut registration = ordered_registration(record);
@@ -720,6 +743,24 @@ pub(crate) fn site_dto(
             }
         }
         object.insert("registration".to_owned(), registration);
+    }
+    // Timing fields sit directly after `registration`, before the record
+    // projection — the baseline builds its DTO in exactly this order.
+    if let Some(status) = status {
+        // The baseline only knows `uptimeMs`/`idleMs` for sites its supervisor
+        // tracks: a record that was never booted has no snapshot at all, so a
+        // resting managed service reports no timing fields.
+        if !matches!(state.as_str(), "sleeping" | "stopped" | "active") {
+            let uptime_ms = status.uptime_seconds.saturating_mul(1_000);
+            object.insert("uptimeMs".to_owned(), serde_json::json!(uptime_ms));
+            object.insert("idleMs".to_owned(), serde_json::json!(status.idle_ms));
+        }
+        if let Some(error) = &status.error {
+            object.insert("error".to_owned(), serde_json::json!(error));
+        }
+    }
+    if let Some(idle) = record.idle_timeout_ms {
+        object.insert("idleTimeoutMs".to_owned(), serde_json::json!(idle));
     }
     if let Some(upstream) = record.from.as_deref() {
         object.insert("upstream".to_owned(), serde_json::json!(upstream));
@@ -741,33 +782,22 @@ pub(crate) fn site_dto(
             serde_json::to_value(rewrites).unwrap_or(Value::Null),
         );
     }
-    if let Some(status) = status {
-        // The baseline only knows `uptimeMs`/`idleMs` for sites its supervisor
-        // tracks: a record that was never booted has no snapshot at all, so a
-        // resting managed service reports no timing fields.
-        if !matches!(state.as_str(), "sleeping" | "stopped" | "active") {
-            let uptime_ms = status.uptime_seconds.saturating_mul(1_000);
-            object.insert("uptimeMs".to_owned(), serde_json::json!(uptime_ms));
-            object.insert("idleMs".to_owned(), serde_json::json!(status.idle_ms));
-        }
-        if let Some(error) = &status.error {
-            object.insert("error".to_owned(), serde_json::json!(error));
-        }
-    }
-    if let Some(idle) = record.idle_timeout_ms {
-        object.insert("idleTimeoutMs".to_owned(), serde_json::json!(idle));
-    }
-    if let Some(from) = &record.from {
-        object.insert("upstream".to_owned(), serde_json::json!(from));
-    }
-    if let Some(port) = record.upstream_port {
-        object.insert("upstreamPort".to_owned(), serde_json::json!(port));
-    }
     if let Some(command) = &record.command {
         object.insert("command".to_owned(), serde_json::json!(command));
     }
     if let Some(cwd) = &record.cwd {
         object.insert("cwd".to_owned(), serde_json::json!(cwd));
+    }
+    // The baseline echoes `cwdKey` whenever the entry carries the key at all,
+    // including an explicit `null`.
+    match &record.cwd_key {
+        rpx_core::config::CwdKeyValue::Unset => {}
+        rpx_core::config::CwdKeyValue::Null => {
+            object.insert("cwdKey".to_owned(), Value::Null);
+        }
+        rpx_core::config::CwdKeyValue::Named(key) => {
+            object.insert("cwdKey".to_owned(), serde_json::json!(key));
+        }
     }
     if let Some(env) = &record.env {
         object.insert("env".to_owned(), serde_json::json!(env));
@@ -781,6 +811,14 @@ pub(crate) fn site_dto(
         }
         .unwrap_or(Value::Null);
         object.insert("listener".to_owned(), listener);
+    }
+    // `siteDtoForEntry` appends these three after the whole base DTO, so they
+    // trail `listener` rather than sitting next to the record's own fields.
+    if let Some(relationships) = relationships_projection(record, records, statuses) {
+        object.insert("relationships".to_owned(), relationships);
+    }
+    if let Some(candidates) = dependency_candidates(record, records, statuses) {
+        object.insert("dependencyCandidates".to_owned(), candidates);
     }
     Value::Object(object)
 }
@@ -837,6 +875,72 @@ mod tests {
         assert!(!page.contains("id=\"services-table\""));
     }
 
+    /// The panel script is the baseline's own text, so the two sides ship
+    /// byte-identical behaviour. A single extra escape (`\u2026` for `…`,
+    /// `\\n` for `\n`) changes what the browser executes — the log tail stops
+    /// splitting lines — and no page-level assertion would say why.
+    #[test]
+    fn app_script_uses_baseline_escapes() {
+        let script = template_body(DASHBOARD_APP_SCRIPT);
+        for expected in [
+            r"replace(/.$/, '')",
+            "text !== '…'",
+            "showResult(result, '…')",
+            r"endsWith('\n') ? event.data : event.data + '\n'",
+            "'${alias.url}'",
+        ] {
+            assert!(
+                script.contains(expected),
+                "embedded script lost the baseline spelling: {expected}"
+            );
+        }
+        for over_escaped in [r"\u2026", r"\${", r"'\\n'", r"replace(/\.$/, ''"] {
+            assert!(
+                !script.contains(over_escaped),
+                "embedded script carries an extra escape: {over_escaped}"
+            );
+        }
+    }
+
+    /// Every asset must render with only the values the port supplies: a
+    /// placeholder nobody fills (or a stale `{{` in the markup) would ship
+    /// literally into the page.
+    #[test]
+    fn rendered_pages_have_no_leftover_placeholders() {
+        let pages = [
+            render_dashboard_html(RenderOptions {
+                scope: "global",
+                bootstrap: json!({ "status": { "services": [], "daemon": { "version": "1.0.0" } } }),
+                site_path: "/__rpx__",
+                boot: false,
+                management_url: None,
+                daemon_version: None,
+            }),
+            render_dashboard_html(RenderOptions {
+                scope: "site",
+                bootstrap: json!({ "status": {}, "managementUrl": "https://127.0.0.1:1/", "daemonVersion": "1.0.0" }),
+                site_path: "/__rpx__",
+                boot: false,
+                management_url: Some("https://127.0.0.1:1/"),
+                daemon_version: Some("1.0.0"),
+            }),
+            render_dashboard_html(RenderOptions {
+                scope: "site",
+                bootstrap: json!({ "status": {} }),
+                site_path: "/__rpx__",
+                boot: true,
+                management_url: None,
+                daemon_version: None,
+            }),
+            render_trust_page("/ca.crt", &[]),
+            render_trust_page("/ca.crt", &["https://127.0.0.1:7777/".to_owned()]),
+        ];
+        for page in &pages {
+            assert!(!page.contains("{{"), "unfilled placeholder in rendered page");
+            assert!(!page.contains("Generated from the pinned TS baseline"));
+        }
+    }
+
     #[test]
     fn bootstrap_json_escapes_script_breakout() {
         let malicious = json!({ "status": { "note": "</script><script>alert(1)</script>" } });
@@ -889,7 +993,7 @@ mod tests {
     fn site_dto_exposes_activity_and_capabilities() {
         let uid = "a".repeat(32);
         let record = managed_record(&uid);
-        let dto = site_dto(&record, None, &[]);
+        let dto = site_dto(&record, None, &[], &[], None);
         let capabilities = dto["capabilities"].as_object().expect("capabilities");
         assert_eq!(capabilities["canStart"], json!(true));
         assert_eq!(capabilities["canRestart"], json!(false));
@@ -900,5 +1004,77 @@ mod tests {
         assert_eq!(activity["activeWebSockets"], json!(0));
         assert_eq!(dto["host"], json!("demo.localhost"));
         assert_eq!(dto["kind"], json!("managed"));
+    }
+
+    #[test]
+    fn site_dto_reports_relationships_in_the_baseline_shape() {
+        // The panel reads `relationships.dependencies`; a bare array here would
+        // render "No dependencies" for a service that has them.
+        let owner_uid = "a".repeat(32);
+        let dep_uid = "b".repeat(32);
+        let user_uid = "c".repeat(32);
+        let missing_selector = "id:gone".to_owned();
+
+        let mut owner = managed_record(&owner_uid);
+        owner.id = Some("app".to_owned());
+        owner.depends_on = Some(vec![json!({ "uid": dep_uid, "alias": "api" })]);
+        owner.depends_on_selector = Some(vec![json!(missing_selector.clone())]);
+
+        let mut dependency = managed_record(&dep_uid);
+        dependency.id = Some("api".to_owned());
+
+        let mut user = managed_record(&user_uid);
+        user.id = Some("web".to_owned());
+        user.depends_on = Some(vec![json!({ "uid": owner_uid, "alias": "main" })]);
+
+        let records = vec![owner.clone(), dependency, user];
+        let dto = site_dto(&owner, None, &[], &records, None);
+        let relationships = dto["relationships"].as_object().expect("relationships object");
+        assert_eq!(
+            relationships.keys().collect::<Vec<_>>(),
+            ["dependencies", "usedBy", "unresolvedDependencies"]
+        );
+
+        let dependencies = relationships["dependencies"].as_array().expect("dependencies");
+        assert_eq!(dependencies.len(), 1);
+        let target = dependencies[0].as_object().expect("target");
+        assert_eq!(
+            target.keys().collect::<Vec<_>>(),
+            ["uid", "id", "host", "state", "siteUrl", "dashboardUrl", "alias", "cwd"]
+        );
+        assert_eq!(target["id"], json!("api"));
+        assert_eq!(target["state"], json!("sleeping"));
+        assert_eq!(target["alias"], json!("api"));
+        assert_eq!(target["dashboardUrl"], json!("https://demo.localhost/__rpx__/"));
+
+        let used_by = relationships["usedBy"].as_array().expect("usedBy");
+        assert_eq!(used_by.len(), 1);
+        assert_eq!(used_by[0]["id"], json!("web"));
+        assert_eq!(used_by[0]["alias"], json!("main"));
+
+        let unresolved =
+            relationships["unresolvedDependencies"].as_array().expect("unresolvedDependencies");
+        assert_eq!(unresolved.len(), 1);
+        assert_eq!(unresolved[0]["selector"], json!(missing_selector));
+        assert_eq!(unresolved[0]["state"], json!("missing"));
+
+        // A service with no edges in either direction omits the field entirely.
+        let plain = managed_record(&"d".repeat(32));
+        assert!(site_dto(&plain, None, &[], &[], None).get("relationships").is_none());
+    }
+
+    #[test]
+    fn relationships_report_an_ambiguous_selector_as_ambiguous() {
+        let owner_uid = "a".repeat(32);
+        let mut owner = managed_record(&owner_uid);
+        owner.depends_on_selector = Some(vec![json!("id:dup")]);
+        let mut first = managed_record(&"b".repeat(32));
+        first.id = Some("dup".to_owned());
+        let mut second = managed_record(&"c".repeat(32));
+        second.id = Some("dup".to_owned());
+
+        let records = vec![owner.clone(), first, second];
+        let dto = site_dto(&owner, None, &[], &records, None);
+        assert_eq!(dto["relationships"]["unresolvedDependencies"][0]["state"], json!("ambiguous"));
     }
 }

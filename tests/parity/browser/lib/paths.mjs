@@ -23,7 +23,7 @@ export const rustBinary = resolve(repoRoot, 'target', 'debug', 'rpx')
 /** Scratch space shared with the differential harness (`target/parity`). */
 export const workRoot = resolve(repoRoot, 'target', 'parity', 'browser')
 
-/** Per-run artifacts: screenshots, DOM digests, diff images. */
+/** Per-run artifacts directory (kept for the shared differential harness). */
 export const artifactRoot = resolve(workRoot, 'artifacts')
 
 /** Pinned baseline identity, read from the lock the differential harness owns. */

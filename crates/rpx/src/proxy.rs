@@ -1,7 +1,6 @@
 //! HTTP reverse proxy, static files, redirects, auth and WebSocket tunneling.
 
 use std::convert::Infallible;
-use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -267,9 +266,8 @@ async fn handle_request(
         return build_redirect(redirect, request.uri());
     }
 
-    let _connection = ctx.runtime.track_connection(&record.uid).await;
-
     if record.r#static.is_some() {
+        let _connection = ctx.runtime.track_connection(&record.uid).await;
         return serve_static(&request, record).await;
     }
 
@@ -290,6 +288,16 @@ async fn handle_request(
         let statuses = ctx.runtime.statuses().await;
         let status = statuses.iter().find(|status| status.uid == record.uid).cloned();
         if let Some(status) = status {
+            // A request that drives the boot counts as activity: the panel shows
+            // `activity.lastAccess`, and the baseline stamps it on every
+            // lifecycle-driving request (not only on proxied traffic).
+            if !matches!(
+                status.state,
+                crate::runtime::ServiceState::Sleeping | crate::runtime::ServiceState::Stopped
+            ) || ctx.runtime.auto_start_gate().await.is_none()
+            {
+                ctx.runtime.touch_activity(&record.uid).await;
+            }
             match status.state {
                 crate::runtime::ServiceState::Running | crate::runtime::ServiceState::Active => {}
                 crate::runtime::ServiceState::Starting => {
@@ -400,6 +408,7 @@ async fn handle_request(
             return Ok(crate::dashboard::render_failed_page(&host, &error.to_string(), &log_tail));
         }
     };
+    let _connection = ctx.runtime.track_connection(&record.uid).await;
     if is_websocket_upgrade(&request) {
         return proxy_websocket(&mut request, ctx, record, port, peer, is_https).await;
     }
@@ -995,12 +1004,14 @@ async fn dashboard_payload(
             crate::dashboard::site_dto(
                 item,
                 statuses.iter().find(|status| status.uid == item.uid),
+                &statuses,
                 records,
+                None,
             )
         })
         .collect();
     serde_json::json!({
-        "service": crate::dashboard::site_dto(record, status, records),
+        "service": crate::dashboard::site_dto(record, status, &statuses, records, None),
         "services": services,
     })
 }
@@ -1023,7 +1034,9 @@ async fn site_status_json_response(
     let mut dto = crate::dashboard::site_dto(
         record,
         statuses.iter().find(|status| status.uid == record.uid),
+        &statuses,
         records,
+        None,
     );
     crate::dashboard::inject_live_pid(&mut dto, runtime.live_pid(&record.uid).await);
     json_panel(StatusCode::OK, &dto)
@@ -1165,13 +1178,10 @@ async fn render_boot_panel_response(
     else {
         return None;
     };
-    let mut dto = crate::dashboard::site_dto(record, Some(status), records);
+    let statuses = ctx.runtime.statuses().await;
+    let mut dto =
+        crate::dashboard::site_dto(record, Some(status), &statuses, records, wake_blocked);
     crate::dashboard::inject_live_pid(&mut dto, ctx.runtime.live_pid(&record.uid).await);
-    if let Some((limit, running)) = wake_blocked
-        && let Some(object) = dto.as_object_mut()
-    {
-        object.insert("wakeBlocked".to_owned(), json!({ "limit": limit, "running": running }));
-    }
     let return_to = request
         .uri()
         .path_and_query()
@@ -1252,7 +1262,9 @@ async fn dashboard_response(
     let mut dto = crate::dashboard::site_dto(
         record,
         statuses.iter().find(|status| status.uid == record.uid),
+        &statuses,
         records,
+        None,
     );
     crate::dashboard::inject_live_pid(&mut dto, runtime.live_pid(&record.uid).await);
     // The baseline inlines exactly these three keys, in this order, so the
@@ -1265,27 +1277,23 @@ async fn dashboard_response(
         .unwrap_or_default();
     let management_url = runtime.management_url_for(&host);
     let daemon_version = env!("CARGO_PKG_VERSION");
-    let mut bootstrap = json!({
-        "status": dto,
-        "daemonVersion": daemon_version,
-    });
-    if let Some(url) = management_url.as_deref()
-        && let Some(object) = bootstrap.as_object_mut()
-    {
-        object.insert("managementUrl".to_owned(), json!(url));
+    // Key order is part of the bytes the panel ships: `status`, then
+    // `managementUrl` (when the console knows its own address), then
+    // `daemonVersion`.
+    let mut bootstrap = serde_json::Map::new();
+    bootstrap.insert("status".to_owned(), dto);
+    if let Some(url) = management_url.as_deref() {
+        bootstrap.insert("managementUrl".to_owned(), json!(url));
     }
-    let mut page = crate::dashboard::render_dashboard_html(crate::dashboard::RenderOptions {
+    bootstrap.insert("daemonVersion".to_owned(), json!(daemon_version));
+    let page = crate::dashboard::render_dashboard_html(crate::dashboard::RenderOptions {
         scope: "site",
-        bootstrap,
+        bootstrap: serde_json::Value::Object(bootstrap),
         site_path,
         boot: false,
         management_url: management_url.as_deref(),
         daemon_version: Some(daemon_version),
     });
-    // Compatibility marker for the legacy panel probe: the per-site panel used
-    // to render `rpx · <uid>` in its title. Kept as an invisible comment so old
-    // clients/tests still recognize the panel, without changing the baseline UI.
-    let _ = write!(page, "\n<!-- rpx · {} -->", record.uid);
     html_response(StatusCode::OK, page)
 }
 

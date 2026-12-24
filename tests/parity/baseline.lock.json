@@ -218,5 +218,99 @@
     "packages/rpx/test/utils.test.ts": "ada117fcd12636a43bace1b6dc43d4b96e234859069eb6aed926191ecac423ec",
     "packages/rpx/test/version.test.ts": "5241ca82f2a6d7dff090397c38deafa277397f96b2e912b55e2ede17b365bea6",
     "packages/rpx/test/websocket-proxy.test.ts": "b904c0cb1b63771ba68563716b3504de57a412c9f9b5f334775b174c28328757"
+  },
+  "templates": {
+    "dashboard-boot-banner.html": {
+      "provenance": "packages/rpx/src/dashboard-page.ts · const bootBanner",
+      "sha256": "787d9f4c08d13048d1649fefc43fe3f27c5756a904ee005af6889af4b31bb382"
+    },
+    "dashboard-global-version.html": {
+      "provenance": "packages/rpx/src/dashboard-page.ts · globalSection daemon version",
+      "sha256": "e53b60bfb88e309c311e64ee96ca42f1aeae50f4fe8cc08ca0ff3710fbcb6ba5"
+    },
+    "dashboard-global.html": {
+      "provenance": "packages/rpx/src/dashboard-page.ts · const globalSection",
+      "sha256": "5b17e41f868e4101fa59e4da281fbe804026ac8ee5c65d72381b5120c09037f6"
+    },
+    "dashboard-icon.svg": {
+      "provenance": "packages/rpx/src/dashboard-icon.ts · const GLYPH",
+      "sha256": "58f8dd256ed0a85d066da82b247c6cfd9e0e475fb5ffd7213f2652375cbd6a77"
+    },
+    "dashboard-site-header.html": {
+      "provenance": "packages/rpx/src/dashboard-page.ts · const siteHeader",
+      "sha256": "eca8f7f50f8a994a7d02a6d4200676fc4e56e4a2e547d06919846d1e0fadef84"
+    },
+    "dashboard-site-home-link.html": {
+      "provenance": "packages/rpx/src/dashboard-page.ts · const siteHomeLink",
+      "sha256": "2d287a8f156d5633401394eda387e41bbd6a6d6e3f62f9851b2ecf34b88a233c"
+    },
+    "dashboard-site-version.html": {
+      "provenance": "packages/rpx/src/dashboard-page.ts · siteHeader daemon version",
+      "sha256": "5166c555a9705716098b1f8b9bd4548a4235fd03b7475e008f43cabe0482c98e"
+    },
+    "dashboard.css": {
+      "provenance": "packages/rpx/src/dashboard-page.ts · const STYLE",
+      "sha256": "219efed29feb3e73a7042293b7cde44a359b4278a138bf58291776ac4c5fad84"
+    },
+    "dashboard.html": {
+      "provenance": "packages/rpx/src/dashboard-page.ts · renderDashboardHtml",
+      "sha256": "63927c3e818887bd5af22981be3795ff155e11dfe4505cff36875dd7aad67289"
+    },
+    "dashboard.js": {
+      "provenance": "packages/rpx/src/dashboard-page.ts · const APP_SCRIPT",
+      "sha256": "b293a8994e3a8692d70a761e1cff4579dba70998cc06076f39d7b4ccfa28e57d"
+    },
+    "splash-autostart-paused.html": {
+      "provenance": "packages/rpx/src/site-splash.ts · renderAutoStartPausedPage body",
+      "sha256": "d7bdf4136d6516b1500e5b3ad0a25ee31c7d90e3fff744dbb0d4a5bc9a24a988"
+    },
+    "splash-failed-empty.html": {
+      "provenance": "packages/rpx/src/site-splash.ts · renderFailedPage empty logBlock",
+      "sha256": "0ff58c0ffb42d13e2a6dc47d418c4a5774c34d38aeea8cbbaa4c186dcd2a6042"
+    },
+    "splash-failed-log.html": {
+      "provenance": "packages/rpx/src/site-splash.ts · renderFailedPage logBlock",
+      "sha256": "330878cf3beb928386ed88523b3610940a6718b368e5bc2296b8393188825a22"
+    },
+    "splash-failed.html": {
+      "provenance": "packages/rpx/src/site-splash.ts · renderFailedPage body",
+      "sha256": "45f8e3885c7822e04d0d1973e7c7d2173253c4c8f1f6a0b213e2bdecbf4311d8"
+    },
+    "splash-page.html": {
+      "provenance": "packages/rpx/src/site-splash.ts · page()",
+      "sha256": "b3aa1d77f57ce5d9cc919fdb9f8e3284b21191770c05546df9cc2e476798e1f5"
+    },
+    "splash-refresh.html": {
+      "provenance": "packages/rpx/src/site-splash.ts · page() refresh meta",
+      "sha256": "de5b258fdf7c2a05145fe2fccd488c499025382f57ffba0362abd61dd6047f1c"
+    },
+    "splash-starting-log.html": {
+      "provenance": "packages/rpx/src/site-splash.ts · renderStartingPage logBlock",
+      "sha256": "4aea611635d9a4f961578fac5c3c3dc5d67fbf5221f70ea6192f77f3e05864d1"
+    },
+    "splash-starting.html": {
+      "provenance": "packages/rpx/src/site-splash.ts · renderStartingPage body",
+      "sha256": "a6e5e6b95e23d6c390f447ff026dacdbe3e915e32af9c730338e77dc19b259cf"
+    },
+    "splash.css": {
+      "provenance": "packages/rpx/src/site-splash.ts · const STYLE",
+      "sha256": "31cf2a43eb1f48bd1b6c6e4bd04be7658bf7b30cdaee1bb475374601a2d0d96b"
+    },
+    "trust-body.html": {
+      "provenance": "packages/rpx/src/dashboard-page.ts · renderTrustPage body",
+      "sha256": "47741ed842e7bb1a65a0bfeb0a531851cf0c2e29be07f88a1fd411bdd7c3e1ed"
+    },
+    "trust-console-link.html": {
+      "provenance": "packages/rpx/src/dashboard-page.ts · renderTrustPage console link",
+      "sha256": "256528f32b2bd31ca22269ca9bb9e926edb92cb4176c7476ffe0c008106ccbca"
+    },
+    "trust-console.html": {
+      "provenance": "packages/rpx/src/dashboard-page.ts · renderTrustPage console block",
+      "sha256": "e8d2cdc2c480f671ca3dca856f149c12a77d98beb7fec588c1fcad8945af34c0"
+    },
+    "trust.html": {
+      "provenance": "packages/rpx/src/dashboard-page.ts · renderTrustPage shell",
+      "sha256": "ca4c39126f317a066f7291a1e1035bf70b1d303ff6ed0d4d55202895115f91aa"
+    }
   }
 }
