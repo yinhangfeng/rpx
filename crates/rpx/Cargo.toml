@@ -53,6 +53,7 @@ tokio.workspace = true
 tokio-stream.workspace = true
 tokio-rustls.workspace = true
 url.workspace = true
+tower-service.workspace = true
 x509-parser.workspace = true
 
 [dev-dependencies]

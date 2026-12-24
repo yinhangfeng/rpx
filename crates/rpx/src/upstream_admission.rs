@@ -35,10 +35,7 @@ impl UpstreamAdmission {
     }
 
     /// Wait for a free upstream slot, or report saturation.
-    pub(crate) async fn acquire(
-        &self,
-        origin: &str,
-    ) -> std::result::Result<OwnedSemaphorePermit, ()> {
+    pub(crate) async fn acquire(&self, origin: &str) -> Result<OwnedSemaphorePermit, ()> {
         let queue = {
             let mut queues = self.queues.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             Arc::clone(queues.entry(origin.to_owned()).or_insert_with(|| {

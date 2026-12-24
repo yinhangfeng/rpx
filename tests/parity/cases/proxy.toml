@@ -116,3 +116,95 @@ http = { method = "POST", url = "http://127.0.0.1:${site}/submit?q=1", body = "h
 
 [[case.steps]]
 cli = ["daemon:stop"]
+[[case]]
+id = "proxy-connection-reuse"
+matrix = "PROXY-01"
+title = "sequential proxy requests reuse one upstream keep-alive connection"
+description = "The baseline proxy pool keeps an idle upstream socket for 30s. Two sequential requests through the same listener must arrive on the same client port; a per-request dial shows `different` on the second request."
+ts_evidence = [
+  "packages/rpx/src/proxy-pool.ts",
+  "packages/rpx/test/proxy-pool.test.ts",
+]
+
+[[case.ports]]
+name = "dashboard"
+[[case.ports]]
+name = "site"
+[[case.ports]]
+name = "upstream"
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{
+  "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": true, "host": "127.0.0.1", "port": ${dashboard} }, "tailLines": 40 },
+  "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 12000, "checkCwdOnIdle": false, "reapIdleDefinitions": false, "maxAutoStartServices": 3 }
+}
+"""
+
+[[case.files]]
+path = "project/keepalive.py"
+content = """
+import http.server, socketserver, sys
+PORT = int(sys.argv[1])
+first_port = None
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def do_GET(self):
+        global first_port
+        port = self.client_address[1]
+        if first_port is None:
+            first_port = port
+            body = b"first"
+        elif port == first_port:
+            body = b"reused"
+        else:
+            body = b"different"
+        self.send_response(200)
+        self.send_header("content-type", "text/plain")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+socketserver.ThreadingTCPServer.allow_reuse_address = True
+with socketserver.ThreadingTCPServer(("127.0.0.1", PORT), H) as server:
+    server.serve_forever()
+"""
+
+[[case.steps]]
+cli = [
+  "daemon:start",
+  "--http-port", "0",
+  "--https-port", "0",
+  "--hostname", "127.0.0.1",
+  "--listen-port-start", "${alloc_start}",
+]
+
+[[case.steps]]
+sleep_ms = 1200
+
+[[case.steps]]
+name = "start"
+cli = [
+  "start",
+  "--cwd", "${project}",
+  "--id", "keepalive",
+  "--listen-port", "${site}",
+  "--listen-address", "127.0.0.1",
+  "--listen-protocol", "http",
+  "--upstream-port", "${upstream}",
+  "--",
+  "python3", "keepalive.py", "${upstream}",
+]
+
+[[case.steps]]
+name = "first"
+http = { method = "GET", url = "http://127.0.0.1:${site}/first", headers = { Connection = "keep-alive" } }
+
+[[case.steps]]
+name = "second"
+http = { method = "GET", url = "http://127.0.0.1:${site}/second", headers = { Connection = "keep-alive" } }
+
+[[case.steps]]
+cli = ["daemon:stop"]

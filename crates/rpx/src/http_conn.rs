@@ -104,14 +104,14 @@ impl Activity {
             }
             let remaining = Duration::from_millis(timeout_ms - quiet);
             tokio::select! {
-                _ = tokio::time::sleep(remaining) => {
+                () = tokio::time::sleep(remaining) => {
                     #[allow(clippy::cast_possible_truncation)]
                     let now = self.start.elapsed().as_millis() as u64;
                     if now.saturating_sub(self.last_ms.load(Ordering::Relaxed)) >= timeout_ms {
                         return;
                     }
                 }
-                _ = self.notify.notified() => {}
+                () = self.notify.notified() => {}
             }
         }
     }

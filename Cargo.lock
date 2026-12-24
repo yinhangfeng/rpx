@@ -1658,6 +1658,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-stream",
+ "tower-service",
  "url",
  "x509-parser",
 ]

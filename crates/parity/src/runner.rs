@@ -1,6 +1,7 @@
 //! Executes one case against one side (TypeScript baseline or Rust binary).
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -695,7 +696,7 @@ fn http_request(
     let has = |wanted: &str| headers.keys().any(|name| name.eq_ignore_ascii_case(wanted));
     let mut request = format!("{method} {path} HTTP/1.1\r\n");
     if !has("host") {
-        request.push_str(&format!("Host: {authority}\r\n"));
+        let _ = write!(request, "Host: {authority}\r\n");
     }
     if !has("connection") {
         request.push_str("Connection: close\r\n");
@@ -739,10 +740,30 @@ fn http_request(
                     });
                     if let Some(length) = declared {
                         expected = Some(head_end + 4 + length);
+                    } else if head.lines().any(|line| {
+                        line.split_once(':').is_some_and(|(name, value)| {
+                            name.eq_ignore_ascii_case("transfer-encoding")
+                                && value.trim().eq_ignore_ascii_case("chunked")
+                        })
+                    }) {
+                        // Keep-alive chunked response: the zero-length chunk is
+                        // the terminator; waiting for EOF would false-timeout.
+                        expected = Some(head_end + 4);
                     }
                 }
-                if expected.is_some_and(|total| raw.len() >= total) {
-                    break;
+                if let Some(total) = expected {
+                    if total
+                        == raw
+                            .windows(4)
+                            .position(|w| w == b"\r\n\r\n")
+                            .map_or(0, |head_end| head_end + 4)
+                        && raw.ends_with(b"0\r\n\r\n")
+                    {
+                        break;
+                    }
+                    if raw.len() >= total && !raw.ends_with(b"0\r\n\r\n") {
+                        break;
+                    }
                 }
             }
             Err(error) => return Err(error).context("read response"),

@@ -16,11 +16,13 @@ use base64::Engine as _;
 use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode};
+use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Uri};
 use http_body::Frame;
 use http_body_util::{BodyExt as _, Full, StreamBody, combinators::BoxBody};
 use hyper::body::Incoming;
-use hyper_util::rt::TokioIo;
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::{Connected, Connection};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use rpx_core::registry::AuthConfig;
 use sha1::Digest as _;
 use std::io::Write;
@@ -29,11 +31,106 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::ReceiverStream;
+use tower_service::Service;
 
 /// Boxed response body.
 pub(crate) type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// Hyper response body type.
 pub(crate) type RespBody = BoxBody<Bytes, BoxError>;
+
+/// Boxed upstream stream (TCP or TLS).
+pub(crate) type UpstreamIo = Box<dyn AsyncReadWrite>;
+
+/// Hyper client that owns its connection pool, keyed by origin.
+pub(crate) type PooledClient = Client<PoolConnector, RespBody>;
+
+/// `hyper-util` connector adapter over the injectable upstream dialer.
+#[derive(Clone)]
+pub(crate) struct PoolConnector {
+    inner: Arc<dyn UpstreamConnector>,
+}
+
+impl std::fmt::Debug for PoolConnector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PoolConnector").finish_non_exhaustive()
+    }
+}
+
+impl PoolConnector {
+    /// Wrap a dialer.
+    pub(crate) fn new(inner: Arc<dyn UpstreamConnector>) -> Self {
+        Self { inner }
+    }
+}
+
+/// Local newtype around the boxed upstream stream; `Connection` is a foreign
+/// trait, so the orphan rule requires a local wrapper. Inner `TokioIo` already
+/// adapts the boxed Tokio stream to Hyper's `Read`/`Write`.
+pub(crate) struct PooledIo(TokioIo<UpstreamIo>);
+
+impl hyper::rt::Read for PooledIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
+    }
+}
+
+impl hyper::rt::Write for PooledIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
+    }
+}
+
+impl Connection for PooledIo {
+    fn connected(&self) -> Connected {
+        Connected::new()
+    }
+}
+
+impl Service<Uri> for PoolConnector {
+    type Response = PooledIo;
+    type Error = anyhow::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut TaskContext<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            let tls = uri.scheme_str() == Some("https");
+            let host = uri.host().unwrap_or_default().to_owned();
+            let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
+            inner.connect(host.clone(), port, tls, host).await.map(PooledIo)
+        })
+    }
+}
+
+/// Build the pooled upstream client. The baseline `proxy-pool` keeps idle
+/// sockets for 30 seconds; Hyper's legacy pool provides the same reuse and
+/// idle eviction instead of a hand-written socket cache.
+pub(crate) fn pooled_client(connector: Arc<dyn UpstreamConnector>) -> PooledClient {
+    Client::builder(TokioExecutor::new())
+        .pool_idle_timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(256)
+        .build(PoolConnector::new(connector))
+}
 
 /// Default TLS handshake timeout for incoming connections.
 const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -650,7 +747,7 @@ pub(crate) enum RedirectMode {
 #[must_use]
 pub(crate) fn redirect_parts(
     redirect: &rpx_core::registry::RedirectConfig,
-    uri: &http::Uri,
+    uri: &Uri,
     mode: RedirectMode,
 ) -> (StatusCode, String) {
     let target = redirect.target().unwrap_or("/");
@@ -1010,16 +1107,6 @@ where
 pub(crate) fn streamed_response_body(response: Response<RespBody>) -> Response<RespBody> {
     let (mut parts, body) = response.into_parts();
     parts.headers.remove(http::header::CONTENT_LENGTH);
-    Response::from_parts(parts, UnknownLengthBody { inner: body }.boxed())
-}
-
-/// Drop `content-length` and answer with an HTTP/1.0 close-delimited body,
-/// matching Bun for an upstream HTTP/1.0 response (no chunked framing).
-#[must_use]
-pub(crate) fn close_delimited_response_body(response: Response<RespBody>) -> Response<RespBody> {
-    let (mut parts, body) = response.into_parts();
-    parts.headers.remove(http::header::CONTENT_LENGTH);
-    parts.version = http::Version::HTTP_10;
     Response::from_parts(parts, UnknownLengthBody { inner: body }.boxed())
 }
 
@@ -1566,7 +1653,7 @@ mod tests {
 
     #[test]
     fn redirect_parts_preserves_proxy_vs_gateway_policies() {
-        let uri: http::Uri = "/old?q=1".parse().expect("uri");
+        let uri: Uri = "/old?q=1".parse().expect("uri");
         let relative: rpx_core::registry::RedirectConfig =
             serde_json::from_value(json!("/login")).expect("redirect");
         let (status, location) = redirect_parts(&relative, &uri, RedirectMode::Proxy);
@@ -1857,5 +1944,46 @@ mod tests {
         .await
         .expect("encoded");
         assert_eq!(encoded.headers()[http::header::CONTENT_ENCODING], "br");
+    }
+
+    #[tokio::test]
+    async fn pooled_client_reuses_idle_connections() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&accepts);
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { break };
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(|_request| async {
+                        Ok::<_, std::convert::Infallible>(Response::new(Full::new(
+                            Bytes::from_static(b"ok"),
+                        )))
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+
+        let client = pooled_client(Arc::new(DefaultUpstreamConnector));
+        for _ in 0..3 {
+            let request = Request::builder()
+                .uri(format!("http://{addr}/"))
+                .header(http::header::CONNECTION, "keep-alive")
+                .body(
+                    Full::new(Bytes::new()).map_err(|never| -> BoxError { match never {} }).boxed(),
+                )
+                .expect("request");
+            let response = client.request(request).await.expect("response");
+            let body = response.into_body().collect().await.expect("body").to_bytes();
+            assert_eq!(&body[..], b"ok");
+        }
+        assert_eq!(accepts.load(Ordering::SeqCst), 1, "three requests must share one socket");
     }
 }

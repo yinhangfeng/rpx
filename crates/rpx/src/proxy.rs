@@ -1,11 +1,9 @@
 //! HTTP reverse proxy, static files, redirects, auth and WebSocket tunneling.
 
-use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -48,6 +46,8 @@ pub(crate) struct ProxyContext {
     pub connector: Arc<dyn UpstreamConnector>,
     /// Per-upstream connection admission (baseline `proxy-pool`).
     admission: crate::upstream_admission::UpstreamAdmission,
+    /// Pooled upstream HTTP client (Hyper's legacy connection pool).
+    client: crate::http_util::PooledClient,
 }
 
 impl ProxyContext {
@@ -60,6 +60,7 @@ impl ProxyContext {
         Self {
             runtime,
             ssl_dir,
+            client: crate::http_util::pooled_client(Arc::clone(&connector)),
             connector,
             admission: crate::upstream_admission::UpstreamAdmission::new(),
         }
@@ -631,34 +632,14 @@ async fn proxy_http(
         return Ok(crate::upstream_admission::service_unavailable());
     };
 
-    let connector = Arc::clone(&ctx.connector);
-    let connect_fut = connector.connect(host.clone(), port, scheme == "https", host.clone());
-    let io = match connect_timeout() {
-        Some(duration) => match tokio::time::timeout(duration, connect_fut).await {
-            Ok(Ok(io)) => io,
-            Ok(Err(error)) => return Err(error),
-            Err(_) => {
-                return Ok(text_response(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "Gateway Timeout".to_owned(),
-                ));
-            }
-        },
-        None => connect_fut.await?,
-    };
-    let (mut sender, connection) =
-        client_http1::Builder::new().handshake(io).await.context("upstream handshake")?;
-    tokio::spawn(async move {
-        let _ = connection.await;
-    });
-
     let change_origin = record.change_origin == Some(true);
     let (parts, incoming_body) = request.into_parts();
     let request_method = parts.method.clone();
     let request_headers = parts.headers.clone();
     let request_path = parts.uri.path().to_owned();
     let request_search = parts.uri.query().map(|query| format!("?{query}")).unwrap_or_default();
-    let mut builder = Request::builder().method(parts.method.clone()).uri(&path_and_query);
+    let absolute_uri = format!("{scheme}://{host}:{port}{path_and_query}");
+    let mut builder = Request::builder().method(parts.method.clone()).uri(&absolute_uri);
     {
         let headers = builder.headers_mut().context("build request headers")?;
         for (name, value) in &parts.headers {
@@ -693,27 +674,29 @@ async fn proxy_http(
         // that echo the header would otherwise see a difference.
         headers.insert(http::header::CONNECTION, HeaderValue::from_static("keep-alive"));
     }
-    let limited_request = Limited::new(incoming_body, max_body_size());
+    let limited_request = Limited::new(incoming_body, max_body_size())
+        .map_err(|error| -> crate::http_util::BoxError { error })
+        .boxed();
     let outbound = builder.body(limited_request).context("build upstream request")?;
 
     let response = match request_timeout() {
-        Some(duration) => match tokio::time::timeout(duration, sender.send_request(outbound)).await
-        {
-            Ok(Ok(response)) => response,
-            Ok(Err(error)) => return Err(error).context("upstream request"),
-            Err(_) => {
-                return Ok(text_response(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "Gateway Timeout".to_owned(),
-                ));
+        Some(duration) => {
+            match tokio::time::timeout(duration, ctx.client.request(outbound)).await {
+                Ok(Ok(response)) => response,
+                Ok(Err(error)) => return Err(error).context("upstream request"),
+                Err(_) => {
+                    return Ok(text_response(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "Gateway Timeout".to_owned(),
+                    ));
+                }
             }
-        },
-        None => sender.send_request(outbound).await.context("upstream request")?,
+        }
+        None => ctx.client.request(outbound).await.context("upstream request")?,
     };
 
     pool_guard.success();
     let (parts, incoming) = response.into_parts();
-    let upstream_version = parts.version;
     let mut response_builder = Response::builder().status(parts.status);
     if let Some(response_headers) = response_builder.headers_mut() {
         for (name, value) in &parts.headers {
@@ -746,10 +729,8 @@ async fn proxy_http(
         || response.status() == StatusCode::NOT_MODIFIED
     {
         response
-    } else if upstream_version == http::Version::HTTP_11 {
-        crate::http_util::streamed_response_body(response)
     } else {
-        crate::http_util::close_delimited_response_body(response)
+        crate::http_util::streamed_response_body(response)
     };
     Ok(crate::upstream_admission::hold_slot(response, slot))
 }

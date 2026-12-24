@@ -87,6 +87,7 @@ tokio = { version = "1", features = [
 ] }
 tokio-rustls = "0.26"
 url = "2"
+tower-service = "0.3"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
