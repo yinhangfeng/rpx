@@ -5,7 +5,7 @@ use std::io::Write as _;
 use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config_loader::{ConfigSource, FsConfigSource};
@@ -15,7 +15,6 @@ use http_body_util::BodyExt as _;
 use hyper::body::Incoming;
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
 use rpx_core::machine_config::{DashboardConfig, ManagementConfig, ManagementSetting};
 use rpx_core::registry::{ListenValue, ListenerProtocol, Persistence, PersistentServiceRecord};
 use rpx_core::state::{
@@ -201,35 +200,64 @@ pub(crate) async fn wait_for_daemon_state(
 /// # Errors
 ///
 /// Returns an error when the daemon fails to start or does not become ready.
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn ensure_daemon_running(
     rpx_dir: &Path,
     registry_dir: &Path,
     extra_args: &[String],
     startup_timeout: Duration,
 ) -> Result<(DaemonState, bool)> {
+    let cli_version = env!("CARGO_PKG_VERSION");
+    let cli_build_id = local_build_id(cli_version);
+    let mut previous: Option<DaemonState> = None;
     if let Some(pid) = read_daemon_pid(rpx_dir)
         && is_pid_alive(pid)
     {
-        if let Some(state) = crate::control::read_daemon_state(rpx_dir)
-            && state.pid == pid
+        let Some(state) =
+            crate::control::read_daemon_state(rpx_dir).filter(|state| state.pid == pid)
+        else {
+            return Ok((
+                DaemonState {
+                    instance_id: "unknown".to_owned(),
+                    pid,
+                    version: None,
+                    build_id: None,
+                    on_demand: true,
+                    shared_ports: None,
+                    shared_gateway_port: None,
+                    startup_timeout_ms: None,
+                    listen_port_start: None,
+                    created_at: now_iso(),
+                },
+                false,
+            ));
+        };
+        let disposition = compare_daemon_version(state.version.as_deref(), cli_version);
+        let local_build_changed = disposition == DaemonVersionDisposition::Current
+            && cli_build_id.is_some()
+            && state.build_id.as_deref() != cli_build_id;
+        if !local_build_changed
+            && matches!(
+                disposition,
+                DaemonVersionDisposition::Current | DaemonVersionDisposition::Newer
+            )
         {
             return Ok((state, false));
         }
-        return Ok((
-            DaemonState {
-                instance_id: "unknown".to_owned(),
-                pid,
-                version: None,
-                build_id: None,
-                on_demand: true,
-                shared_ports: None,
-                shared_gateway_port: None,
-                startup_timeout_ms: None,
-                listen_port_start: None,
-                created_at: now_iso(),
-            },
-            false,
-        ));
+        // Everything below can interrupt work: only replace an idle daemon
+        // whose runtime status we could actually read (TS `maybeUpgradeIdleDaemon`).
+        let busy = match request_daemon_status(rpx_dir, &state).await {
+            Ok(status) => status_has_busy_services(&status),
+            Err(error) => {
+                crate::daemon_error!("[rpx daemon] upgrade skipped: status unavailable: {error}");
+                return Ok((state, false));
+            }
+        };
+        if busy {
+            return Ok((state, false));
+        }
+        stop_daemon(rpx_dir, 10_000, true).await?;
+        previous = Some(state);
     }
     let exe = std::env::current_exe().context("resolve current executable")?;
     let mut command = std::process::Command::new(exe);
@@ -258,6 +286,31 @@ pub(crate) async fn ensure_daemon_running(
     let deadline = tokio::time::Instant::now() + startup_timeout;
     loop {
         if let Some(state) = wait_for_daemon_state(rpx_dir, pid, Duration::from_millis(100)).await {
+            if let Some(previous) = &previous {
+                if state.pid == previous.pid || state.instance_id == previous.instance_id {
+                    bail!("daemon upgrade failed: replacement daemon identity did not change");
+                }
+                let disposition = compare_daemon_version(state.version.as_deref(), cli_version);
+                if matches!(
+                    disposition,
+                    DaemonVersionDisposition::Legacy
+                        | DaemonVersionDisposition::Outdated
+                        | DaemonVersionDisposition::InvalidCli
+                ) {
+                    bail!(
+                        "daemon upgrade failed: replacement version {} is older than CLI {cli_version}",
+                        state.version.as_deref().unwrap_or("legacy")
+                    );
+                }
+                if let Some(build_id) = cli_build_id
+                    && state.build_id.as_deref() != Some(build_id)
+                {
+                    bail!(
+                        "daemon upgrade failed: replacement build ID {} does not match CLI build ID {build_id}",
+                        state.build_id.as_deref().unwrap_or("release")
+                    );
+                }
+            }
             return Ok((state, true));
         }
         if let Ok(Some(status)) = child.try_wait() {
@@ -272,6 +325,78 @@ pub(crate) async fn ensure_daemon_running(
             bail!("timed out waiting for rpx daemon to become ready");
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DaemonVersionDisposition {
+    Current,
+    Newer,
+    Legacy,
+    Outdated,
+    InvalidCli,
+}
+
+fn compare_daemon_version(
+    daemon_version: Option<&str>,
+    cli_version: &str,
+) -> DaemonVersionDisposition {
+    let Ok(cli) = semver::Version::parse(cli_version) else {
+        return DaemonVersionDisposition::InvalidCli;
+    };
+    let Some(raw) = daemon_version else {
+        return DaemonVersionDisposition::Legacy;
+    };
+    let Ok(daemon) = semver::Version::parse(raw) else {
+        return DaemonVersionDisposition::Legacy;
+    };
+    match daemon.cmp(&cli) {
+        std::cmp::Ordering::Equal => DaemonVersionDisposition::Current,
+        std::cmp::Ordering::Less => DaemonVersionDisposition::Outdated,
+        std::cmp::Ordering::Greater => DaemonVersionDisposition::Newer,
+    }
+}
+
+/// Local dev builds carry `+local.<12 hex>` in the version; release builds do not.
+fn local_build_id(version: &str) -> Option<&str> {
+    let (_, build) = version.split_once("+local.")?;
+    (build.len() == 12 && build.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(build)
+}
+
+fn status_has_busy_services(status: &Value) -> bool {
+    let busy = |state: Option<&str>| matches!(state, Some("running" | "starting"));
+    let sites_busy = status.get("sites").and_then(Value::as_array).is_some_and(|sites| {
+        sites.iter().any(|site| busy(site.get("state").and_then(Value::as_str)))
+    });
+    let services_busy = status.get("services").and_then(Value::as_array).is_some_and(|services| {
+        services.iter().any(|service| {
+            service.get("kind").and_then(Value::as_str) == Some("managed")
+                && busy(service.get("state").and_then(Value::as_str))
+        })
+    });
+    sites_busy || services_busy
+}
+
+async fn request_daemon_status(rpx_dir: &Path, state: &DaemonState) -> Result<Value> {
+    let request = ControlRequest {
+        version: 2,
+        request_id: crate::control::new_request_id(),
+        daemon_instance_id: state.instance_id.clone(),
+        action: ControlAction::Status,
+        target: None,
+        uid: None,
+        generation: None,
+        definition: None,
+        created_at: now_iso(),
+    };
+    crate::control::write_control_request(rpx_dir, &request)?;
+    let result =
+        crate::control::wait_control_result(rpx_dir, &request, Duration::from_secs(3)).await;
+    crate::control::cleanup_control_files(rpx_dir, &request.request_id);
+    let result = result?;
+    if result.outcome != ControlOutcome::Applied {
+        bail!("daemon rejected status request");
+    }
+    result.status.context("daemon status response had no status body")
 }
 
 /// Stop the running daemon.
@@ -376,6 +501,8 @@ struct DaemonInner {
     listener_errors: StdMutex<HashMap<String, String>>,
     stop: watch::Sender<bool>,
     active_listeners_json: StdMutex<Vec<Value>>,
+    /// macOS development DNS responder shared by the registry sync loop.
+    dns: tokio::sync::Mutex<Option<crate::dns::DnsServer>>,
 }
 
 /// Run the daemon until SIGINT/SIGTERM.
@@ -385,6 +512,7 @@ struct DaemonInner {
 /// Returns an error when setup/binding fails fatally.
 #[allow(clippy::too_many_lines, clippy::similar_names)]
 pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
+    crate::http_util::validate_max_body_size()?;
     if options.worker {
         return run_cluster_worker(options).await;
     }
@@ -439,11 +567,12 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
         options.verbose,
         on_demand,
     )?;
-    let ctx = Arc::new(ProxyContext {
-        runtime: Arc::clone(&runtime),
-        ssl_dir: ssl_dir.clone(),
-        connector: Arc::new(crate::http_util::DefaultUpstreamConnector),
-    });
+    crate::runtime::install_console_sink(Arc::clone(&runtime.log));
+    let ctx = Arc::new(ProxyContext::new(
+        Arc::clone(&runtime),
+        ssl_dir.clone(),
+        Arc::new(crate::http_util::DefaultUpstreamConnector),
+    ));
     // The daemon instance id is a UUID in the baseline; keep the same shape so
     // state files, controls and the console agree on its format.
     let instance_id = uuid_from_hex(&rpx_core::registry::generate_service_uid());
@@ -469,7 +598,7 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
                         shared_gateway_port = Some(Some(shared_https_port));
                         runtime.log(format!("shared HTTPS gateway listening on {hostname}:{shared_https_port}"));
                     }
-                    Err(error) => runtime.log(format!("warning: failed TLS setup for shared HTTPS: {error}")),
+                    Err(error) => crate::daemon_error!("warning: failed TLS setup for shared HTTPS: {error}"),
                 }
             }
             Err(error) => runtime.log(format!(
@@ -524,7 +653,9 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
         listener_errors: StdMutex::new(HashMap::new()),
         stop: stop_tx.clone(),
         active_listeners_json: StdMutex::new(Vec::new()),
+        dns: tokio::sync::Mutex::new(None),
     });
+    start_dns_supervisor(Arc::clone(&inner));
 
     // Dashboard management listener(s): `auto` binds the machine's LAN
     // address with HTTPS and adds a plain-HTTP loopback alias on the same
@@ -641,6 +772,9 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
             }
             _ = idle_tick.tick() => {
                 inner.runtime.reap_idle_services().await;
+                inner.runtime.spawn_upstream_health_probes();
+                #[cfg(target_os = "macos")]
+                inner.runtime.sync_development_dns().await;
             }
             () = wait_for_shutdown_signal() => {
                 break;
@@ -654,6 +788,8 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
     }
 
     let _ = stop_tx.send(true);
+    #[cfg(target_os = "macos")]
+    crate::dns::teardown(&inner.runtime.rpx_dir, inner.runtime.verbose);
     if let Some(handle) = worker_supervisor {
         let _ = handle.await;
     }
@@ -736,7 +872,7 @@ fn spawn_cluster_worker(
     match cluster_worker_command(options, rpx_dir, registry_dir, hostname, https_port).spawn() {
         Ok(child) => Some(child),
         Err(error) => {
-            eprintln!("[rpx daemon] failed to spawn HTTPS worker: {error}");
+            crate::daemon_error!("[rpx daemon] failed to spawn HTTPS worker: {error}");
             None
         }
     }
@@ -773,7 +909,7 @@ async fn supervise_cluster_workers(
                 while index < children.len() {
                     match children[index].try_wait() {
                         Ok(Some(status)) => {
-                            eprintln!("[rpx daemon] HTTPS worker exited ({status}); respawning");
+                            crate::daemon_error!("[rpx daemon] HTTPS worker exited ({status}); respawning");
                             children.remove(index);
                         }
                         Ok(None) => index += 1,
@@ -814,6 +950,65 @@ fn bind_reuse_port(hostname: &str, port: u16) -> Result<TcpListener> {
     TcpListener::from_std(socket.into()).context("register worker listener")
 }
 
+/// Keep the local development DNS responder and `/etc/resolver` state in sync
+/// with `to` domains in the registry (baseline `syncDevelopmentDnsFromRegistry`).
+fn start_dns_supervisor(inner: Arc<DaemonInner>) {
+    let stop = inner.stop.subscribe();
+    tokio::spawn(async move {
+        let mut stop = stop;
+        let mut last: Option<Vec<String>> = None;
+        loop {
+            let domains = if matches!(inner.shared_gateway_port, Some(Some(_))) {
+                let records = inner.runtime.records().unwrap_or_default();
+                let hosts: Vec<String> =
+                    records.iter().filter_map(|record| record.to.clone()).collect();
+                crate::dns::managed_domains(&hosts)
+            } else {
+                Vec::new()
+            };
+            if last.as_ref() != Some(&domains) && sync_dns_domains(&inner, &domains).await {
+                last = Some(domains);
+            }
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                _ = stop.changed() => break,
+            }
+            if *stop.borrow() {
+                break;
+            }
+        }
+    });
+}
+
+async fn sync_dns_domains(inner: &Arc<DaemonInner>, domains: &[String]) -> bool {
+    let verbose = inner.runtime.verbose;
+    let mut guard = inner.dns.lock().await;
+    if domains.is_empty() {
+        *guard = None;
+        crate::dns::teardown(&inner.runtime.rpx_dir, verbose);
+        return true;
+    }
+    if let Some(server) = guard.as_ref() {
+        server.set_domains(domains).await;
+    } else {
+        match crate::dns::DnsServer::start(domains.to_vec(), crate::dns::default_port(), verbose)
+            .await
+        {
+            Ok(server) => *guard = Some(server),
+            Err(error) => {
+                crate::daemon_error!("[rpx dns] cannot start responder: {error}");
+                return false;
+            }
+        }
+    }
+    let basenames = crate::dns::resolver_basenames(domains);
+    if crate::dns::install_resolvers(&basenames, verbose) {
+        let _ =
+            crate::dns::save_state(&inner.runtime.rpx_dir, domains, &basenames, std::process::id());
+    }
+    true
+}
+
 async fn run_cluster_worker(options: DaemonOptions) -> Result<()> {
     let (rpx_dir, registry_dir) = resolve_dirs(&options);
     std::fs::create_dir_all(&rpx_dir)?;
@@ -845,11 +1040,12 @@ async fn run_cluster_worker(options: DaemonOptions) -> Result<()> {
         options.verbose,
         false,
     )?;
-    let ctx = Arc::new(ProxyContext {
-        runtime: Arc::clone(&runtime),
-        ssl_dir: ssl_dir.clone(),
-        connector: Arc::new(crate::http_util::DefaultUpstreamConnector),
-    });
+    crate::runtime::install_console_sink(Arc::clone(&runtime.log));
+    let ctx = Arc::new(ProxyContext::new(
+        Arc::clone(&runtime),
+        ssl_dir.clone(),
+        Arc::new(crate::http_util::DefaultUpstreamConnector),
+    ));
     let listener = bind_reuse_port(&hostname, https_port)?;
     let resolver = Arc::new(DynamicSniResolver::new_with_certs_dir(
         runtime.ca.clone(),
@@ -1291,7 +1487,7 @@ fn reconcile_hosts(runtime: &Runtime, startup: bool, gateway_available: bool) {
     let _lock = match acquire_hosts_lock(Duration::from_secs(5)) {
         Ok(lock) => lock,
         Err(error) => {
-            runtime.log(format!("warning: could not acquire hosts lock: {error}"));
+            crate::daemon_error!("warning: could not acquire hosts lock: {error}");
             return;
         }
     };
@@ -1306,7 +1502,20 @@ fn reconcile_hosts(runtime: &Runtime, startup: bool, gateway_available: bool) {
     }
     match atomic_write_hosts(path, &desired) {
         Ok(()) => runtime.log("updated /etc/hosts for rpx host routes"),
-        Err(error) => runtime.log(format!("warning: failed to update /etc/hosts: {error}")),
+        Err(error) => {
+            // The reconcile loop retries every 250 ms; do not flood the daemon
+            // log when `/etc/hosts` is not writable.
+            static LAST_WARNING: StdMutex<Option<(String, Instant)>> = StdMutex::new(None);
+            let message = error.to_string();
+            let mut last = LAST_WARNING.lock().unwrap_or_else(PoisonError::into_inner);
+            let repeat = last.as_ref().is_some_and(|(previous, at)| {
+                *previous == message && at.elapsed() < Duration::from_secs(60)
+            });
+            if !repeat {
+                crate::daemon_error!("warning: failed to update /etc/hosts: {message}");
+                *last = Some((message, Instant::now()));
+            }
+        }
     }
 }
 
@@ -1828,7 +2037,7 @@ async fn handle_control_request(
                 );
             };
             let mut result = base(ControlOutcome::Applied);
-            result.resource = Some(process_resource_dto(pid));
+            result.resource = Some(process_resource_dto(pid).await);
             result
         }
         ControlAction::StatusReconcile | ControlAction::Reconcile => {
@@ -1977,113 +2186,134 @@ async fn create_ephemeral_record(
 /// Linux user-space HZ used to convert scheduler jiffies into wall time.
 const CLK_TCK: u32 = 100;
 
-/// Last CPU jiffies and sample instant per sampled pid, for two-sample CPU
-/// percentage accounting.
-static CPU_SAMPLES: OnceLock<StdMutex<HashMap<u32, (u64, Instant)>>> = OnceLock::new();
-
 /// Read the child pids listed in `/proc/<pid>/children` on Linux.
 #[cfg(target_os = "linux")]
 fn proc_children(pid: u32) -> Vec<u32> {
-    std::fs::read_to_string(format!("/proc/{pid}/children"))
-        .ok()
-        .map(|raw| raw.split_whitespace().filter_map(|token| token.parse::<u32>().ok()).collect())
-        .unwrap_or_default()
-}
-
-/// Count the root pid plus its recursive descendants on Linux; falls back to a
-/// single process when `/proc` is unavailable.
-fn descendant_count(root: u32) -> usize {
-    #[cfg(target_os = "linux")]
-    {
-        let mut seen: HashSet<u32> = HashSet::new();
-        let mut queue = VecDeque::from(proc_children(root));
-        while let Some(pid) = queue.pop_front() {
-            if !seen.insert(pid) {
-                continue;
-            }
-            queue.extend(proc_children(pid));
+    let mut children = Vec::new();
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return children;
+    };
+    for task in tasks.flatten() {
+        let path = task.path().join("children");
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            children.extend(raw.split_whitespace().filter_map(|token| token.parse::<u32>().ok()));
         }
-        1 + seen.len()
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        1
-    }
+    children
 }
 
-/// Read cumulative utime + stime jiffies from `/proc/<pid>/stat` on Linux.
-#[cfg(target_os = "linux")]
-fn proc_cpu_jiffies(pid: u32) -> Option<u64> {
+/// Root plus every recursive descendant, discovered through all thread groups
+/// (pnpm-style native launchers spawn from a non-leader thread).
+fn process_tree(root: u32) -> HashSet<u32> {
+    let mut seen = HashSet::from([root]);
+    let mut queue = VecDeque::from([root]);
+    while let Some(pid) = queue.pop_front() {
+        for child in proc_children(pid) {
+            if seen.insert(child) {
+                queue.push_back(child);
+            }
+        }
+    }
+    seen
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ProcSample {
+    start_ticks: u64,
+    cpu_ticks: u64,
+    rss_pages: u64,
+}
+
+fn proc_stat(pid: u32) -> Option<(u64, u64)> {
     let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after_comm = raw.rsplit_once(')')?.1.trim_start();
-    let fields: Vec<&str> = after_comm.split_whitespace().collect();
+    let fields: Vec<&str> = raw.rsplit_once(')')?.1.split_whitespace().collect();
     let utime = fields.get(11)?.parse::<u64>().ok()?;
     let stime = fields.get(12)?.parse::<u64>().ok()?;
-    Some(utime + stime)
+    let start = fields.get(19)?.parse::<u64>().ok()?;
+    Some((start, utime + stime))
 }
 
-/// Pure CPU percent calculation from two jiffies samples and the elapsed wall
-/// time between them.
-fn cpu_percent_from_samples(prev_jiffies: u64, now_jiffies: u64, elapsed: Duration) -> f64 {
-    let elapsed_secs = elapsed.as_secs_f64();
-    if elapsed_secs <= f64::EPSILON {
-        return 0.0;
+fn proc_rss_pages(pid: u32) -> Option<u64> {
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+    raw.split_whitespace().nth(1)?.parse::<u64>().ok()
+}
+
+fn sample_tree(root: u32) -> Option<HashMap<u32, ProcSample>> {
+    let pids = process_tree(root);
+    let mut samples = HashMap::with_capacity(pids.len());
+    for pid in pids {
+        let Some((start_ticks, cpu_ticks)) = proc_stat(pid) else {
+            continue;
+        };
+        let rss_pages = proc_rss_pages(pid).unwrap_or(0);
+        samples.insert(pid, ProcSample { start_ticks, cpu_ticks, rss_pages });
     }
-    let delta_jiffies = now_jiffies.saturating_sub(prev_jiffies);
-    let delta = u32::try_from(delta_jiffies).unwrap_or(u32::MAX);
-    f64::from(delta) / f64::from(CLK_TCK) / elapsed_secs * 100.0
+    samples.contains_key(&root).then_some(samples)
 }
 
-/// Sample CPU percent for a pid: the first sample records the baseline and
-/// reports 0.0; later samples compare against the cached previous sample.
-fn cpu_percent(pid: u32) -> f64 {
+/// Sample the process tree over a 500 ms window (baseline
+/// `sampleProcessTreeResources`): CPU is the sum of per-process tick deltas
+/// (children created during the window start at zero), RSS is summed from
+/// `statm`, and a reused root pid invalidates the sample.
+#[allow(clippy::cast_precision_loss)]
+pub(crate) async fn process_resource_dto(pid: u32) -> Value {
     #[cfg(target_os = "linux")]
     {
-        let Some(jiffies) = proc_cpu_jiffies(pid) else {
-            return 0.0;
+        let Some(first) = sample_tree(pid) else {
+            return empty_resource_dto(pid);
         };
-        let samples = CPU_SAMPLES.get_or_init(|| StdMutex::new(HashMap::new()));
-        let mut guard = samples.lock().unwrap_or_else(PoisonError::into_inner);
-        let now = Instant::now();
-        match guard.insert(pid, (jiffies, now)) {
-            Some((prev_jiffies, prev_time)) => cpu_percent_from_samples(
-                prev_jiffies,
-                jiffies,
-                now.saturating_duration_since(prev_time),
-            ),
-            None => 0.0,
+        let root_start = first.get(&pid).map(|sample| sample.start_ticks);
+        let started = Instant::now();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let elapsed = started.elapsed();
+        let Some(second) = sample_tree(pid) else {
+            return empty_resource_dto(pid);
+        };
+        if second.get(&pid).map(|sample| sample.start_ticks) != root_start {
+            return empty_resource_dto(pid);
         }
+        let mut cpu_ticks = 0u64;
+        let mut rss_pages = 0u64;
+        for (child, sample) in &second {
+            let previous = first.get(child).map_or(0, |sample| sample.cpu_ticks);
+            cpu_ticks = cpu_ticks.saturating_add(sample.cpu_ticks.saturating_sub(previous));
+            rss_pages = rss_pages.saturating_add(sample.rss_pages);
+        }
+        let window_ms = u64::try_from(elapsed.as_millis()).unwrap_or(0).max(1);
+        let cpu_percent =
+            cpu_ticks as f64 / f64::from(CLK_TCK) / (window_ms as f64 / 1000.0) * 100.0;
+        let sampled_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX));
+        json!({
+            "rootPid": pid,
+            "cpuPercent": cpu_percent,
+            "rssBytes": rss_pages.saturating_mul(PAGE_SIZE_BYTES),
+            "processCount": second.len(),
+            "sampledAt": sampled_at,
+            "sampleWindowMs": window_ms,
+        })
     }
     #[cfg(not(target_os = "linux"))]
     {
-        0.0
+        empty_resource_dto(pid)
     }
 }
 
-pub(crate) fn process_resource_dto(pid: u32) -> Value {
-    let rss_bytes = std::fs::read_to_string(format!("/proc/{pid}/status"))
-        .ok()
-        .and_then(|status| {
-            status
-                .lines()
-                .find(|line| line.starts_with("VmRSS:"))
-                .and_then(|line| line.split_whitespace().nth(1))
-                .and_then(|kb| kb.parse::<u64>().ok())
-                .map(|kb| kb * 1024)
-        })
-        .unwrap_or(0);
-    let sampled_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX));
+fn empty_resource_dto(pid: u32) -> Value {
     json!({
         "rootPid": pid,
-        "cpuPercent": cpu_percent(pid),
-        "rssBytes": rss_bytes,
-        "processCount": descendant_count(pid),
-        "sampledAt": sampled_at,
-        "sampleWindowMs": 100,
+        "cpuPercent": 0.0,
+        "rssBytes": 0,
+        "processCount": 1,
+        "sampledAt": SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)),
+        "sampleWindowMs": 500,
     })
 }
+
+const PAGE_SIZE_BYTES: u64 = 4096;
 
 async fn build_runtime_status(inner: &Arc<DaemonInner>) -> Value {
     let records = inner.runtime.records().unwrap_or_default();
@@ -2118,7 +2348,15 @@ where
         let state = Arc::clone(&state);
         async move { Ok::<_, std::convert::Infallible>(dashboard_route(request, &state).await) }
     });
-    let _ = server_http1::Builder::new().serve_connection(TokioIo::new(stream), service).await;
+    let mut builder = server_http1::Builder::new();
+    let _ = crate::http_conn::serve_connection(
+        &mut builder,
+        stream,
+        service,
+        false,
+        crate::http_conn::proxy_idle_timeout(),
+    )
+    .await;
 }
 
 async fn serve_dashboard_http(listener: TcpListener, state: Arc<DashboardState>) {
@@ -2777,7 +3015,7 @@ async fn dashboard_route(
         }
         (Method::GET, "/resources.json") => {
             // Global process-tree sample for the daemon itself.
-            json_response(StatusCode::OK, &process_resource_dto(std::process::id()))
+            json_response(StatusCode::OK, &process_resource_dto(std::process::id()).await)
         }
         // TS-compat per-site panel routes: `/api/sites/<uid>/...`. The site
         // panel itself may be served by the proxy on another listener; this
@@ -2826,7 +3064,7 @@ async fn dashboard_route(
                             &json!({"code": "target-unavailable", "error": "service has no live process"}),
                         );
                     };
-                    json_response(StatusCode::OK, &process_resource_dto(pid))
+                    json_response(StatusCode::OK, &process_resource_dto(pid).await)
                 }
                 "log" if method == Method::GET => {
                     if record.kind == rpx_core::registry::RecordKind::Static {
@@ -3007,16 +3245,16 @@ mod tests {
         assert!(!wildcard.iter().any(|url| url.starts_with("http://")), "{wildcard:?}");
     }
 
-    #[test]
-    fn process_resource_dto_samples_current_process_and_handles_missing_pid() {
-        let dto = process_resource_dto(std::process::id());
+    #[tokio::test]
+    async fn process_resource_dto_samples_current_process_and_handles_missing_pid() {
+        let dto = process_resource_dto(std::process::id()).await;
         assert_eq!(dto["rootPid"], std::process::id());
-        assert_eq!(dto["cpuPercent"], 0.0);
-        assert_eq!(dto["processCount"], 1);
-        assert_eq!(dto["sampleWindowMs"], 100);
+        assert!(dto["cpuPercent"].as_f64().expect("cpuPercent") >= 0.0);
+        assert!(dto["processCount"].as_u64().expect("processCount") >= 1);
+        assert!(dto["sampleWindowMs"].as_u64().expect("window") >= 500);
         assert!(dto["sampledAt"].as_u64().expect("sampledAt") > 0);
-        assert!(dto.get("rssBytes").is_some());
-        let missing = process_resource_dto(999_999_999);
+        assert!(dto["rssBytes"].as_u64().expect("rssBytes") > 0);
+        let missing = process_resource_dto(999_999_999).await;
         assert_eq!(missing["rootPid"], 999_999_999);
         assert_eq!(missing["rssBytes"], 0);
     }
@@ -3120,12 +3358,10 @@ mod tests {
     }
 
     #[test]
-    fn cpu_percent_from_samples_converts_jiffies_to_percent() {
-        // 100 jiffies over one second at 100 HZ equals one full CPU (100%).
-        let percent = cpu_percent_from_samples(0, 100, Duration::from_secs(1));
-        assert!((percent - 100.0).abs() < f64::EPSILON);
-        assert_eq!(cpu_percent_from_samples(100, 100, Duration::from_secs(1)), 0.0);
-        assert_eq!(cpu_percent_from_samples(0, 50, Duration::from_secs(0)), 0.0);
+    fn process_tree_contains_the_root_and_its_children() {
+        let tree = process_tree(std::process::id());
+        assert!(tree.contains(&std::process::id()));
+        assert!(process_tree(u32::MAX - 1).contains(&(u32::MAX - 1)));
     }
 
     #[test]
@@ -3194,5 +3430,27 @@ mod tests {
         let port = first.local_addr().expect("addr").port();
         let second = bind_reuse_port("127.0.0.1", port).expect("second");
         assert_eq!(second.local_addr().expect("addr").port(), port);
+    }
+    #[test]
+    fn daemon_versions_and_busy_status_follow_the_baseline_upgrade_rules() {
+        use DaemonVersionDisposition as D;
+        assert_eq!(compare_daemon_version(Some("0.14.0-alpha.2"), "0.14.0-alpha.2"), D::Current);
+        assert_eq!(compare_daemon_version(Some("0.14.0-alpha.1"), "0.14.0-alpha.2"), D::Outdated);
+        assert_eq!(compare_daemon_version(Some("0.15.0"), "0.14.0-alpha.2"), D::Newer);
+        assert_eq!(compare_daemon_version(None, "0.14.0"), D::Legacy);
+        assert_eq!(compare_daemon_version(Some("not-semver"), "0.14.0"), D::Legacy);
+        assert_eq!(compare_daemon_version(Some("0.14.0"), "not-semver"), D::InvalidCli);
+
+        assert_eq!(local_build_id("0.14.0+local.abcdef123456"), Some("abcdef123456"));
+        assert_eq!(local_build_id("0.14.0"), None);
+        assert_eq!(local_build_id("0.14.0+local.nothex"), None);
+
+        let idle = json!({"sites": [{"state": "sleeping"}, {"state": "failed"}], "services": []});
+        assert!(!status_has_busy_services(&idle));
+        let busy = json!({"sites": [], "services": [{"kind": "managed", "state": "starting"}]});
+        assert!(status_has_busy_services(&busy));
+        let ephemeral =
+            json!({"sites": [], "services": [{"kind": "ephemeral", "state": "running"}]});
+        assert!(!status_has_busy_services(&ephemeral));
     }
 }

@@ -7,10 +7,8 @@ use std::fs;
 use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
@@ -21,7 +19,9 @@ use hyper::client::conn::http1 as client_http1;
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use rpx_core::registry::{AuthConfig, PathRewriteConfig, RedirectConfig, StaticConfig};
+use rpx_core::registry::{
+    AuthConfig, LoadBalancerConfig, PathRewriteConfig, RedirectConfig, StaticConfig,
+};
 use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
@@ -29,13 +29,14 @@ use tokio_rustls::TlsAcceptor;
 use crate::http_util::{
     BoxError, DefaultUpstreamConnector, RedirectMode, UpstreamConnector, auth_challenge,
     bounded_idle_body, check_basic_auth, clean_url_location, compress_response, connect_timeout,
-    full_body, gateway_static_candidates, has_hidden_static_segment, host_header,
-    host_pattern_matches, insert_forwarded_headers, insert_static_headers,
+    forwarded_host_name, full_body, gateway_static_candidates, has_hidden_static_segment,
+    host_header, host_pattern_matches, insert_forwarded_headers, insert_static_headers,
     is_forwarded_address_header, is_hop_by_hop, is_websocket_upgrade, is_ws_special_header,
     is_ws_upgrade_header, max_body_size, parse_upstream_origin, redirect_parts, relay_tunnel,
     request_timeout, response_body_idle_timeout, safe_static_relative, static_base_dir,
     text_response, tls_handshake_timeout, upstream_candidates,
 };
+use crate::load_balance::UpstreamPool;
 use crate::tls::{LocalCa, certified_key_from_files, leaf_cache_deadline};
 
 /// Default fragment directory.
@@ -58,6 +59,12 @@ pub(crate) struct LocalCaOptions {
     pub ips: Vec<String>,
     /// Install the Root CA into the system trust store.
     pub install_trust: bool,
+    /// Root CA location when it differs from `dir`.
+    pub root_ca_dir: Option<PathBuf>,
+    /// Leaf validity in days (baseline default 825).
+    pub validity_days: Option<i64>,
+    /// Re-mint the leaf when fewer days than this remain (default 30).
+    pub renew_before_days: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -72,6 +79,54 @@ struct GatewayRoute {
     clean_urls: bool,
     change_origin: bool,
     path_rewrites: Option<Vec<PathRewriteConfig>>,
+    load_balancer: Option<LoadBalancerConfig>,
+}
+
+impl GatewayRoute {
+    /// Stable identity for the route's upstream pool across refreshes.
+    fn pool_key(&self) -> String {
+        format!(
+            "{}|{}|{}|{:?}|{:?}",
+            self.id.as_deref().unwrap_or(""),
+            self.to,
+            self.path,
+            self.from,
+            self.load_balancer
+        )
+    }
+}
+
+struct SelectedGatewayUpstream {
+    upstream: String,
+    pool: Option<Arc<UpstreamPool>>,
+}
+
+impl SelectedGatewayUpstream {
+    fn mark_success(&self) {
+        if let Some(pool) = &self.pool {
+            pool.mark_success(&self.upstream);
+        }
+    }
+
+    fn mark_failure(&self) {
+        if let Some(pool) = &self.pool {
+            pool.mark_failure(&self.upstream);
+        }
+    }
+
+    fn guard(&self) -> GatewayPoolGuard {
+        GatewayPoolGuard(self.pool.as_ref().map(|pool| (Arc::clone(pool), self.upstream.clone())))
+    }
+}
+
+struct GatewayPoolGuard(Option<(Arc<UpstreamPool>, String)>);
+
+impl Drop for GatewayPoolGuard {
+    fn drop(&mut self) {
+        if let Some((pool, url)) = &self.0 {
+            pool.release(url);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +140,8 @@ struct OriginGuard {
 struct GatewayMeta {
     acme_webroot: Option<PathBuf>,
     origin_guard: Option<OriginGuard>,
+    /// `onDemandTls` enabled: a challenge miss is a 404, not an HTTPS redirect.
+    on_demand: bool,
 }
 
 struct GatewaySnapshot {
@@ -112,11 +169,15 @@ fn normalize_path_prefix(raw: Option<&str>) -> String {
 
 fn fragment_route(object: &serde_json::Map<String, Value>, file: &str) -> Option<GatewayRoute> {
     let Some(to) = object.get("to").and_then(Value::as_str) else {
-        eprintln!("[rpx gateway] route entry in {file} missing valid \"to\" hostname; ignored");
+        crate::daemon_error!(
+            "[rpx gateway] route entry in {file} missing valid \"to\" hostname; ignored"
+        );
         return None;
     };
     let Some(to) = normalize_fragment_host(to) else {
-        eprintln!("[rpx gateway] route entry in {file} missing valid \"to\" hostname; ignored");
+        crate::daemon_error!(
+            "[rpx gateway] route entry in {file} missing valid \"to\" hostname; ignored"
+        );
         return None;
     };
     let path = normalize_path_prefix(object.get("path").and_then(Value::as_str));
@@ -143,6 +204,9 @@ fn fragment_route(object: &serde_json::Map<String, Value>, file: &str) -> Option
                 .filter_map(|item| serde_json::from_value(item.clone()).ok())
                 .collect::<Vec<_>>()
         }),
+        load_balancer: object
+            .get("loadBalancer")
+            .and_then(|value| serde_json::from_value(value.clone()).ok()),
     })
 }
 
@@ -177,28 +241,36 @@ fn load_snapshot(sites_dir: &Path, fallback_certs_dir: &Path) -> Result<GatewayS
         let raw = match fs::read_to_string(&file) {
             Ok(raw) => raw,
             Err(error) => {
-                eprintln!("[rpx gateway] SKIPPING malformed fragment {}: {error}", file.display());
+                crate::daemon_error!(
+                    "[rpx gateway] SKIPPING malformed fragment {}: {error}",
+                    file.display()
+                );
                 continue;
             }
         };
         let fragment: Value = match serde_json::from_str::<Value>(&raw) {
             Ok(value) if value.is_object() => value,
             Ok(_) => {
-                eprintln!(
+                crate::daemon_error!(
                     "[rpx gateway] SKIPPING malformed fragment {}: fragment is not a JSON object",
                     file.display()
                 );
                 continue;
             }
             Err(error) => {
-                eprintln!("[rpx gateway] SKIPPING malformed fragment {}: {error}", file.display());
+                crate::daemon_error!(
+                    "[rpx gateway] SKIPPING malformed fragment {}: {error}",
+                    file.display()
+                );
                 continue;
             }
         };
         if let Some(proxies) = fragment.get("proxies").and_then(Value::as_array) {
             for proxy in proxies {
                 let Some(object) = proxy.as_object() else {
-                    eprintln!("[rpx gateway] invalid non-object route entry in {display} ignored");
+                    crate::daemon_error!(
+                        "[rpx gateway] invalid non-object route entry in {display} ignored"
+                    );
                     continue;
                 };
                 let Some(route) = fragment_route(object, &display) else {
@@ -208,13 +280,13 @@ fn load_snapshot(sites_dir: &Path, fallback_certs_dir: &Path) -> Result<GatewayS
                 if let Some(id) = &route.id
                     && let Some(first) = seen_ids.get(id)
                 {
-                    eprintln!(
+                    crate::daemon_error!(
                         "[rpx gateway] duplicate route {id} in {display} ignored; first declared by {first}"
                     );
                     continue;
                 }
                 if let Some(first) = seen_targets.get(&target_key) {
-                    eprintln!(
+                    crate::daemon_error!(
                         "[rpx gateway] duplicate route {}{} in {display} ignored; first declared by {first}",
                         route.to,
                         if route.path == "/" { "" } else { &route.path }
@@ -271,7 +343,7 @@ fn load_snapshot(sites_dir: &Path, fallback_certs_dir: &Path) -> Result<GatewayS
                     continue;
                 };
                 if !seen_domains.insert(key.clone()) {
-                    eprintln!(
+                    crate::daemon_error!(
                         "[rpx gateway] duplicate domain cert for {key} in {display} ignored; keeping first declared cert"
                     );
                     continue;
@@ -316,7 +388,7 @@ fn load_snapshot(sites_dir: &Path, fallback_certs_dir: &Path) -> Result<GatewayS
                         }
                     }
                 } else {
-                    eprintln!(
+                    crate::daemon_error!(
                         "[rpx gateway] origin-guard secret in {display} differs from the one already in force; its hosts stay unguarded rather than rejecting all traffic"
                     );
                 }
@@ -354,7 +426,7 @@ fn load_snapshot(sites_dir: &Path, fallback_certs_dir: &Path) -> Result<GatewayS
         }
     }
 
-    let meta = GatewayMeta { acme_webroot, origin_guard: guard };
+    let meta = GatewayMeta { acme_webroot, origin_guard: guard, on_demand };
     Ok(GatewaySnapshot {
         routes,
         meta,
@@ -421,7 +493,7 @@ impl GatewayTls {
                     loaded.insert(host.clone(), key);
                 }
                 Err(error) => {
-                    eprintln!(
+                    crate::daemon_error!(
                         "[rpx gateway] failed to load certificate {host} ({} / {}): {error:#}",
                         cert_path.display(),
                         key_path.display()
@@ -517,7 +589,8 @@ struct GatewayState {
     meta: RwLock<Arc<GatewayMeta>>,
     tls: Arc<GatewayTls>,
     connector: Arc<dyn UpstreamConnector>,
-    round_robin: AtomicUsize,
+    pools: Mutex<HashMap<String, Arc<UpstreamPool>>>,
+    admission: crate::upstream_admission::UpstreamAdmission,
     https_port: u16,
     https_enabled: bool,
     verbose: bool,
@@ -536,7 +609,7 @@ impl GatewayState {
                     let changed = routes.len() != snapshot.routes.len();
                     *routes = Arc::new(snapshot.routes);
                     if changed && self.verbose {
-                        eprintln!("[rpx gateway] routes now {} entries", routes.len());
+                        crate::daemon_error!("[rpx gateway] routes now {} entries", routes.len());
                     }
                 }
                 if let Ok(mut meta) = self.meta.write() {
@@ -544,13 +617,45 @@ impl GatewayState {
                 }
             }
             Err(error) => {
-                eprintln!("[rpx gateway] failed to load fragments: {error:#}");
+                crate::daemon_error!("[rpx gateway] failed to load fragments: {error:#}");
             }
         }
     }
 
     fn current_routes(&self) -> Arc<Vec<GatewayRoute>> {
         self.routes.read().map(|routes| Arc::clone(&routes)).unwrap_or_default()
+    }
+
+    /// Return (and memoize) the upstream pool for one route.
+    fn pool_for(&self, route: &GatewayRoute) -> Option<Arc<UpstreamPool>> {
+        let key = route.pool_key();
+        if let Ok(pools) = self.pools.lock()
+            && let Some(pool) = pools.get(&key)
+        {
+            return Some(Arc::clone(pool));
+        }
+        let pool = Arc::new(UpstreamPool::new(Some(&route.from), route.load_balancer.as_ref())?);
+        if let Ok(mut pools) = self.pools.lock() {
+            return Some(Arc::clone(pools.entry(key).or_insert(pool)));
+        }
+        Some(pool)
+    }
+
+    /// Spawn active probes that are due for every route pool.
+    fn probe_health_tick(self: &Arc<Self>) {
+        let now = Instant::now();
+        for route in self.current_routes().iter() {
+            let Some(pool) = self.pool_for(route) else {
+                continue;
+            };
+            for url in pool.due_probes(now) {
+                let state = Arc::clone(self);
+                let pool = Arc::clone(&pool);
+                tokio::spawn(async move {
+                    probe_pool_upstream(&state, &pool, &url).await;
+                });
+            }
+        }
     }
 
     fn current_meta(&self) -> Arc<GatewayMeta> {
@@ -601,34 +706,6 @@ fn unique_ips(ips: &[String]) -> Result<Vec<String>> {
     Ok(out)
 }
 
-#[cfg(target_os = "linux")]
-fn install_trust_store(ca_cert_path: &Path) -> Result<()> {
-    let dir = Path::new("/usr/local/share/ca-certificates");
-    if let Err(error) = fs::create_dir_all(dir) {
-        bail!("--install-trust needs write access to {} ({error}); rerun as root", dir.display());
-    }
-    let destination = dir.join("rpx-local-ca.crt");
-    fs::copy(ca_cert_path, &destination).with_context(|| {
-        format!(
-            "--install-trust could not copy {} to {}; rerun as root",
-            ca_cert_path.display(),
-            destination.display()
-        )
-    })?;
-    let status = Command::new("update-ca-certificates")
-        .status()
-        .context("--install-trust could not run update-ca-certificates")?;
-    if !status.success() {
-        bail!("update-ca-certificates failed with {status}");
-    }
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn install_trust_store(_ca_cert_path: &Path) -> Result<()> {
-    bail!("--install-trust is only supported on Linux in this build")
-}
-
 /// Load the Root CA under `dir`, mint the multi-SAN leaf and optionally install trust.
 fn prepare_local_ca(
     options: &LocalCaOptions,
@@ -641,28 +718,62 @@ fn prepare_local_ca(
         return Ok(None);
     };
     let hosts = unique_hosts(&options.hosts)?;
+    if hosts.is_empty() {
+        bail!("--local-ca-dir needs at least one --local-ca-hosts entry");
+    }
     let ips = unique_ips(&options.ips)?;
+    let validity_days = options.validity_days.unwrap_or(crate::tls::LEAF_LIFETIME_DAYS);
+    let renew_before_days = options.renew_before_days.unwrap_or(crate::tls::LEAF_RENEW_BEFORE_DAYS);
+    if validity_days == 0 {
+        bail!("localCa.validityDays must be a positive number of days");
+    }
+    if renew_before_days >= validity_days {
+        bail!("localCa.renewBeforeDays must be between 0 and localCa.validityDays");
+    }
+    let root_ca_dir = options.root_ca_dir.as_deref().unwrap_or(dir);
     fs::create_dir_all(dir)
         .with_context(|| format!("failed to create local CA dir {}", dir.display()))?;
-    let ca = crate::tls::load_or_create_shared_ca(dir, rpx_dir)?;
-    let mut sans = hosts.clone();
-    sans.extend(ips.iter().cloned());
-    let pair = ca.issue_leaf(&sans)?;
+    fs::create_dir_all(root_ca_dir)
+        .with_context(|| format!("failed to create local root CA dir {}", root_ca_dir.display()))?;
+    let ca = crate::tls::load_or_create_shared_ca(root_ca_dir, rpx_dir)?;
     let cert_path = dir.join("rpx-local-host.crt");
     let key_path = dir.join("rpx-local-host.key");
-    fs::write(&cert_path, pair.cert.as_bytes())
-        .with_context(|| format!("write {}", cert_path.display()))?;
-    fs::write(&key_path, pair.key.as_bytes())
-        .with_context(|| format!("write {}", key_path.display()))?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("chmod {}", key_path.display()))?;
+    let ca_path = rpx_core::state::root_ca_cert_path(root_ca_dir);
+    let ca_pem =
+        fs::read_to_string(&ca_path).with_context(|| format!("read {}", ca_path.display()))?;
+    let existing_cert = fs::read_to_string(&cert_path).ok();
+    let existing_key = fs::read_to_string(&key_path).ok();
+    let parsed_ips: Vec<IpAddr> = ips.iter().filter_map(|ip| ip.parse().ok()).collect();
+    let renewal = existing_cert.as_deref().zip(existing_key.as_deref()).map_or_else(
+        || Some("no leaf on disk".to_owned()),
+        |(cert, key)| {
+            crate::tls::leaf_renewal_reason(
+                cert,
+                key,
+                &ca_pem,
+                &hosts,
+                &parsed_ips,
+                renew_before_days,
+            )
+        },
+    );
+    if renewal.is_some() {
+        let mut sans = hosts.clone();
+        sans.extend(ips.iter().cloned());
+        let pair = ca.issue_leaf_with_validity(&sans, validity_days)?;
+        fs::write(&cert_path, pair.cert.as_bytes())
+            .with_context(|| format!("write {}", cert_path.display()))?;
+        fs::write(&key_path, pair.key.as_bytes())
+            .with_context(|| format!("write {}", key_path.display()))?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("chmod {}", key_path.display()))?;
+        }
     }
     let key = certified_key_from_files(&cert_path, &key_path)?;
-    let ca_path = rpx_core::state::root_ca_cert_path(dir);
     if options.install_trust {
-        install_trust_store(&ca_path)?;
+        crate::tls::install_root_ca(&ca_path)?;
     }
     Ok(Some((key, ca_path)))
 }
@@ -684,6 +795,7 @@ pub(crate) fn run_gateway_command(
     max_tls_contexts: Option<usize>,
     verbose: bool,
 ) -> Result<()> {
+    crate::http_util::validate_max_body_size()?;
     let sites_dir = sites_dir.unwrap_or_else(|| PathBuf::from(DEFAULT_GATEWAY_SITES_DIR));
     let certs_dir = certs_dir.unwrap_or_else(|| PathBuf::from(DEFAULT_GATEWAY_CERTS_DIR));
     let http_port = http_port.unwrap_or(80);
@@ -696,7 +808,7 @@ pub(crate) fn run_gateway_command(
         let tls = GatewayTls::new(ca, max_tls_contexts);
         if let Some((local, ca_path)) = prepare_local_ca(&local_ca, &rpx_dir)? {
             tls.set_local(local);
-            eprintln!(
+            crate::daemon_error!(
                 "[rpx gateway] local CA leaf ready at {} (root {})",
                 local_ca.dir.as_deref().unwrap_or(Path::new("")).display(),
                 ca_path.display()
@@ -713,7 +825,8 @@ pub(crate) fn run_gateway_command(
             meta: RwLock::new(Arc::new(GatewayMeta::default())),
             tls: Arc::clone(&tls),
             connector: Arc::new(DefaultUpstreamConnector),
-            round_robin: AtomicUsize::new(0),
+            pools: Mutex::new(HashMap::new()),
+            admission: crate::upstream_admission::UpstreamAdmission::new(),
             https_port,
             https_enabled,
             verbose,
@@ -728,6 +841,16 @@ pub(crate) fn run_gateway_command(
                 loop {
                     tick.tick().await;
                     state.refresh(&sites_dir, &certs_dir);
+                }
+            }
+        });
+        tokio::spawn({
+            let state = Arc::clone(&state);
+            async move {
+                let mut tick = tokio::time::interval(Duration::from_millis(500));
+                loop {
+                    tick.tick().await;
+                    state.probe_health_tick();
                 }
             }
         });
@@ -759,7 +882,7 @@ pub(crate) fn run_gateway_command(
             (false, true) => format!(":{https_port} (https)"),
             (false, false) => String::new(),
         };
-        eprintln!(
+        crate::daemon_error!(
             "[rpx gateway] serving {route_count} route(s) from {}; listening on {listening}",
             sites_dir.display()
         );
@@ -786,6 +909,7 @@ async fn wait_for_shutdown() {
 }
 
 async fn serve_gateway_http(listener: TcpListener, state: Arc<GatewayState>) {
+    let idle = crate::http_conn::proxy_idle_timeout();
     loop {
         let Ok((stream, peer)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -793,15 +917,15 @@ async fn serve_gateway_http(listener: TcpListener, state: Arc<GatewayState>) {
         };
         let state = Arc::clone(&state);
         tokio::spawn(async move {
-            let io = TokioIo::new(stream);
             let service = service_fn(move |request| {
                 let state = Arc::clone(&state);
                 async move {
                     Ok::<_, Infallible>(handle_gateway_request(request, state, peer, false).await)
                 }
             });
+            let mut builder = server_http1::Builder::new();
             let _ =
-                server_http1::Builder::new().serve_connection(io, service).with_upgrades().await;
+                crate::http_conn::serve_connection(&mut builder, stream, service, true, idle).await;
         });
     }
 }
@@ -811,6 +935,7 @@ async fn serve_gateway_https(
     state: Arc<GatewayState>,
     acceptor: TlsAcceptor,
 ) {
+    let idle = crate::http_conn::proxy_idle_timeout();
     loop {
         let Ok((stream, peer)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -824,15 +949,16 @@ async fn serve_gateway_https(
             else {
                 return;
             };
-            let io = TokioIo::new(tls_stream);
             let service = service_fn(move |request| {
                 let state = Arc::clone(&state);
                 async move {
                     Ok::<_, Infallible>(handle_gateway_request(request, state, peer, true).await)
                 }
             });
+            let mut builder = server_http1::Builder::new();
             let _ =
-                server_http1::Builder::new().serve_connection(io, service).with_upgrades().await;
+                crate::http_conn::serve_connection(&mut builder, tls_stream, service, true, idle)
+                    .await;
         });
     }
 }
@@ -858,11 +984,18 @@ async fn handle_gateway_request(
 
     if let Some(webroot) = &meta.acme_webroot
         && let Some(token) = path.strip_prefix("/.well-known/acme-challenge/")
-        && !token.is_empty()
-        && !token.contains("..")
-        && !token.contains('/')
+        && acme_token_is_safe(token)
+        && let Some(response) = serve_acme_challenge(webroot, token, request.method()).await
     {
-        return serve_acme_challenge(webroot, token, request.method()).await;
+        return response;
+    }
+
+    // Baseline: with on-demand TLS enabled, a challenge request that both the
+    // in-memory store and the webroot miss must 404 rather than redirect.
+    if meta.on_demand && path.starts_with("/.well-known/acme-challenge/") {
+        let mut response = Response::new(full_body(Bytes::from_static(b"challenge not found")));
+        *response.status_mut() = StatusCode::NOT_FOUND;
+        return response;
     }
 
     if let Some(response) = gateway_https_redirect(&request, &state, &host, is_https) {
@@ -989,15 +1122,20 @@ fn select_gateway_route<'a>(
     candidates.first().copied()
 }
 
+/// ACME tokens are a single base64url path segment.
+fn acme_token_is_safe(token: &str) -> bool {
+    !token.is_empty()
+        && token.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+/// Serve `<webroot>/<token>` (flat, matching tlsx/nginx webroots). `None` on a
+/// miss so the caller falls through to the normal HTTPS redirect.
 async fn serve_acme_challenge(
     webroot: &Path,
     token: &str,
     method: &Method,
-) -> Response<GatewayBody> {
-    let file = webroot.join(".well-known").join("acme-challenge").join(token);
-    let Ok(content) = tokio::fs::read(&file).await else {
-        return text_response(StatusCode::NOT_FOUND, "not found\n".to_owned());
-    };
+) -> Option<Response<GatewayBody>> {
+    let content = tokio::fs::read(webroot.join(token)).await.ok()?;
     let mut response = Response::new(full_body(if method == Method::HEAD {
         Bytes::new()
     } else {
@@ -1006,7 +1144,7 @@ async fn serve_acme_challenge(
     response
         .headers_mut()
         .insert(http::header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
-    response
+    Some(response)
 }
 
 /// Strip an optional `:port` from a gateway route host.
@@ -1149,7 +1287,7 @@ fn select_gateway_upstream(
     route: &GatewayRoute,
     request: &Request<Incoming>,
     state: &GatewayState,
-) -> Option<(String, String)> {
+) -> Option<(SelectedGatewayUpstream, String)> {
     let mut upstream = None;
     let mut strip_prefix = None;
     if let Some(rewrites) = &route.path_rewrites {
@@ -1166,15 +1304,17 @@ fn select_gateway_upstream(
             }
         }
     }
-    let upstream = upstream.or_else(|| {
-        let candidates = upstream_candidates(&route.from);
-        if candidates.is_empty() {
-            None
-        } else {
-            let index = state.round_robin.fetch_add(1, Ordering::Relaxed) % candidates.len();
-            Some(candidates[index].clone())
+    let selected = if let Some(upstream) = upstream {
+        SelectedGatewayUpstream { upstream, pool: None }
+    } else if let Some(pool) = state.pool_for(route) {
+        let upstream = pool.select()?;
+        SelectedGatewayUpstream { upstream, pool: Some(pool) }
+    } else {
+        SelectedGatewayUpstream {
+            upstream: upstream_candidates(&route.from).into_iter().next()?,
+            pool: None,
         }
-    })?;
+    };
     let mut path = request.uri().path().to_owned();
     if let Some(prefix) = strip_prefix
         && let Some(rest) = path.strip_prefix(&prefix)
@@ -1184,7 +1324,7 @@ fn select_gateway_upstream(
             path.insert(0, '/');
         }
     }
-    Some((upstream, path))
+    Some((selected, path))
 }
 
 /// Split an upstream authority/URL into scheme, host and port.
@@ -1228,7 +1368,7 @@ fn build_gateway_response(
     let body = bounded_idle_body(incoming, response_body_idle_timeout());
     result
         .body(body)
-        .unwrap_or_else(|_| text_response(StatusCode::BAD_GATEWAY, "bad response\n".to_owned()))
+        .unwrap_or_else(|_| text_response(StatusCode::BAD_GATEWAY, "Bad Gateway".to_owned()))
 }
 
 type GatewayIo = TokioIo<Box<dyn crate::http_util::AsyncReadWrite>>;
@@ -1246,17 +1386,55 @@ async fn connect_gateway_io(
     };
     match result {
         Ok(Ok(io)) => Ok(io),
-        Ok(Err(_)) => Err(text_response(
-            StatusCode::BAD_GATEWAY,
-            format!("rpx gateway: cannot connect upstream {host}:{port}\n"),
-        )),
-        Err(_) => Err(text_response(
-            StatusCode::GATEWAY_TIMEOUT,
-            "rpx gateway: upstream connect timed out\n".to_owned(),
-        )),
+        Ok(Err(_)) => Err(text_response(StatusCode::BAD_GATEWAY, "Bad Gateway".to_owned())),
+        Err(_) => Err(text_response(StatusCode::GATEWAY_TIMEOUT, "Gateway Timeout".to_owned())),
     }
 }
 
+async fn probe_pool_upstream(state: &GatewayState, pool: &UpstreamPool, url: &str) {
+    let (scheme, host, port) = parse_gateway_upstream(url);
+    let probe = async {
+        let io =
+            state.connector.connect(host.clone(), port, scheme == "https", host.clone()).await?;
+        let (mut sender, connection) = client_http1::Builder::new().handshake(io).await?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(pool.probe_path())
+            .header(
+                http::header::HOST,
+                HeaderValue::from_str(&format!("{host}:{port}"))
+                    .unwrap_or_else(|_| HeaderValue::from_static("localhost")),
+            )
+            .body(Full::new(Bytes::new()))?;
+        sender.send_request(request).await?;
+        Ok::<(), BoxError>(())
+    };
+    match tokio::time::timeout(pool.probe_timeout(), probe).await {
+        Ok(Ok(())) => {
+            pool.mark_success(url);
+            if state.verbose {
+                crate::daemon_error!("[rpx gateway] health probe {url} ok");
+            }
+        }
+        Ok(Err(error)) => {
+            pool.mark_failure(url);
+            if state.verbose {
+                crate::daemon_error!("[rpx gateway] health probe {url} failed: {error:#}");
+            }
+        }
+        Err(_) => {
+            pool.mark_failure(url);
+            if state.verbose {
+                crate::daemon_error!("[rpx gateway] health probe {url} timed out");
+            }
+        }
+    }
+}
+
+#[allow(clippy::single_match_else, clippy::too_many_lines)]
 async fn proxy_gateway_upstream(
     request: Request<Incoming>,
     route: &GatewayRoute,
@@ -1270,25 +1448,27 @@ async fn proxy_gateway_upstream(
             "rpx gateway: request body exceeds configured limit\n".to_owned(),
         );
     }
-    let Some((upstream, target_path)) = select_gateway_upstream(route, &request, state) else {
-        return text_response(
-            StatusCode::BAD_GATEWAY,
-            "rpx gateway: route has no upstream\n".to_owned(),
-        );
+    let Some((selected, target_path)) = select_gateway_upstream(route, &request, state) else {
+        return text_response(StatusCode::BAD_GATEWAY, "Bad Gateway".to_owned());
     };
-    let (scheme, host, port) = parse_gateway_upstream(&upstream);
+    let _pool_guard = selected.guard();
+    let (scheme, host, port) = parse_gateway_upstream(&selected.upstream);
+    let Ok(slot) = state.admission.acquire(&format!("{scheme}://{host}:{port}")).await else {
+        return crate::upstream_admission::service_unavailable();
+    };
     let query = request.uri().query().map(|query| format!("?{query}")).unwrap_or_default();
     let target = format!("{target_path}{query}");
 
     let io = match connect_gateway_io(&state.connector, &host, port, scheme == "https").await {
         Ok(io) => io,
-        Err(response) => return response,
+        Err(response) => {
+            selected.mark_failure();
+            return response;
+        }
     };
     let Ok((mut sender, connection)) = client_http1::Builder::new().handshake(io).await else {
-        return text_response(
-            StatusCode::BAD_GATEWAY,
-            "rpx gateway: upstream handshake failed\n".to_owned(),
-        );
+        selected.mark_failure();
+        return text_response(StatusCode::BAD_GATEWAY, "Bad Gateway".to_owned());
     };
     tokio::spawn(async move {
         let _ = connection.await;
@@ -1322,7 +1502,7 @@ async fn proxy_gateway_upstream(
                     .unwrap_or_else(|_| HeaderValue::from_static("http://localhost")),
             );
         }
-        insert_forwarded_headers(headers, &host_header(&parts.headers), peer);
+        insert_forwarded_headers(headers, &forwarded_host_name(&parts.headers), peer);
     }
     let limited_request = Limited::new(incoming_body, max_body_size());
     let Ok(outbound) = builder.body(limited_request) else {
@@ -1336,35 +1516,39 @@ async fn proxy_gateway_upstream(
         {
             Ok(Ok(response)) => response,
             Ok(Err(_)) => {
-                return text_response(
-                    StatusCode::BAD_GATEWAY,
-                    format!("rpx gateway: upstream error: cannot reach {host}:{port}\n"),
-                );
+                selected.mark_failure();
+                return text_response(StatusCode::BAD_GATEWAY, "Bad Gateway".to_owned());
             }
             Err(_) => {
-                return text_response(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "rpx gateway: upstream response timed out\n".to_owned(),
-                );
+                selected.mark_failure();
+                return text_response(StatusCode::GATEWAY_TIMEOUT, "Gateway Timeout".to_owned());
             }
         },
         None => match sender.send_request(outbound).await {
             Ok(response) => response,
             Err(_) => {
-                return text_response(
-                    StatusCode::BAD_GATEWAY,
-                    format!("rpx gateway: upstream error: cannot reach {host}:{port}\n"),
-                );
+                selected.mark_failure();
+                return text_response(StatusCode::BAD_GATEWAY, "Bad Gateway".to_owned());
             }
         },
     };
+    selected.mark_success();
     let built = build_gateway_response(response, true);
-    compress_response(&parts.method, &request_headers, built)
+    let response = compress_response(&parts.method, &request_headers, built)
         .await
-        .unwrap_or_else(|_| text_response(StatusCode::BAD_GATEWAY, "bad response\n".to_owned()))
+        .unwrap_or_else(|_| text_response(StatusCode::BAD_GATEWAY, "bad response\n".to_owned()));
+    let response = if parts.method == http::Method::HEAD
+        || response.status() == StatusCode::NO_CONTENT
+        || response.status() == StatusCode::NOT_MODIFIED
+    {
+        response
+    } else {
+        crate::http_util::streamed_response_body(response)
+    };
+    crate::upstream_admission::hold_slot(response, slot)
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::single_match_else, clippy::too_many_lines)]
 async fn proxy_gateway_websocket(
     mut request: Request<Incoming>,
     route: &GatewayRoute,
@@ -1373,13 +1557,14 @@ async fn proxy_gateway_websocket(
     _is_https: bool,
 ) -> Response<GatewayBody> {
     let client_upgrade = hyper::upgrade::on(&mut request);
-    let Some((upstream, target_path)) = select_gateway_upstream(route, &request, state) else {
+    let Some((selected, target_path)) = select_gateway_upstream(route, &request, state) else {
         return text_response(
             StatusCode::BAD_GATEWAY,
             "rpx gateway: route has no upstream\n".to_owned(),
         );
     };
-    let (scheme, host, port) = parse_gateway_upstream(&upstream);
+    let _pool_guard = selected.guard();
+    let (scheme, host, port) = parse_gateway_upstream(&selected.upstream);
     let query = request.uri().query().map(|query| format!("?{query}")).unwrap_or_default();
     let target = format!("{target_path}{query}");
 
@@ -1389,12 +1574,14 @@ async fn proxy_gateway_websocket(
         Some(duration) => match tokio::time::timeout(duration, connect_fut).await {
             Ok(Ok(io)) => io,
             Ok(Err(_)) => {
+                selected.mark_failure();
                 return text_response(
                     StatusCode::BAD_GATEWAY,
                     format!("rpx gateway: cannot connect upstream {host}:{port}\n"),
                 );
             }
             Err(_) => {
+                selected.mark_failure();
                 return text_response(
                     StatusCode::GATEWAY_TIMEOUT,
                     "rpx gateway: upstream connect timed out\n".to_owned(),
@@ -1404,6 +1591,7 @@ async fn proxy_gateway_websocket(
         None => match connect_fut.await {
             Ok(io) => io,
             Err(_) => {
+                selected.mark_failure();
                 return text_response(
                     StatusCode::BAD_GATEWAY,
                     format!("rpx gateway: cannot connect upstream {host}:{port}\n"),
@@ -1412,6 +1600,7 @@ async fn proxy_gateway_websocket(
         },
     };
     let Ok((mut sender, connection)) = client_http1::Builder::new().handshake(io).await else {
+        selected.mark_failure();
         return text_response(
             StatusCode::BAD_GATEWAY,
             "rpx gateway: upstream ws handshake failed\n".to_owned(),
@@ -1452,12 +1641,14 @@ async fn proxy_gateway_websocket(
         {
             Ok(Ok(response)) => response,
             Ok(Err(_)) => {
+                selected.mark_failure();
                 return text_response(
                     StatusCode::BAD_GATEWAY,
                     format!("rpx gateway: upstream ws error: cannot reach {host}:{port}\n"),
                 );
             }
             Err(_) => {
+                selected.mark_failure();
                 return text_response(
                     StatusCode::GATEWAY_TIMEOUT,
                     "rpx gateway: upstream ws response timed out\n".to_owned(),
@@ -1467,6 +1658,7 @@ async fn proxy_gateway_websocket(
         None => match sender.send_request(outbound).await {
             Ok(response) => response,
             Err(_) => {
+                selected.mark_failure();
                 return text_response(
                     StatusCode::BAD_GATEWAY,
                     format!("rpx gateway: upstream ws error: cannot reach {host}:{port}\n"),
@@ -1474,6 +1666,7 @@ async fn proxy_gateway_websocket(
             }
         },
     };
+    selected.mark_success();
     if response.status() != StatusCode::SWITCHING_PROTOCOLS {
         return build_gateway_response(response, false);
     }
@@ -1869,6 +2062,7 @@ mod tests {
             clean_urls: false,
             change_origin: false,
             path_rewrites: None,
+            load_balancer: None,
         };
         tls.reload(&cert_files, vec!["allowed.test".to_owned()], std::slice::from_ref(&route));
         assert!(tls.resolve_host("APP.TEST.").is_some());
@@ -1925,6 +2119,7 @@ mod tests {
             hosts: vec!["Pi.Stacks.Local".to_owned()],
             ips: vec!["192.168.1.20".to_owned()],
             install_trust: false,
+            ..LocalCaOptions::default()
         };
         let (key, ca_path) =
             prepare_local_ca(&options, &rpx_dir).expect("local ca").expect("enabled");
@@ -1941,6 +2136,13 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&key_path).expect("key metadata").permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
+        }
+    }
+    #[test]
+    fn acme_tokens_are_flat_base64url_segments() {
+        assert!(acme_token_is_safe("tok3n_AB-cd"));
+        for bad in ["", "..", "../secret", "..%2fsecret", "a/b", ".", "a b"] {
+            assert!(!acme_token_is_safe(bad), "{bad}");
         }
     }
 }

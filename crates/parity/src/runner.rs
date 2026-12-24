@@ -692,8 +692,14 @@ fn http_request(
         TcpStream::connect(&address).with_context(|| format!("connect to {address}"))?;
     stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
-    let mut request =
-        format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n");
+    let has = |wanted: &str| headers.keys().any(|name| name.eq_ignore_ascii_case(wanted));
+    let mut request = format!("{method} {path} HTTP/1.1\r\n");
+    if !has("host") {
+        request.push_str(&format!("Host: {authority}\r\n"));
+    }
+    if !has("connection") {
+        request.push_str("Connection: close\r\n");
+    }
     for (name, value) in headers {
         request.push_str(name);
         request.push_str(": ");
@@ -710,8 +716,38 @@ fn http_request(
         request.push_str(payload);
     }
     stream.write_all(request.as_bytes()).context("write request")?;
+    // Read exactly Content-Length bytes when the response declares it. A
+    // keep-alive upstream may hold the socket open after a complete body, so
+    // waiting for EOF would false-timeout on a valid response.
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).context("read response")?;
+    let mut expected: Option<usize> = None;
+    loop {
+        let mut chunk = [0u8; 8192];
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => {
+                raw.extend_from_slice(&chunk[..count]);
+                if expected.is_none()
+                    && let Some(head_end) = raw.windows(4).position(|window| window == b"\r\n\r\n")
+                {
+                    let head = String::from_utf8_lossy(&raw[..head_end]);
+                    let declared = head.lines().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    });
+                    if let Some(length) = declared {
+                        expected = Some(head_end + 4 + length);
+                    }
+                }
+                if expected.is_some_and(|total| raw.len() >= total) {
+                    break;
+                }
+            }
+            Err(error) => return Err(error).context("read response"),
+        }
+    }
     parse_response(&raw)
 }
 

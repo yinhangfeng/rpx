@@ -25,7 +25,7 @@ pub(crate) fn default_rpx_dir() -> PathBuf {
 /// The baseline prints this on stderr from every read path, so a caller silently
 /// dropping a record would hide a real compatibility break.
 fn warn_ignored_registry_file(registry_dir: &Path, name: &str, reason: &str) {
-    eprintln!(
+    crate::daemon_error!(
         "[rpx registry] ignoring registry file {}: {reason}",
         registry_dir.join(name).display()
     );

@@ -281,3 +281,72 @@ cli = { args = ["sites", "source-marked", "--json"], allow_failure = true }
 [[case.steps]]
 name = "registry-bytes"
 snapshot = { path = "state" }
+
+[[case]]
+id = "registry-sites-text-dependencies"
+matrix = "REG-01"
+title = "sites text prints cwd-key, runtime fields and dependency rows"
+description = "The human `sites` output must carry the same columns and dependency summary as the baseline, not just JSON."
+ts_evidence = ["packages/rpx/bin/cli.ts:890", "packages/rpx/bin/cli.ts:919"]
+
+[[case.ports]]
+name = "upstream"
+
+[[case.ports]]
+name = "listen"
+
+[[case.steps]]
+name = "register-db"
+cli = [
+  "register",
+  "--from",
+  "127.0.0.1:${upstream}",
+  "--to",
+  "db.test",
+  "--id",
+  "db",
+  "--skip-spawn",
+  "--json",
+]
+
+[[case.steps]]
+name = "register-api"
+cli = [
+  "register",
+  "--cwd",
+  "${project}",
+  "--id",
+  "api",
+  "--listen-port",
+  "${listen}",
+  "--listen-address",
+  "127.0.0.1",
+  "--listen-protocol",
+  "http",
+  "--depends-on",
+  "db=id:db",
+  "--skip-spawn",
+  "--json",
+  "--",
+  "python3",
+  "-c",
+  "pass",
+]
+
+# Select each record explicitly: uids are generated, so the multi-row order of a
+# bare `sites` is inherently nondeterministic on both sides (both sort by uid).
+[[case.steps]]
+name = "sites-text-db"
+cli = ["sites", "db"]
+
+[[case.steps]]
+name = "sites-text-api"
+cli = ["sites", "api"]
+
+[[case.steps]]
+name = "inspect-text-db"
+cli = ["inspect", "db"]
+
+[[case.steps]]
+name = "inspect-text-api"
+cli = ["inspect", "api"]

@@ -71,6 +71,15 @@ pub fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<(), StorageErro
         let _ = std::fs::remove_file(&tmp);
         return Err(io_error(error));
     }
+    #[cfg(unix)]
+    if let Some((uid, gid)) = std::env::var("SUDO_UID")
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .zip(std::env::var("SUDO_GID").ok().and_then(|value| value.trim().parse::<u32>().ok()))
+        .filter(|(uid, gid)| *uid > 0 && *gid > 0)
+    {
+        let _ = std::os::unix::fs::chown(target, Some(uid), Some(gid));
+    }
     Ok(())
 }
 

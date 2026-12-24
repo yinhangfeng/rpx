@@ -1,10 +1,12 @@
 //! Local CA and leaf certificate generation using legacy on-disk paths.
 
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
 use rcgen::{Certificate, CertificateParams, KeyPair};
 use rpx_core::state::{canonical_ca_dir, root_ca_cert_path, root_ca_key_path};
 use rustls::ServerConfig;
@@ -12,13 +14,17 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::ResolvesServerCert;
 use rustls::sign::CertifiedKey;
+use sha2::{Digest, Sha256};
 
 /// Maximum number of SNI leaf certificates held in the resolver cache.
 const LEAF_CACHE_CAPACITY: usize = 1024;
 /// Reissue a leaf this long before its expiry to ride out rotation windows.
+pub(crate) const LEAF_RENEW_BEFORE_DAYS: i64 = 30;
+/// Baseline `DEFAULT_LOCAL_CA_VALIDITY_DAYS`.
+pub(crate) const LEAF_LIFETIME_DAYS: i64 = 825;
 const LEAF_REFRESH_MARGIN: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// Leaf certificate lifetime matches the issue params (365 days).
-const LEAF_LIFETIME: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+const LEAF_LIFETIME: Duration = Duration::from_secs(825 * 24 * 60 * 60);
 
 /// Cache deadline for a freshly issued leaf (lifetime minus refresh margin).
 #[must_use]
@@ -35,6 +41,184 @@ fn poison_inner<T>(error: PoisonError<T>) -> T {
 #[allow(deprecated)]
 pub(crate) fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// Canonical uppercase SHA-256 fingerprint of a PEM certificate's DER body.
+#[must_use]
+pub(crate) fn cert_sha256_fingerprint(path: &Path) -> Option<String> {
+    let der = cert_der(path)?;
+    Some(hex_upper(&Sha256::digest(der)))
+}
+
+fn cert_der(path: &Path) -> Option<Vec<u8>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let begin = "-----BEGIN CERTIFICATE-----";
+    let end = "-----END CERTIFICATE-----";
+    let start = text.find(begin)? + begin.len();
+    let stop = text[start..].find(end)? + start;
+    let body = text[start..stop].chars().filter(|ch| !ch.is_whitespace()).collect::<String>();
+    base64::engine::general_purpose::STANDARD.decode(body).ok()
+}
+
+fn hex_upper(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02X}");
+    }
+    out
+}
+
+/// Whether the certificate's SHA-256 fingerprint is present in the platform
+/// trust store. Mirrors the baseline's Linux/macOS/Windows checks.
+#[must_use]
+pub(crate) fn cert_is_trusted(path: &Path) -> bool {
+    let Some(target) = cert_sha256_fingerprint(path) else {
+        return false;
+    };
+    #[cfg(target_os = "linux")]
+    {
+        for store in ["/etc/ssl/certs", "/etc/pki/tls/certs"] {
+            let Ok(entries) = std::fs::read_dir(store) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if cert_sha256_fingerprint(&entry.path()).as_deref() == Some(target.as_str()) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("security")
+            .args(["find-certificate", "-a", "-Z", "/Library/Keychains/System.keychain"])
+            .output();
+        match output {
+            Ok(output) => {
+                let listing = String::from_utf8_lossy(&output.stdout);
+                listing
+                    .lines()
+                    .filter_map(|line| line.split("SHA-256 hash:").nth(1))
+                    .any(|hash| hash.trim().eq_ignore_ascii_case(&target))
+            }
+            Err(_) => false,
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // Baseline reads the CA subject CN and asks the LocalMachine Root store
+        // whether any certificate carries it.
+        let Some(common_name) = cert_common_name(path) else {
+            return false;
+        };
+        let script = format!(
+            "Get-ChildItem -Path Cert:\\LocalMachine\\Root | Where-Object {{ $_.Subject -like '*{common_name}*' }} | Select-Object Subject"
+        );
+        let output = std::process::Command::new("powershell").args(["-Command", &script]).output();
+        match output {
+            Ok(output) => String::from_utf8_lossy(&output.stdout).contains(&common_name),
+            Err(_) => false,
+        }
+    }
+}
+
+/// Subject common name of a PEM certificate (Windows trust check).
+#[cfg(target_os = "windows")]
+fn cert_common_name(path: &Path) -> Option<String> {
+    let der = cert_der(path)?;
+    let (_, cert) = x509_parser::parse_x509_certificate(&der).ok()?;
+    cert.subject()
+        .iter_common_name()
+        .next()
+        .and_then(|name| name.as_str().ok())
+        .map(ToOwned::to_owned)
+}
+
+/// Put the Root CA into the platform trust store (best effort, never prompts).
+///
+/// # Errors
+///
+/// Returns an error when the store cannot be updated.
+pub(crate) fn install_root_ca(path: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let target = Path::new("/usr/local/share/ca-certificates/rpx-root-ca.crt");
+        let copied = std::fs::copy(path, target).is_ok();
+        if !copied {
+            let status = std::process::Command::new("sudo")
+                .args(["-n", "install", "-m", "0644"])
+                .arg(path)
+                .arg(target)
+                .status()
+                .context("copy root CA into the system trust store")?;
+            if !status.success() {
+                bail!("copying the root CA requires root privileges");
+            }
+        }
+        let status = std::process::Command::new("update-ca-certificates")
+            .status()
+            .or_else(|_| {
+                std::process::Command::new("sudo").args(["-n", "update-ca-certificates"]).status()
+            })
+            .context("update-ca-certificates")?;
+        if !status.success() {
+            bail!("update-ca-certificates failed with {status}");
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("sudo")
+            .args([
+                "-n",
+                "security",
+                "add-trusted-cert",
+                "-d",
+                "-r",
+                "trustRoot",
+                "-k",
+                "/Library/Keychains/System.keychain",
+            ])
+            .arg(path)
+            .status()
+            .context("security add-trusted-cert")?;
+        if !status.success() {
+            bail!("security add-trusted-cert failed with {status}");
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let status = std::process::Command::new("certutil")
+            .args(["-addstore", "-f", "Root"])
+            .arg(path)
+            .status()
+            .context("certutil -addstore")?;
+        if !status.success() {
+            bail!("certutil failed with {status}");
+        }
+        return Ok(());
+    }
+    #[allow(unreachable_code)]
+    Ok(())
+}
+
+/// Ensure the Root CA is trusted, installing it when the process owns a
+/// terminal (the baseline prompts once for sudo). Returns the final trust
+/// state; failures are reported by the caller.
+pub(crate) fn ensure_root_ca_trusted(path: &Path) -> bool {
+    if cert_is_trusted(path) {
+        return true;
+    }
+    if !std::io::stderr().is_terminal() {
+        return false;
+    }
+    if install_root_ca(path).is_err() {
+        return false;
+    }
+    cert_is_trusted(path)
 }
 
 /// Parsed CA material shared behind an `Arc`; the key and certificate are
@@ -238,6 +422,15 @@ impl LocalCa {
     ///
     /// Returns an error when signing fails.
     pub(crate) fn issue_leaf(&self, hosts: &[String]) -> Result<PemPair> {
+        self.issue_leaf_with_validity(hosts, LEAF_LIFETIME_DAYS)
+    }
+
+    /// Issue a leaf valid for `validity_days` days.
+    pub(crate) fn issue_leaf_with_validity(
+        &self,
+        hosts: &[String],
+        validity_days: i64,
+    ) -> Result<PemPair> {
         use rcgen::{
             DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
         };
@@ -267,7 +460,7 @@ impl LocalCa {
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.subject_alt_names = sans;
         params.not_before = time::OffsetDateTime::now_utc() - time::Duration::days(1);
-        params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(365);
+        params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(validity_days);
         let cert = params
             .signed_by(&leaf_key, &self.inner.ca_cert, &self.inner.ca_key)
             .context("sign leaf certificate")?;
@@ -276,6 +469,93 @@ impl LocalCa {
             key: leaf_key.serialize_pem(),
         })
     }
+}
+
+/// Mirror of the baseline `leafRenewalReason`: `Some(reason)` when the
+/// on-disk leaf must be re-minted, `None` when it can be reused.
+pub(crate) fn leaf_renewal_reason(
+    cert_pem: &str,
+    key_pem: &str,
+    ca_cert_pem: &str,
+    hosts: &[String],
+    ips: &[std::net::IpAddr],
+    renew_before_days: i64,
+) -> Option<String> {
+    let Ok((_, leaf_pem)) = x509_parser::pem::parse_x509_pem(cert_pem.as_bytes()) else {
+        return Some("unreadable certificate".to_owned());
+    };
+    let Ok((_, leaf)) = x509_parser::parse_x509_certificate(&leaf_pem.contents) else {
+        return Some("unreadable certificate".to_owned());
+    };
+    if leaf.tbs_certificate.version != x509_parser::x509::X509Version::V3 {
+        return Some("not an X.509 v3 certificate".to_owned());
+    }
+    let Ok((_, ca_pem)) = x509_parser::pem::parse_x509_pem(ca_cert_pem.as_bytes()) else {
+        return Some("unreadable Root CA certificate".to_owned());
+    };
+    let Ok((_, ca)) = x509_parser::parse_x509_certificate(&ca_pem.contents) else {
+        return Some("unreadable Root CA certificate".to_owned());
+    };
+    let Ok(key) = KeyPair::from_pem(key_pem) else {
+        return Some("unreadable private key".to_owned());
+    };
+    if key.public_key_der() != leaf.tbs_certificate.subject_pki.raw {
+        return Some("private key does not match the certificate".to_owned());
+    }
+    if leaf.verify_signature(Some(ca.public_key())).is_err() {
+        return Some("not issued by the current Root CA".to_owned());
+    }
+    let Some(san) = leaf.subject_alternative_name().ok().flatten() else {
+        return Some("certificate has no subjectAltName".to_owned());
+    };
+    let mut dns = std::collections::HashSet::new();
+    let mut cert_ips = std::collections::HashSet::new();
+    for name in &san.value.general_names {
+        match name {
+            x509_parser::extensions::GeneralName::DNSName(name) => {
+                dns.insert(name.to_ascii_lowercase());
+            }
+            x509_parser::extensions::GeneralName::IPAddress(bytes) => {
+                let parsed = match bytes.len() {
+                    4 => <[u8; 4]>::try_from(*bytes).ok().map(std::net::IpAddr::from),
+                    16 => <[u8; 16]>::try_from(*bytes).ok().map(std::net::IpAddr::from),
+                    _ => None,
+                };
+                if let Some(ip) = parsed {
+                    cert_ips.insert(ip);
+                }
+            }
+            _ => {}
+        }
+    }
+    let missing_hosts: Vec<&str> = hosts
+        .iter()
+        .filter(|host| !dns.contains(&host.to_ascii_lowercase()))
+        .map(String::as_str)
+        .collect();
+    if !missing_hosts.is_empty() {
+        return Some(format!("missing DNS SAN(s): {}", missing_hosts.join(", ")));
+    }
+    let missing_ips: Vec<String> =
+        ips.iter().filter(|ip| !cert_ips.contains(ip)).map(ToString::to_string).collect();
+    if !missing_ips.is_empty() {
+        return Some(format!("missing IP SAN(s): {}", missing_ips.join(", ")));
+    }
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let not_before = leaf.validity().not_before.timestamp();
+    let not_after = leaf.validity().not_after.timestamp();
+    if not_before > now {
+        return Some("not valid yet".to_owned());
+    }
+    let days_left = (not_after - now) / 86_400;
+    if days_left < renew_before_days {
+        return Some(if days_left <= 0 {
+            "expired".to_owned()
+        } else {
+            format!("{days_left} day(s) left, under renewBeforeDays={renew_before_days}")
+        });
+    }
+    None
 }
 
 /// Parse PEM certificates.
@@ -631,6 +911,55 @@ mod tests {
             parse_certs(&wildcard.cert).expect("parse wild")[0].as_ref()
         );
         assert!(resolver.resolve_name("unknown.test").is_some(), "dynamic fallback");
+    }
+
+    #[test]
+    fn cert_fingerprint_is_canonical_and_new_ca_is_untrusted() {
+        let dir = TempDir::new().expect("tempdir");
+        let ca =
+            load_or_create_shared_ca(&dir.path().join("ssl"), &dir.path().join("rpx")).expect("ca");
+        let cert_path = dir.path().join("ca.crt");
+        std::fs::write(&cert_path, ca.cert_pem()).expect("cert");
+        let fingerprint = cert_sha256_fingerprint(&cert_path).expect("fingerprint");
+        assert_eq!(fingerprint.len(), 64);
+        assert!(fingerprint.chars().all(|ch| ch.is_ascii_hexdigit() && !ch.is_lowercase()));
+        assert!(!cert_is_trusted(&cert_path), "a freshly generated CA is never pre-trusted");
+    }
+
+    #[test]
+    fn leaf_reuse_requires_matching_ca_sans_and_expiry_window() {
+        let dir = TempDir::new().expect("tempdir");
+        let ca =
+            load_or_create_shared_ca(&dir.path().join("ssl"), &dir.path().join("rpx")).expect("ca");
+        let hosts = vec!["app.test".to_owned()];
+        let pair =
+            ca.issue_leaf(&["app.test".to_owned(), "192.168.1.20".to_owned()]).expect("leaf");
+        let ips = vec!["192.168.1.20".parse().expect("ip")];
+        assert_eq!(
+            leaf_renewal_reason(&pair.cert, &pair.key, ca.cert_pem(), &hosts, &ips, 30),
+            None
+        );
+
+        let mut extra = hosts.clone();
+        extra.push("other.test".to_owned());
+        let reason = leaf_renewal_reason(&pair.cert, &pair.key, ca.cert_pem(), &extra, &ips, 30)
+            .expect("missing host");
+        assert!(reason.contains("missing DNS SAN"), "{reason}");
+
+        let short = ca
+            .issue_leaf_with_validity(&["app.test".to_owned(), "192.168.1.20".to_owned()], 1)
+            .expect("short-lived leaf");
+        let reason = leaf_renewal_reason(&short.cert, &short.key, ca.cert_pem(), &hosts, &ips, 30)
+            .expect("expiring");
+        assert!(reason.contains("under renewBeforeDays"), "{reason}");
+
+        let rotated =
+            load_or_create_shared_ca(&dir.path().join("other-ssl"), &dir.path().join("other-rpx"))
+                .expect("rotated ca");
+        let reason =
+            leaf_renewal_reason(&pair.cert, &pair.key, rotated.cert_pem(), &hosts, &ips, 30)
+                .expect("wrong ca");
+        assert_eq!(reason, "not issued by the current Root CA");
     }
 
     #[test]

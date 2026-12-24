@@ -392,15 +392,27 @@ pub(crate) fn render_auto_start_paused_page(
 /// `data-sig` are `JSON.stringify` of that object, so a different key order is a
 /// different signature and a visibly different dump. Keys outside this list keep
 /// their relative order after the listed ones.
-const RECORD_KEY_ORDER: &[&str] = &[
+/// Field order of the baseline's in-memory registry entry.
+///
+/// `publishRuntime` spreads the on-disk record and then appends `pid`, `from`
+/// and `pathRewrites`, so those runtime fields come last for managed entries.
+/// Static entries keep their registration order, where `from` is declared
+/// before the route options.
+const MANAGED_KEY_ORDER: &[&str] = &[
     "id",
     "to",
-    "from",
     "cwd",
+    "cwdKey",
     "command",
     "serviceType",
+    "env",
     "idleTimeoutMs",
+    "checkCwdOnIdle",
+    "upstreamPort",
+    "routes",
+    "selfRegisters",
     "listen",
+    "listenPortStart",
     "dependsOn",
     "dependsOnSelector",
     "uid",
@@ -409,9 +421,32 @@ const RECORD_KEY_ORDER: &[&str] = &[
     "generation",
     "createdAt",
     "sleepingSinceAt",
-    // Runtime fields the baseline appends when a site is published.
     "pid",
+    "from",
     "pathRewrites",
+];
+
+const STATIC_KEY_ORDER: &[&str] = &[
+    "id",
+    "to",
+    "cwd",
+    "cwdKey",
+    "from",
+    "path",
+    "pathRewrites",
+    "cleanUrls",
+    "changeOrigin",
+    "imgx",
+    "static",
+    "auth",
+    "loadBalancer",
+    "listen",
+    "pid",
+    "uid",
+    "kind",
+    "persistence",
+    "generation",
+    "createdAt",
 ];
 
 /// Serialize the record with the baseline's key order.
@@ -420,14 +455,16 @@ fn ordered_registration(record: &PersistentServiceRecord) -> Value {
     let Value::Object(fields) = value else {
         return value;
     };
+    let order =
+        if record.kind == RecordKind::Static { STATIC_KEY_ORDER } else { MANAGED_KEY_ORDER };
     let mut ordered = serde_json::Map::with_capacity(fields.len());
-    for key in RECORD_KEY_ORDER {
+    for key in order {
         if let Some(value) = fields.get(*key) {
             ordered.insert((*key).to_owned(), value.clone());
         }
     }
     for (key, value) in fields {
-        if !RECORD_KEY_ORDER.contains(&key.as_str()) {
+        if !order.contains(&key.as_str()) {
             ordered.insert(key, value);
         }
     }
@@ -766,7 +803,11 @@ pub(crate) fn site_dto(
     if let Some(idle) = record.idle_timeout_ms {
         object.insert("idleTimeoutMs".to_owned(), serde_json::json!(idle));
     }
-    if let Some(upstream) = record.from.as_deref() {
+    if let Some(upstream) = record
+        .from
+        .as_ref()
+        .and_then(|value| crate::http_util::upstream_candidates(value).into_iter().next())
+    {
         object.insert("upstream".to_owned(), serde_json::json!(upstream));
     }
     if let Some(port) = record.upstream_port {

@@ -1,9 +1,11 @@
 //! HTTP reverse proxy, static files, redirects, auth and WebSocket tunneling.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -22,13 +24,13 @@ use serde_json::json;
 // module surface; the definitions themselves live in `crate::http_util`.
 use crate::http_util::{
     RedirectMode, UpstreamConnector, auth_challenge, bounded_idle_body, check_basic_auth,
-    clean_url_location, compress_response, connect_timeout, has_hidden_static_segment, host_header,
-    host_pattern_matches, insert_forwarded_headers, insert_static_headers,
-    is_forwarded_address_header, is_hop_by_hop, is_websocket_upgrade, is_ws_special_header,
-    is_ws_upgrade_header, max_body_size, parse_upstream_origin, proxy_static_candidates,
-    redirect_parts, relay_tunnel, request_timeout, response_body_idle_timeout,
-    safe_static_relative, sse_log_response, static_base_dir, tls_handshake_timeout,
-    upstream_candidates,
+    clean_url_location, compress_response, connect_timeout, forwarded_host_name,
+    has_hidden_static_segment, host_header, host_pattern_matches, insert_forwarded_headers,
+    insert_static_headers, is_forwarded_address_header, is_hop_by_hop, is_websocket_upgrade,
+    is_ws_special_header, is_ws_upgrade_header, max_body_size, parse_upstream_origin,
+    proxy_static_candidates, redirect_parts, relay_tunnel, request_timeout,
+    response_body_idle_timeout, safe_static_relative, sse_log_response, static_base_dir,
+    tls_handshake_timeout, upstream_candidates,
 };
 pub(crate) use crate::http_util::{
     RespBody, full_body, html_response, json_response, text_response,
@@ -44,6 +46,24 @@ pub(crate) struct ProxyContext {
     pub ssl_dir: PathBuf,
     /// Upstream dialer seam.
     pub connector: Arc<dyn UpstreamConnector>,
+    /// Per-upstream connection admission (baseline `proxy-pool`).
+    admission: crate::upstream_admission::UpstreamAdmission,
+}
+
+impl ProxyContext {
+    /// Construct a context with an empty upstream admission table.
+    pub(crate) fn new(
+        runtime: Arc<Runtime>,
+        ssl_dir: PathBuf,
+        connector: Arc<dyn UpstreamConnector>,
+    ) -> Self {
+        Self {
+            runtime,
+            ssl_dir,
+            connector,
+            admission: crate::upstream_admission::UpstreamAdmission::new(),
+        }
+    }
 }
 
 /// Route selection mode for an HTTP server.
@@ -69,6 +89,7 @@ pub(crate) async fn serve_http(
     ctx: Arc<ProxyContext>,
     mode: RouteMode,
 ) -> Result<()> {
+    let idle = crate::http_conn::proxy_idle_timeout();
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(pair) => pair,
@@ -81,18 +102,15 @@ pub(crate) async fn serve_http(
         let ctx = Arc::clone(&ctx);
         let mode = mode.clone();
         tokio::spawn(async move {
-            let io = TokioIo::new(stream);
             let service = service_fn(move |request| {
                 let ctx = Arc::clone(&ctx);
                 let mode = mode.clone();
                 async move { Ok::<_, Infallible>(dispatch(request, ctx, mode, peer, false).await) }
             });
-            if let Err(error) = server_http1::Builder::new()
-                .preserve_header_case(true)
-                .title_case_headers(true)
-                .serve_connection(io, service)
-                .with_upgrades()
-                .await
+            let mut builder = server_http1::Builder::new();
+            builder.preserve_header_case(true).title_case_headers(true);
+            if let Err(error) =
+                crate::http_conn::serve_connection(&mut builder, stream, service, true, idle).await
             {
                 let _ = error;
             }
@@ -121,6 +139,7 @@ pub(crate) async fn serve_https_with_config(
     config: Arc<rustls::ServerConfig>,
 ) -> Result<()> {
     let acceptor = tokio_rustls::TlsAcceptor::from(config);
+    let idle = crate::http_conn::proxy_idle_timeout();
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(pair) => pair,
@@ -139,17 +158,16 @@ pub(crate) async fn serve_https_with_config(
             else {
                 return;
             };
-            let io = TokioIo::new(tls_stream);
             let service = service_fn(move |request| {
                 let ctx = Arc::clone(&ctx);
                 let mode = mode.clone();
                 async move { Ok::<_, Infallible>(dispatch(request, ctx, mode, peer, true).await) }
             });
-            if let Err(error) = server_http1::Builder::new()
-                .preserve_header_case(true)
-                .serve_connection(io, service)
-                .with_upgrades()
-                .await
+            let mut builder = server_http1::Builder::new();
+            builder.preserve_header_case(true);
+            if let Err(error) =
+                crate::http_conn::serve_connection(&mut builder, tls_stream, service, true, idle)
+                    .await
             {
                 let _ = error;
             }
@@ -189,7 +207,7 @@ async fn dispatch(
                 return response;
             }
             ctx.runtime.log(format!("proxy error from {peer}: {error}"));
-            text_response(StatusCode::BAD_GATEWAY, format!("rpx proxy error: {error}\n"))
+            text_response(StatusCode::BAD_GATEWAY, "Bad Gateway".to_owned())
         }
     }
 }
@@ -604,10 +622,14 @@ async fn proxy_http(
     _is_https: bool,
 ) -> Result<Response<RespBody>> {
     let upstream = choose_upstream(record, default_port, request.uri().path(), &ctx.runtime);
+    let mut pool_guard = upstream.guard();
     let target_path = rewritten_path(record, &upstream, request.uri().path());
     let query = request.uri().query().map(|query| format!("?{query}")).unwrap_or_default();
     let path_and_query = format!("{target_path}{query}");
     let (scheme, host, port) = parse_upstream_origin(&upstream.origin)?;
+    let Ok(slot) = ctx.admission.acquire(&format!("{scheme}://{host}:{port}")).await else {
+        return Ok(crate::upstream_admission::service_unavailable());
+    };
 
     let connector = Arc::clone(&ctx.connector);
     let connect_fut = connector.connect(host.clone(), port, scheme == "https", host.clone());
@@ -618,7 +640,7 @@ async fn proxy_http(
             Err(_) => {
                 return Ok(text_response(
                     StatusCode::GATEWAY_TIMEOUT,
-                    "rpx: upstream connect timed out\n".to_owned(),
+                    "Gateway Timeout".to_owned(),
                 ));
             }
         },
@@ -665,7 +687,11 @@ async fn proxy_http(
                     .unwrap_or_else(|_| HeaderValue::from_static("http://localhost")),
             );
         }
-        insert_forwarded_headers(headers, &host_header(&parts.headers), peer);
+        insert_forwarded_headers(headers, &forwarded_host_name(&parts.headers), peer);
+        // The baseline pooled transport always writes `connection: keep-alive`
+        // after the forwarded headers; HTTP/1.1 defaults to it, but upstreams
+        // that echo the header would otherwise see a difference.
+        headers.insert(http::header::CONNECTION, HeaderValue::from_static("keep-alive"));
     }
     let limited_request = Limited::new(incoming_body, max_body_size());
     let outbound = builder.body(limited_request).context("build upstream request")?;
@@ -678,14 +704,16 @@ async fn proxy_http(
             Err(_) => {
                 return Ok(text_response(
                     StatusCode::GATEWAY_TIMEOUT,
-                    "rpx: upstream response timed out\n".to_owned(),
+                    "Gateway Timeout".to_owned(),
                 ));
             }
         },
         None => sender.send_request(outbound).await.context("upstream request")?,
     };
 
+    pool_guard.success();
     let (parts, incoming) = response.into_parts();
+    let upstream_version = parts.version;
     let mut response_builder = Response::builder().status(parts.status);
     if let Some(response_headers) = response_builder.headers_mut() {
         for (name, value) in &parts.headers {
@@ -695,9 +723,9 @@ async fn proxy_http(
         }
     }
     let body = bounded_idle_body(incoming, response_body_idle_timeout());
-    let response = response_builder.body(body).unwrap_or_else(|_| {
-        text_response(StatusCode::BAD_GATEWAY, "invalid upstream response\n".to_owned())
-    });
+    let response = response_builder
+        .body(body)
+        .unwrap_or_else(|_| text_response(StatusCode::BAD_GATEWAY, "Bad Gateway".to_owned()));
     let response = maybe_imgx_inner(
         request_method.clone(),
         request_path,
@@ -712,9 +740,21 @@ async fn proxy_http(
     .await;
     // Compress eligible text responses at the proxy boundary (TS
     // `compressResponseForClient`); exemptions live in the helper.
-    compress_response(&request_method, &request_headers, response).await
+    let response = compress_response(&request_method, &request_headers, response).await?;
+    let response = if request_method == http::Method::HEAD
+        || response.status() == StatusCode::NO_CONTENT
+        || response.status() == StatusCode::NOT_MODIFIED
+    {
+        response
+    } else if upstream_version == http::Version::HTTP_11 {
+        crate::http_util::streamed_response_body(response)
+    } else {
+        crate::http_util::close_delimited_response_body(response)
+    };
+    Ok(crate::upstream_admission::hold_slot(response, slot))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn proxy_websocket(
     request: &mut Request<Incoming>,
     ctx: &Arc<ProxyContext>,
@@ -725,6 +765,7 @@ async fn proxy_websocket(
 ) -> Result<Response<RespBody>> {
     let client_upgrade = hyper::upgrade::on(&mut *request);
     let upstream = choose_upstream(record, default_port, request.uri().path(), &ctx.runtime);
+    let mut pool_guard = upstream.guard();
     let target_path = rewritten_path(record, &upstream, request.uri().path());
     let query = request.uri().query().map(|query| format!("?{query}")).unwrap_or_default();
     let path_and_query = format!("{target_path}{query}");
@@ -786,6 +827,7 @@ async fn proxy_websocket(
         },
         None => sender.send_request(outbound).await.context("upstream ws request")?,
     };
+    pool_guard.success();
     if response.status() != StatusCode::SWITCHING_PROTOCOLS {
         let (parts, incoming) = response.into_parts();
         let mut result = Response::builder().status(parts.status);
@@ -828,6 +870,41 @@ async fn proxy_websocket(
 
 struct SelectedUpstream {
     origin: String,
+    pool: Option<Arc<crate::load_balance::UpstreamPool>>,
+}
+
+impl SelectedUpstream {
+    fn guard(&self) -> UpstreamGuard {
+        UpstreamGuard {
+            pool: self.pool.as_ref().map(|pool| (Arc::clone(pool), self.origin.clone())),
+            success: false,
+        }
+    }
+}
+
+struct UpstreamGuard {
+    pool: Option<(Arc<crate::load_balance::UpstreamPool>, String)>,
+    success: bool,
+}
+
+impl UpstreamGuard {
+    fn success(&mut self) {
+        self.success = true;
+        if let Some((pool, url)) = &self.pool {
+            pool.mark_success(url);
+        }
+    }
+}
+
+impl Drop for UpstreamGuard {
+    fn drop(&mut self) {
+        if let Some((pool, url)) = &self.pool {
+            if !self.success {
+                pool.mark_failure(url);
+            }
+            pool.release(url);
+        }
+    }
 }
 
 fn choose_upstream(
@@ -852,17 +929,22 @@ fn choose_upstream(
             }
         }
         if let Some((_, to)) = best {
-            return SelectedUpstream { origin: to };
+            return SelectedUpstream { origin: to, pool: None };
         }
+    }
+    if let Some(pool) = runtime.upstream_pool(record)
+        && let Some(origin) = pool.select()
+    {
+        return SelectedUpstream { origin, pool: Some(pool) };
     }
     if let Some(from) = &record.from {
-        let candidates = upstream_candidates(&serde_json::Value::String(from.clone()));
+        let candidates = upstream_candidates(from);
         if !candidates.is_empty() {
             let index = runtime.next_round_robin(candidates.len());
-            return SelectedUpstream { origin: candidates[index].clone() };
+            return SelectedUpstream { origin: candidates[index].clone(), pool: None };
         }
     }
-    SelectedUpstream { origin: format!("127.0.0.1:{default_port}") }
+    SelectedUpstream { origin: format!("127.0.0.1:{default_port}"), pool: None }
 }
 
 fn rewritten_path(
@@ -1097,7 +1179,7 @@ async fn site_resources_response(runtime: &Arc<Runtime>, uid: &str) -> Response<
             &json!({"code": "target-unavailable", "error": "service has no live process"}),
         );
     };
-    json_panel(StatusCode::OK, &crate::daemon::process_resource_dto(pid))
+    json_panel(StatusCode::OK, &crate::daemon::process_resource_dto(pid).await)
 }
 
 async fn site_action_response(
@@ -1500,7 +1582,7 @@ mod tests {
         .expect("redirect");
         let response = build_redirect(&object, &uri).expect("redirect");
         assert_eq!(response.status(), StatusCode::FOUND);
-        assert_eq!(response.headers()[http::header::LOCATION], "https://target.test/");
+        assert_eq!(response.headers()[http::header::LOCATION], "https://target.test");
 
         let root: Uri = "/".parse().expect("uri");
         let string: RedirectConfig = serde_json::from_value(json!("example.test")).expect("root");
@@ -1571,6 +1653,30 @@ mod tests {
         assert_eq!(safe_static_relative("/%E4%B8%AD").as_deref(), Some(Path::new("中")));
         assert_eq!(safe_static_relative("/%FF"), None);
         assert_eq!(safe_static_relative("/"), Some(PathBuf::new()));
+    }
+
+    #[test]
+    fn load_balanced_from_array_is_selected_round_robin() {
+        let mut rec = record("lb", "app.test");
+        rec.from = Some(serde_json::json!(["http://127.0.0.1:9101", "http://127.0.0.1:9102"]));
+        let runtime = Runtime::new(
+            TempDir::new().expect("d1").path().to_path_buf(),
+            TempDir::new().expect("d2").path().to_path_buf(),
+            TempDir::new().expect("d3").path().to_path_buf(),
+            "127.0.0.1".to_owned(),
+            0,
+            0,
+            3000,
+            1000,
+            false,
+            false,
+        )
+        .expect("runtime");
+        let first = choose_upstream(&rec, 4000, "/", &runtime);
+        let second = choose_upstream(&rec, 4000, "/", &runtime);
+        assert_eq!(first.origin, "http://127.0.0.1:9101");
+        assert_eq!(second.origin, "http://127.0.0.1:9102");
+        assert!(first.pool.is_some());
     }
 
     #[test]
@@ -1688,9 +1794,9 @@ mod tests {
         )
         .expect("runtime");
         let mut rec = record("u", "app.test");
-        rec.from = Some("http://a:1".to_owned());
+        rec.from = Some(serde_json::json!("http://a:1"));
         assert_eq!(choose_upstream(&rec, 4000, "/", &runtime).origin, "http://a:1");
-        rec.from = Some("http://a:1".to_owned());
+        rec.from = Some(serde_json::json!("http://a:1"));
     }
 
     #[test]

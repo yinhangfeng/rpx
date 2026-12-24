@@ -83,6 +83,12 @@ const REGEX_TOKENS: &[(&str, &str)] = &[
     (r"\d+\.\d+s\b", "<SECONDS>s"),
     (r"\b[0-9a-f]{64}\b", "<SHA256>"),
     (r"\b[0-9a-f]{32}\b", "<UID>"),
+    // `start` / `register` human output leading with the short uid.
+    (r"(?m)^(started|registered) ([0-9a-f]{8}) \(", "$1 <UID8> ("),
+    // `sites` prints the first eight characters of the uid in the first column.
+    (r"(?m)^([0-9a-f]{8})(  id=)", "<UID8>$2"),
+    // Dependency labels fall back to the target's short uid when it has no cwd key.
+    (r"(\u{2192})([0-9a-f]{8})(\()", "$1<UID8>$3"),
     (r"0\.1[0-9]\.\d+(?:-[a-z]+\.\d+)?", "<VERSION>"),
 ];
 

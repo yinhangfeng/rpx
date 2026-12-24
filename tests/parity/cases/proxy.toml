@@ -1,0 +1,118 @@
+# Proxy data plane: forwarded headers, method/body passthrough and routing.
+
+[[case]]
+id = "proxy-forwarded-headers"
+matrix = "PROXY-01"
+title = "static route forwards method, path, query, body and forwarded headers"
+description = "A static host route must preserve the origin-form path and query, pass the request body through, replace client-supplied forwarding headers with the socket peer, and keep the upstream Host header at host:port."
+ts_evidence = [
+  "packages/rpx/src/proxy-pool.ts:600",
+  "packages/rpx/src/proxy-handler.ts",
+  "packages/rpx/test/proxy-handler.test.ts",
+]
+
+[[case.ports]]
+name = "dashboard"
+[[case.ports]]
+name = "site"
+[[case.ports]]
+name = "upstream"
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{
+  "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": true, "host": "127.0.0.1", "port": ${dashboard} }, "tailLines": 40 },
+  "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 12000, "checkCwdOnIdle": false, "reapIdleDefinitions": false, "maxAutoStartServices": 3 }
+}
+"""
+
+[[case.files]]
+path = "project/echo.py"
+content = """
+import http.server, json, socketserver
+PORT = ${upstream}
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def reply(self):
+        length = int(self.headers.get("content-length") or 0)
+        body = self.rfile.read(length) if length else b""
+        payload = json.dumps({
+            "method": self.command,
+            "path": self.path,
+            "body": body.decode("utf-8", "replace"),
+            "headers": {
+                "host": self.headers.get("host"),
+                "connection": self.headers.get("connection"),
+                "x-forwarded-for": self.headers.get("x-forwarded-for"),
+                "x-real-ip": self.headers.get("x-real-ip"),
+                "x-forwarded-proto": self.headers.get("x-forwarded-proto"),
+                "x-forwarded-host": self.headers.get("x-forwarded-host"),
+                "origin": self.headers.get("origin"),
+                "content-type": self.headers.get("content-type"),
+            },
+        }, sort_keys=True).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(payload)))
+        self.send_header("connection", "close")
+        self.close_connection = True
+        self.end_headers()
+        self.wfile.write(payload)
+    do_GET = reply
+    do_POST = reply
+    def log_message(self, *args):
+        pass
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(("127.0.0.1", PORT), H) as server:
+    server.serve_forever()
+"""
+
+[[case.steps]]
+cli = [
+  "daemon:start",
+  "--http-port",
+  "0",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+  "--listen-port-start",
+  "${alloc_start}",
+]
+
+[[case.steps]]
+sleep_ms = 1200
+
+[[case.steps]]
+name = "start"
+cli = [
+  "start",
+  "--cwd",
+  "${project}",
+  "--id",
+  "echo",
+  "--listen-port",
+  "${site}",
+  "--listen-address",
+  "127.0.0.1",
+  "--listen-protocol",
+  "http",
+  "--upstream-port",
+  "${upstream}",
+  "--",
+  "python3",
+  "echo.py",
+  "${upstream}",
+]
+
+[[case.steps]]
+name = "get"
+http = { method = "GET", url = "http://127.0.0.1:${site}/a/b?x=1&y=two", headers = { Origin = "https://client.test", "X-Forwarded-For" = "203.0.113.9", "X-Real-IP" = "203.0.113.8", "Content-Type" = "text/plain" } }
+
+[[case.steps]]
+name = "post"
+http = { method = "POST", url = "http://127.0.0.1:${site}/submit?q=1", body = "hello proxy", headers = { "Content-Type" = "text/plain" } }
+
+[[case.steps]]
+cli = ["daemon:stop"]

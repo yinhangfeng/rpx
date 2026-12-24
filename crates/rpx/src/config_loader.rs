@@ -341,7 +341,9 @@ mod tests {
     #[test]
     fn node_typescript_compatibility_handles_define_config_imports_and_errors() {
         if !node_available() {
-            eprintln!("skipping Node TS compatibility test: Node.js >= 22.6 is unavailable");
+            crate::daemon_error!(
+                "skipping Node TS compatibility test: Node.js >= 22.6 is unavailable"
+            );
             return;
         }
         let dir = TempDir::new().expect("tempdir");

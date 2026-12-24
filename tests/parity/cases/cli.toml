@@ -96,6 +96,10 @@ name = "sites"
 cli = ["sites", "--json"]
 
 [[case.steps]]
+name = "sites-text"
+cli = ["sites"]
+
+[[case.steps]]
 name = "registry-files"
 snapshot = { path = "state" }
 
@@ -120,7 +124,12 @@ ts_evidence = [
 ]
 
 [[case.steps]]
+name = "inspect-json"
 cli = ["inspect", "--json"]
+
+[[case.steps]]
+name = "inspect-text"
+cli = ["inspect"]
 
 [[case]]
 id = "cli-unregister-unknown"
@@ -136,3 +145,28 @@ cli = { args = ["unregister", "--id", "ghost", "--json"], allow_failure = true }
 [[case.steps]]
 name = "sites"
 cli = ["sites", "--json"]
+
+[[case]]
+id = "cli-dashboard-unavailable"
+matrix = "CLI-01"
+title = "dashboard without a publication reports the baseline error"
+description = "`dashboard` must fail with exit 1 and the exact stderr line when dashboard.json is absent, instead of leaking a filesystem error."
+ts_evidence = ["packages/rpx/bin/cli.ts:1384"]
+
+[[case.steps]]
+cli = { args = ["dashboard"], allow_failure = true }
+
+[[case]]
+id = "cli-gateway-local-ca-needs-hosts"
+matrix = "CLI-01"
+title = "gateway local CA flags validate like the baseline"
+description = "`--local-ca-dir` without hosts and hosts without a dir must fail before binding, with the baseline's prefixed stderr."
+ts_evidence = ["packages/rpx/bin/cli.ts:1118"]
+
+[[case.steps]]
+name = "hosts-without-dir"
+cli = { args = ["gateway", "--local-ca-hosts", "pi.local"], allow_failure = true }
+
+[[case.steps]]
+name = "dir-without-hosts"
+cli = { args = ["gateway", "--local-ca-dir", "${work}/local-ca"], allow_failure = true }

@@ -37,8 +37,6 @@ pub(crate) type RespBody = BoxBody<Bytes, BoxError>;
 
 /// Default TLS handshake timeout for incoming connections.
 const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Default idle timeout between upstream response body frames.
-const DEFAULT_RESPONSE_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default maximum request body size (100 MB). Response bodies are not size
 /// bounded at the proxy boundary; only the per-frame idle timeout applies.
 const DEFAULT_MAX_BODY_SIZE: usize = 100 * 1024 * 1024;
@@ -74,10 +72,21 @@ pub(crate) fn connect_timeout() -> Option<Duration> {
     upstream_timeout()
 }
 
-/// Upstream request/response headers timeout (`None` when disabled).
+/// Reclaim a checked-out upstream request that has seen no I/O for this long,
+/// from the baseline `RPX_CHECKOUT_IDLE_MS`. Unset or `0` disables it.
+#[must_use]
+pub(crate) fn checkout_idle_timeout() -> Option<Duration> {
+    env_millis("RPX_CHECKOUT_IDLE_MS").filter(|timeout| !timeout.is_zero())
+}
+
+/// Upstream request/response headers timeout (`None` when disabled). The
+/// baseline arms `RPX_UPSTREAM_TIMEOUT` plus its checked-out reclaim.
 #[must_use]
 pub(crate) fn request_timeout() -> Option<Duration> {
-    upstream_timeout()
+    match (upstream_timeout(), checkout_idle_timeout()) {
+        (Some(upstream), Some(checkout)) => Some(upstream.min(checkout)),
+        (upstream, checkout) => upstream.or(checkout),
+    }
 }
 
 /// TLS handshake timeout for incoming connections (overridable via
@@ -87,21 +96,46 @@ pub(crate) fn tls_handshake_timeout() -> Duration {
     env_millis("RPX_TLS_HANDSHAKE_TIMEOUT").unwrap_or(DEFAULT_TLS_HANDSHAKE_TIMEOUT)
 }
 
-/// Idle timeout between upstream response body frames (overridable via
-/// `RPX_RESPONSE_BODY_TIMEOUT` in milliseconds).
+/// Idle timeout between upstream response body frames, overridable via
+/// `RPX_RESPONSE_BODY_TIMEOUT` in milliseconds. Unset or `0` disables it, like
+/// the baseline `RPX_UPSTREAM_TIMEOUT=0`: rpx fronts dev servers doing SSE/HMR
+/// and long-poll, where an always-on inactivity bound would sever a
+/// legitimately quiet stream.
 #[must_use]
-pub(crate) fn response_body_idle_timeout() -> Duration {
-    env_millis("RPX_RESPONSE_BODY_TIMEOUT").unwrap_or(DEFAULT_RESPONSE_BODY_IDLE_TIMEOUT)
+pub(crate) fn response_body_idle_timeout() -> Option<Duration> {
+    env_millis("RPX_RESPONSE_BODY_TIMEOUT")
+        .or_else(checkout_idle_timeout)
+        .filter(|timeout| !timeout.is_zero())
 }
 
 /// Maximum permitted request body size (overridable via `RPX_MAX_REQUEST_BODY_SIZE`).
 /// Response bodies are streamed without a byte cap (only the per-frame idle timeout).
 #[must_use]
 pub(crate) fn max_body_size() -> usize {
-    std::env::var("RPX_MAX_REQUEST_BODY_SIZE")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<usize>().ok())
+    parse_max_body_size(std::env::var("RPX_MAX_REQUEST_BODY_SIZE").ok().as_deref())
         .unwrap_or(DEFAULT_MAX_BODY_SIZE)
+}
+
+/// Parse `RPX_MAX_REQUEST_BODY_SIZE`; invalid values are a startup error like
+/// the baseline (positive safe integer, nothing else).
+pub(crate) fn parse_max_body_size(raw: Option<&str>) -> Option<usize> {
+    let raw = raw?;
+    let value = raw.trim().parse::<u64>().ok()?;
+    if value == 0 || value > 9_007_199_254_740_991 {
+        return None;
+    }
+    usize::try_from(value).ok()
+}
+
+/// Reject an invalid `RPX_MAX_REQUEST_BODY_SIZE` before listeners or state
+/// files are touched.
+pub(crate) fn validate_max_body_size() -> Result<()> {
+    if let Ok(raw) = std::env::var("RPX_MAX_REQUEST_BODY_SIZE")
+        && parse_max_body_size(Some(&raw)).is_none()
+    {
+        anyhow::bail!("RPX_MAX_REQUEST_BODY_SIZE must be a positive safe integer");
+    }
+    Ok(())
 }
 
 /// Length-prefixed constant-time byte comparison (no early exit on mismatch).
@@ -136,6 +170,19 @@ pub(crate) fn host_header(headers: &HeaderMap) -> String {
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned)
         .unwrap_or_default()
+}
+
+/// Hostname without the port, as the baseline derives it from `new URL(...)`'s
+/// `hostname` for `x-forwarded-host`. IPv6 literals keep their brackets.
+#[must_use]
+pub(crate) fn forwarded_host_name(headers: &HeaderMap) -> String {
+    let host = host_header(headers);
+    if host.starts_with('[')
+        && let Some(end) = host.find(']')
+    {
+        return host[..=end].to_owned();
+    }
+    host.split(':').next().unwrap_or_default().to_owned()
 }
 
 /// Whether a host pattern is a wildcard (`*.example.com`).
@@ -454,14 +501,112 @@ pub(crate) fn check_basic_auth(
         return false;
     };
     if let Some(hash) = stored.strip_prefix("htpasswd:") {
-        if let Some(sha) = hash.strip_prefix("{SHA}") {
-            let digest = sha1::Sha1::digest(password.as_bytes());
-            let expected = base64::engine::general_purpose::STANDARD.encode(digest);
-            return constant_time_eq(expected.as_bytes(), sha.as_bytes());
-        }
-        return constant_time_eq(hash.as_bytes(), password.as_bytes());
+        return verify_htpasswd_hash(password, hash);
     }
     constant_time_eq(stored.as_bytes(), password.as_bytes())
+}
+
+const ITOA64: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/// Verify a plaintext password against one htpasswd hash field: bcrypt,
+/// Apache apr1 MD5, `{SHA}` SHA-1, or plaintext.
+fn verify_htpasswd_hash(password: &str, hash: &str) -> bool {
+    if hash.starts_with("$2a$") || hash.starts_with("$2b$") || hash.starts_with("$2y$") {
+        let normalized;
+        let hash = if let Some(rest) = hash.strip_prefix("$2y$") {
+            normalized = format!("$2b${rest}");
+            normalized.as_str()
+        } else {
+            hash
+        };
+        return bcrypt::verify(password, hash).unwrap_or(false);
+    }
+    if hash.starts_with("$apr1$") {
+        let mut parts = hash.split('$');
+        let _ = parts.next();
+        let _ = parts.next();
+        let salt = parts.next().unwrap_or("");
+        return constant_time_eq(apr1_crypt(password, salt).as_bytes(), hash.as_bytes());
+    }
+    if let Some(sha) = hash.strip_prefix("{SHA}") {
+        let digest = sha1::Sha1::digest(password.as_bytes());
+        let expected = base64::engine::general_purpose::STANDARD.encode(digest);
+        return constant_time_eq(expected.as_bytes(), sha.as_bytes());
+    }
+    constant_time_eq(password.as_bytes(), hash.as_bytes())
+}
+
+/// Apache apr1 (`$apr1$`) MD5 crypt, the format `openssl passwd -apr1` emits.
+fn apr1_crypt(password: &str, salt: &str) -> String {
+    let md5 = |data: &[u8]| -> [u8; 16] {
+        use md5::Digest as _;
+        md5::Md5::digest(data).into()
+    };
+    let pw = password.as_bytes();
+    let salt = salt.as_bytes();
+    let mut initial = Vec::with_capacity(pw.len() * 2 + salt.len());
+    initial.extend_from_slice(pw);
+    initial.extend_from_slice(b"$apr1$");
+    initial.extend_from_slice(salt);
+    let first = {
+        let mut data = Vec::with_capacity(pw.len() * 2 + salt.len());
+        data.extend_from_slice(pw);
+        data.extend_from_slice(salt);
+        data.extend_from_slice(pw);
+        md5(&data)
+    };
+    let mut remaining = pw.len();
+    while remaining > 0 {
+        initial.extend_from_slice(&first[..remaining.min(16)]);
+        remaining = remaining.saturating_sub(16);
+    }
+    let mut bits = pw.len();
+    while bits > 0 {
+        if bits & 1 == 1 {
+            initial.push(0);
+        } else {
+            initial.push(pw[0]);
+        }
+        bits >>= 1;
+    }
+    let mut digest = md5(&initial);
+    for round in 0..1000 {
+        let mut data = Vec::new();
+        if round & 1 == 1 {
+            data.extend_from_slice(pw);
+        } else {
+            data.extend_from_slice(&digest);
+        }
+        if round % 3 != 0 {
+            data.extend_from_slice(salt);
+        }
+        if round % 7 != 0 {
+            data.extend_from_slice(pw);
+        }
+        if round & 1 == 1 {
+            data.extend_from_slice(&digest);
+        } else {
+            data.extend_from_slice(pw);
+        }
+        digest = md5(&data);
+    }
+    let to64 = |mut value: u32, count: usize| {
+        let mut out = String::new();
+        for _ in 0..count {
+            out.push(ITOA64[(value & 0x3F) as usize] as char);
+            value >>= 6;
+        }
+        out
+    };
+    let p = digest;
+    let mut encoded = String::new();
+    encoded.push_str(&to64((u32::from(p[0]) << 16) | (u32::from(p[6]) << 8) | u32::from(p[12]), 4));
+    encoded.push_str(&to64((u32::from(p[1]) << 16) | (u32::from(p[7]) << 8) | u32::from(p[13]), 4));
+    encoded.push_str(&to64((u32::from(p[2]) << 16) | (u32::from(p[8]) << 8) | u32::from(p[14]), 4));
+    encoded.push_str(&to64((u32::from(p[3]) << 16) | (u32::from(p[9]) << 8) | u32::from(p[15]), 4));
+    encoded.push_str(&to64((u32::from(p[4]) << 16) | (u32::from(p[10]) << 8) | u32::from(p[5]), 4));
+    encoded.push_str(&to64(u32::from(p[11]), 2));
+    format!("$apr1${}${encoded}", String::from_utf8_lossy(salt))
 }
 
 /// Collect upstream origins from a `from` value: a plain string, or an array
@@ -534,7 +679,7 @@ pub(crate) fn redirect_parts(
                     )
                 }
             } else {
-                to
+                to.trim_end_matches('/').to_owned()
             }
         }
         RedirectMode::Gateway => {
@@ -829,6 +974,55 @@ where
     }
 }
 
+/// Body wrapper that hides an upstream's known length so Hyper re-frames the
+/// response with chunked transfer encoding, matching Bun's streamed `Response`.
+struct UnknownLengthBody<B> {
+    inner: B,
+}
+
+impl<B> hyper::body::Body for UnknownLengthBody<B>
+where
+    B: hyper::body::Body + Unpin,
+{
+    type Data = B::Data;
+    type Error = B::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::default()
+    }
+}
+
+/// Drop `content-length` and hide the body's exact size so the listener answers
+/// with `transfer-encoding: chunked`, like the baseline's streamed proxy
+/// `Response`. Bodyless statuses and HEAD are handled by the caller.
+#[must_use]
+pub(crate) fn streamed_response_body(response: Response<RespBody>) -> Response<RespBody> {
+    let (mut parts, body) = response.into_parts();
+    parts.headers.remove(http::header::CONTENT_LENGTH);
+    Response::from_parts(parts, UnknownLengthBody { inner: body }.boxed())
+}
+
+/// Drop `content-length` and answer with an HTTP/1.0 close-delimited body,
+/// matching Bun for an upstream HTTP/1.0 response (no chunked framing).
+#[must_use]
+pub(crate) fn close_delimited_response_body(response: Response<RespBody>) -> Response<RespBody> {
+    let (mut parts, body) = response.into_parts();
+    parts.headers.remove(http::header::CONTENT_LENGTH);
+    parts.version = http::Version::HTTP_10;
+    Response::from_parts(parts, UnknownLengthBody { inner: body }.boxed())
+}
+
 /// Stream an upstream response body with only the per-frame idle timeout.
 ///
 /// The response body is not size-bounded at the proxy boundary (the TS
@@ -837,8 +1031,11 @@ where
 /// arrives in time. Request bodies keep their own `Limited` bound at the
 /// outbound call site.
 #[must_use]
-pub(crate) fn bounded_idle_body(incoming: Incoming, idle: Duration) -> RespBody {
-    IdleBody::new(incoming, idle).boxed()
+pub(crate) fn bounded_idle_body(incoming: Incoming, idle: Option<Duration>) -> RespBody {
+    match idle {
+        Some(idle) => IdleBody::new(incoming, idle).boxed(),
+        None => incoming.map_err(|error| Box::new(error) as BoxError).boxed(),
+    }
 }
 
 /// Response content-types worth compressing at the proxy boundary, aligned
@@ -1276,9 +1473,12 @@ mod tests {
     fn auth_checks_basic_users_array_htpasswd_sha_and_failures() {
         let dir = TempDir::new().expect("tempdir");
         let sha = base64::engine::general_purpose::STANDARD.encode(sha1::Sha1::digest(b"secret"));
+        let bcrypt = bcrypt::hash("secret", 4).expect("bcrypt");
         std::fs::write(
             dir.path().join(".htpasswd"),
-            format!("# comment\n\nhashuser:{{SHA}}{sha}\nplain:pass\n"),
+            format!(
+                "# comment\n\nhashuser:{{SHA}}{sha}\nplain:pass\napr1user:$apr1$abc123$i8aZw0pDl9Ea713mgwzXy1\nbcryptuser:{bcrypt}\n"
+            ),
         )
         .expect("write");
         let auth: AuthConfig = serde_json::from_value(json!({
@@ -1311,6 +1511,21 @@ mod tests {
             &auth_headers(&format!("Basic {}", encode("plain:pass"))),
             base
         ));
+        assert!(check_basic_auth(
+            &auth,
+            &auth_headers(&format!("Basic {}", encode("apr1user:secret"))),
+            base
+        ));
+        assert!(check_basic_auth(
+            &auth,
+            &auth_headers(&format!("Basic {}", encode("bcryptuser:secret"))),
+            base
+        ));
+        assert!(!check_basic_auth(
+            &auth,
+            &auth_headers(&format!("Basic {}", encode("apr1user:wrong"))),
+            base
+        ));
         for bad in [
             "Basic ".to_owned() + &encode("inline:wrong"),
             format!("Bearer {}", encode("inline:inlinepass")),
@@ -1328,6 +1543,15 @@ mod tests {
         assert!(check_basic_auth(&missing_file, &HeaderMap::new(), base));
         let long = "Basic ".to_owned() + &"a".repeat(4100);
         assert!(!check_basic_auth(&auth, &auth_headers(&long), base));
+    }
+
+    #[test]
+    fn max_body_size_rejects_zero_fractional_and_unsafe_values() {
+        assert_eq!(parse_max_body_size(None), None);
+        assert_eq!(parse_max_body_size(Some("65536")), Some(65536));
+        for bad in ["0", "-1", "NaN", "Infinity", "1.5", "9007199254740992", ""] {
+            assert_eq!(parse_max_body_size(Some(bad)), None, "{bad}");
+        }
     }
 
     #[test]
@@ -1357,6 +1581,14 @@ mod tests {
         let (status, location) = redirect_parts(&object, &uri, RedirectMode::Gateway);
         assert_eq!(status, StatusCode::FOUND);
         assert_eq!(location, "https://example.test/old?q=1");
+
+        let bare: rpx_core::registry::RedirectConfig =
+            serde_json::from_value(json!({"to": "https://example.test/", "preservePath": false}))
+                .expect("redirect");
+        assert_eq!(
+            redirect_parts(&bare, &uri, RedirectMode::Proxy),
+            (StatusCode::MOVED_PERMANENTLY, "https://example.test".to_owned())
+        );
 
         let bad: rpx_core::registry::RedirectConfig =
             serde_json::from_value(json!({"to": "https://example.test", "status": 99}))

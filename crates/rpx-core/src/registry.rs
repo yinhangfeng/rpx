@@ -452,6 +452,9 @@ pub struct LoadBalancerUpstream {
     /// Upstream origin URL or authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// Relative pick weight for weighted strategies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<u32>,
     /// Unknown fields preserved verbatim.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
@@ -467,9 +470,56 @@ pub struct LoadBalancerConfig {
     /// Balancing strategy name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strategy: Option<String>,
+    /// Active health-check configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_check: Option<HealthCheckConfig>,
     /// Unknown fields preserved verbatim.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
+}
+
+/// Active health-check configuration for a load-balanced route.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthCheckConfig {
+    /// Whether active probing is enabled.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Request path probed on each upstream.
+    #[serde(default = "default_health_path")]
+    pub path: String,
+    /// Probe interval in milliseconds.
+    #[serde(default = "default_health_interval")]
+    pub interval: u64,
+    /// Per-probe timeout in milliseconds.
+    #[serde(default = "default_health_timeout")]
+    pub timeout: u64,
+    /// Consecutive successes required to mark an upstream healthy.
+    #[serde(default = "default_healthy_threshold")]
+    pub healthy_threshold: u32,
+    /// Consecutive failures required to mark an upstream unhealthy.
+    #[serde(default = "default_unhealthy_threshold")]
+    pub unhealthy_threshold: u32,
+}
+
+fn default_health_path() -> String {
+    "/".to_owned()
+}
+
+fn default_health_interval() -> u64 {
+    10_000
+}
+
+fn default_health_timeout() -> u64 {
+    2_000
+}
+
+fn default_healthy_threshold() -> u32 {
+    2
+}
+
+fn default_unhealthy_threshold() -> u32 {
+    3
 }
 
 /// Generate a random 32-character lowercase hex service uid.
@@ -861,9 +911,10 @@ pub struct PersistentServiceRecord {
     /// Canonical-cwd marker (string or explicit null).
     #[serde(default, skip_serializing_if = "CwdKeyValue::is_unset")]
     pub cwd_key: CwdKeyValue,
-    /// Upstream address for static routes (e.g. `localhost:3000`).
+    /// Upstream address(es) for static routes: a string or an array of
+    /// strings/`{url}` objects, exactly as the TS registry stores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub from: Option<String>,
+    pub from: Option<Value>,
     /// Trimmed request path prefix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
@@ -1521,15 +1572,24 @@ mod tests {
     #[test]
     fn load_balancer_config_roundtrips_upstreams_and_strategy() {
         let lb: LoadBalancerConfig = serde_json::from_value(json!({
-            "strategy": "round-robin",
-            "upstreams": [{"url": "http://a:1"}, {"host": "b"}],
+            "strategy": "weighted-round-robin",
+            "upstreams": [{"url": "http://a:1", "weight": 3}, {"host": "b"}],
+            "healthCheck": {"enabled": true, "path": "/health", "interval": 500},
             "region": "local"
         }))
         .expect("lb");
         let upstreams = lb.upstreams.as_ref().expect("upstreams");
         assert_eq!(upstreams[0].url.as_deref(), Some("http://a:1"));
+        assert_eq!(upstreams[0].weight, Some(3));
+        let health = lb.health_check.as_ref().expect("healthCheck");
+        assert!(health.enabled);
+        assert_eq!(health.path, "/health");
+        assert_eq!(health.interval, 500);
+        assert_eq!(health.timeout, 2000);
+        assert_eq!(health.healthy_threshold, 2);
+        assert_eq!(health.unhealthy_threshold, 3);
         assert_eq!(upstreams[1].extra.get("host"), Some(&json!("b")));
-        assert_eq!(lb.strategy.as_deref(), Some("round-robin"));
+        assert_eq!(lb.strategy.as_deref(), Some("weighted-round-robin"));
         assert_eq!(lb.extra.get("region"), Some(&json!("local")));
         let value = serde_json::to_value(&lb).expect("serialize");
         let parsed: LoadBalancerConfig = serde_json::from_value(value).expect("roundtrip");

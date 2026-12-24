@@ -61,14 +61,14 @@ pub(crate) fn read_daemon_state(rpx_dir: &Path) -> Option<DaemonState> {
         Ok(raw) => raw,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
         Err(error) => {
-            eprintln!("warning: failed to read daemon state: {error}");
+            crate::daemon_error!("warning: failed to read daemon state: {error}");
             return None;
         }
     };
     match serde_json::from_str::<DaemonState>(&raw) {
         Ok(state) => Some(state),
         Err(error) => {
-            eprintln!("warning: failed to parse daemon state: {error}");
+            crate::daemon_error!("warning: failed to parse daemon state: {error}");
             None
         }
     }

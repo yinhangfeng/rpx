@@ -10,7 +10,7 @@
 | Control 协议 | `<rpxDir>/control.d/<id>.request.json` / `.result.json` | v2 请求/结果格式；支持 status/start/stop/restart/detach/reconcile/process-resources 等 |
 | CA 与证书 | `~/.stacks/ssl/rpx-root-ca.crt/.key` | 复用旧版根 CA（`RPX_SSL_DIR` 可覆盖）；首次创建使用进程内互斥 + `<sslDir>/.ca-init.lock` 跨进程锁；域名 leaf 证书在内存中按 SNI 动态签发并缓存（有界 1024 项、到期前续期）；`--certs-dir` 提供的真实证书优先于动态签发 |
 | /etc/hosts | `# rpx`、`# rpx:pid=<pid>`、`# Added by rpx` | 只清理带 rpx 标记或已死 PID 的条目；写入使用临时文件 + rename 原子替换并加跨进程锁 |
-| macOS resolver | `dns-state.json` 与 `/etc/resolver/*` | 仅 `dns:reconcile` 清理旧条目；Rust 运行期不启动 UDP DNS 服务、不安装 resolver 文件（见下方裁剪清单），resolver 模板端口保持旧版 `15353` |
+| macOS resolver | `dns-state.json` 与 `/etc/resolver/*` | daemon 运行期启动 UDP DNS 并按 registry 域名安装/更新 resolver 文件；`dns:reconcile` 与退出时清理旧条目；resolver 端口保持旧版 `15353` |
 | 项目元数据 | `rpx.site.json`、`package.json#rpx` | 保留读取/兼容行为 |
 | Dashboard | `<rpxDir>/dashboard.json` | 发布 management、sitePath 与 CA URL；管理台默认 host `auto`（优先绑定本机 LAN IPv4 提供 HTTPS，同端口附加 `127.0.0.1` 明文 HTTP 别名；无 LAN 地址时回退 wildcard HTTPS-only，端口冲突顺序回退），证书 SAN 覆盖本机地址与 `allowHosts`，并校验 Host/Origin |
 
@@ -20,17 +20,18 @@ Rust 实现不会向旧版共享 JSON 写入未知字段；新增状态使用单
 
 以下旧能力在当前 Rust 实现中不提供（记录字段/磁盘文件仍会原样保留以免破坏兼容）：
 
-- macOS 运行期 DNS：不监听 UDP 15353、不写 `/etc/resolver/*`，仅保留 `dns:reconcile` 清理；开发域名依赖 `/etc/hosts`。
+- 开发 DNS：daemon 在共享 HTTPS 网关可用时按 registry 的 `to` 域名启动 `127.0.0.1:15353` UDP 应答器，并在 macOS 安装/清理 `/etc/resolver/*`；registry 变化每 2 秒同步一次（新增/删除域名、无域名时关闭并清状态）。Linux 上应答器同样运行，但域名解析仍以 `/etc/hosts` 为主。
 - Linux 用户级 systemd 守护生命周期（`linux-user-systemd.ts`）：只保留 unit 文本渲染，不自动安装/启用；daemon 使用 detach 后台进程模型。
 - 管理台/站点面板的 HTML/CSS/JS 是从 TS 基线**逐字抽取**的静态模板（`crates/rpx/templates/`，Rust 侧 `include_str!` 只做占位符填充），响应体与基线逐字节一致（仅 uid/pid/时间戳/端口/版本等动态值不同），交互语义（搜索/复制/日志/依赖/启停/重启）在两侧一致；并实现 `status.json`、`resources.json`（仅 live pid 返回 200，否则 409 `target-unavailable`）、`log`（静态站点 404；managed 站点通过 SSE 推送日志尾）、`POST /api/sites/<uid>/action/<start|stop|restart>`（要求 `X-RPX-Action: 1`，未知动作 404、非 POST 405、缺头 403）与依赖编辑 `POST /deps`、`/api/sites/<uid>/deps`（alias 校验、selector 解析、dangling 保留、同 alias 替换、环检测、generation+1、无变化返回 `changed:false`；同样要求 `X-RPX-Action: 1`）。
 - 集群 worker 模式已实现：`daemon:start --workers N --no-on-demand`（或 `RPX_WORKERS=N`）由 coordinator 启动 N 个 `--worker` 子进程，用 `SO_REUSEPORT` 共享 HTTPS 端口；worker 崩溃自动重启，coordinator 保留控制面、HTTP 重定向、dashboard 与主机名解析。`--workers > 1` 与按需管理/关闭 HTTPS 互斥，报错文案与基线一致。
 - `--no-on-demand` 仅关闭 daemon 的按需休眠语义，不提供旧版独立的纯代理监督路径。
-- 生产 gateway LAN 本地 CA 模式已实现 CLI 入口 `--local-ca-dir`/`--local-ca-hosts`/`--local-ca-ips`/`--install-trust`/`--max-tls-contexts`（`--install-trust` 仅在 Linux 写入系统信任库，需要 root；fragment `localCa` 未接入）。`stop/restart --scope-root` 与完整项目范围隔离仍不提供（`register --scope-root` 仅做参数校验，定义仍需 `--config`）。
-- 负载均衡主动/被动健康检查：未实现，仅轮询选上游。
-- `cert-inspect`/系统信任的自动检测与自动修复（`regenerateUntrustedCerts`）未实现；显式 `--install-trust` 已可用。基线也没有独立的 `scan` 命令、任意请求/响应头增删改配置或独立站点活动流端点，因此不再列为差异。`imgx` 图像变换管线（尺寸/裁剪/格式/质量/dpr、Accept 协商、`x-rpx-imgx` 缓存头、gzip/deflate/br 解码）已实现且与 `ts-images` 契约对齐，但 Rust CLI/配置文件尚无开启入口，仅能通过 registry 记录的 `imgx` 字段启用；编码字节与 `ts-images` 不同（DIV-004），差分验证状态/契约头/格式/尺寸与 PNG 像素。已实现子进程 loopback HTTP 端口发现、starting/failed/paused 占位页、boot 模式站点面板与按需异步启动。
+- 生产 gateway LAN 本地 CA 模式已实现 CLI 入口 `--local-ca-dir`/`--local-ca-hosts`/`--local-ca-ips`/`--local-ca-root-dir`/`--local-ca-validity-days`/`--local-ca-renew-before-days`/`--install-trust`/`--max-tls-contexts`（`--install-trust` 在 Linux/macOS/Windows 写入系统信任库，Linux/macOS 需要 root）。`stop/restart --scope-root` 与完整项目范围隔离仍不提供（`register --scope-root` 仅做参数校验，定义仍需 `--config`）。
+- 负载均衡已实现轮询/加权/最少连接与主动健康检查（`loadBalancer.healthCheck`：默认关闭，`interval`/`timeout`/`healthyThreshold`/`unhealthyThreshold`/`path`），`from` 支持字符串数组并跳过不健康上游。
+- 系统信任检测与自动修复已实现：Linux 按 SHA-256 指纹扫描系统信任目录，macOS 读取 System keychain 列表，Windows 按证书 CN 查询 `LocalMachine\Root`；daemon 启动时在证书未受信且 stderr 是终端时自动安装根 CA。显式 `--install-trust` 仍可用。基线也没有独立的 `scan` 命令、任意请求/响应头增删改配置或独立站点活动流端点，因此不再列为差异。`imgx` 图像变换管线（尺寸/裁剪/格式/质量/dpr、Accept 协商、`x-rpx-imgx` 缓存头、gzip/deflate/br 解码）已实现且与 `ts-images` 契约对齐，可通过 registry 记录的 `imgx` 字段或 fragment 的 `imgx` 配置启用；编码字节与 `ts-images` 不同（DIV-004），差分验证状态/契约头/格式/尺寸与 PNG 像素。已实现子进程 loopback HTTP 端口发现、starting/failed/paused 占位页、boot 模式站点面板与按需异步启动。
+- daemon 日志：所有 `Runtime::log` 与 crate 内的 stderr 诊断都经同一 console tee 写入 `<rpxDir>/daemon.log`（`[info]`/`[warn]`/`[error]` 标签、ISO 毫秒时间戳），并按 `RPX_DAEMON_LOG`/`RPX_DAEMON_LOG_MAX_BYTES`/`RPX_DAEMON_LOG_KEEP` 在写入前轮转。stdout/stderr 被重定向到 `/dev/null` 的 detach 进程同样落盘，前台仍镜像到终端。
 - 旧环境变量（`RPX_MAX_UPSTREAM_CONNS`、`RPX_CONN_MAX_LIFETIME_MS`、`RPX_MAX_WS_PENDING_BYTES`、`RPX_QUEUE_WAIT_MS`、`RPX_MAX_QUEUED`、`RPX_IDLE_TIMEOUT`、`RPX_CHECKOUT_IDLE_MS`、`RPX_ALLOW_ROOT_SITES`、`RPX_BIND_HOSTNAME`、`RPX_BYPASS_CONNECTION_TEST`、`RPX_REUSE_PORT`、`RPX_HTTP`、`RPX_DAEMON_LOG`、`RPX_VERBOSE`、`ZAVD_SOCKET`、`ZAV_DB_PATH`、`ORIGIN_SECRET`）未接入。当前支持 `RPX_DIR`、`RPX_SSL_DIR`、`RPX_NODE`、`RPX_DISABLE_DASHBOARD`、`RPX_DAEMON_FOREGROUND`、`RPX_UPSTREAM_TIMEOUT`、`RPX_MAX_REQUEST_BODY_SIZE`、`RPX_TLS_HANDSHAKE_TIMEOUT`、`RPX_RESPONSE_BODY_TIMEOUT`。
 - `daemon:start --certs-dir` 现已驱动共享开发 listener：按 `<domain>.crt/.key`（通配符使用 `_wildcard.<apex>.crt/.key`）匹配 SNI，未命中时回退本地 CA 动态签发；生产证书仍推荐 `rpx gateway --certs-dir` 或 fragment `productionCerts`。
-- daemon 的 `RedirectHttps` 路径尚未接入 ACME webroot（`GET /.well-known/acme-challenge/*` 仍直通上游；TS CLI 也未暴露该选项）；生产 gateway 配置路径已支持。
+- 生产 gateway 的 ACME webroot 已按基线实现：`<webroot>/<token>` 扁平读取、token 仅允许 base64url 单段、未命中在启用 `onDemandTls` 时返回 404 `challenge not found`，否则回落到 HTTPS 301。
 
 ## 协议与转发行为对齐（Rust 实现）
 

@@ -1,4 +1,7 @@
 //! Service process supervisor and runtime state.
+use std::io::Write as _;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
@@ -15,8 +18,8 @@ use rpx_core::registry::{
     ListenValue, ListenerProtocol, Persistence, PersistentServiceRecord, RecordKind,
 };
 use serde_json::{Value, json};
-use tokio::io::AsyncBufReadExt as _;
 use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
@@ -178,6 +181,10 @@ pub(crate) struct Runtime {
     boot_failures: Mutex<HashMap<String, String>>,
     port_cursor: AtomicUsize,
     round_robin: AtomicUsize,
+    /// Load-balancer pools keyed by service + `from` + config.
+    upstream_pools: StdMutex<HashMap<String, Arc<crate::load_balance::UpstreamPool>>>,
+    /// macOS local development DNS responder.
+    dns_server: StdMutex<Option<Arc<crate::dns::DnsServer>>>,
     /// Serializes dashboard dependency edits (TS registry transaction seam).
     dependency_edits: Mutex<()>,
     /// Cached registry snapshot, invalidated by directory mtime / short TTL.
@@ -358,46 +365,106 @@ pub(crate) struct ServiceStatus {
     pub error: Option<String>,
 }
 
+static CONSOLE_SINK: std::sync::OnceLock<Arc<LogSink>> = std::sync::OnceLock::new();
+
+/// Route all daemon console output into this sink (baseline console tee).
+pub(crate) fn install_console_sink(sink: Arc<LogSink>) {
+    let _ = CONSOLE_SINK.set(sink);
+}
+
+/// Timestamped console error/warning line. Baseline tags `[warn]`/`[error]`
+/// by method; stderr lines are classified by their usual `warning:` prefix.
+pub(crate) fn write_console_error(text: &str) {
+    let tag = if text.trim_start().starts_with("warning") { "[warn]" } else { "[error]" };
+    if let Some(sink) = CONSOLE_SINK.get() {
+        sink.write_line(&format!("{} {tag} {text}", now_iso()));
+    }
+    eprintln!("{text}");
+}
+
 /// Append-only log sink with 3-generation 5 MiB rotation.
 pub(crate) struct LogSink {
     path: PathBuf,
     lock: StdMutex<()>,
+    max_bytes: u64,
+    keep: usize,
+    enabled: bool,
 }
 
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+const DEFAULT_LOG_KEEP: usize = 2;
 
 impl LogSink {
-    /// Create a log sink at `path`.
+    /// Create a log sink at `path`, honouring `RPX_DAEMON_LOG*`.
     #[must_use]
-    #[allow(clippy::too_many_arguments, clippy::similar_names)]
     pub(crate) fn new(path: PathBuf) -> Self {
-        Self { path, lock: StdMutex::new(()) }
+        let enabled = std::env::var("RPX_DAEMON_LOG").ok().as_deref() != Some("0");
+        let max_bytes = env_positive_u64("RPX_DAEMON_LOG_MAX_BYTES").unwrap_or(MAX_LOG_BYTES);
+        let keep = env_positive_u64("RPX_DAEMON_LOG_KEEP")
+            .and_then(|keep| usize::try_from(keep).ok())
+            .unwrap_or(DEFAULT_LOG_KEEP)
+            .max(1);
+        Self { path, lock: StdMutex::new(()), max_bytes, keep, enabled }
     }
 
-    /// Append a line, rotating at 5 MiB.
+    #[cfg(test)]
+    fn with_limits(path: PathBuf, max_bytes: u64, keep: usize) -> Self {
+        Self { path, lock: StdMutex::new(()), max_bytes, keep: keep.max(1), enabled: true }
+    }
+
+    /// Append a line, rotating after crossing the cap (baseline `daemon-log`).
     pub(crate) fn write_line(&self, line: &str) {
+        if !self.enabled {
+            return;
+        }
         let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(parent) = self.path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         let size = std::fs::metadata(&self.path).map_or(0, |meta| meta.len());
-        if size >= MAX_LOG_BYTES {
-            let _ = std::fs::rename(
-                self.path.with_extension("log.2"),
-                self.path.with_extension("log.3"),
-            );
-            let _ = std::fs::rename(
-                self.path.with_extension("log.1"),
-                self.path.with_extension("log.2"),
-            );
-            let _ = std::fs::rename(&self.path, self.path.with_extension("log.1"));
+        let written = line.len() as u64 + 1;
+        // Baseline rotates right before a write that would cross the cap, so an
+        // oversized message still lands intact at the start of a fresh file.
+        if size.saturating_add(written) > self.max_bytes {
+            self.rotate();
         }
-        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&self.path)
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
         {
-            use std::io::Write as _;
-            let _ = writeln!(file, "{line}");
+            options.mode(0o600);
         }
+        let Ok(mut file) = options.open(&self.path) else {
+            return;
+        };
+        #[cfg(unix)]
+        {
+            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600));
+        }
+        crate::file_owner::chown_to_invoking_user(&self.path);
+        let _ = writeln!(file, "{line}");
     }
+
+    fn rotate(&self) {
+        if let Some(name) = self.path.file_name().and_then(|name| name.to_str()) {
+            let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
+            for generation in (1..=self.keep).rev() {
+                let source = if generation == 1 {
+                    self.path.clone()
+                } else {
+                    parent.join(format!("{name}.{}", generation - 1))
+                };
+                let target = parent.join(format!("{name}.{generation}"));
+                let _ = std::fs::rename(source, target);
+            }
+        }
+        // Reopen an empty active generation, like the baseline's `openLogFile`.
+        let _ = std::fs::OpenOptions::new().create(true).append(true).open(&self.path);
+    }
+}
+
+fn env_positive_u64(name: &str) -> Option<u64> {
+    std::env::var(name).ok()?.trim().parse::<u64>().ok().filter(|value| *value > 0)
 }
 
 impl Runtime {
@@ -459,6 +526,11 @@ impl Runtime {
         std::fs::create_dir_all(&registry_dir)
             .with_context(|| format!("failed to create {}", registry_dir.display()))?;
         let ca = crate::tls::load_or_create_shared_ca(&ssl_dir, &rpx_dir)?;
+        let ca_cert = rpx_core::state::root_ca_cert_path(&ssl_dir);
+        if !crate::tls::cert_is_trusted(&ca_cert) && crate::tls::ensure_root_ca_trusted(&ca_cert) {
+            // Trust repair succeeded (the baseline installs the Root CA on first
+            // run); hosts keep serving with the same CA so no leaf rotation.
+        }
         let log = Arc::new(LogSink::new(rpx_dir.join("daemon.log")));
         Ok(Arc::new(Self {
             rpx_dir,
@@ -487,6 +559,8 @@ impl Runtime {
             dependency_edits: Mutex::new(()),
             port_cursor: AtomicUsize::new(0),
             round_robin: AtomicUsize::new(0),
+            upstream_pools: StdMutex::new(HashMap::new()),
+            dns_server: StdMutex::new(None),
             records_cache: StdMutex::new(None),
             machine_config_cache: StdMutex::new(None),
             management_urls: StdMutex::new(Vec::new()),
@@ -540,11 +614,9 @@ impl Runtime {
 
     /// Log a daemon message with UTC timestamp.
     pub(crate) fn log(&self, message: impl AsRef<str>) {
-        let line = format!("[{}] {}", now_iso(), message.as_ref());
-        if self.verbose {
-            eprintln!("{line}");
-        }
-        self.log.write_line(&line);
+        let text = format!("[info] {}", message.as_ref());
+        self.log.write_line(&format!("{} {text}", now_iso()));
+        println!("{text}");
     }
 
     /// Load registry records, cached by registry directory mtime with a short
@@ -602,7 +674,7 @@ impl Runtime {
         match self.records() {
             Ok(records) => records,
             Err(error) => {
-                eprintln!("warning: failed to read registry records: {error}");
+                crate::daemon_error!("warning: failed to read registry records: {error}");
                 Arc::new(Vec::new())
             }
         }
@@ -683,7 +755,7 @@ impl Runtime {
                     .and_then(|cached| cached.warned_error.as_deref())
                     == Some(message.as_str());
                 if !warned_before {
-                    eprintln!(
+                    crate::daemon_error!(
                         "warning: failed to load machine config ({}): {message}; using defaults",
                         file.display()
                     );
@@ -700,6 +772,118 @@ impl Runtime {
     }
 
     /// Next round-robin index.
+    /// Return (and memoize) the load-balancer pool for one registry record.
+    pub(crate) fn upstream_pool(
+        &self,
+        record: &PersistentServiceRecord,
+    ) -> Option<Arc<crate::load_balance::UpstreamPool>> {
+        let key = format!("{}|{:?}|{:?}", record.uid, record.from, record.load_balancer);
+        if let Ok(pools) = self.upstream_pools.lock()
+            && let Some(pool) = pools.get(&key)
+        {
+            return Some(Arc::clone(pool));
+        }
+        let pool = Arc::new(crate::load_balance::UpstreamPool::new(
+            record.from.as_ref(),
+            record.load_balancer.as_ref(),
+        )?);
+        if let Ok(mut pools) = self.upstream_pools.lock() {
+            return Some(Arc::clone(pools.entry(key).or_insert(pool)));
+        }
+        Some(pool)
+    }
+
+    /// Reconcile the macOS development DNS responder and resolver files with
+    /// the current registry hosts. No-op on other platforms (the baseline only
+    /// installs resolver files on macOS).
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn sync_development_dns(&self) {
+        {
+            use std::sync::PoisonError;
+            let Ok(records) = self.records() else {
+                return;
+            };
+            let hosts: Vec<String> =
+                records.iter().filter_map(|record| record.to.clone()).collect();
+            let domains = crate::dns::managed_domains(&hosts);
+            let state_path = rpx_core::state::dns_state_path(&self.rpx_dir);
+            let previous = std::fs::read_to_string(&state_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<rpx_core::state::DnsState>(&raw).ok());
+            if domains.is_empty() {
+                if let Ok(mut server) = self.dns_server.lock() {
+                    *server = None;
+                }
+                crate::dns::teardown(&self.rpx_dir, self.verbose);
+                return;
+            }
+            let mut guard = self.dns_server.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.is_none() {
+                match crate::dns::DnsServer::start(
+                    domains.clone(),
+                    crate::dns::default_port(),
+                    self.verbose,
+                )
+                .await
+                {
+                    Ok(server) => *guard = Some(Arc::new(server)),
+                    Err(error) => {
+                        self.log(format!("failed to start development DNS: {error}"));
+                        return;
+                    }
+                }
+            } else if let Some(server) = guard.as_ref() {
+                server.set_domains(&domains).await;
+            }
+            drop(guard);
+            let basenames = crate::dns::resolver_basenames(&domains);
+            let changed = previous
+                .as_ref()
+                .is_none_or(|state| state.domains != domains || state.resolvers != basenames);
+            if !changed {
+                return;
+            }
+            if let Some(state) = &previous {
+                for stale in state.resolvers.iter().filter(|name| !basenames.contains(name)) {
+                    let path = std::path::Path::new("/etc/resolver").join(stale);
+                    if let Ok(content) = std::fs::read_to_string(&path)
+                        && rpx_core::resolver::content_looks_like_rpx_resolver(&content)
+                    {
+                        let _ = std::process::Command::new("sudo")
+                            .args(["-n", "rm", "-f"])
+                            .arg(&path)
+                            .status();
+                    }
+                }
+            }
+            if crate::dns::install_resolvers(&basenames, self.verbose) {
+                let _ =
+                    crate::dns::save_state(&self.rpx_dir, &domains, &basenames, std::process::id());
+            }
+        }
+    }
+
+    /// Spawn active health probes that are due for every registry pool.
+    pub(crate) fn spawn_upstream_health_probes(&self) {
+        let Ok(records) = self.records() else {
+            return;
+        };
+        let now = Instant::now();
+        for record in records.iter() {
+            let Some(pool) = self.upstream_pool(record) else {
+                continue;
+            };
+            for url in pool.due_probes(now) {
+                let path = pool.probe_path().to_owned();
+                let timeout = pool.probe_timeout();
+                let pool = Arc::clone(&pool);
+                tokio::spawn(async move {
+                    probe_upstream_url(&pool, &url, &path, timeout).await;
+                });
+            }
+        }
+    }
+
     pub(crate) fn next_round_robin(&self, len: usize) -> usize {
         if len == 0 {
             return 0;
@@ -1060,7 +1244,7 @@ impl Runtime {
         record.pid = pid;
         record.sleeping_since_at = None;
         if managed {
-            record.from = Some(format!("127.0.0.1:{port}"));
+            record.from = Some(serde_json::json!(format!("127.0.0.1:{port}")));
         }
         if self.registry.write_record(&record).is_ok() {
             self.invalidate_records_cache();
@@ -1306,7 +1490,9 @@ impl Runtime {
         let site_log = self.rpx_dir.join("sites").join(format!("{}.log", latest.uid));
         if let Some(parent) = site_log.parent() {
             let _ = std::fs::create_dir_all(parent);
+            crate::file_owner::chown_to_invoking_user(parent);
         }
+        crate::file_owner::chown_to_invoking_user(&site_log);
         let mut log_tasks = Vec::new();
         if let Some(stdout) = child.stdout.take() {
             log_tasks.push(spawn_log_reader(stdout, site_log.clone()));
@@ -1488,10 +1674,14 @@ impl Runtime {
             }
             return self.ensure_started(record).await;
         }
-        let Some(from) = record.from.as_deref() else {
+        let Some(from) = record
+            .from
+            .as_ref()
+            .and_then(|value| crate::http_util::upstream_candidates(value).into_iter().next())
+        else {
             bail!("service {} has no upstream", record.uid);
         };
-        parse_upstream_port(from)
+        parse_upstream_port(&from)
             .ok_or_else(|| anyhow::anyhow!("invalid upstream address {from:?}"))
     }
 
@@ -1876,6 +2066,29 @@ pub(crate) fn dependency_projection(
     Value::Array(entries)
 }
 
+async fn probe_upstream_url(
+    pool: &crate::load_balance::UpstreamPool,
+    url: &str,
+    path: &str,
+    timeout: Duration,
+) {
+    let probe = async {
+        let (_, host, port) = crate::http_util::parse_upstream_origin(url)?;
+        let mut stream = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
+        let request =
+            format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await?;
+        let mut byte = [0u8; 1];
+        let read = stream.read(&mut byte).await?;
+        anyhow::ensure!(read > 0, "upstream closed without a response");
+        Ok::<(), anyhow::Error>(())
+    };
+    match tokio::time::timeout(timeout, probe).await {
+        Ok(Ok(())) => pool.mark_success(url),
+        _ => pool.mark_failure(url),
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn service_json(
     record: &PersistentServiceRecord,
@@ -1957,7 +2170,7 @@ mod tests {
             record.command = None;
             record.cwd = None;
             record.service_type = None;
-            record.from = Some("127.0.0.1:4000".to_owned());
+            record.from = Some(serde_json::json!("127.0.0.1:4000"));
             record.to = Some("static.test".to_owned());
         }
         record
@@ -2008,28 +2221,45 @@ mod tests {
     }
 
     #[test]
-    fn log_sink_rotates_three_generations_at_five_mebibytes() {
+    fn log_sink_rotates_two_generations_and_keeps_logs_private() {
         let dir = TempDir::new().expect("tempdir");
         let path = dir.path().join("nested").join("daemon.log");
-        let sink = LogSink::new(path.clone());
+        let sink = LogSink::with_limits(path.clone(), 32, 2);
         sink.write_line("first");
         assert!(std::fs::read_to_string(&path).expect("log").contains("first"));
-        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
-        for generation in 1..=3 {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&path)
-                .expect("create")
-                .set_len(MAX_LOG_BYTES)
-                .expect("sparse");
-            sink.write_line(&format!("rotation-{generation}"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).expect("meta").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        for generation in 1..=4 {
+            sink.write_line(&format!("rotation-{generation} padding"));
         }
         assert!(path.with_extension("log.1").is_file());
         assert!(path.with_extension("log.2").is_file());
-        assert!(path.with_extension("log.3").is_file());
-        assert!(std::fs::read_to_string(&path).expect("log").contains("rotation-3"));
+        assert!(!path.with_extension("log.3").exists());
+        sink.write_line("after rotation");
+        assert!(std::fs::read_to_string(&path).expect("log").contains("after rotation"));
+    }
+
+    #[test]
+    fn console_tee_writes_tagged_warning_lines() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("daemon.log");
+        install_console_sink(Arc::new(LogSink::with_limits(path.clone(), 4096, 2)));
+        write_console_error("warning: broken");
+        let log = std::fs::read_to_string(&path).expect("log");
+        assert!(log.contains("[warn] warning: broken"), "{log}");
+    }
+
+    #[test]
+    fn disabled_log_sink_writes_nothing() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("daemon.log");
+        let sink = LogSink { enabled: false, ..LogSink::with_limits(path.clone(), 1024, 2) };
+        sink.write_line("hidden");
+        assert!(!path.exists());
     }
 
     #[test]
@@ -2392,9 +2622,9 @@ mod tests {
         assert_eq!(runtime.upstream_port(&record).await.expect("fixed"), 9001);
         record.upstream_port = None;
         record.kind = RecordKind::Other("proxy".to_owned());
-        record.from = Some("http://127.0.0.1:9002/path".to_owned());
+        record.from = Some(serde_json::json!("http://127.0.0.1:9002/path"));
         assert_eq!(runtime.upstream_port(&record).await.expect("from"), 9002);
-        record.from = Some("bad".to_owned());
+        record.from = Some(serde_json::json!("bad"));
         assert!(runtime.upstream_port(&record).await.is_err());
         record.from = None;
         assert!(runtime.upstream_port(&record).await.is_err());

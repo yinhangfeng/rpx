@@ -14,8 +14,7 @@ use rpx_core::registry::{
     RecordKind, ServiceType, generate_service_uid, select_record,
 };
 use rpx_core::state::{
-    ControlAction, ControlOutcome, ControlRequest, DashboardPublication, DnsState,
-    ProcessResourceTarget, dns_state_path,
+    ControlAction, ControlOutcome, ControlRequest, DashboardPublication, ProcessResourceTarget,
 };
 use serde_json::{Value, json};
 
@@ -315,6 +314,15 @@ struct GatewayArgs {
     /// Comma-separated IP addresses the local leaf must cover
     #[arg(long = "local-ca-ips")]
     local_ca_ips: Option<String>,
+    /// Directory holding the local Root CA when it differs from --local-ca-dir
+    #[arg(long = "local-ca-root-dir")]
+    local_ca_root_dir: Option<PathBuf>,
+    /// Local leaf validity in days (default 825)
+    #[arg(long = "local-ca-validity-days")]
+    local_ca_validity_days: Option<i64>,
+    /// Re-mint the local leaf when fewer days than this remain (default 30)
+    #[arg(long = "local-ca-renew-before-days")]
+    local_ca_renew_before_days: Option<i64>,
     /// Install the local Root CA into the system trust store (needs root)
     #[arg(long = "install-trust")]
     install_trust: bool,
@@ -463,10 +471,14 @@ pub fn run() -> Result<()> {
                 hosts: split_list(args.local_ca_hosts.as_deref()),
                 ips: split_list(args.local_ca_ips.as_deref()),
                 install_trust: args.install_trust,
+                root_ca_dir: args.local_ca_root_dir,
+                validity_days: args.local_ca_validity_days,
+                renew_before_days: args.local_ca_renew_before_days,
             },
             args.max_tls_contexts,
             args.verbose,
-        ),
+        )
+        .map_err(|error| anyhow::anyhow!("Failed to start rpx gateway: {error}")),
         Command::DaemonStart(args) => run_daemon_start(&args),
         Command::DaemonStop(args) => run_daemon_stop(&args),
         Command::DaemonRestart(args) => run_daemon_restart(&args),
@@ -1545,6 +1557,13 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
             }
         }
         let sites = expand_config_refs(&root_path, &root_sites)?;
+        if let Some(root) = &args.scope_root {
+            let base = root_path.parent().unwrap_or(Path::new("."));
+            for site in &sites {
+                let cwd = absolute_path(base, Path::new(&site.input.cwd));
+                assert_project_scope(root, &cwd.to_string_lossy())?;
+            }
+        }
         let lock = acquire_registry_lock(&registry_dir, Duration::from_secs(5))?;
         let current_records = read_registry_records(&registry_dir)?;
         let plan = plan_config_batch(&sites, &current_records, args.force, verb)?;
@@ -1704,7 +1723,7 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&json!(rows))?);
         } else {
             for record in &output_records {
-                print_record_summary(record, verb == "start");
+                print_record_summary(record, verb == "start", false);
             }
         }
         return Ok(());
@@ -1797,7 +1816,7 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
                 .render();
                 println!("{}", serde_json::to_string_pretty(&row)?);
             } else {
-                print_record_summary(&updated, true);
+                print_record_summary(&updated, true, false);
             }
         }
         return Ok(());
@@ -1873,7 +1892,7 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
         record.change_origin = Some(true);
     }
     if let Some(from) = &args.from {
-        record.from = Some(from.clone());
+        record.from = Some(Value::String(from.clone()));
         record.kind = RecordKind::Static;
         record.cwd = None;
         record.cwd_key = CwdKeyValue::Unset;
@@ -2030,12 +2049,19 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&row)?);
         let _ = &output_statuses;
     } else {
-        print_record_summary(&output_record, verb == "start");
+        let changed = changed_fields(previous.as_ref(), &output_record);
+        // Baseline prints the update diff before the action line; a fresh static
+        // registration also reports `kind, id, to, from` because those fields are
+        // normalized after the initial empty definition.
+        if !changed.is_empty() {
+            println!("changed fields: {}", changed.join(", "));
+        }
+        print_record_summary(&output_record, verb == "start", args.skip_spawn);
     }
     Ok(())
 }
 
-fn print_record_summary(record: &PersistentServiceRecord, started: bool) {
+fn print_record_summary(record: &PersistentServiceRecord, started: bool, skip_spawn: bool) {
     let uid = record.uid.get(..8).unwrap_or(&record.uid);
     let target = record.to.as_deref().map_or_else(
         || match &record.listen {
@@ -2060,7 +2086,10 @@ fn print_record_summary(record: &PersistentServiceRecord, started: bool) {
         |host| format!("https://{host}"),
     );
     let state = if started { "started" } else { "registered" };
-    println!("{state} {uid}  {}  →  {target}", record.cwd.as_deref().unwrap_or("-"));
+    let id = record.id.as_deref().map(|id| format!(" ({id})")).unwrap_or_default();
+    let target = if skip_spawn { String::new() } else { format!(" {target}") };
+    let skipped = if skip_spawn { " (daemon spawn skipped)" } else { "" };
+    println!("{state} {uid}{id}{target}{skipped}");
 }
 
 /// Why the live runtime projection is missing, or `None` when it is available.
@@ -2073,7 +2102,7 @@ fn runtime_unavailable(rpx_dir: &Path) -> Option<String> {
 /// The baseline warns on stderr instead of dropping ephemeral services silently.
 fn warn_runtime_unavailable(rpx_dir: &Path) {
     if let Some(reason) = runtime_unavailable(rpx_dir) {
-        eprintln!("warning: runtime unavailable; ephemeral services omitted ({reason})");
+        crate::daemon_error!("warning: runtime unavailable; ephemeral services omitted ({reason})");
     }
 }
 
@@ -2182,6 +2211,85 @@ fn projected_listen(record: &PersistentServiceRecord, live: bool) -> Value {
 
 /// One `sites --json` row: the durable record plus the daemon projection, with
 /// the same field semantics as the baseline's `serviceRows`.
+/// The baseline's `deps`/`pending`/`unbound` summary line.
+fn format_dependency_row(row: &Value) -> String {
+    let mut parts = Vec::new();
+    let resolved: Vec<String> = row
+        .get("dependsOn")
+        .and_then(Value::as_array)
+        .map(|edges| {
+            edges
+                .iter()
+                .filter_map(|edge| {
+                    let uid = edge.get("uid").and_then(Value::as_str)?;
+                    let short = uid.get(..8).unwrap_or(uid);
+                    let name = edge.get("alias").and_then(Value::as_str).unwrap_or(short);
+                    let label = edge.get("cwdKey").and_then(Value::as_str).unwrap_or(short);
+                    let state = edge.get("state").and_then(Value::as_str).unwrap_or("unknown");
+                    let where_ = edge
+                        .get("cwd")
+                        .and_then(Value::as_str)
+                        .map_or_else(String::new, |cwd| format!(" {cwd}"));
+                    Some(format!("{name}\u{2192}{label}({state}{where_})"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if !resolved.is_empty() {
+        parts.push(format!("deps={}", resolved.join(",")));
+    }
+    let pending: Vec<String> = row
+        .get("dependsOnSelector")
+        .and_then(Value::as_array)
+        .map(|selectors| {
+            selectors
+                .iter()
+                .filter_map(|entry| {
+                    let selector = entry.get("selector").and_then(Value::as_str)?;
+                    Some(match entry.get("alias").and_then(Value::as_str) {
+                        Some(alias) => format!("{alias}={selector}"),
+                        None => selector.to_owned(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if !pending.is_empty() {
+        parts.push(format!("pending={}", pending.join(",")));
+    }
+    let unbound: Vec<String> = ["unset", "empty"]
+        .into_iter()
+        .flat_map(|key| {
+            row.get("envResolved")
+                .and_then(|value| value.get(key))
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_owned))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    if !unbound.is_empty() {
+        parts.push(format!("unbound={}", unbound.join(",")));
+    }
+    if parts.is_empty() { "deps=-".to_owned() } else { parts.join("  ") }
+}
+
+/// The way JavaScript stringifies a JSON value in a template literal.
+fn js_display(value: &Value) -> String {
+    match value {
+        Value::Null => "-".to_owned(),
+        Value::String(text) => text.clone(),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Number(number) => number.to_string(),
+        Value::Array(items) => items.iter().map(js_display).collect::<Vec<_>>().join(","),
+        Value::Object(_) => "[object Object]".to_owned(),
+    }
+}
+
 fn service_row(
     record: &PersistentServiceRecord,
     status: Option<&runtime::ServiceStatus>,
@@ -2211,7 +2319,7 @@ fn service_row(
         } else {
             crate::dependency::project_dependency_env(record, records).unwrap_or(Value::Null)
         },
-        "upstream": if live { record.from.clone().map_or(Value::Null, Value::String) } else { Value::Null },
+        "upstream": if live { record.from.clone().unwrap_or(Value::Null) } else { Value::Null },
         "publicUrl": public_url.map_or(Value::Null, Value::String),
         "localUrl": local_url.map_or(Value::Null, Value::String),
         "pid": if live {
@@ -2443,12 +2551,27 @@ fn failed_definition_row(
     })
 }
 
-fn service_label(record: &PersistentServiceRecord) -> String {
-    let short = record.uid.get(..8).unwrap_or(&record.uid).to_owned();
+fn service_label(record: &PersistentServiceRecord, records: &[PersistentServiceRecord]) -> String {
+    let short = short_uid_for(&record.uid, records.iter().map(|item| item.uid.as_str()));
     match record.id.as_deref() {
         Some(id) => format!("{short} ({id})"),
         None => short,
     }
+}
+
+/// Collision-aware short uid over any uid set.
+fn short_uid_for<'a>(uid: &str, others: impl Iterator<Item = &'a str>) -> String {
+    let others: Vec<&str> = others.collect();
+    let mut length = 8.min(uid.len());
+    while length < uid.len() {
+        let prefix = &uid[..length];
+        if others.iter().any(|other| *other != uid && other.starts_with(prefix)) {
+            length += 1;
+        } else {
+            break;
+        }
+    }
+    uid[..length].to_owned()
 }
 
 fn resolve_selector(
@@ -2483,16 +2606,44 @@ fn resolve_selector(
 }
 
 #[allow(clippy::too_many_lines)]
+/// Canonicalize a project root, following symlinks.
+fn canonical_project_root(root: &Path) -> Result<PathBuf> {
+    std::fs::canonicalize(root)
+        .with_context(|| format!("cannot resolve project root {}", root.display()))
+}
+
+/// Require `cwd` to stay inside the canonical project root (TS
+/// `assertProjectCwd`). A missing/nonexistent cwd is rejected rather than
+/// silently treated as outside.
+fn assert_project_scope(root: &Path, cwd: &str) -> Result<()> {
+    let root = canonical_project_root(root)?;
+    let cwd = canonical_project_root(Path::new(cwd))?;
+    if cwd.starts_with(&root) {
+        return Ok(());
+    }
+    bail!("scope violation: {} is outside the project root {}", cwd.display(), root.display())
+}
+
+#[allow(clippy::too_many_lines)]
 fn run_manage(verb: &str, args: &ManageArgs) -> Result<()> {
     let (rpx_dir, registry_dir) =
         paths_for(args.common.rpx_dir.as_ref(), args.common.registry_dir.as_ref());
     let records = read_registry_records(&registry_dir)?;
     warn_runtime_unavailable(&rpx_dir);
     let record = resolve_selector(&records, args.selector.as_deref(), &args.common)?;
+    if matches!(verb, "stop" | "restart")
+        && let Some(root) = &args.scope_root
+    {
+        let cwd = record.cwd.as_deref().context("service has no recorded cwd")?;
+        assert_project_scope(root, cwd)?;
+    }
     match verb {
         "unregister" => {
             if record.persistence == Persistence::Ephemeral {
-                bail!("ephemeral service {} is not registered; use stop", service_label(&record));
+                bail!(
+                    "ephemeral service {} is not registered; use stop",
+                    service_label(&record, &records)
+                );
             }
             // Reference scan BEFORE daemon detach: a failure here must leave the
             // running service intact rather than half-detached.
@@ -2510,7 +2661,7 @@ fn run_manage(verb: &str, args: &ManageArgs) -> Result<()> {
                     .collect();
                 bail!(
                     "cannot unregister {}: referenced by {}",
-                    service_label(&record),
+                    service_label(&record, &records),
                     labels.join(", ")
                 );
             }
@@ -2544,7 +2695,7 @@ fn run_manage(verb: &str, args: &ManageArgs) -> Result<()> {
                 .render();
                 println!("{}", serde_json::to_string_pretty(&row)?);
             } else {
-                println!("unregistered {}", service_label(&record));
+                println!("unregistered {}", service_label(&record, &records));
             }
             Ok(())
         }
@@ -2643,7 +2794,11 @@ fn run_logs(args: &LogsArgs) -> Result<()> {
         }
     }
     let content = std::fs::read_to_string(&path).map_err(|_| {
-        anyhow::anyhow!("no log for {}; looked in {}", service_label(&record), path.display())
+        anyhow::anyhow!(
+            "no log for {}; looked in {}",
+            service_label(&record, &records),
+            path.display()
+        )
     })?;
     match args.lines {
         Some(n) => {
@@ -2713,6 +2868,51 @@ fn live_statuses(rpx_dir: &Path) -> Vec<runtime::ServiceStatus> {
         .collect()
 }
 
+/// The baseline's collision-aware short uid.
+fn short_uid(uid: &str, rows: &[Value]) -> String {
+    let mut length = 8.min(uid.len());
+    while length < uid.len() {
+        let prefix = &uid[..length];
+        if rows.iter().any(|row| {
+            row.get("uid")
+                .and_then(Value::as_str)
+                .is_some_and(|other| other != uid && other.starts_with(prefix))
+        }) {
+            length += 1;
+        } else {
+            break;
+        }
+    }
+    uid[..length].to_owned()
+}
+
+/// `printServiceRow` from the baseline, shared by `sites` and `inspect`.
+fn print_service_row(row: &Value, rows: &[Value], long: bool) {
+    let uid = row.get("uid").and_then(Value::as_str).unwrap_or("-");
+    let short = if long { uid.to_owned() } else { short_uid(uid, rows) };
+    let id = row.get("id").and_then(Value::as_str).unwrap_or("-");
+    let cwd_key = row.get("cwdKey").and_then(Value::as_str).unwrap_or("-");
+    let kind = row.get("kind").and_then(Value::as_str).unwrap_or("-");
+    let persistence = row.get("persistence").and_then(Value::as_str).unwrap_or("-");
+    let state = row.get("state").and_then(Value::as_str).unwrap_or("unavailable");
+    let cwd = row.get("cwd").and_then(Value::as_str).unwrap_or("-");
+    let url = row.get("publicUrl").and_then(Value::as_str).unwrap_or("-");
+    let local = row.get("localUrl").and_then(Value::as_str).unwrap_or("-");
+    let pid = row.get("pid").map_or_else(|| "-".to_owned(), js_display);
+    let upstream = row.get("upstream").map_or_else(|| "-".to_owned(), js_display);
+    let idle = match row.get("idleTimeoutMs") {
+        Some(Value::Number(value)) if value.as_i64() == Some(0) => "off".to_owned(),
+        Some(Value::Null) | None => "-".to_owned(),
+        Some(value) => js_display(value),
+    };
+    let active = row.get("activeConnections").map_or_else(|| "-".to_owned(), js_display);
+    println!("{short}  id={id}  cwd-key={cwd_key}  {kind}/{persistence}  {state}");
+    println!(
+        "  cwd={cwd}  url={url}  local={local}  pid={pid}  upstream={upstream}  idle={idle}  active={active}"
+    );
+    println!("  {}", format_dependency_row(row));
+}
+
 fn run_sites(args: &SitesArgs) -> Result<()> {
     let (rpx_dir, registry_dir) =
         paths_for(args.common.rpx_dir.as_ref(), args.common.registry_dir.as_ref());
@@ -2775,17 +2975,7 @@ fn run_sites(args: &SitesArgs) -> Result<()> {
         return Ok(());
     }
     for row in &rows {
-        let uid = row.get("uid").and_then(Value::as_str).unwrap_or("-");
-        let short = if args.long { uid.to_owned() } else { uid.get(..8).unwrap_or(uid).to_owned() };
-        let id = row.get("id").and_then(Value::as_str).unwrap_or("-");
-        let kind = row.get("kind").and_then(Value::as_str).unwrap_or("-");
-        let persistence = row.get("persistence").and_then(Value::as_str).unwrap_or("-");
-        let state = row.get("state").and_then(Value::as_str).unwrap_or("unavailable");
-        let cwd = row.get("cwd").and_then(Value::as_str).unwrap_or("-");
-        let url = row.get("publicUrl").and_then(Value::as_str).unwrap_or("-");
-        let local = row.get("localUrl").and_then(Value::as_str).unwrap_or("-");
-        println!("{short}  id={id}  {kind}/{persistence}  {state}");
-        println!("  cwd={cwd}  url={url}  local={local}");
+        print_service_row(row, &rows, args.long);
     }
     Ok(())
 }
@@ -2802,15 +2992,21 @@ fn daemon_status_snapshot(rpx_dir: &Path, registry_dir: &Path) -> Value {
             serde_json::to_value(record).unwrap_or(Value::Null)
         })
         .collect();
-    json!({
-        "running": running,
-        "pid": if running { pid } else { None },
-        "pidFile": rpx_dir.join("daemon.pid"),
-        "rpxDir": rpx_dir,
-        "registryDir": registry_dir,
-        "service": crate::systemd_status::read_user_daemon_status(),
-        "entries": entries,
-    })
+    let service = crate::systemd_status::read_user_daemon_status();
+    let mut snapshot = serde_json::Map::new();
+    snapshot.insert("running".to_owned(), json!(running));
+    snapshot.insert("pid".to_owned(), if running { json!(pid) } else { Value::Null });
+    snapshot.insert("pidFile".to_owned(), json!(rpx_dir.join("daemon.pid")));
+    snapshot.insert("rpxDir".to_owned(), json!(rpx_dir));
+    snapshot.insert("registryDir".to_owned(), json!(registry_dir));
+    // The baseline only surfaces the unit when it exists or systemd itself failed;
+    // an ordinary "unit not installed" answer stays out of the report.
+    if service.installed || service.error.is_some() {
+        snapshot
+            .insert("service".to_owned(), serde_json::to_value(&service).unwrap_or(Value::Null));
+    }
+    snapshot.insert("entries".to_owned(), json!(entries));
+    Value::Object(snapshot)
 }
 
 fn run_inspect(args: &InspectArgs) -> Result<()> {
@@ -2830,7 +3026,9 @@ fn run_inspect(args: &InspectArgs) -> Result<()> {
     };
     warn_runtime_unavailable(&rpx_dir);
     let statuses = live_statuses(&rpx_dir);
-    let all_services: Vec<Value> = records
+    let mut sorted_records = records.clone();
+    sorted_records.sort_by(|left, right| left.uid.cmp(&right.uid));
+    let all_rows: Vec<Value> = sorted_records
         .iter()
         .map(|record| {
             service_row(
@@ -2840,8 +3038,8 @@ fn run_inspect(args: &InspectArgs) -> Result<()> {
                 &statuses,
             )
         })
-        .map(|row| inspect_row(&row))
         .collect();
+    let all_services: Vec<Value> = all_rows.iter().map(inspect_row).collect();
     let selected =
         if args.selector.is_some() || args.common.uid.is_some() || args.common.id.is_some() {
             Some(resolve_selector(&records, args.selector.as_deref(), &args.common)?)
@@ -2854,6 +3052,13 @@ fn run_inspect(args: &InspectArgs) -> Result<()> {
             .filter(|row| row.get("uid").and_then(Value::as_str) == Some(selected.uid.as_str()))
             .collect(),
         None => all_services,
+    };
+    let text_rows: Vec<Value> = match &selected {
+        Some(selected) => all_rows
+            .into_iter()
+            .filter(|row| row.get("uid").and_then(Value::as_str) == Some(selected.uid.as_str()))
+            .collect(),
+        None => all_rows,
     };
     let mut report = serde_json::Map::new();
     report.insert("schemaVersion".to_owned(), json!(1));
@@ -2874,30 +3079,51 @@ fn run_inspect(args: &InspectArgs) -> Result<()> {
         } else {
             println!("rpx daemon: not running");
         }
-        if services.is_empty() {
+        if text_rows.is_empty() {
             println!("no services");
         } else {
-            for row in &services {
-                let uid = row.get("uid").and_then(Value::as_str).unwrap_or("-");
-                let state = row.get("state").and_then(Value::as_str).unwrap_or("unavailable");
-                println!("{}  {state}", uid.get(..8).unwrap_or(uid));
+            for row in &text_rows {
+                print_service_row(row, &text_rows, false);
             }
         }
     }
     Ok(())
 }
 
+/// The baseline's binary size formatting.
+#[allow(clippy::cast_precision_loss)]
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let value = bytes as f64;
+    if value >= GIB {
+        format!("{:.2} GiB", value / GIB)
+    } else if value >= MIB {
+        format!("{:.1} MiB", value / MIB)
+    } else if value >= KIB {
+        format!("{:.1} KiB", value / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn run_ps(args: &PsArgs) -> Result<()> {
     let (rpx_dir, registry_dir) =
         paths_for(args.common.rpx_dir.as_ref(), args.common.registry_dir.as_ref());
     let state = read_daemon_state(&rpx_dir)
-        .filter(|state| is_pid_alive(state.pid))
-        .context("rpx daemon is not running")?;
+        .filter(|state| state.on_demand && is_pid_alive(state.pid))
+        .context("rpx daemon is not running or does not support process resources")?;
     let records = read_registry_records(&registry_dir)?;
+    let mut label = "daemon".to_owned();
     let target = if let Some(selector) =
         args.selector.as_deref().or(args.common.uid.as_deref()).or(args.common.id.as_deref())
     {
         let record = select_record(&records, selector)?;
+        label = record
+            .id
+            .clone()
+            .unwrap_or_else(|| record.uid.get(..8).unwrap_or(&record.uid).to_owned());
         ProcessResourceTarget {
             kind: Some("service".to_owned()),
             uid: Some(record.uid.clone()),
@@ -2917,12 +3143,14 @@ fn run_ps(args: &PsArgs) -> Result<()> {
     if args.json {
         println!("{}", serde_json::to_string_pretty(&resource)?);
     } else {
+        let pid = resource.get("rootPid").and_then(Value::as_u64).unwrap_or(0);
+        let count = resource.get("processCount").and_then(Value::as_u64).unwrap_or(0);
+        let cpu = resource.get("cpuPercent").and_then(Value::as_f64).unwrap_or(0.0);
+        let rss = resource.get("rssBytes").and_then(Value::as_u64).unwrap_or(0);
         println!(
-            "pid={} cpu={:.1}% rss={} bytes processes={}",
-            resource.get("rootPid").and_then(Value::as_u64).unwrap_or(0),
-            resource.get("cpuPercent").and_then(Value::as_f64).unwrap_or(0.0),
-            resource.get("rssBytes").and_then(Value::as_u64).unwrap_or(0),
-            resource.get("processCount").and_then(Value::as_u64).unwrap_or(0)
+            "{label}  pid={pid}  children={}  cpu={cpu:.1}%  rss={}",
+            count.saturating_sub(1),
+            format_bytes(rss)
         );
     }
     Ok(())
@@ -3052,6 +3280,26 @@ fn run_daemon_status(args: &DaemonStatusArgs) -> Result<()> {
             println!("(stale pid file at {} → pid {stale})", rpx_dir.join("daemon.pid").display());
         }
     }
+    if let Some(service) = snapshot.get("service") {
+        if let Some(error) = service.get("error").and_then(Value::as_str) {
+            println!("Linux user service: unavailable ({error})");
+        } else {
+            let name = service.get("name").and_then(Value::as_str).unwrap_or("-");
+            let enabled = match service.get("enabled").and_then(Value::as_bool) {
+                Some(true) => "true".to_owned(),
+                Some(false) => "false".to_owned(),
+                None => "unknown".to_owned(),
+            };
+            let active = service.get("activeState").and_then(Value::as_str).unwrap_or("unknown");
+            let main_pid = service
+                .get("mainPid")
+                .and_then(Value::as_u64)
+                .map_or_else(|| "-".to_owned(), |pid| pid.to_string());
+            println!(
+                "Linux user service: {name} enabled={enabled} active={active} mainPid={main_pid}"
+            );
+        }
+    }
     println!("registry: {}", registry_dir.display());
     let records = read_registry_records(&registry_dir)?;
     if records.is_empty() {
@@ -3076,7 +3324,7 @@ fn run_daemon_status(args: &DaemonStatusArgs) -> Result<()> {
             println!(
                 "  {}  →  {}  (id={}{})",
                 url,
-                record.from.as_deref().unwrap_or("-"),
+                record.from.as_ref().map_or_else(|| "-".to_owned(), js_display),
                 record.id.as_deref().unwrap_or("-"),
                 record.pid.map_or_else(String::new, |pid| format!(", pid={pid}"))
             );
@@ -3091,23 +3339,8 @@ fn run_dns_reconcile(args: &DnsReconcileArgs) {
         println!("rpx daemon is running — DNS overrides are managed by the daemon");
         return;
     }
-    let state_path = dns_state_path(&rpx_dir);
-    if let Ok(raw) = std::fs::read_to_string(&state_path)
-        && let Ok(state) = serde_json::from_str::<DnsState>(&raw)
-    {
-        #[cfg(target_os = "macos")]
-        for resolver in &state.resolvers {
-            let path = Path::new("/etc/resolver").join(resolver);
-            if let Ok(content) = std::fs::read_to_string(&path)
-                && rpx_core::resolver::content_looks_like_rpx_resolver(&content)
-            {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-        let _ = state.owner_pid;
-        let _ = state.domains;
-        let _ = std::fs::remove_file(&state_path);
-    }
+    crate::dns::teardown(&rpx_dir, false);
+    crate::dns::remove_legacy_resolvers(false);
     println!("DNS reconcile complete");
 }
 
@@ -3138,11 +3371,16 @@ fn run_dashboard(args: &DashboardArgs) -> Result<()> {
     if args.project_root.is_some() || args.embed {
         bail!("project dashboard options require --config");
     }
-    let raw = std::fs::read_to_string(rpx_dir.join("dashboard.json")).context(
-        "rpx dashboard is not available — start the daemon (`rpx daemon:start`) or check dashboard config",
-    )?;
-    let publication: DashboardPublication =
-        serde_json::from_str(&raw).context("parse dashboard.json")?;
+    let unavailable = "rpx dashboard is not available — start the daemon (`rpx daemon:start`) or check dashboard config";
+    let Ok(raw) = std::fs::read_to_string(rpx_dir.join("dashboard.json")) else {
+        bail!("{unavailable}");
+    };
+    let Ok(publication) = serde_json::from_str::<DashboardPublication>(&raw) else {
+        bail!("{unavailable}");
+    };
+    if publication.management.urls.is_empty() {
+        bail!("{unavailable}");
+    }
     let records = read_registry_records(&registry_dir)?;
     let sites: Vec<Value> = records
         .iter()
@@ -3179,18 +3417,22 @@ fn run_dashboard(args: &DashboardArgs) -> Result<()> {
             println!("  {url}{}", id.map_or_else(String::new, |id| format!("  ({id})")));
         }
     }
+    if let Some(url) = publication.management.urls.first() {
+        println!();
+        println!("{}", crate::qrcode::render_qr_terminal(url));
+        println!("CA download: {url}/ca.crt · trust help: {url}/trust");
+    }
     let local_url = publication
         .management
         .urls
         .iter()
         .find(|url| url.starts_with("http://localhost:") || url.starts_with("http://127.0.0.1:"))
         .or_else(|| publication.management.urls.first());
-    if let Some(url) = local_url {
-        println!("\nCA download: {url}/ca.crt · trust help: {url}/trust");
-        if args.open {
-            let command = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-            let _ = std::process::Command::new(command).arg(url).spawn();
-        }
+    if let Some(url) = local_url
+        && args.open
+    {
+        let command = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        let _ = std::process::Command::new(command).arg(url).spawn();
     }
     Ok(())
 }
@@ -3713,6 +3955,21 @@ mod tests {
         assert_eq!(snapshot["entries"][0]["command"], Value::Null);
         assert_eq!(snapshot["entries"][0]["env"], Value::Null);
         assert!(snapshot["pidFile"].as_str().is_some_and(|path| path.ends_with("daemon.pid")));
+    }
+
+    #[test]
+    fn project_scope_only_accepts_descendants() {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path().join("project");
+        let inside = root.join("packages/app");
+        let outside = dir.path().join("other");
+        std::fs::create_dir_all(&inside).expect("inside");
+        std::fs::create_dir_all(&outside).expect("outside");
+        assert_project_scope(&root, inside.to_str().expect("inside")).expect("inside allowed");
+        assert_project_scope(&root, root.to_str().expect("root")).expect("root allowed");
+        let error = assert_project_scope(&root, outside.to_str().expect("outside"))
+            .expect_err("outside rejected");
+        assert!(error.to_string().contains("scope violation"));
     }
 
     #[test]

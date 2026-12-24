@@ -48,9 +48,10 @@ fn gateway_serves_http_redirects_https_static_proxy_auth_redirect_acme_and_tls()
     std::fs::write(site.join("about/index.html"), "about page").expect("about");
     std::fs::write(site.join("assets/app.txt"), "asset").expect("asset");
     let acme = env.root().join("acme");
-    std::fs::create_dir_all(acme.join(".well-known/acme-challenge")).expect("acme dir");
-    std::fs::write(acme.join(".well-known/acme-challenge/token123"), "challenge-token")
-        .expect("challenge");
+    std::fs::create_dir_all(&acme).expect("acme dir");
+    // Baseline contract: the webroot maps to `/.well-known/acme-challenge/`,
+    // so the token file is flat: `<webroot>/<token>`.
+    std::fs::write(acme.join("token123"), "challenge-token").expect("challenge");
 
     let site_str = site.to_str().expect("site path");
     let acme_str = acme.to_str().expect("acme path");
@@ -253,4 +254,100 @@ fn parse_response_handles_chunked_and_bad_requests() {
     let env = TempEnv::new();
     let prompt = env.run_ok(&["--help"]);
     assert!(String::from_utf8_lossy(&prompt.stdout).contains("gateway"));
+}
+
+struct UpstreamGuard {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for UpstreamGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn spawn_upstream(body: &'static str) -> (u16, UpstreamGuard) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind upstream");
+    let port = listener.local_addr().expect("addr").port();
+    listener.set_nonblocking(true).expect("nonblocking");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = std::sync::Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).ok();
+                    let mut buffer = [0u8; 2048];
+                    let _ = stream.read(&mut buffer);
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (port, UpstreamGuard { stop, handle: Some(handle) })
+}
+
+#[test]
+fn gateway_load_balances_from_arrays_and_drops_unhealthy_upstreams() {
+    let env = TempEnv::new();
+    let sites_dir = env.root().join("sites.d");
+    std::fs::create_dir_all(&sites_dir).expect("sites dir");
+    let (port_a, guard_a) = spawn_upstream("A");
+    let (port_b, _guard_b) = spawn_upstream("B");
+    std::fs::write(
+        sites_dir.join("lb.json"),
+        json!({"proxies": [{
+            "id": "lb",
+            "to": "lb.test",
+            "path": "/",
+            "from": [format!("http://127.0.0.1:{port_a}"), format!("http://127.0.0.1:{port_b}")],
+            "loadBalancer": {
+                "strategy": "round-robin",
+                "healthCheck": {
+                    "enabled": true,
+                    "path": "/",
+                    "interval": 150,
+                    "timeout": 100,
+                    "healthyThreshold": 1,
+                    "unhealthyThreshold": 1
+                }
+            }
+        }]})
+        .to_string(),
+    )
+    .expect("fragment");
+    let http_port = free_port();
+    let mut command = env.command();
+    command.args([
+        "gateway",
+        "--sites-dir",
+        sites_dir.to_str().expect("sites"),
+        "--http-port",
+        &http_port.to_string(),
+        "--no-https",
+    ]);
+    let _guard = ChildGuard::spawn(command);
+    assert!(wait_port(http_port, Duration::from_secs(5)));
+
+    let bodies: Vec<String> = (0..4).map(|_| get(http_port, "lb.test", "/").text()).collect();
+    assert_eq!(bodies, vec!["A", "B", "A", "B"]);
+
+    drop(guard_a);
+    std::thread::sleep(Duration::from_millis(500));
+    for _ in 0..4 {
+        assert_eq!(get(http_port, "lb.test", "/").text(), "B");
+    }
 }

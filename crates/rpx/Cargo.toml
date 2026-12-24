@@ -23,6 +23,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
+bcrypt.workspace = true
 bytes.workspace = true
 clap.workspace = true
 flate2.workspace = true
@@ -31,6 +32,8 @@ http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
 image.workspace = true
+md-5.workspace = true
+qrcode.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 rcgen.workspace = true
@@ -40,6 +43,7 @@ rustls.workspace = true
 rustls-native-certs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+semver.workspace = true
 serde_yaml.workspace = true
 sha2.workspace = true
 socket2.workspace = true
@@ -49,6 +53,7 @@ tokio.workspace = true
 tokio-stream.workspace = true
 tokio-rustls.workspace = true
 url.workspace = true
+x509-parser.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

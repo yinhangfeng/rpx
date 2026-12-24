@@ -90,6 +90,10 @@ pub struct DaemonState {
     pub created_at: String,
 }
 
+fn default_site_path() -> String {
+    "/__rpx__".to_owned()
+}
+
 /// `dashboard.json` publication shape.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -100,7 +104,8 @@ pub struct DashboardPublication {
     pub updated_at: String,
     /// Daemon instance id.
     pub daemon_instance_id: String,
-    /// Reserved path prefix.
+    /// Reserved path prefix (baseline default `/__rpx__`).
+    #[serde(default = "default_site_path")]
     pub site_path: String,
     /// Optional project view metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
