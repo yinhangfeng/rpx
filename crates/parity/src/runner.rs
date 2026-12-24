@@ -344,7 +344,7 @@ fn run_cli(
         );
     }
     // Canonicalize before tokenizing: replacing dynamic values first would make
-    // the payload unparseable and the two sides would then disagree on key
+    // the payload unparsable and the two sides would then disagree on key
     // order and indentation instead of on content.
     let stdout = if serde_json::from_str::<serde_json::Value>(&output.stdout).is_ok() {
         normalizer.text(&canonical_json(&output.stdout))

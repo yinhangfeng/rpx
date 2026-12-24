@@ -26,6 +26,15 @@
       "reason": "The baseline probes every candidate port of a site on each readiness round and only returns once all of them answer (`site-supervisor.ts:890-896`), while the Rust runtime stops at the first port that answers (`runtime.rs` `ensure_started`). Both wait for the same condition, but a managed dev server that logs its requests prints one line per probe, so an access log can hold a different number of lines. The parity fixtures therefore run a server that does not log requests, and this entry records why: the difference is in the probing strategy, not in what the panel renders.",
       "owner": "phase-2",
       "test": "tests/parity/browser/specs/site-panel.spec.mjs::running service"
+    },
+    {
+      "id": "DIV-004",
+      "matrix": "IMGX-01",
+      "case": "imgx",
+      "title": "imgx re-encoded image bytes are not bit-identical to ts-images",
+      "reason": "The pipeline contract (parameter grammar, fit math, cache hit/miss, `x-rpx-imgx`, `Vary`, status and content type) matches, but Rust encodes through the `image` crate while the baseline uses `ts-images`, so compressed bytes differ even at identical dimensions. The differential test compares status, contract headers, container format, dimensions, and PNG pixels (tolerance 2) instead of raw bytes; plain pass-through responses are still byte-identical.",
+      "owner": "phase-2",
+      "test": "tests/parity/pages/scenarios.mjs::imgx"
     }
   ]
 }

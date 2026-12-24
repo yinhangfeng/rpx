@@ -8,6 +8,7 @@ pub mod dashboard;
 pub mod dependency;
 pub mod gateway;
 pub mod http_util;
+mod imgx;
 pub mod net;
 mod port_discovery;
 mod project_open;

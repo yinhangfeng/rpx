@@ -676,6 +676,7 @@ pub(crate) fn site_dto(
     // i.e. at ready — a site that is still booting or already failed has none.
     let published = state.as_str() == "running";
     let active_connections = status.map_or(0, |status| status.active_connections);
+    let active_websockets = status.map_or(0, |status| status.active_websockets);
 
     let mut object = serde_json::Map::new();
     object.insert("uid".to_owned(), serde_json::json!(record.uid));
@@ -694,7 +695,7 @@ pub(crate) fn site_dto(
         "activity".to_owned(),
         serde_json::json!({
             "activeHttp": active_connections,
-            "activeWebSockets": 0,
+            "activeWebSockets": active_websockets,
             "lastAccess": status.map_or(0, |status| status.last_access_ms),
         }),
     );

@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Request, Response, StatusCode, Uri};
-use http_body_util::{Full, Limited};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::client::conn::http1 as client_http1;
 use hyper::server::conn::http1 as server_http1;
@@ -85,7 +85,7 @@ pub(crate) async fn serve_http(
             let service = service_fn(move |request| {
                 let ctx = Arc::clone(&ctx);
                 let mode = mode.clone();
-                async move { Ok::<_, Infallible>(dispatch(request, &ctx, &mode, peer, false).await) }
+                async move { Ok::<_, Infallible>(dispatch(request, ctx, mode, peer, false).await) }
             });
             if let Err(error) = server_http1::Builder::new()
                 .preserve_header_case(true)
@@ -143,7 +143,7 @@ pub(crate) async fn serve_https_with_config(
             let service = service_fn(move |request| {
                 let ctx = Arc::clone(&ctx);
                 let mode = mode.clone();
-                async move { Ok::<_, Infallible>(dispatch(request, &ctx, &mode, peer, true).await) }
+                async move { Ok::<_, Infallible>(dispatch(request, ctx, mode, peer, true).await) }
             });
             if let Err(error) = server_http1::Builder::new()
                 .preserve_header_case(true)
@@ -159,11 +159,12 @@ pub(crate) async fn serve_https_with_config(
 
 async fn dispatch(
     request: Request<Incoming>,
-    ctx: &Arc<ProxyContext>,
-    mode: &RouteMode,
+    ctx: Arc<ProxyContext>,
+    mode: RouteMode,
     peer: SocketAddr,
     is_https: bool,
 ) -> Response<RespBody> {
+    let ctx = &ctx;
     let requested_host = request
         .headers()
         .get(http::header::HOST)
@@ -172,7 +173,7 @@ async fn dispatch(
             || "this site".to_owned(),
             |value| value.split(':').next().unwrap_or(value).to_owned(),
         );
-    match handle_request(request, ctx, mode, peer, is_https).await {
+    match handle_request(request, Arc::clone(ctx), mode, peer, is_https).await {
         Ok(response) => response,
         Err(error) => {
             if let Some(limit) = error.downcast_ref::<crate::runtime::AutoStartLimitReached>() {
@@ -196,12 +197,13 @@ async fn dispatch(
 #[allow(clippy::too_many_lines)]
 async fn handle_request(
     mut request: Request<Incoming>,
-    ctx: &Arc<ProxyContext>,
-    mode: &RouteMode,
+    ctx: Arc<ProxyContext>,
+    mode: RouteMode,
     peer: SocketAddr,
     is_https: bool,
 ) -> Result<Response<RespBody>> {
-    if let RouteMode::RedirectHttps { port } = mode {
+    let ctx = &ctx;
+    if let RouteMode::RedirectHttps { port } = &mode {
         let host = request_host(&request);
         let hostname = host.split(':').next().unwrap_or(&host);
         let port_suffix = if *port == 443 { String::new() } else { format!(":{port}") };
@@ -217,13 +219,14 @@ async fn handle_request(
         return Ok(response);
     }
     let records = ctx.runtime.records()?;
-    let record = match mode {
+    let record = match &mode {
         RouteMode::Dedicated { uid } => records.iter().find(|record| record.uid == *uid),
         RouteMode::SharedHost | RouteMode::RedirectHttps { .. } => {
             let host = request_host(&request);
             select_host_record(&records, &host, request.uri().path())
         }
-    };
+    }
+    .cloned();
     let Some(record) = record else {
         return Ok(text_response(
             StatusCode::NOT_FOUND,
@@ -247,7 +250,8 @@ async fn handle_request(
                 crate::daemon::dependency_post_response(request, &ctx.runtime, &record.uid).await
             );
         }
-        if let Some(response) = site_panel_response(&request, ctx, record, &records, &options).await
+        if let Some(response) =
+            site_panel_response(&request, ctx, &record, &records, &options).await
         {
             return Ok(response);
         }
@@ -268,7 +272,20 @@ async fn handle_request(
 
     if record.r#static.is_some() {
         let _connection = ctx.runtime.track_connection(&record.uid).await;
-        return serve_static(&request, record).await;
+        let response = serve_static(&request, &record).await?;
+        return Ok(maybe_imgx(
+            request.method().clone(),
+            request.uri().path().to_owned(),
+            request.uri().query().map(|query| format!("?{query}")).unwrap_or_default(),
+            request
+                .headers()
+                .get(http::header::ACCEPT)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned),
+            record.clone(),
+            response,
+        )
+        .await);
     }
 
     // On-demand web services boot asynchronously so the first navigation gets
@@ -280,10 +297,10 @@ async fn handle_request(
     if record.kind == rpx_core::registry::RecordKind::Managed
         && record.service_type != Some(rpx_core::registry::ServiceType::Api)
     {
-        let tail = if matches!(mode, RouteMode::Dedicated { .. }) {
+        let tail = if matches!(&mode, RouteMode::Dedicated { .. }) {
             String::new()
         } else {
-            read_log_tail(ctx, record)
+            read_log_tail(ctx, &record)
         };
         let statuses = ctx.runtime.statuses().await;
         let status = statuses.iter().find(|status| status.uid == record.uid).cloned();
@@ -302,13 +319,13 @@ async fn handle_request(
                 crate::runtime::ServiceState::Running | crate::runtime::ServiceState::Active => {}
                 crate::runtime::ServiceState::Starting => {
                     return Ok(
-                        present_starting(&request, ctx, record, &records, &status, &tail).await
+                        present_starting(&request, ctx, &record, &records, &status, &tail).await
                     );
                 }
                 crate::runtime::ServiceState::Failed => {
                     let error_text =
                         status.error.clone().unwrap_or_else(|| "failed to start".to_owned());
-                    let host = splash_host(record);
+                    let host = splash_host(&record);
                     let failed_status = crate::runtime::ServiceStatus {
                         state: crate::runtime::ServiceState::Failed,
                         error: Some(error_text.clone()),
@@ -317,12 +334,12 @@ async fn handle_request(
                     // Reloading / the next request retries the boot, matching
                     // the failed splash copy and the TS onRequest contract.
                     ctx.runtime.clear_boot_failure(&record.uid).await;
-                    spawn_on_demand_start(ctx, record);
-                    if can_render_boot_panel(&request, ctx, record)
+                    spawn_on_demand_start(ctx, &record);
+                    if can_render_boot_panel(&request, ctx, &record)
                         && let Some(response) = render_boot_panel_response(
                             &request,
                             ctx,
-                            record,
+                            &record,
                             &records,
                             &failed_status,
                             None,
@@ -335,12 +352,12 @@ async fn handle_request(
                 }
                 crate::runtime::ServiceState::Sleeping | crate::runtime::ServiceState::Stopped => {
                     if let Some(gate) = ctx.runtime.auto_start_gate().await {
-                        let host = splash_host(record);
-                        if can_render_boot_panel(&request, ctx, record)
+                        let host = splash_host(&record);
+                        if can_render_boot_panel(&request, ctx, &record)
                             && let Some(response) = render_boot_panel_response(
                                 &request,
                                 ctx,
-                                record,
+                                &record,
                                 &records,
                                 &status,
                                 Some((gate.limit, gate.running)),
@@ -355,7 +372,7 @@ async fn handle_request(
                             gate.running,
                         ));
                     }
-                    spawn_on_demand_start(ctx, record);
+                    spawn_on_demand_start(ctx, &record);
                     let starting_status = crate::runtime::ServiceStatus {
                         state: crate::runtime::ServiceState::Starting,
                         error: None,
@@ -364,7 +381,7 @@ async fn handle_request(
                     return Ok(present_starting(
                         &request,
                         ctx,
-                        record,
+                        &record,
                         &records,
                         &starting_status,
                         &tail,
@@ -375,10 +392,10 @@ async fn handle_request(
         }
     }
 
-    let port = match ctx.runtime.upstream_port(record).await {
+    let port = match ctx.runtime.upstream_port(&record).await {
         Ok(port) => port,
         Err(error) => {
-            let api = is_api_service(record) && !is_websocket_upgrade(&request);
+            let api = is_api_service(&record) && !is_websocket_upgrade(&request);
             // API services answer boot failures as JSON (baseline
             // `apiStartupFailure`); browser traffic keeps the HTML splash.
             if let Some(gate) = error.downcast_ref::<crate::runtime::AutoStartLimitReached>() {
@@ -397,7 +414,7 @@ async fn handle_request(
             if api {
                 return Ok(api_startup_failure(ctx, &request, &error.to_string()));
             }
-            let log_tail = read_log_tail(ctx, record);
+            let log_tail = read_log_tail(ctx, &record);
             let requested = request_host(&request);
             let requested = requested.split(':').next().unwrap_or(&requested).trim();
             let host = if requested.is_empty() {
@@ -408,9 +425,13 @@ async fn handle_request(
             return Ok(crate::dashboard::render_failed_page(&host, &error.to_string(), &log_tail));
         }
     };
-    let _connection = ctx.runtime.track_connection(&record.uid).await;
+    let connection = ctx.runtime.track_connection(&record.uid).await;
     if is_websocket_upgrade(&request) {
-        return proxy_websocket(&mut request, ctx, record, port, peer, is_https).await;
+        // A tunnel is counted separately from HTTP requests (TS
+        // `activeWebSockets`), so release the request slot before upgrading.
+        drop(connection);
+        let _tunnel = ctx.runtime.track_websocket(&record.uid).await;
+        return proxy_websocket(&mut request, ctx, &record, port, peer, is_https).await;
     }
 
     // Proxy-side cleanUrls: strip `.html` and 301 to the extensionless URL,
@@ -441,7 +462,7 @@ async fn handle_request(
         ));
     }
 
-    proxy_http(request, ctx, record, port, peer, is_https).await
+    proxy_http(request, ctx, &record, port, peer, is_https).await
 }
 
 fn path_matches(record: &PersistentServiceRecord, request_path: &str) -> bool {
@@ -573,6 +594,7 @@ fn request_host(request: &Request<Incoming>) -> String {
 }
 
 /// Forward a plain HTTP request to the selected upstream, streaming both bodies.
+#[allow(clippy::too_many_lines)]
 async fn proxy_http(
     request: Request<Incoming>,
     ctx: &Arc<ProxyContext>,
@@ -612,6 +634,8 @@ async fn proxy_http(
     let (parts, incoming_body) = request.into_parts();
     let request_method = parts.method.clone();
     let request_headers = parts.headers.clone();
+    let request_path = parts.uri.path().to_owned();
+    let request_search = parts.uri.query().map(|query| format!("?{query}")).unwrap_or_default();
     let mut builder = Request::builder().method(parts.method.clone()).uri(&path_and_query);
     {
         let headers = builder.headers_mut().context("build request headers")?;
@@ -674,6 +698,18 @@ async fn proxy_http(
     let response = response_builder.body(body).unwrap_or_else(|_| {
         text_response(StatusCode::BAD_GATEWAY, "invalid upstream response\n".to_owned())
     });
+    let response = maybe_imgx_inner(
+        request_method.clone(),
+        request_path,
+        request_search,
+        request_headers
+            .get(http::header::ACCEPT)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned),
+        record.clone(),
+        response,
+    )
+    .await;
     // Compress eligible text responses at the proxy boundary (TS
     // `compressResponseForClient`); exemptions live in the helper.
     compress_response(&request_method, &request_headers, response).await
@@ -1306,6 +1342,126 @@ async fn dashboard_response(
         daemon_version: Some(daemon_version),
     });
     html_response(StatusCode::OK, page)
+}
+
+/// `imgx`: rewrite an image response when the route opts in. Returns the
+/// original response untouched whenever the baseline would pass through.
+async fn maybe_imgx(
+    method: http::Method,
+    pathname: String,
+    search: String,
+    accept: Option<String>,
+    record: PersistentServiceRecord,
+    response: Response<RespBody>,
+) -> Response<RespBody> {
+    maybe_imgx_inner(method, pathname, search, accept, record, response).await
+}
+
+async fn maybe_imgx_inner(
+    method: http::Method,
+    pathname: String,
+    search: String,
+    accept: Option<String>,
+    record: PersistentServiceRecord,
+    response: Response<RespBody>,
+) -> Response<RespBody> {
+    if method != http::Method::GET || response.status() != StatusCode::OK {
+        return response;
+    }
+    let Some(options) = crate::imgx::resolve(&record.uid, record.imgx.as_ref()) else {
+        return response;
+    };
+    let limit = options.max_input_bytes();
+    if response.headers().contains_key(http::header::CONTENT_RANGE) {
+        return response;
+    }
+    if response
+        .headers()
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok())
+        .is_some_and(|length| length > limit)
+    {
+        return response;
+    }
+    let content_type = response
+        .headers()
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let content_encoding = response
+        .headers()
+        .get(http::header::CONTENT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let (parts, mut body) = response.into_parts();
+    let mut buffer = Vec::new();
+    let mut overflow = false;
+    while let Some(frame) = body.frame().await {
+        let Ok(frame) = frame else {
+            return text_response(StatusCode::BAD_GATEWAY, "rpx: image body error\n".to_owned());
+        };
+        let Ok(data) = frame.into_data() else { continue };
+        if buffer.len() + data.len() > limit {
+            // The baseline replays the consumed prefix in front of the rest of
+            // the stream; buffering the remainder keeps the same bytes and
+            // headers without a streaming body wrapper.
+            overflow = true;
+        }
+        buffer.extend_from_slice(&data);
+    }
+    let source = Bytes::from(buffer);
+    if overflow {
+        return Response::from_parts(parts, full_body(source));
+    }
+    let Some(transformed) = crate::imgx::transform(
+        &pathname,
+        &search,
+        accept.as_deref(),
+        content_type.as_deref(),
+        content_encoding.as_deref(),
+        &source,
+        &options,
+    ) else {
+        return Response::from_parts(parts, full_body(source));
+    };
+    let mut builder = Response::builder().status(StatusCode::OK);
+    if let Some(headers) = builder.headers_mut() {
+        for (name, value) in &parts.headers {
+            if matches!(
+                name.as_str(),
+                "content-encoding"
+                    | "transfer-encoding"
+                    | "etag"
+                    | "last-modified"
+                    | "content-length"
+                    | "content-range"
+            ) {
+                continue;
+            }
+            headers.append(name.clone(), value.clone());
+        }
+        headers
+            .insert(http::header::CONTENT_TYPE, HeaderValue::from_static(transformed.content_type));
+        headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from(transformed.bytes.len()));
+        headers.insert(
+            "x-rpx-imgx",
+            HeaderValue::from_static(if transformed.hit { "hit" } else { "miss" }),
+        );
+        if transformed.vary_accept {
+            let existing = headers
+                .get(http::header::VARY)
+                .and_then(|value| value.to_str().ok())
+                .filter(|value| !value.is_empty())
+                .map_or_else(|| "accept".to_owned(), |value| format!("{value}, accept"));
+            if let Ok(value) = HeaderValue::from_str(&existing) {
+                headers.insert(http::header::VARY, value);
+            }
+        }
+    }
+    builder.body(full_body(transformed.bytes)).unwrap_or_else(|_| {
+        text_response(StatusCode::BAD_GATEWAY, "invalid image response\n".to_owned())
+    })
 }
 
 #[cfg(test)]

@@ -253,9 +253,9 @@ rpx dashboard --json
 下的 `status.json`、`resources.json`、`log`、`action/<start|stop|restart>`，以及
 `/ca.crt` 与 `/trust`。站点动作要求 `X-RPX-Action: 1`；`resources.json` 在该站点无
 live pid 时返回 409 `target-unavailable`；managed 站点日志经 SSE 推送，静态站点返回
-404。旧版的 Dependencies 依赖编辑面板（Bind/Unbind、`POST /deps`、`/api/sites/<uid>/deps`）
-与项目视图（`projectViews`/`projectOpen`）未移植，不要依赖这些端点；依赖关系仍通过
-配置/`dependsOn` 与 `sites --json` 的 `dependsOn`/`envResolved` 读取。
+404。依赖编辑面板（Bind/Unbind、`POST /deps`、`/api/sites/<uid>/deps`）与项目视图
+（`projectViews`/`projectOpen`）已按基线实现；依赖关系也可从配置/`dependsOn` 与
+`sites --json` 的 `dependsOn`/`envResolved` 读取。
 
 ## 按需参考
 

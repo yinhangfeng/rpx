@@ -19,6 +19,7 @@
 //! ```
 
 import { request as httpRequest } from 'node:http'
+import { inflateSync } from 'node:zlib'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 
@@ -85,9 +86,9 @@ function send(url, options = {}) {
       const collected = () => ({
         status: response.statusCode,
         headers: Object.fromEntries(
-          COMPARED_HEADERS
-            .filter(name => response.headers[name] !== undefined)
-            .map(name => [name, String(response.headers[name])]),
+          Object.entries(response.headers)
+            .filter(([, value]) => value !== undefined)
+            .map(([name, value]) => [name, String(value)]),
         ),
         body: Buffer.concat(chunks),
       })
@@ -180,6 +181,169 @@ function firstDifference(left, right) {
     }
   }
   return null
+}
+
+/** Decode a non-interlaced 8-bit PNG into { width, height, pixels }. */
+function decodePng(buffer) {
+  if (buffer.length < 8 || buffer.toString('latin1', 0, 8) !== '\x89PNG\r\n\x1a\n')
+    return null
+  let offset = 8
+  let width = 0
+  let height = 0
+  let depth = 0
+  let colorType = 0
+  let interlace = 0
+  const idat = []
+  while (offset + 8 <= buffer.length) {
+    const length = buffer.readUInt32BE(offset)
+    const type = buffer.toString('latin1', offset + 4, offset + 8)
+    const data = buffer.subarray(offset + 8, offset + 8 + length)
+    offset += 12 + length
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0)
+      height = data.readUInt32BE(4)
+      depth = data[8]
+      colorType = data[9]
+      interlace = data[12]
+    }
+    else if (type === 'IDAT') {
+      idat.push(data)
+    }
+    else if (type === 'IEND') {
+      break
+    }
+  }
+  if (depth !== 8 || interlace !== 0 || ![0, 2, 4, 6].includes(colorType))
+    return { width, height, pixels: null }
+  const channels = { 0: 1, 2: 3, 4: 2, 6: 4 }[colorType]
+  const raw = inflateSync(Buffer.concat(idat))
+  const stride = width * channels
+  const pixels = Buffer.alloc(width * height * 4)
+  const prior = Buffer.alloc(stride)
+  const line = Buffer.alloc(stride)
+  let input = 0
+  for (let y = 0; y < height; y += 1) {
+    const filter = raw[input]
+    input += 1
+    raw.copy(line, 0, input, input + stride)
+    input += stride
+    for (let x = 0; x < stride; x += 1) {
+      const left = x >= channels ? line[x - channels] : 0
+      const up = prior[x]
+      const upLeft = x >= channels ? prior[x - channels] : 0
+      const value = line[x]
+      let restored = value
+      if (filter === 1)
+        restored = value + left
+      else if (filter === 2)
+        restored = value + up
+      else if (filter === 3)
+        restored = value + Math.floor((left + up) / 2)
+      else if (filter === 4) {
+        const p = left + up - upLeft
+        const pa = Math.abs(p - left)
+        const pb = Math.abs(p - up)
+        const pc = Math.abs(p - upLeft)
+        restored = value + (pa <= pb && pa <= pc ? left : pb <= pc ? up : upLeft)
+      }
+      line[x] = restored & 0xff
+    }
+    for (let x = 0; x < width; x += 1) {
+      const source = x * channels
+      const target = (y * width + x) * 4
+      if (colorType === 6) {
+        line.copy(pixels, target, source, source + 4)
+      }
+      else if (colorType === 2) {
+        line.copy(pixels, target, source, source + 3)
+        pixels[target + 3] = 255
+      }
+      else if (colorType === 0) {
+        pixels[target] = pixels[target + 1] = pixels[target + 2] = line[source]
+        pixels[target + 3] = 255
+      }
+      else {
+        pixels[target] = pixels[target + 1] = pixels[target + 2] = line[source]
+        pixels[target + 3] = line[source + 1]
+      }
+    }
+    line.copy(prior)
+  }
+  return { width, height, pixels }
+}
+
+/** Dimensions and container format without decoding pixels. */
+function imageSignature(buffer) {
+  if (buffer.length >= 24 && buffer.toString('latin1', 1, 4) === 'PNG') {
+    const png = decodePng(buffer)
+    return { format: 'png', width: png?.width ?? 0, height: png?.height ?? 0, png }
+  }
+  if (buffer.length >= 4 && buffer[0] === 0xff && buffer[1] === 0xd8) {
+    let offset = 2
+    while (offset + 9 < buffer.length) {
+      if (buffer[offset] !== 0xff) {
+        offset += 1
+        continue
+      }
+      const marker = buffer[offset + 1]
+      const length = buffer.readUInt16BE(offset + 2)
+      if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker))
+        return { format: 'jpeg', width: buffer.readUInt16BE(offset + 7), height: buffer.readUInt16BE(offset + 5) }
+      offset += 2 + length
+    }
+    return { format: 'jpeg', width: 0, height: 0 }
+  }
+  if (buffer.length >= 30 && buffer.toString('latin1', 0, 4) === 'RIFF' && buffer.toString('latin1', 8, 12) === 'WEBP') {
+    const kind = buffer.toString('latin1', 12, 16)
+    if (kind === 'VP8X')
+      return { format: 'webp', width: 1 + buffer.readUIntLE(24, 3), height: 1 + buffer.readUIntLE(27, 3) }
+    if (kind === 'VP8 ')
+      return { format: 'webp', width: buffer.readUInt16LE(26) & 0x3fff, height: buffer.readUInt16LE(28) & 0x3fff }
+    if (kind === 'VP8L') {
+      const bits = buffer.readUInt32LE(21)
+      return { format: 'webp', width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 }
+    }
+    return { format: 'webp', width: 0, height: 0 }
+  }
+  if (buffer.length >= 10 && buffer.toString('latin1', 0, 3) === 'GIF')
+    return { format: 'gif', width: buffer.readUInt16LE(6), height: buffer.readUInt16LE(8) }
+  if (buffer.length >= 26 && buffer.toString('latin1', 0, 2) === 'BM')
+    return { format: 'bmp', width: Math.abs(buffer.readInt32LE(18)), height: Math.abs(buffer.readInt32LE(22)) }
+  if (buffer.length >= 12 && buffer.toString('latin1', 4, 8) === 'ftyp')
+    return { format: 'avif', width: 0, height: 0 }
+  return { format: 'unknown', width: 0, height: 0 }
+}
+
+/** Compare image responses by contract headers, container, dimensions and pixels. */
+function compareImageResponse(entry, left, right) {
+  const problems = []
+  if (left.status !== right.status)
+    problems.push(`status ${left.status} vs ${right.status}`)
+  for (const header of ['content-type', 'cache-control', 'x-rpx-imgx', 'vary']) {
+    if (left.headers[header] !== right.headers[header])
+      problems.push(`header ${header}: ${JSON.stringify(left.headers[header])} vs ${JSON.stringify(right.headers[header])}`)
+  }
+  const a = imageSignature(Buffer.from(left.body, 'latin1'))
+  const b = imageSignature(Buffer.from(right.body, 'latin1'))
+  if (a.format !== b.format)
+    problems.push(`format ${a.format} vs ${b.format}`)
+  if (a.width !== b.width || a.height !== b.height)
+    problems.push(`dimensions ${a.width}x${a.height} vs ${b.width}x${b.height}`)
+  if (a.png?.pixels && b.png?.pixels) {
+    const pa = a.png.pixels
+    const pb = b.png.pixels
+    if (pa.length !== pb.length)
+      problems.push(`pixel buffer ${pa.length} vs ${pb.length}`)
+    else {
+      let diff = 0
+      for (let index = 0; index < pa.length; index += 1)
+        diff = Math.max(diff, Math.abs(pa[index] - pb[index]))
+      const tolerance = entry.tolerance ?? 2
+      if (diff > tolerance)
+        problems.push(`pixel difference ${diff} exceeds tolerance ${tolerance}`)
+    }
+  }
+  return { name: entry.name, kind: problems.length === 0 ? 'image' : 'diff', problems, left, right, diff: null, rules: {} }
 }
 
 /**
@@ -290,7 +454,9 @@ async function runScenario(scenario) {
   }
 
   for (const entry of scenario.requests) {
-    const result = compareResponse(entry.name, ts[entry.name], rust[entry.name])
+    const result = entry.image
+      ? compareImageResponse(entry, ts[entry.name], rust[entry.name])
+      : compareResponse(entry.name, ts[entry.name], rust[entry.name])
     if (result.kind !== 'byte' && result.kind !== 'normalized') {
       const dir = saveArtifacts(scenario, result)
       result.problems.push(`  bodies written to ${dir}`)

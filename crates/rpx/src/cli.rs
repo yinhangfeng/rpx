@@ -2661,6 +2661,10 @@ fn live_statuses(rpx_dir: &Path) -> Vec<runtime::ServiceStatus> {
                     .and_then(Value::as_u64)
                     .and_then(|port| u16::try_from(port).ok()),
                 ports: Vec::new(),
+                active_websockets: service
+                    .get("activeWebSockets")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
                 active_connections: service
                     .get("activeConnections")
                     .and_then(Value::as_u64)
@@ -3604,6 +3608,7 @@ mod tests {
             pid: Some(4321),
             port: Some(8123),
             active_connections: 2,
+            active_websockets: 0,
             uptime_seconds: 10,
             idle_ms: 0,
             last_access_ms: 0,

@@ -151,6 +151,8 @@ pub(crate) struct Runtime {
     pub on_demand: bool,
     services: Mutex<HashMap<String, RunningService>>,
     connections: Mutex<HashMap<String, Arc<AtomicU64>>>,
+    /// Open WebSocket tunnels per service (TS `activeWebSockets`).
+    websockets: Mutex<HashMap<String, Arc<AtomicU64>>>,
     last_activity: Mutex<HashMap<String, Arc<StdMutex<Instant>>>>,
     /// `sleepingSinceAt` values the daemon has seen for each service.
     ///
@@ -337,8 +339,10 @@ pub(crate) struct ServiceStatus {
     pub port: Option<u16>,
     /// Ports exported to the child, keyed by env var (baseline `site.ports`).
     pub ports: Vec<(String, u16)>,
-    /// Active proxied connections.
+    /// Active proxied HTTP connections.
     pub active_connections: u64,
+    /// Open proxied WebSocket tunnels.
+    pub active_websockets: u64,
     /// Uptime seconds.
     pub uptime_seconds: u64,
     /// Milliseconds since the last request touched this service.
@@ -473,6 +477,7 @@ impl Runtime {
             on_demand,
             services: Mutex::new(HashMap::new()),
             connections: Mutex::new(HashMap::new()),
+            websockets: Mutex::new(HashMap::new()),
             sleeping_stamps: StdMutex::new(HashMap::new()),
             last_activity: Mutex::new(HashMap::new()),
             last_access_ms: Mutex::new(HashMap::new()),
@@ -753,6 +758,29 @@ impl Runtime {
         ConnectionGuard { counter, last_activity }
     }
 
+    /// Track one open WebSocket tunnel; decrements on drop.
+    pub(crate) async fn track_websocket(self: &Arc<Self>, uid: &str) -> WebSocketGuard {
+        let counter = {
+            let mut sockets = self.websockets.lock().await;
+            Arc::clone(sockets.entry(uid.to_owned()).or_insert_with(|| Arc::new(AtomicU64::new(0))))
+        };
+        let last_activity = {
+            let mut activity = self.last_activity.lock().await;
+            let entry = Arc::clone(
+                activity
+                    .entry(uid.to_owned())
+                    .or_insert_with(|| Arc::new(StdMutex::new(Instant::now()))),
+            );
+            if let Ok(mut instant) = entry.lock() {
+                *instant = Instant::now();
+            }
+            entry
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        self.stamp_last_access(uid).await;
+        WebSocketGuard { counter, last_activity }
+    }
+
     /// Stop managed services whose idle timeout has elapsed with no activity.
     ///
     /// Also performs definition-level GC aligned with the TS supervisor:
@@ -903,6 +931,7 @@ impl Runtime {
         let failures = self.boot_failures.lock().await.clone();
         let services = self.services.lock().await;
         let connections = self.connections.lock().await;
+        let sockets = self.websockets.lock().await;
         let activity = self.last_activity.lock().await;
         let last_access = self.last_access_ms.lock().await.clone();
         records
@@ -911,6 +940,8 @@ impl Runtime {
                 let active = connections
                     .get(&record.uid)
                     .map_or(0, |counter| counter.load(Ordering::Relaxed));
+                let websockets =
+                    sockets.get(&record.uid).map_or(0, |counter| counter.load(Ordering::Relaxed));
                 // `idleMs` is the age of the last request, not of the process.
                 let idle_ms = activity
                     .get(&record.uid)
@@ -925,6 +956,7 @@ impl Runtime {
                         port: Some(running.port),
                         ports: running.ports.clone(),
                         active_connections: active,
+                        active_websockets: websockets,
                         uptime_seconds: running.started_at.elapsed().as_secs(),
                         idle_ms,
                         last_access_ms,
@@ -938,6 +970,7 @@ impl Runtime {
                         port: None,
                         ports: Vec::new(),
                         active_connections: active,
+                        active_websockets: websockets,
                         uptime_seconds: 0,
                         idle_ms,
                         last_access_ms,
@@ -951,6 +984,7 @@ impl Runtime {
                         port: None,
                         ports: Vec::new(),
                         active_connections: active,
+                        active_websockets: websockets,
                         uptime_seconds: 0,
                         idle_ms,
                         last_access_ms,
@@ -973,6 +1007,7 @@ impl Runtime {
                         port: None,
                         ports: Vec::new(),
                         active_connections: active,
+                        active_websockets: websockets,
                         uptime_seconds: 0,
                         idle_ms,
                         last_access_ms,
@@ -1003,6 +1038,7 @@ impl Runtime {
     /// Drop per-uid connection counters and activity timestamps from the maps.
     async fn forget_service_state(&self, uid: &str) {
         self.connections.lock().await.remove(uid);
+        self.websockets.lock().await.remove(uid);
         self.last_activity.lock().await.remove(uid);
     }
 
@@ -1667,6 +1703,21 @@ impl Drop for ConnectionGuard {
     }
 }
 
+/// WebSocket guard decrementing the open-tunnel counter.
+pub(crate) struct WebSocketGuard {
+    counter: Arc<AtomicU64>,
+    last_activity: Arc<StdMutex<Instant>>,
+}
+
+impl Drop for WebSocketGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Relaxed);
+        if let Ok(mut instant) = self.last_activity.lock() {
+            *instant = Instant::now();
+        }
+    }
+}
+
 /// Build a JSON record update helper for the dashboard.
 #[must_use]
 fn format_http_url(protocol: &str, host: &str, port: u16) -> String {
@@ -2039,6 +2090,7 @@ mod tests {
             pid: Some(42),
             port: Some(3100),
             active_connections: 2,
+            active_websockets: 0,
             uptime_seconds: 9,
             idle_ms: 0,
             ports: vec![("PORT".to_owned(), 3100)],
@@ -2056,6 +2108,7 @@ mod tests {
             pid: None,
             port: None,
             active_connections: 0,
+            active_websockets: 0,
             uptime_seconds: 0,
             idle_ms: 0,
             ports: Vec::new(),
@@ -2107,6 +2160,26 @@ mod tests {
         drop(second);
         assert_eq!(
             runtime.connections.lock().await.get("u").expect("counter").load(Ordering::Relaxed),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn track_websocket_uses_its_own_counter() {
+        let dir = TempDir::new().expect("tempdir");
+        let runtime = runtime(&dir);
+        let websocket = runtime.track_websocket("u").await;
+        assert_eq!(
+            runtime.websockets.lock().await.get("u").expect("counter").load(Ordering::Relaxed),
+            1
+        );
+        assert!(
+            runtime.connections.lock().await.get("u").is_none(),
+            "a tunnel must not be counted as an HTTP request"
+        );
+        drop(websocket);
+        assert_eq!(
+            runtime.websockets.lock().await.get("u").expect("counter").load(Ordering::Relaxed),
             0
         );
     }
