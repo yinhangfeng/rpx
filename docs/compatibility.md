@@ -43,7 +43,7 @@ Rust 实现不会向旧版共享 JSON 写入未知字段；新增状态使用单
 - **上游超时**：`RPX_UPSTREAM_TIMEOUT` 以**秒**为单位解析并作为请求超时；未设置、`0`、负数或非法值表示禁用超时（与旧版秒制及 `<= 0` 语义一致）。连接超时与响应体空闲超时分别由 `RPX_TLS_HANDSHAKE_TIMEOUT`/`RPX_RESPONSE_BODY_TIMEOUT`（毫秒）控制。
 - **响应体**：不再对上游响应施加 100MB 截断上限，响应体流式透传（仅有每帧空闲超时）。普通上游响应去掉 `content-length` 并以 chunked 输出；HTTP/1.0 上游在 `content-length` 可缓冲且首帧已就绪时保留 `content-length`，压缩产生的已缓冲响应同样保留 `content-length`，与基线 Bun `Response` 的分帧一致。请求体仍受 `RPX_MAX_REQUEST_BODY_SIZE` 限制。
 - **上游连接池**：使用 `hyper-util` legacy client 的连接池复用 keep-alive 上游连接（30s idle、每 host 256 个 idle），不再每个请求手写 TCP/TLS handshake；请求级超时、`RPX_MAX_UPSTREAM_CONNS` 准入与 503 `retry-after: 1` 语义保持不变。
-- **Dashboard QR**：`qrcode` crate 负责字节模式编码与纠错，mask 选择按 `qrcode-terminal` 的 `QRUtil.getLostPoint`（含 test-mode 格式信息清零）复算；`rpx dashboard` 的终端 QR 与基线逐字节一致。
+- **Dashboard QR**：`qrcode` crate 负责字节模式编码、纠错与 Unicode 半块渲染；Rust 侧只选择 1 模块 quiet zone，不再复算 `qrcode-terminal` 的 mask 评分。终端 QR 仍可直接扫描，但矩阵不保证与基线逐字节一致。
 - **WebSocket**：透传隧道无固定总时长/空闲硬超时；出站过滤只保留必需的升级头（`Upgrade`、`Connection`、`Sec-WebSocket-*`），并剥离其他 hop-by-hop 头（含 `proxy-connection`）。与 TS 的“终结式 WebSocket 客户端”不同，Rust 保持原始握手透明隧道。
 - **路由与静态**：主路由与 gateway 均支持通配符主机（精确优先、最长后缀优先、不匹配裸 apex）；`cleanUrls` 对 `/x.html` 返回 301 到相对 `/x`（含 query），覆盖 proxy/gateway；`dotfiles` 默认 `deny`（仅显式 `allow` 放行，`.well-known` 始终例外）；静态资源 `no-cache` + charset；`..` 路径归一化；站点面板前缀下 `/favicon.ico`（`Sec-Fetch-Dest: image` 且同面板 `Referer`）返回 204 吸收，其他请求正常转发。
 - **压缩**：请求 `Accept-Encoding: gzip` 的可压缩文本响应以缓冲式 gzip 输出并剥离 `Content-Length`/`ETag` 等失效头（非 TS 流式 CompressionStream；大响应首字节与内存占用有差异）。

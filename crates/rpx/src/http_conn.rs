@@ -3,25 +3,21 @@
 //! Bun's `serve({ idleTimeout })` closes a connection that has seen no bytes for
 //! the configured number of seconds: 120 by default, `RPX_IDLE_TIMEOUT`
 //! overrides it, `0` disables it, and Bun caps it at 255. Hyper has no equivalent
-//! server option, so the accepted socket is wrapped with an activity timestamp
-//! and the serving future is dropped once the timestamp goes stale. Bytes in
-//! either direction count as activity, matching Bun.
+//! server option, so the connection stream is wrapped with Tokio read/write
+//! timeouts. The timeout is armed only while an IO operation is pending and is
+//! reset by a successful read or write, which is the same "no bytes in either
+//! direction" rule as the baseline.
 
 use std::convert::Infallible;
-use std::future::Future;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use http::Request;
 use hyper::body::Incoming;
-use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::Service;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::Notify;
+use tokio_io_timeout::TimeoutStream;
 
 use crate::http_util::RespBody;
 
@@ -29,10 +25,6 @@ use crate::http_util::RespBody;
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 120;
 /// Bun caps `idleTimeout` at 255 seconds.
 const MAX_IDLE_TIMEOUT_SECS: u64 = 255;
-/// Activity notifications are coalesced to this cadence; the watchdog re-reads
-/// the timestamp every time it wakes, so a missed notification only delays a
-/// close by at most this much.
-const NOTIFY_INTERVAL_MS: u64 = 100;
 
 /// Parse the baseline `RPX_IDLE_TIMEOUT` value in seconds. Invalid/negative
 /// values fall back to 120; `0` disables the bound; values are floored and
@@ -65,152 +57,10 @@ pub(crate) fn proxy_idle_timeout() -> Option<Duration> {
     }
 }
 
-/// Activity clock shared by the wrapped IO and the watchdog.
-struct Activity {
-    start: Instant,
-    last_ms: AtomicU64,
-    notify: Notify,
-}
-
-impl Activity {
-    fn new() -> Arc<Self> {
-        let activity = Arc::new(Self {
-            start: Instant::now(),
-            last_ms: AtomicU64::new(0),
-            notify: Notify::new(),
-        });
-        activity.touch();
-        activity
-    }
-
-    fn touch(&self) {
-        #[allow(clippy::cast_possible_truncation)]
-        let now = self.start.elapsed().as_millis() as u64;
-        let previous = self.last_ms.swap(now, Ordering::Relaxed);
-        if now.saturating_sub(previous) >= NOTIFY_INTERVAL_MS {
-            self.notify.notify_one();
-        }
-    }
-
-    /// Resolve once the connection has been quiet for `timeout`.
-    async fn stale(&self, timeout: Duration) {
-        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
-        loop {
-            #[allow(clippy::cast_possible_truncation)]
-            let now = self.start.elapsed().as_millis() as u64;
-            let quiet = now.saturating_sub(self.last_ms.load(Ordering::Relaxed));
-            if quiet >= timeout_ms {
-                return;
-            }
-            let remaining = Duration::from_millis(timeout_ms - quiet);
-            tokio::select! {
-                () = tokio::time::sleep(remaining) => {
-                    #[allow(clippy::cast_possible_truncation)]
-                    let now = self.start.elapsed().as_millis() as u64;
-                    if now.saturating_sub(self.last_ms.load(Ordering::Relaxed)) >= timeout_ms {
-                        return;
-                    }
-                }
-                () = self.notify.notified() => {}
-            }
-        }
-    }
-}
-
-/// `hyper::rt::Read`/`Write` adapter that records the last read or write.
-struct TrackedIo<S> {
-    inner: TokioIo<S>,
-    activity: Arc<Activity>,
-}
-
-impl<S> TrackedIo<S> {
-    fn new(io: S, activity: Arc<Activity>) -> Self {
-        Self { inner: TokioIo::new(io), activity }
-    }
-}
-
-impl<S> Read for TrackedIo<S>
-where
-    S: AsyncRead + Unpin,
-{
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: ReadBufCursor<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let result = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
-        // A tokio socket only resolves a read when bytes arrive or at EOF; an
-        // idle keep-alive connection parks in `Pending`. Touching on `Ready`
-        // therefore records real traffic without inspecting the cursor.
-        if matches!(result, Poll::Ready(Ok(()))) {
-            self.activity.touch();
-        }
-        result
-    }
-}
-
-impl<S> Write for TrackedIo<S>
-where
-    S: AsyncWrite + Unpin,
-{
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        let result = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
-        if let Poll::Ready(Ok(written)) = &result
-            && *written > 0
-        {
-            self.activity.touch();
-        }
-        result
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
-/// Await a Hyper connection, aborting it once the peer has been idle for
-/// `timeout`. `None` keeps the connection until the peer or a handler closes it.
-async fn with_idle<C>(
-    connection: C,
-    activity: Arc<Activity>,
-    idle: Option<Duration>,
-) -> Result<(), hyper::Error>
-where
-    C: Future<Output = Result<(), hyper::Error>>,
-{
-    let Some(idle) = idle else {
-        return connection.await;
-    };
-    let mut connection = std::pin::pin!(connection);
-    tokio::select! {
-        result = &mut connection => result,
-        () = activity.stale(idle) => {
-            // Dropping the pinned connection closes the socket, like Bun's
-            // idleTimeout teardown; there is no response to write.
-            Ok(())
-        }
-    }
-}
-
 /// Serve one HTTP/1 connection with the baseline idle bound.
 ///
 /// The caller supplies the (possibly header-case-preserving) Hyper builder so
-/// this helper only owns the activity wrapper and watchdog. `upgrades` selects
-/// `with_upgrades()` for WebSocket-capable listeners.
+/// this helper only owns the timeout wrapper and upgrade mode.
 pub(crate) async fn serve_connection<S, F>(
     builder: &mut server_http1::Builder,
     io: S,
@@ -225,19 +75,26 @@ where
         + 'static,
     F::Future: Send + 'static,
 {
-    let activity = Activity::new();
-    let tracked = TrackedIo::new(io, Arc::clone(&activity));
-    let connection = builder.serve_connection(tracked, service);
-    if upgrades {
-        with_idle(connection.with_upgrades(), activity, idle).await
-    } else {
-        with_idle(connection, activity, idle).await
-    }
+    let mut io = TimeoutStream::new(io);
+    io.set_read_timeout(idle);
+    io.set_write_timeout(idle);
+    // `TimeoutStream` is not `Unpin`; boxing the pinned stream gives Hyper a
+    // stable, movable IO value while preserving the timeout state.
+    let io = TokioIo::new(Box::pin(io));
+    let connection = builder.serve_connection(io, service);
+    if upgrades { connection.with_upgrades().await } else { connection.await }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_idle_timeout_secs;
+    use std::convert::Infallible;
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use hyper::service::service_fn;
+
+    use super::{parse_idle_timeout_secs, serve_connection};
+    use crate::http_util::full_body;
 
     #[test]
     fn idle_timeout_matches_bun_bounds_and_defaults() {
@@ -248,5 +105,20 @@ mod tests {
         assert_eq!(parse_idle_timeout_secs(Some("0")), 0);
         assert_eq!(parse_idle_timeout_secs(Some("1.9")), 1);
         assert_eq!(parse_idle_timeout_secs(Some("300")), 255);
+    }
+
+    #[tokio::test]
+    async fn idle_connection_is_closed_by_the_timeout() {
+        let (_peer, server) = tokio::io::duplex(1024);
+        let mut builder = hyper::server::conn::http1::Builder::new();
+        let service = service_fn(|_request| async {
+            Ok::<_, Infallible>(http::Response::new(full_body(Bytes::new())))
+        });
+        let connection_future =
+            serve_connection(&mut builder, server, service, false, Some(Duration::from_millis(50)));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), connection_future).await.is_ok(),
+            "idle connection should be closed by the timeout"
+        );
     }
 }

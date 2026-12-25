@@ -50,11 +50,14 @@ sha2.workspace = true
 sha1.workspace = true
 socket2.workspace = true
 strip-ansi-escapes.workspace = true
+subtle.workspace = true
 time.workspace = true
 tokio.workspace = true
+tokio-io-timeout.workspace = true
 tokio-stream.workspace = true
 tokio-rustls.workspace = true
 url.workspace = true
+which.workspace = true
 tower-service.workspace = true
 x509-parser.workspace = true
 

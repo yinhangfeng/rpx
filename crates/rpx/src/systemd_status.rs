@@ -165,23 +165,21 @@ fn checked_systemctl(args: &[&str]) -> Result<(), String> {
 }
 
 fn resolve_installed_rpx() -> Result<String, String> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    for directory in std::env::split_paths(&path) {
-        let candidate = directory.join("rpx");
-        if candidate.is_file() {
-            let resolved = candidate
-                .canonicalize()
-                .map_err(|error| format!("resolve {}: {error}", candidate.display()))?;
-            let resolved = resolved.to_string_lossy().into_owned();
-            if resolved.contains("/oneteam_workspaces/") || resolved.contains("/workdir/") {
-                return Err(format!(
-                    "refusing to install a user service from task/worktree launcher: {resolved}"
-                ));
-            }
-            return Ok(resolved);
-        }
+    let candidate = which::which("rpx").map_err(|error| {
+        format!(
+            "cannot resolve installed rpx from PATH; install @vuact/rpx before starting the Linux user service: {error}"
+        )
+    })?;
+    let resolved = candidate
+        .canonicalize()
+        .map_err(|error| format!("resolve {}: {error}", candidate.display()))?;
+    let resolved = resolved.to_string_lossy().into_owned();
+    if resolved.contains("/oneteam_workspaces/") || resolved.contains("/workdir/") {
+        return Err(format!(
+            "refusing to install a user service from task/worktree launcher: {resolved}"
+        ));
     }
-    Err("cannot resolve installed rpx from PATH; install @vuact/rpx before starting the Linux user service".to_owned())
+    Ok(resolved)
 }
 
 fn unit_path() -> Result<std::path::PathBuf, String> {

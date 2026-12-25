@@ -348,13 +348,12 @@ pub(crate) fn parse_query(query: Option<&str>) -> Result<HashMap<String, String>
     let Some(query) = query else {
         return Ok(values);
     };
-    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        let key = crate::project_open::percent_decode(key);
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        let key = key.into_owned();
         if !QUERY_KEYS.contains(&key.as_str()) || values.contains_key(&key) {
             return Err(());
         }
-        values.insert(key, crate::project_open::percent_decode(value));
+        values.insert(key, value.into_owned());
     }
     Ok(values)
 }

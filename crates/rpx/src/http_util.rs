@@ -25,6 +25,8 @@ use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rpx_core::registry::AuthConfig;
 use std::io::Write;
+
+use subtle::ConstantTimeEq as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -237,14 +239,7 @@ pub(crate) fn validate_max_body_size() -> Result<()> {
 /// Length-prefixed constant-time byte comparison (no early exit on mismatch).
 #[must_use]
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (left, right) in a.iter().zip(b.iter()) {
-        diff |= left ^ right;
-    }
-    diff == 0
+    a.ct_eq(b).into()
 }
 
 /// Headers that must be preserved when tunneling a WebSocket 101 response.

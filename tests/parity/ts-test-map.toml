@@ -856,7 +856,7 @@ file = "qrcode.test.ts"
 status = "ported"
 matrix = ["DASH-03"]
 covered_by = [
-  "crates/rpx/src/qrcode.rs::tests::matches_qrcode_terminal_small_output",
+  "crates/rpx/src/qrcode.rs::tests::renders_a_scannable_terminal_qr_with_a_one_module_quiet_zone",
 ]
 
 [[test]]
