@@ -1920,6 +1920,29 @@ describe('SiteSupervisor upstream selection', () => {
     expect(published).toHaveLength(before)
   })
 
+  it('does not count the discovery settle window against a short idle timeout', async () => {
+    await mkdir()
+    const proc = fakeProc(4242)
+    const sup = new SiteSupervisor({
+      resolver: resolverFor(registrySite({ idleTimeoutMs: 100 })),
+      rpxDir,
+      launcher: () => proc.handle,
+      discoverUpstreams: async () => [{ port: 5678, kind: 'other' }],
+      probePort: async () => true,
+      pollIntervalMs: 1,
+      upstreamSettleMs: 150,
+      reapIntervalMs: 5,
+      publishRuntime: async () => {},
+      clearRuntimeAndRoutes: async () => {},
+    })
+    supervisors.push(sup)
+    await sup.startByUid(PERSISTENT_UID)
+    await waitFor(() => sup.list()[0]?.state === 'running')
+    await Bun.sleep(30)
+    expect(sup.list()[0]?.status).toBe('ready')
+    expect(proc.signals).toEqual([])
+  })
+
   it('refuses to pin a service whose definition fixes the upstream port', async () => {
     await mkdir()
     const proc = fakeProc(4242)

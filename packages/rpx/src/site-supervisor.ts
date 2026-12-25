@@ -1381,6 +1381,9 @@ export class SiteSupervisor {
         await this.publishRoutes(state)
         if (this.isCurrentStartingState(state)) {
           state.status = 'ready'
+          // Idle time starts when the site can serve, not when the boot began:
+          // a slow discovery window must not count against the idle timeout.
+          state.lastAccess = this.now()
           log.success(`rpx: ${site.host} ready`)
           // Aux servers bind early and cold dev servers bind late: keep watching
           // for a better upstream and re-check a pinned port's ownership.
