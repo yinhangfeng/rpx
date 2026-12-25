@@ -23,6 +23,10 @@ lint:
 test:
     cargo nextest run --workspace --all-features
 
+# 真实 Vite E2E：仓库内 fixture 自动 npm ci，跑 dev/HMR/stop/restart/build/preview
+vite-e2e:
+    cargo test -p rpx-cli --test vite_compat vite_real_project_config_start_hmr_stop_restart_build_preview -- --ignored --nocapture
+
 test-doc:
     cargo test --workspace --doc
 

@@ -248,14 +248,28 @@ impl Drop for RestoreFile {
     }
 }
 
-/// Full real-Vite regression. Not part of `just check` because it requires a
-/// pre-installed Vite project (network/npm state); run explicitly with:
-/// `RPX_VITE_PROJECT=/path/to/vite-project cargo test --test vite_compat vite_real_project -- --ignored --nocapture`
+/// Full real-Vite regression. Kept behind `#[ignore]` because it installs Vite
+/// and runs a build; the CI `vite-e2e` job and `just vite-e2e` execute it.
+/// Set `RPX_VITE_PROJECT` to test an external project, otherwise the checked-in
+/// fixture under `tests/fixtures/vite-project` is used.
 #[test]
-#[ignore = "requires RPX_VITE_PROJECT pointing at an npm-installed Vite project"]
+#[ignore = "runs npm ci + a full Vite dev/build/preview cycle; use `just vite-e2e`"]
 fn vite_real_project_config_start_hmr_stop_restart_build_preview() {
-    let project = std::env::var("RPX_VITE_PROJECT").expect("set RPX_VITE_PROJECT");
-    let project = std::path::PathBuf::from(project);
+    let project = std::env::var_os("RPX_VITE_PROJECT").map_or_else(
+        || {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/vite-project")
+        },
+        std::path::PathBuf::from,
+    );
+    if !project.join("node_modules/.bin/vite").exists() {
+        let install = Command::new("npm")
+            .args(["ci", "--no-audit", "--no-fund"])
+            .current_dir(&project)
+            .status()
+            .expect("run npm ci for the Vite fixture");
+        assert!(install.success(), "npm ci failed in {project:?}");
+    }
     assert!(project.join("node_modules/.bin/vite").exists(), "Vite not installed in {project:?}");
     let env = TempEnv::new();
     let dashboard_port = free_port();
@@ -280,7 +294,10 @@ fn vite_real_project_config_start_hmr_stop_restart_build_preview() {
     );
     let row = &started[0];
     assert_eq!(row["ok"], true, "{started}");
-    let local_url = row["localUrl"].as_str().expect("localUrl");
+    let local_url = row["publicUrl"]
+        .as_str()
+        .or_else(|| row["localUrl"].as_str())
+        .unwrap_or_else(|| panic!("publicUrl/localUrl missing: {started}"));
     let listener_port: u16 = local_url
         .rsplit(':')
         .next()
@@ -360,7 +377,11 @@ ws.onerror = () => process.exit(3);
     );
 
     let stopped = run_in_project(&env, &project, &["stop", "vite-real", "--json"]);
-    assert_eq!(stopped["state"], "sleeping", "{stopped}");
+    assert_eq!(stopped["ok"], true, "{stopped}");
+    // The CLI row deliberately reports the state seen *before* the control
+    // request (baseline parity); verify the actual daemon state separately.
+    let stopped_status = dashboard_status(dashboard_port, "vite-real");
+    assert_eq!(stopped_status["state"], "sleeping", "{stopped_status}");
 
     // A browser navigation while sleeping gets the boot-mode panel immediately
     // and wakes the real Vite child asynchronously; port discovery then makes

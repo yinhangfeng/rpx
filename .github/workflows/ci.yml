@@ -54,6 +54,20 @@ jobs:
       - run: cargo nextest run --workspace --all-features
       - run: cargo test --workspace --doc
 
+  vite-e2e:
+    name: real vite e2e
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tests/fixtures/vite-project/package-lock.json
+      - run: cargo test -p rpx-cli --test vite_compat vite_real_project_config_start_hmr_stop_restart_build_preview -- --ignored --nocapture
+
   coverage:
     name: coverage
     runs-on: ubuntu-latest
