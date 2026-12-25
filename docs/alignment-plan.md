@@ -174,7 +174,7 @@ verification: 对应测试或 gate 规则
 | RUNTIME-05 | 已改为整个 connect/write/read 共用一个 500ms 预算，与基线 `fetch` + abort 超时一致；4xx/5xx 仍算 HTTP | `probe_http` 及单测 |
 | RUNTIME-10 | 已纳入仓库内真实 Vite fixture；`just vite-e2e` 跑 dev/HMR/stop/restart/build/preview，CI `vite-e2e` job 必跑 | `tests/fixtures/vite-project`、`crates/rpx/tests/vite_compat.rs`、`justfile`、CI |
 | DASH-04 | 已实现 `apiStartupFailure` 502 JSON，含 `service_startup_failed`、message、dashboardUrl；WebSocket upgrade 不走该分支 | `proxy.rs::api_startup_failure`；`parity` `api-startup-failure-json` |
-| PROJECT-01 | 已实现 `projectViews` v2 `/config`、`projectOpen` v1 `/open`、元数据发布、项目范围校验；当前以单元测试为主，整页/交互差分仍可继续补 | `project_view.rs`、`project_open.rs`、`daemon.rs` |
+| PROJECT-01 | 已实现 `projectViews` v2 `/config`、`projectOpen` v1 `/open`、元数据发布、项目范围校验、注册副作用；页面模板与基线字节一致 | `project_view.rs`、`project_open.rs`、`daemon.rs` 单测与 daemon 集成测试 |
 | CERT-01 | 已实现证书指纹/CN/SAN、信任检测与 Linux/macOS/Windows 安装根 CA；`cert-inspect` 等价的证书解析由 `tls.rs` 提供 | `tls.rs`、`gateway.rs`；`crates/rpx/tests/gateway.rs` |
 | TLS-01 | 已实现 CA 复用/互斥、leaf SAN/SNI、`--certs-dir`、https listener、`--install-trust` | `tls.rs`、`gateway.rs`、`daemon.rs` |
 | GATE-01 | 已实现 fragments、默认目录、gateway CLI、ACME webroot/按需签发、TLS/SNI | `gateway.rs`、`acme.rs`；gateway 集成测试 |
