@@ -2614,16 +2614,15 @@ pub(crate) async fn terminate_child(child: &mut Child) {
     }
     let pid = child.id();
     #[cfg(unix)]
-    if let Some(pid) = pid {
-        // `--` is required so BSD/macOS `kill` parses the negative PID as a
-        // process group instead of an option; GNU kill accepts it too.
-        let _ = std::process::Command::new("kill")
-            .arg("-TERM")
-            .arg("--")
-            .arg(format!("-{pid}"))
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+    if let Some(pid) = pid
+        && let Ok(pid) = i32::try_from(pid)
+    {
+        // Spawned services are process-group leaders (`process_group(0)`), so
+        // signal the whole group directly instead of shelling out to `kill`.
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGTERM,
+        );
     }
     #[cfg(windows)]
     if let Some(pid) = pid {
@@ -2638,18 +2637,16 @@ pub(crate) async fn terminate_child(child: &mut Child) {
         return;
     }
     #[cfg(unix)]
-    if let Some(pid) = pid {
-        let _ = std::process::Command::new("kill")
-            .arg("-KILL")
-            .arg("--")
-            .arg(format!("-{pid}"))
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+    if let Some(pid) = pid
+        && let Ok(pid) = i32::try_from(pid)
+    {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
     }
-    // Never wait unboundedly: if the group kill failed (an unusual platform
-    // `kill` implementation), shutdown would otherwise hang forever and skip
-    // ephemeral-record cleanup.
+    // Never wait unboundedly: if group signaling failed, shutdown would
+    // otherwise hang forever and skip ephemeral-record cleanup.
     let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
 }
 
@@ -3887,5 +3884,45 @@ threading.Event().wait()
         let dir = TempDir::new().expect("tempdir");
         let runtime = runtime(&dir);
         assert!(runtime.auto_start_gate().await.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminate_child_kills_process_group_grandchildren() {
+        use std::os::unix::process::CommandExt as _;
+
+        let dir = TempDir::new().expect("tempdir");
+        let pid_path = dir.path().join("grandchild.pid");
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("sleep 30 & echo $! > \"$1\"; wait")
+            .arg("sh")
+            .arg(&pid_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        command.as_std_mut().process_group(0);
+        let mut child = command.spawn().expect("spawn");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let grandchild = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_path)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "grandchild pid file not written");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert!(crate::registry_store::is_pid_alive(grandchild));
+
+        terminate_child(&mut child).await;
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while crate::registry_store::is_pid_alive(grandchild) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!crate::registry_store::is_pid_alive(grandchild), "grandchild survived group kill");
     }
 }
