@@ -170,7 +170,7 @@ verification: 对应测试或 gate 规则
 | DAEMON-02 | 已实现共享/专用 listener、SNI 动态签发、CA、Host/Origin 守卫、ACME webroot/按需 ACME、`--local-ca-*`/`--install-trust`/`--max-tls-contexts` 与生产证书匹配 | `crates/rpx/src/gateway.rs`、`acme.rs`、`daemon.rs`；`crates/rpx/tests/gateway.rs`；`parity` PROXY/GATE 用例 |
 | RUNTIME-02 | 已实现按 `routes` 分配/共享端口、`portEnv` 注入、`RPX_SITE_HOST`/`RPX_SITE_URL`、`selfRegisters`、多路由 `pathRewrites`；不再注入自造 `RPX_PORT` | `runtime.rs::spawn_service_core`；`parity` `runtime-route-env`、LOAD-BALANCE 用例 |
 | RUNTIME-03 | 已实现 Linux 全线程 children、tcp/tcp6、fd inode、HTTP 探活；额外排除 daemon 自身被继承的非 CLOEXEC socket（Bun 侧默认 CLOEXEC，避免误报，属于运行时护栏） | `port_discovery.rs`；fixture + 真实子进程测试 |
-| RUNTIME-04 | 已实现 macOS `ps`/`lsof`、非零退出但 stdout 非空容错、继承端口排除；macOS CI 与 Linux 共用 `test` job | `port_discovery.rs`；`.github/workflows/ci.yml` |
+| RUNTIME-04 | 已实现 macOS `ps`/`lsof`、非零退出但 stdout 非空容错、继承端口排除；2026-12-25 在 MacBook Pro（macOS 26.7.1 / rustc 1.100.1）本地跑通 `cargo test --workspace --all-features` 与 `clippy -D warnings` | `port_discovery.rs`；macOS 本地测试记录（rpx-cli 190 单测 + 51 集成测试全部通过） |
 | RUNTIME-05 | 已改为整个 connect/write/read 共用一个 500ms 预算，与基线 `fetch` + abort 超时一致；4xx/5xx 仍算 HTTP | `probe_http` 及单测 |
 | RUNTIME-10 | 已纳入仓库内真实 Vite fixture；`just vite-e2e` 跑 dev/HMR/stop/restart/build/preview，CI `vite-e2e` job 必跑 | `tests/fixtures/vite-project`、`crates/rpx/tests/vite_compat.rs`、`justfile`、CI |
 | DASH-04 | 已实现 `apiStartupFailure` 502 JSON，含 `service_startup_failed`、message、dashboardUrl；WebSocket upgrade 不走该分支 | `proxy.rs::api_startup_failure`；`parity` `api-startup-failure-json` |
@@ -184,6 +184,8 @@ verification: 对应测试或 gate 规则
 | CLI-01 | 新增空 registry 下 `start/stop/restart/logs` 的 V8 TypeError 差分用例，以及 management `--listen-port` 的取值校验顺序；CLI 错误信封/退出码继续由 `cli-*` 用例覆盖 | `tests/parity/cases/cli.toml::cli-manage-empty-registry`、`cli-manage-listen-port-validation` |
 
 真实 Vite 回归说明：fixture 在 `tests/fixtures/vite-project`，首次运行自动 `npm ci`；本地用 `just vite-e2e`，CI 由独立 `vite-e2e` job 执行，不再依赖仓库外的 `RPX_VITE_PROJECT`。
+
+macOS 实测：2026-12-25 在 MacBook Pro（macOS 26.7.1 / rustc 1.100.1）跑通 `cargo test --workspace --all-features` 和 `cargo clippy --workspace --all-targets --all-features -- -D warnings`；过程中修复了 BSD `kill` 进程组语法、`/proc` 代码编译隔离、`/private/var` realpath 断言和 DNS 锁跨 await 告警。
 
 ### 3.1 CLI 与配置
 
