@@ -927,7 +927,8 @@ pub struct PersistentServiceRecord {
     /// Static change-origin option.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_origin: Option<bool>,
-    /// Image transform option.
+    /// Legacy image transform option. Retained only so old registry records
+    /// round-trip unchanged; the Rust implementation does not act on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imgx: Option<Value>,
     /// Redirect target or route config.

@@ -287,20 +287,7 @@ async fn handle_request(
 
     if record.r#static.is_some() {
         let _connection = ctx.runtime.track_connection(&record.uid).await;
-        let response = serve_static(&request, &record).await?;
-        return Ok(maybe_imgx(
-            request.method().clone(),
-            request.uri().path().to_owned(),
-            request.uri().query().map(|query| format!("?{query}")).unwrap_or_default(),
-            request
-                .headers()
-                .get(http::header::ACCEPT)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned),
-            record.clone(),
-            response,
-        )
-        .await);
+        return serve_static(&request, &record).await;
     }
 
     // On-demand web services boot asynchronously so the first navigation gets
@@ -656,8 +643,6 @@ async fn proxy_http(
     let (parts, incoming_body) = request.into_parts();
     let request_method = parts.method.clone();
     let request_headers = parts.headers.clone();
-    let request_path = parts.uri.path().to_owned();
-    let request_search = parts.uri.query().map(|query| format!("?{query}")).unwrap_or_default();
     let absolute_uri = format!("{scheme}://{host}:{port}{path_and_query}");
     let mut builder = Request::builder().method(parts.method.clone()).uri(&absolute_uri);
     {
@@ -732,18 +717,6 @@ async fn proxy_http(
     let response = response_builder
         .body(body)
         .unwrap_or_else(|_| text_response(StatusCode::BAD_GATEWAY, "Bad Gateway".to_owned()));
-    let response = maybe_imgx_inner(
-        request_method.clone(),
-        request_path,
-        request_search,
-        request_headers
-            .get(http::header::ACCEPT)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned),
-        record.clone(),
-        response,
-    )
-    .await;
     // Compress eligible text responses at the proxy boundary (TS
     // `compressResponseForClient`); exemptions live in the helper.
     let response = compress_response(&request_method, &request_headers, response).await?;
@@ -758,7 +731,6 @@ async fn proxy_http(
         crate::http_util::streamed_response_body(response)
     } else if record.kind == rpx_core::registry::RecordKind::Static
         && !response.headers().contains_key(http::header::CONTENT_ENCODING)
-        && !response.headers().contains_key("x-rpx-imgx")
     {
         crate::http_util::pass_through_response_body(response)
     } else {
@@ -1495,126 +1467,6 @@ async fn dashboard_response(
         daemon_version: Some(daemon_version),
     });
     html_response(StatusCode::OK, page)
-}
-
-/// `imgx`: rewrite an image response when the route opts in. Returns the
-/// original response untouched whenever the baseline would pass through.
-async fn maybe_imgx(
-    method: http::Method,
-    pathname: String,
-    search: String,
-    accept: Option<String>,
-    record: PersistentServiceRecord,
-    response: Response<RespBody>,
-) -> Response<RespBody> {
-    maybe_imgx_inner(method, pathname, search, accept, record, response).await
-}
-
-async fn maybe_imgx_inner(
-    method: http::Method,
-    pathname: String,
-    search: String,
-    accept: Option<String>,
-    record: PersistentServiceRecord,
-    response: Response<RespBody>,
-) -> Response<RespBody> {
-    if method != http::Method::GET || response.status() != StatusCode::OK {
-        return response;
-    }
-    let Some(options) = crate::imgx::resolve(&record.uid, record.imgx.as_ref()) else {
-        return response;
-    };
-    let limit = options.max_input_bytes();
-    if response.headers().contains_key(http::header::CONTENT_RANGE) {
-        return response;
-    }
-    if response
-        .headers()
-        .get(http::header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<usize>().ok())
-        .is_some_and(|length| length > limit)
-    {
-        return response;
-    }
-    let content_type = response
-        .headers()
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
-    let content_encoding = response
-        .headers()
-        .get(http::header::CONTENT_ENCODING)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
-    let (parts, mut body) = response.into_parts();
-    let mut buffer = Vec::new();
-    let mut overflow = false;
-    while let Some(frame) = body.frame().await {
-        let Ok(frame) = frame else {
-            return text_response(StatusCode::BAD_GATEWAY, "rpx: image body error\n".to_owned());
-        };
-        let Ok(data) = frame.into_data() else { continue };
-        if buffer.len() + data.len() > limit {
-            // The baseline replays the consumed prefix in front of the rest of
-            // the stream; buffering the remainder keeps the same bytes and
-            // headers without a streaming body wrapper.
-            overflow = true;
-        }
-        buffer.extend_from_slice(&data);
-    }
-    let source = Bytes::from(buffer);
-    if overflow {
-        return Response::from_parts(parts, full_body(source));
-    }
-    let Some(transformed) = crate::imgx::transform(
-        &pathname,
-        &search,
-        accept.as_deref(),
-        content_type.as_deref(),
-        content_encoding.as_deref(),
-        &source,
-        &options,
-    ) else {
-        return Response::from_parts(parts, full_body(source));
-    };
-    let mut builder = Response::builder().status(StatusCode::OK);
-    if let Some(headers) = builder.headers_mut() {
-        for (name, value) in &parts.headers {
-            if matches!(
-                name.as_str(),
-                "content-encoding"
-                    | "transfer-encoding"
-                    | "etag"
-                    | "last-modified"
-                    | "content-length"
-                    | "content-range"
-            ) {
-                continue;
-            }
-            headers.append(name.clone(), value.clone());
-        }
-        headers
-            .insert(http::header::CONTENT_TYPE, HeaderValue::from_static(transformed.content_type));
-        headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from(transformed.bytes.len()));
-        headers.insert(
-            "x-rpx-imgx",
-            HeaderValue::from_static(if transformed.hit { "hit" } else { "miss" }),
-        );
-        if transformed.vary_accept {
-            let existing = headers
-                .get(http::header::VARY)
-                .and_then(|value| value.to_str().ok())
-                .filter(|value| !value.is_empty())
-                .map_or_else(|| "accept".to_owned(), |value| format!("{value}, accept"));
-            if let Ok(value) = HeaderValue::from_str(&existing) {
-                headers.insert(http::header::VARY, value);
-            }
-        }
-    }
-    builder.body(full_body(transformed.bytes)).unwrap_or_else(|_| {
-        text_response(StatusCode::BAD_GATEWAY, "invalid image response\n".to_owned())
-    })
 }
 
 #[cfg(test)]

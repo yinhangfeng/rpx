@@ -1,7 +1,7 @@
 # Rust 版 rpx 与 TS 基线系统性对齐方案
 
 > 状态：Phase 0/1 已落地（`tests/parity/` + `just parity-*`）；当前 46 条差分用例
-> 46 条全部通过；`tests/parity/divergences.json` 保留 2 条记录：imgx 编码器字节与 Rust 版 `rpx skill` 文档文本；`ts-test-map.toml` 125 个基线测试文件已全部映射（117 ported / 8 not-applicable）。
+> 46 条全部通过；`tests/parity/divergences.json` 保留 1 条记录：Rust 版 `rpx skill` 文档文本；`imgx` 图像变换已按用户要求移除，不再作为对齐项；`ts-test-map.toml` 已将 `imgx.test.ts` 标为 not-applicable。
 > 基线：`/home/yinhf/work/rpx-main-baseline/packages/rpx`（`@vuact/rpx@0.13.0`）
 > Rust 仓库：`/home/yinhf/work/rpx`，分支 `rust`；当前以 `git log -1` 为准
 > 原则：先建立可重复的 TS 差分基线，再修行为；本文不修改生产代码，不 commit/push/publish
@@ -37,7 +37,7 @@
    - 没有 Playwright/浏览器测试，也没有 `DOM + computed style + 截图` 对照。
 
 4. **文档把裁剪写成“已知差异”，但没有阻断门禁。**
-   - `docs/compatibility.md` 明确列出 `projectViews`/`projectOpen`、`imgx`、`scan`、请求/响应头增删改、站点活动流、`cert-inspect`/系统信任自动修复等“未实现”。
+   - `docs/compatibility.md` 明确列出 `projectViews`/`projectOpen`、`scan`、请求/响应头增删改、站点活动流、`cert-inspect`/系统信任自动修复等“未实现”。
    - 但上一轮交付时仍以“核心对齐完成”收尾，`just check` 全部通过，说明**没有任何门禁把“未实现项”与“可发布/可宣称完成”关联起来**。
    - 更严重的是，兼容文档中的部分条目本身没有以 TS 基线核实：TS 基线中并不存在独立的 `rpx scan` 命令或通用“任意请求/响应头增删改”配置（详见矩阵）；`header-modification.test.ts` 测的是一个复制出来的 `normalizeHeaders` 辅助函数，不是生产调用链。文档、旧评审结论、任务描述之间互相引用，形成了“幽灵差异”。
 
@@ -112,7 +112,7 @@
 - **Proxy / Gateway**：Host 匹配、path 选择与 `pathRewrites`/`stripPrefix`/`cleanUrls`、静态文件规则/404/301、请求转发头（`host`、`x-forwarded-for`、`x-real-ip`、`x-forwarded-proto`、`x-forwarded-host`、`origin`/`changeOrigin`、hop-by-hop 剥离）、响应头/状态码/流式行为、gzip 触发条件与头处理、WebSocket/SSE/长连接、上传大小限制、超时、上游池/负载均衡健康语义、ACME challenge、短链/重定向。
 - **TLS/CA/hosts/trust**：Root CA 文件路径与复用、leaf 签发 SAN/CN/有效期/缓存、`--certs-dir` 覆盖、SNI 选择、证书指纹/信任判定、`--install-trust`/自动修复的 Linux 核心路径与失败输出、`/etc/hosts` 标记/清理/原子性、macOS resolver 与 dns-state（平台相关）。
 - **Dashboard / 站点面板 / trust 页面**：HTTP 路由、method/status、`cache-control: no-store`、JSON DTO 全字段（含 `listeners`/`sharedPorts`/`sites`/`activity`/`capabilities`/`registration`/关系/错误）、**HTML 响应体逐字节等同**（模板逐字移植，只规范化真正动态的值）、交互语义（同操作同请求 + 同 DOM 状态迁移）、安全转义、Host/Origin 守卫、日志 SSE、依赖编辑、动作接口。
-- **高级功能**：`projectViews`/`projectOpen` 元数据与 `/config`、`/open` 行为；`imgx` 参数解析/变换/缓存/头/静态；`cert-inspect`；站点 activity 统计与日志 SSE；API 服务 `apiStartupFailure` JSON。
+- **高级功能**：`projectViews`/`projectOpen` 元数据与 `/config`、`/open` 行为；`cert-inspect`；站点 activity 统计与日志 SSE；API 服务 `apiStartupFailure` JSON。
 - **错误契约**：所有失败路径必须给出与 TS 相同类别、相同状态码/退出码、相同机器可读 code/JSON 结构；不在失败时返回无关的 HTML 占位页或静默降级。
 
 ### 2.3 允许的显式差异与记录方式
@@ -217,17 +217,18 @@ verification: 对应测试或 gate 规则
 | DASH-05 | 站点 boot 模式面板、starting/failed/paused 占位页、`returnTo`、自动刷新 `Retry-After`、日志尾、超时/失败重试 | `src/site-splash.ts`、`dashboard-page.ts`、`daemon.ts:892-945`；`test/site-splash.test.ts`、`test/dashboard-page.test.ts` | Rust 已有 panels/占位页；HTML/CSS 已改为逐字模板，由字节比对覆盖 | P0 | 真实 on-demand 慢启动/失败/限流场景：响应体字节比对（`just parity-pages` 的 splash/boot-panel 场景）+ 自动重试网络流程的交互语义断言 |
 | DASH-06 | 认证/Origin/Host 守卫、management listener 发布 `dashboard.json`、`trust` 页面说明、CA 下载头 | `src/dashboard-server.ts:263-285`、`daemon.ts:1380-1420,2100-2150`；`test/dashboard-single-proxy.test.ts`、`test/dashboard-daemon.test.ts`、`test/origin-guard.test.ts` | Rust 已有 Host/Origin 校验与 CA no-store；多 listener host 白名单/允许转发头/单代理模式需差分 | P1 | Host/Origin 矩阵、403 体/头、`dashboard.json` 字段、`/trust` HTML 转义、`/ca.crt` 头 |
 
-### 3.6 Project Views / Activity / imgx / cert / 高级能力
+### 3.6 Project Views / Activity / cert / 高级能力
 
 | ID | 对齐项 | TS 证据 | 当前 Rust 状态 | 优先级 | 验收方式 |
 | --- | --- | --- | --- | --- | --- |
 | PROJECT-01 | `projectViews`（schemaVersion 2，`/config`）与 `projectOpen`（schemaVersion 1，`/open`）元数据、项目页 HTML/CSS/JS 与 API、项目范围校验、按 ref 启动/停止/导航、open 重定向/注册副作用 | `src/project-view-*.ts`（`project-view-types.ts:1-101`、`model.ts:240+`、`server.ts:22-122`、`client.ts`、`exec.ts:126+`、`page.ts:53-113`、`scope.ts`）、`project-open-server.ts:18-122`；`test/project-open-server.test.ts`、`test/project-view-*.test.ts`、`test/fork-project-*.test.ts` | 兼容文档明确“未实现”；`state.rs` 有 `project_views` 占位字段，`dashboard.json` 写 `None`；无 `/config`、`/open` 路由/模型/executor | P1 | project fixture E2E：元数据发布、`/config` DOM/交互、ref 解析与项目范围安全、start/stop、`/open` 302 Location/方法/查询参数/防开放重定向；与 TS 差分 |
 | ACT-01 | 站点 activity：`SiteActivity` 幂等计数（`activeHttp`/`activeWebSockets`/`lastAccess`）、HTTP/SSE/WS 接入、状态 DTO 与 dashboard 展示；日志 SSE（`/log`） | `src/site-activity.ts:1-35`、`site-supervisor.ts:548-560`、`proxy-handler.ts:623-770`、`dashboard-server.ts:144-215`、`dashboard-status.ts:84-388`；`test/dashboard-status.test.ts`、`test/dashboard-server.test.ts`、`test/proxy-handler.test.ts`、`test/websocket-proxy.test.ts` | Rust DTO 有 `activity` 字段但当前主要由占位 0/连接计数组成，未区分 HTTP/WS 且未完全接入 SSE/WS 生命周期；`/log` SSE 已实现但未差分；**TS 基线没有独立“activity SSE”端点**，若确有需求需另立 RFC 以避免自定义路由 | P1 | 并发 HTTP/SSE/WS 活动计数与关闭幂等测试、`lastAccess` 语义；DTO/DOM 差分；`/log` SSE 帧；不新增 TS 不存在的 `/activity` 路由除非用户批准 |
-| IMGX-01 | `imgx` 参数解析/归一化、尺寸/裁剪/格式/质量/dpr、Accept 协商、缓存与 `x-rpx-imgx` 头、静态/代理响应接入、编码/大小/失败回退 | `src/imgx.ts:150,170,262,374,574-702`；`test/imgx.test.ts`、`test/fork-small-files-edge.test.ts` | 兼容文档明确“未实现”；Rust registry 有 `imgx: Option<Value>` 字段但无 transform 管线 | P1 | 图像 fixture（多种编码/大图/损坏图/非图片）、参数矩阵、缓存命中/未命中、静态与代理两种路径；输出尺寸/格式/headers 与 TS 差分（图像编码可用像素/属性容差） |
 | CERT-01 | `cert-inspect`：证书 SHA-256/CN/SAN DNS/IP、规范化 IP、验证链、macOS keychain/security listing 解析；系统信任自动修复（Linux 核心路径、macOS 路径） | `src/cert-inspect.ts:8-123`、`macos-trust.ts:15-175`、`cert-inspect.test.ts`、`macos-trust` 相关测试（当前套件未见独立文件需在移植清单核对） | 兼容文档声明缺失；Rust 有 TLS/CA 但无 `cert-inspect` 模块、无 `--install-trust`/`regenerateUntrustedCerts` 自动修复 | P1 | Linux：临时 trust store 或注入命令 seam 的信任安装/修复、证书解析、SAN/IP 规范；非 Linux/无 tool 时明确错误；macOS：seam 单测 + macOS CI 可选真实运行 |
 | SCAN-01 | `scan` 能力核实 | 基线全仓检索：无独立 `rpx scan` 命令/模块；仅 `port-manager` bounded scan、`project-view-page` CSS scan、onDemand roots 扫描 | Rust 无独立 scan 命令 | P2（待定义） | 先与用户确认该词所指（目录发现 scan？inspect？外部工具？）；若指现有发现能力，纳入 CONFIG-02；不得凭任务描述创造命令 |
 | HEADER-01 | 通用请求/响应头“增删改”配置 | 基线未发现用户可配置的任意 header add/remove/set 功能；只有 `changeOrigin` 与固定转发头（见 PROXY-02）；`test/header-modification.test.ts` 是复制 helper 的假测试 | 兼容文档曾列“请求/响应头增删改未实现”，与基线不符 | P2（先澄清） | 以 PROXY-02 为真实契约；若用户确实需要新功能，要求在 TS 基线同步定义/实现或登记为新增需求，不作为 parity 缺口 |
 | EXTRA-01 | 集群 workers（`--workers`/`RPX_WORKERS*`）、`--no-on-demand`、本地 CA LAN 模式（`--local-ca-*`/fragment `localCa`）、`--max-tls-contexts`、完整 `--scope-root`、LB 主被动健康检查 | `src/start.ts`、`cluster` 相关测试 `cluster.test.ts`、`start-single-proxy-production-certs.test.ts`、`daemon.ts`、`site-supervisor.ts`、`docs/features/load-balancing.md` | 兼容文档承认多数未实现；Rust 仅部分参数校验/基础轮询 | P1/P2（分项评估） | 每项必须在矩阵确认 TS 契约；不能全部塞进“已知裁剪”；P1 影响 alpha 发布前完成或登记批准 waiver；P2 可延后但 CLI 必须显式拒绝 |
+
+原 `IMGX-01` 图像变换能力已按用户要求移除，不再列入对齐矩阵；旧 registry 记录中的 `imgx` 字段仅用于磁盘 round-trip 兼容，Rust 不读取也不执行。
 
 ### 3.7 平台差异
 
@@ -270,7 +271,6 @@ tests/parity/
     tls/                      # CA/host cert/SNI 夹具
     dashboard/                # 状态 fixtures + 慢/失败/暂停服务
     project/                  # project-view / project-open fixture
-    imgx/                     # 图片 fixture
   golden/ts-0.13.0/           # TS 生成的标准化输出
   harness/
     normalize.ts / normalize.rs
@@ -316,7 +316,7 @@ tests/parity/
 4. **Runtime/端口差分**：discovery 条件、多端口、线程 children、探活 500ms、超时/错误文案、多路由端口/env、`selfRegisters`、固定 `upstreamPort` 异步 boot、依赖 env、idle/reap/auto-start。
 5. **Proxy/gateway/TLS 差分**：路由矩阵、头转发/changeOrigin、静态/cleanUrls/pathRewrites、gzip/SSE/WS/上传/超时、ACME/证书/SNI。
 6. **Dashboard/API 差分**：global/site `/status.json`、`/resources.json`、`/log` SSE、`/deps`、action、`/trust`/`/ca.crt`、API `apiStartupFailure`、页面响应体字节比对（`just parity-pages`）、交互语义（`just parity-browser`）。
-7. **Project/imgx/cert 差分**：projectViews/Open、activity 计数、imgx 图像属性/headers/缓存、cert-inspect/trust 安装。
+7. **Project/cert 差分**：projectViews/Open、activity 计数、cert-inspect/trust 安装。
 8. **平台差分/CI**：Linux `/proc` 真实场景；macOS `ps`/`lsof` 真实场景；unsupported 平台错误；平台 divergence 对照。
 
 ### 4.4 TS 测试逐文件映射
@@ -340,7 +340,7 @@ tests/parity/
 | Proxy / Gateway / 静态 | `proxy-handler.test.ts`、`proxy-handler-lb.test.ts`、`proxy-pool.test.ts`、`proxy-pool-edge.test.ts`、`proxy-no-route.test.ts`、`start-lb-passthrough.test.ts`、`change-origin.test.ts`、`header-modification.test.ts`（helper-only）、`gateway.test.ts`、`host-routes.test.ts`、`host-match.test.ts`、`hosts.test.ts`、`static-files.test.ts`、`redirect.test.ts`、`cleanup.test.ts`、`auth.test.ts`、`origin-guard.test.ts`、`websocket-proxy.test.ts`、`upload-limit.test.ts`、`acme-challenge.test.ts`、`load-balancer.test.ts` | `tests/gateway.rs` + proxy differential + `crates/rpx/src/gateway.rs` 单测 | 缺口径/头/gzip/WS/SSE/上传/ACME/负载均衡差分；头测试需澄清非任意 header API |
 | Dashboard / UI / API | `dashboard-page.test.ts`、`dashboard-server.test.ts`、`dashboard-status.test.ts`、`dashboard-config.test.ts`、`fork-dashboard-server-edge.test.ts`、`fork-dashboard-status-edge.test.ts`、`dashboard-single-proxy.test.ts`、`dashboard-daemon.test.ts` | `tests/dashboard_ui.rs` + `tests/parity/pages`（字节比对）+ Playwright（交互语义）+ API golden | 已覆盖页面模板字节等同、主要交互与 API startupFailure 断言；Chromium 全绿，WebKit 因本机未安装未跑 |
 | Project views / open | `project-view-client.test.ts`、`project-view-config.test.ts`、`project-view-exec.test.ts`、`project-view-model.test.ts`、`project-view-page.test.ts`、`project-view-scope.test.ts`、`project-view-server.test.ts`、`project-open-server.test.ts`、`fork-project-*.test.ts`、`fork-open-server-edge.test.ts` | 新 `tests/project_view.rs` + project differential | 整块未实现 |
-| Images / cert / trust | `imgx.test.ts`、`cert-inspect.test.ts`、`fork-small-files-edge.test.ts`（imgx 相关）、`macos-trust` 相关（按实际文件核对） | 新 `tests/imgx.rs`、`tests/cert_trust.rs` + image/cert fixture | 整块未实现/仅 TLS 基础 |
+| Cert / trust | `cert-inspect.test.ts`、`fork-small-files-edge.test.ts`、`macos-trust` 相关（按实际文件核对） | 新 `tests/cert_trust.rs` + cert fixture | 仅 TLS 基础，cert-inspect/trust 安装未实现 |
 | 其余边界/发布 | `package-release.test.ts`、`upload-limit.test.ts`、`fork-misc-edge.test.ts`、`fork-files-edge.test.ts`、`fork-deps-edge.test.ts`、`fork-utils-edge.test.ts`、`test/integration.test.ts`、`rpx.test.ts`、`types.test.ts` | 对应差分/发布门禁 | 需在 manifest 中逐一落位，不能以“边缘/杂项”豁免 |
 
 ### 4.5 真实项目与协议 E2E
@@ -393,7 +393,7 @@ just parity-lock-check      # baseline.lock 与基线目录哈希一致
 just parity-ts-map-check    # 125 个 TS 测试文件 100% 映射，P0/P1 无 todo
 just parity-cli             # CLI + config + registry + control 差分/golden
 just parity-runtime         # runtime/端口/多路由/生命周期差分，Linux
-just parity-http            # proxy/gateway/TLS/SSE/WS/imgx/cert HTTP 差分
+just parity-http            # proxy/gateway/TLS/SSE/WS/cert HTTP 差分
 just parity-dashboard       # DTO/API/HTML 契约 + SSE
 just parity-e2e             # 仓库内 Vite/多路由/SSE/WS/上传/TLS E2E（必跑，不再 ignored-only）
 just parity-templates       # 模板资产与 TS 基线一致（--check）
@@ -464,13 +464,12 @@ just release-gate           # 聚合以上 + fmt/lint/test/doc/typos/taplo + car
 - 范围：
   - Project views/Open 全套（模型/缓存/取消/安全范围/执行器/页面/HTTP API/元数据）；
   - 站点 activity 计数接入 HTTP/WS/SSE 与 DTO/DOM；核对 `/log` SSE；不擅自增加 TS 不存在的 activity SSE；
-  - `imgx` 变换/缓存/静态+代理接入/测试图片 fixture；
   - `cert-inspect` + Linux 信任安装/自动修复 + macOS trust 路径（平台差异化说明）；
   - gateway ACME webroot、`hosts`/DNS 清理、TLS/SNI/local CA 相关差异按矩阵收敛；
   - CONFIG-02 onDemand 目录发现/preset 如属 P1。
 - 验收：
   - 矩阵 P1 项（排除已批准 divergence）差分通过；
-  - project/activity/imgx/cert 专项 E2E 通过；非 Linux 平台至少 seam 单测 + 文档/错误行为明确；
+  - project/activity/cert 专项 E2E 通过；非 Linux 平台至少 seam 单测 + 文档/错误行为明确；
   - 125 个 TS 测试文件的 `ported/differential` 比例达到 100%（除登记 `helper-only`/`waived`）。
 
 ### Phase 4：跨平台与剩余能力收口（P1/P2，约 8–12 人日）
@@ -571,7 +570,7 @@ PR 模板强制勾选：
 ### 7.2 P1 必须完成后再 beta
 
 - Dashboard/站点面板 API 与浏览器视觉/交互完整通过；
-- projectViews/projectOpen、activity 统计、imgx、cert-inspect/系统信任修复 Linux 核心路径 + 非 Linux 明确行为；
+- projectViews/projectOpen、activity 统计、cert-inspect/系统信任修复 Linux 核心路径 + 非 Linux 明确行为；
 - CONFIG-02/onDemand、gateway ACME、TLS/SNI 细节；
 - macOS discovery/trust CI；
 - TS 测试映射中 P0/P1 文件全部转为 `differential/ported/browser/platform`。
@@ -588,7 +587,7 @@ PR 模板强制勾选：
 - Phase 0：5–8 人日
 - Phase 1：10–15 人日
 - Phase 2：7–10 人日
-- Phase 3：10–15 人日（projectViews、activity、imgx、cert/trust 可拆给并行子包，但需统一 harness 与合并审查）
+- Phase 3：10–15 人日（projectViews、activity、cert/trust 可拆给并行子包，但需统一 harness 与合并审查）
 - Phase 4：8–12 人日
 - Phase 5：3–5 人日
 - 合计约 **43–65 人日**；若先做 Phase 0 + Phase 1（必须）约 **15–23 人日** 可消除当前最高风险（Vite、端口/路由、全局状态、API 失败、固定端口异步启动），再进入 UI 与高级功能。
@@ -608,6 +607,6 @@ PR 模板强制勾选：
 - 端口发现：`packages/rpx/src/socket-discovery.ts:12-161`、`proc-tree.ts:1-33`、`site-supervisor.ts:591-598,684-695,792,845-934,1001-1007,1175-1176`、`site-resolver.ts:258,366-400,461-495`；测试 `socket-discovery.test.ts`、`proc-tree.test.ts`、`site-supervisor.test.ts`。
 - Dashboard/状态/API：`dashboard-status.ts:340-390`、`dashboard-server.ts:48-125,144-215,263-360,477-557`、`dashboard-page.ts`、`daemon.ts:892-945,977-1005,1508-1600,2100-2150`；测试 `dashboard-page.test.ts`、`dashboard-server.test.ts`、`dashboard-status.test.ts`、`site-splash.test.ts`。
 - Proxy/头：`proxy-handler.ts:480-500,529-588,623-778`、`proxy-pool.ts:1294-1330`、`change-origin.test.ts`、`proxy-handler.test.ts`；注意 `header-modification.test.ts` 为复制 helper 弱测试。
-- 项目/高级功能：`project-view-*.ts`、`project-open-server.ts:18-122`、`site-activity.ts:1-35`、`imgx.ts:150-702`、`cert-inspect.ts:8-123`、`macos-trust.ts:15-175`。
+- 项目/高级功能：`project-view-*.ts`、`project-open-server.ts:18-122`、`site-activity.ts:1-35`、`cert-inspect.ts:8-123`、`macos-trust.ts:15-175`。
 - 配置/registry/控制：`config*.ts`、`managed-site.ts:200-360`、`registry.ts:239-1320`、`daemon-control.ts:21-560`、`daemon.ts:635-807`、`bin/cli.ts:809-1440`。
 - 当前 Rust 观测：`crates/rpx/src/{port_discovery,runtime,proxy,daemon,dashboard,dashboard_script,cli,gateway,tls}.rs`、`crates/rpx-core/src/{registry,state,config_resolve}.rs`；当前测试约 272 个 `#[test]`/`#[tokio::test]`，TS 基线 125 个测试文件约 28,306 行。

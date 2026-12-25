@@ -99,7 +99,7 @@ sites:
 | `routes` | 附加路由模板 |
 | `dependsOn` / `dependsOnSelector` | 服务依赖 |
 
-> 旧版 `imgx`、`scan` 与请求头增删改、LAN DNS 发现、启动页/活动流等能力未在 Rust 版实现；这些记录字段会原样保留以保证 round-trip 兼容，但不会生效。
+> 旧版 `imgx`（图像变换）、`scan` 与请求头增删改、LAN DNS 发现、启动页/活动流等能力未在 Rust 版实现，其中 `imgx` 已明确移除；这些记录字段会原样保留以保证 round-trip 兼容，但不会生效。
 
 ## TypeScript 兼容
 

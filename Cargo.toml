@@ -25,18 +25,9 @@ bcrypt = "0.16"
 clap = { version = "4", features = ["derive", "env", "wrap_help"] }
 getrandom = "0.4"
 flate2 = "1"
-brotli = "8"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
-image = { version = "0.25", default-features = false, features = [
-  "jpeg",
-  "png",
-  "gif",
-  "bmp",
-  "webp",
-  "avif",
-] }
 hyper = { version = "1", features = ["server", "client", "http1", "http2"] }
 if-addrs = "0.13"
 htauth = "0.1"

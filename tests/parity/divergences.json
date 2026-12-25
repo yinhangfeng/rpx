@@ -1,15 +1,6 @@
 {
   "divergences": [
     {
-      "id": "DIV-004",
-      "matrix": "IMGX-01",
-      "case": "imgx",
-      "title": "imgx re-encoded image bytes are not bit-identical to ts-images",
-      "reason": "The pipeline contract (parameter grammar, fit math, cache hit/miss, `x-rpx-imgx`, `Vary`, status and content type) matches, but Rust encodes through the `image` crate while the baseline uses `ts-images`, so compressed bytes differ even at identical dimensions. The differential test compares status, contract headers, container format, dimensions, and PNG pixels (tolerance 2) instead of raw bytes; plain pass-through responses are still byte-identical.",
-      "owner": "phase-2",
-      "test": "tests/parity/pages/scenarios.mjs::imgx"
-    },
-    {
       "id": "DIV-005",
       "matrix": "CLI-01",
       "case": "skill",

@@ -21,7 +21,6 @@ mod file_owner;
 mod gateway;
 mod http_conn;
 pub mod http_util;
-mod imgx;
 mod load_balance;
 pub mod net;
 mod port_discovery;

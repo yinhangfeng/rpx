@@ -474,7 +474,7 @@ covered_by = [
 [[test]]
 file = "fork-small-files-edge.test.ts"
 status = "ported"
-matrix = ["IMGX-01"]
+matrix = ["PROXY-01"]
 covered_by = [
   "crates/rpx/src/http_util.rs::tests::host_pattern_exact_and_longest_suffix_wildcard_match",
   "crates/rpx/src/http_util.rs::tests::clean_url_location_keeps_mount_and_query",
@@ -561,12 +561,9 @@ covered_by = [
 
 [[test]]
 file = "imgx.test.ts"
-status = "ported"
-matrix = ["IMGX-01"]
-covered_by = [
-  "crates/rpx/src/imgx.rs::tests",
-  "tests/parity/pages/scenarios.mjs::imgx",
-]
+status = "not-applicable"
+matrix = []
+reason = "The imgx image-transform pipeline is intentionally removed from the Rust implementation; no equivalent production path remains."
 
 [[test]]
 file = "inspect.test.ts"

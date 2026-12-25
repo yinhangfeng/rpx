@@ -8,7 +8,7 @@
 //! *is* the artifact. Nothing here needs a browser, and nothing here looks at
 //! pixels.
 
-import { appendFileSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { dashboardConfig } from '../browser/lib/sandbox.mjs'
@@ -131,45 +131,6 @@ async function fillAutoStartBudget(sandbox) {
   await waitForState(sandbox, 'running', { id: 'busy' })
 }
 
-
-/** Flip `imgx` on a registry entry: the CLI has no flag, config batches do. */
-function enableImgx(sandbox, id) {
-  const dir = join(sandbox.state, 'registry.d')
-  for (const file of readdirSync(dir)) {
-    const path = join(dir, file)
-    const record = JSON.parse(readFileSync(path, 'utf8'))
-    if (record.id === id) {
-      record.imgx = true
-      writeFileSync(path, JSON.stringify(record))
-      return
-    }
-  }
-  throw new Error(`no record with id ${id}`)
-}
-
-/** A tiny upstream that serves one solid PNG and a text file. */
-function imageServer(sandbox) {
-  sandbox.write('project/serve-image.py', [
-    'import base64, gzip, http.server, sys',
-    "PNG = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAYAAAB/qH1jAAAAEklEQVR4nGP4z8DwHxkzoAsAAA8hD/EEN8afAAAAAElFTkSuQmCC')",
-    'class Handler(http.server.BaseHTTPRequestHandler):',
-    '    def do_GET(self):',
-    "        body, ctype = (PNG, 'image/png') if self.path.startswith('/logo.png') else (b'plain', 'text/plain')",
-    "        encoding = None",
-    "        if self.path.startswith('/gz.png'):",
-    "            body, ctype, encoding = gzip.compress(PNG), 'image/png', 'gzip'",
-    '        self.send_response(200)',
-    "        self.send_header('content-type', ctype)",
-    "        if encoding: self.send_header('content-encoding', encoding)",
-    "        self.send_header('content-length', str(len(body)))",
-    '        self.end_headers()',
-    '        self.wfile.write(body)',
-    '    def log_message(self, *args):',
-    '        pass',
-    "http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), Handler).serve_forever()",
-    '',
-  ].join('\n'))
-}
 
 /** Panel URL: the service's own listener, not the shared gateway. */
 const panelURL = sandbox => `http://127.0.0.1:${sandbox.listenPortStart}/__rpx__/`
@@ -662,52 +623,4 @@ export const SCENARIOS = [
     ],
   },
 
-  {
-    name: 'imgx',
-    title: 'imgx transforms on a proxy route',
-    async fixture(sandbox) {
-      writeConfig(sandbox)
-      imageServer(sandbox)
-      sandbox.writeJson('project/package.json', { name: 'imgx', private: true })
-      const upstreamPort = sandbox.listenPortStart + 70
-      const result = await sandbox.cli([
-        'register',
-        '--cwd', sandbox.project,
-        '--id', 'imgx',
-        '--listen-port', String(sandbox.listenPortStart),
-        '--listen-address', '127.0.0.1',
-        '--listen-protocol', 'http',
-        '--upstream-port', String(upstreamPort),
-        '--skip-spawn',
-        '--json',
-        '--',
-        'python3', 'serve-image.py', String(upstreamPort),
-      ])
-      if (result.code !== 0)
-        throw new Error(`register imgx failed: ${result.stderr || result.stdout}`)
-      enableImgx(sandbox, 'imgx')
-    },
-    async prepare(sandbox) {
-      await sandbox.cliOk(['start', 'imgx'])
-      await waitForState(sandbox, 'running', { id: 'imgx' })
-      // Let the daemon's post-start reconcile settle: a route table rebuilt
-      // between the two identical image requests would reset the baseline's
-      // in-memory transform cache and turn the hit into a miss.
-      await new Promise(resolve => setTimeout(resolve, 300))
-    },
-    requests: [
-      { name: 'plain', url: sandbox => serviceURL(sandbox, '/logo.png') },
-      { name: 'w2', image: true, url: sandbox => serviceURL(sandbox, '/logo.png?w=2&fm=png') },
-      { name: 'w2-hit', image: true, url: sandbox => serviceURL(sandbox, '/logo.png?w=2&fm=png') },
-      { name: 'auto-webp', image: true, headers: { accept: 'image/webp,*/*' }, url: sandbox => serviceURL(sandbox, '/logo.png?w=2&auto=format') },
-      { name: 'auto-html', image: true, headers: { accept: 'text/html' }, url: sandbox => serviceURL(sandbox, '/logo.png?w=2&auto=format') },
-      { name: 'fit-only', url: sandbox => serviceURL(sandbox, '/logo.png?fit=crop') },
-      { name: 'fill', image: true, url: sandbox => serviceURL(sandbox, '/logo.png?w=8&h=8&fit=fill&fm=png') },
-      { name: 'jpeg', image: true, url: sandbox => serviceURL(sandbox, '/logo.png?w=2&fm=jpeg') },
-      { name: 'avif', image: true, url: sandbox => serviceURL(sandbox, '/logo.png?w=2&fm=avif') },
-      { name: 'crop', image: true, url: sandbox => serviceURL(sandbox, '/logo.png?w=2&h=1&fit=crop&crop=top,left&fm=png') },
-      { name: 'gzip', image: true, url: sandbox => serviceURL(sandbox, '/gz.png?w=2&fm=png') },
-      { name: 'no-extension', url: sandbox => serviceURL(sandbox, '/plain?w=2') },
-    ],
-  },
-]
+  ]

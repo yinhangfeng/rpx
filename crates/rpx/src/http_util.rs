@@ -1060,12 +1060,11 @@ pub(crate) async fn framed_response_body(response: Response<RespBody>) -> Respon
         .get(http::header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok());
-    // imgx transforms and compression produce one buffered body; the baseline
-    // hands those bytes to `Response`, so the client sees `content-length`
-    // instead of a chunked frame. Plain upstream bodies stay streamed even
-    // when hyper knows their length.
-    let buffered_transform = parts.headers.contains_key("x-rpx-imgx")
-        || parts.headers.contains_key(http::header::CONTENT_ENCODING);
+    // Compression produces one buffered body; the baseline hands those bytes to
+    // `Response`, so the client sees `content-length` instead of a chunked
+    // frame. Plain upstream bodies stay streamed even when hyper knows their
+    // length.
+    let buffered_transform = parts.headers.contains_key(http::header::CONTENT_ENCODING);
     if buffered_transform
         && content_length.is_some_and(|length| length <= MAX_BUFFERED)
         && body.size_hint().exact() == content_length
