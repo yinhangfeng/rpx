@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.14.0-alpha.4
+
+### 对齐
+
+- 迁移 `68062ec feat(supervisor): pick and switch upstream ports` 到 Rust：并发探测子进程树的所有 loopback HTTP listener（1500ms 预算、150ms 重试、2048 字节响应体、最多 20 次重定向），按 `GET /` 分类为 `web`/`json`/`other`；启动等待候选稳定，`web` 选 HTML、`api` 选 JSON、同类取最低端口；ready 后 60 秒内每 3 秒复查并在应用端口晚绑定时热切换。
+- registry 与 runtime 支持 `pinnedUpstreamPort`：dashboard “Upstream ports” 可手动切换或 `auto` 恢复自动选择；pin 只对 persistent managed 单后端生效，启动/ready 用原始 listener 集合验证归属，失效或被其它进程占用时清除；sleeping 服务只持久化选择，不发布死端口。
+- 差分基线升级到 `@vuact/rpx@0.13.1`（commit `976f5a2`，214 文件），新增多端口选择、pin 与静态文件行为用例；当前 50/50 差分用例、23 场景 65 响应页面比对、6 条 Playwright 交互用例全部通过。
+- 静态文件响应补齐 `Last-Modified`/`ETag`/`Accept-Ranges`/`Content-Disposition` 与 HEAD 长度；SPA 回退固定 `no-cache`；`dotfiles` 默认改为 `deny`（`.well-known` 例外），与基线一致。
+
+### 验证
+
+- `cargo nextest run --workspace --all-features`：372 passed（1 leaky）、1 skipped。
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo fmt --check`、`cargo doc`、`typos`、`taplo`、`cargo deny --offline check` 通过。
+- macOS 真机通过 `port_discovery` 测试（`ps`/`lsof` 真实子进程监听）；真实 Vite E2E 与 Playwright 面板交互通过。
+
+[Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.14.0-alpha.3...v0.14.0-alpha.4)
+
 ## v0.14.0-alpha.3
 
 ### 修复

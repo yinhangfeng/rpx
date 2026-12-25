@@ -1406,7 +1406,7 @@ dependencies = [
 
 [[package]]
 name = "rpx-cli"
-version = "0.14.0-alpha.3"
+version = "0.14.0-alpha.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1449,7 +1449,7 @@ dependencies = [
 
 [[package]]
 name = "rpx-core"
-version = "0.14.0-alpha.3"
+version = "0.14.0-alpha.4"
 dependencies = [
  "getrandom 0.4.4",
  "serde",
@@ -1459,7 +1459,7 @@ dependencies = [
 
 [[package]]
 name = "rpx-parity"
-version = "0.14.0-alpha.3"
+version = "0.14.0-alpha.4"
 dependencies = [
  "anyhow",
  "regex",
@@ -1471,7 +1471,7 @@ dependencies = [
 
 [[package]]
 name = "rpx-storage"
-version = "0.14.0-alpha.3"
+version = "0.14.0-alpha.4"
 dependencies = [
  "getrandom 0.4.4",
  "rpx-core",
