@@ -96,6 +96,87 @@ describe('renderDashboardHtml', () => {
     expect(html).toContain('The app port has not answered yet')
   })
 
+  it('gates and renders upstream controls through the real client helpers', async () => {
+    const html = await htmlOf(renderDashboardHtml({ scope: 'site', bootstrap: siteBootstrap, sitePath: '/__rpx__' }))
+    const start = html.indexOf('// #region upstreams')
+    const end = html.indexOf('// #endregion upstreams')
+    expect(start).toBeGreaterThan(-1)
+    expect(end).toBeGreaterThan(start)
+    const esc = (value: unknown) => String(value).replace(/[&<>"']/g, char => (({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    } as Record<string, string>)[char] ?? char))
+    const helpers = new Function('esc', `${html.slice(start, end)}\nreturn { upstreamsEditable, upstreamsRegionHtml, upstreamsSig }`)(esc) as {
+      upstreamsEditable: (s: Record<string, unknown>) => boolean
+      upstreamsRegionHtml: (s: Record<string, unknown>) => string
+      upstreamsSig: (s: Record<string, unknown>) => string
+    }
+    const status = siteBootstrap.status
+    const registration = status.registration
+
+    // Only persistent managed single-backend definitions are editable.
+    expect(helpers.upstreamsEditable(status)).toBe(true)
+    expect(helpers.upstreamsEditable({ ...status, kind: 'static' })).toBe(false)
+    expect(helpers.upstreamsEditable({ ...status, persistence: 'ephemeral' })).toBe(false)
+    expect(helpers.upstreamsEditable({ ...status, registration: { ...registration, upstreamPort: 8000 } })).toBe(false)
+    expect(helpers.upstreamsEditable({ ...status, registration: { ...registration, selfRegisters: true } })).toBe(false)
+    expect(helpers.upstreamsEditable({ ...status, registration: { ...registration, listen: false } })).toBe(false)
+    expect(helpers.upstreamsEditable({ ...status, registration: { ...registration, routes: [] } })).toBe(false)
+    expect(helpers.upstreamsEditable({ ...status, registration: { ...registration, routes: [
+      { path: '/', portEnv: 'PORT' }, { path: '/api', portEnv: 'PORT_API' },
+    ] } })).toBe(false)
+    expect(helpers.upstreamsEditable({ ...status, registration: { ...registration, routes: [{ path: '/', portEnv: 'PORT' }] } })).toBe(true)
+
+    // Unpinned single candidate stays hidden; a lone pinned candidate keeps Auto.
+    expect(helpers.upstreamsRegionHtml({ ...status, upstreams: [
+      { port: 8000, kind: 'web', selected: true, pinned: false },
+    ] })).toBe('')
+    const singlePinned = helpers.upstreamsRegionHtml({ ...status, upstreams: [
+      { port: 5678, kind: 'other', selected: true, pinned: true },
+    ] })
+    expect(singlePinned).toContain('data-boot-hide')
+    expect(singlePinned).toContain('data-upstream="auto"')
+    expect(singlePinned).toContain('your chosen port')
+    expect(singlePinned).not.toContain('Proxy this port')
+    expect(singlePinned).not.toContain('The other ports keep running')
+
+    // Multiple candidates render switch controls and the watching hint only for
+    // an unpinned, non-decisive selected port.
+    const multi = helpers.upstreamsRegionHtml({ ...status, upstreams: [
+      { port: 5678, kind: 'other', selected: true, pinned: false },
+      { port: 8000, kind: 'web', selected: false, pinned: false },
+    ] })
+    expect(multi).toContain('This dev server listens on 2 HTTP ports.')
+    expect(multi).toContain('The app port has not answered yet; rpx will prefer it when it does.')
+    expect(multi).toContain('data-upstream="8000"')
+    expect(multi).not.toContain('data-upstream="auto"')
+    expect(multi).toContain('unclear')
+
+    const pinnedMulti = helpers.upstreamsRegionHtml({ ...status, upstreams: [
+      { port: 5678, kind: 'other', selected: true, pinned: true },
+      { port: 8000, kind: 'web', selected: false, pinned: false },
+    ] })
+    expect(pinnedMulti).toContain('current · pinned')
+    expect(pinnedMulti).toContain('your choice')
+    expect(pinnedMulti).toContain('data-upstream="auto"')
+    expect(pinnedMulti).not.toContain('The app port has not answered yet')
+
+    const unselected = helpers.upstreamsRegionHtml({ ...status, upstreams: [
+      { port: 5678, kind: 'other', selected: false, pinned: false },
+      { port: 8000, kind: 'web', selected: false, pinned: false },
+    ] })
+    expect(unselected).toContain('rpx has not picked a port yet.')
+
+    // The signature must change whenever the panel would need to re-render.
+    expect(helpers.upstreamsSig({ upstreams: [
+      { port: 5678, kind: 'other', selected: true, pinned: false },
+      { port: 8000, kind: 'web', selected: false, pinned: false },
+    ] })).toBe('5678:other:1:0,8000:web:0:0')
+    expect(helpers.upstreamsSig({ upstreams: [
+      { port: 5678, kind: 'other', selected: true, pinned: true },
+      { port: 8000, kind: 'web', selected: false, pinned: false },
+    ] })).toBe('5678:other:1:1,8000:web:0:0')
+  })
+
   it('renders the services table only in global scope', async () => {
     const globalPage = await htmlOf(renderDashboardHtml({
       scope: 'global',

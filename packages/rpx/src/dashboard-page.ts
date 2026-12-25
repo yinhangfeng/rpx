@@ -927,6 +927,7 @@ const APP_SCRIPT = `
       if (focusTarget) focusTarget.focus()
     })
   }
+  // #region upstreams
   function upstreamsSig(s) {
     var list = s.upstreams || []
     return list.map(function (u) {
@@ -990,6 +991,7 @@ const APP_SCRIPT = `
       html += '<div class="upstream-actions"><button data-upstream="auto">Auto-detect again</button><span class="meta">Your choice is remembered across restarts.</span></div>'
     return html + '<div class="result"></div></div>'
   }
+  // #endregion upstreams
   function patchUpstreams(detail, s) {
     var region = detail.querySelector('[data-region="upstreams"]')
     var html = upstreamsRegionHtml(s)

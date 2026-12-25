@@ -75,6 +75,21 @@ describe('discoverChildHttpPorts', () => {
         runCommand: run(ps, lsof), probe: async port => port === 5173,
       })).toEqual([5173])
     })
+
+    it('probes a bodyless response without requiring a body reader', async () => {
+      const empty = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response(null, { status: 204 }) })
+      try {
+        const ps = '10 1\n11 10\n'
+        const found = await discoverChildHttpPortsDetailed(10, {
+          runCommand: run(ps, `p11\nf10\nn127.0.0.1:${empty.port}\n`),
+          probeRetryDelayMs: 0,
+        })
+        expect(found).toEqual([{ port: empty.port!, kind: 'other' }])
+      }
+      finally {
+        empty.stop(true)
+      }
+    })
   })
 })
 

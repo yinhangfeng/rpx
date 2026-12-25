@@ -1451,12 +1451,16 @@ describe('SiteSupervisor upstream selection', () => {
         updates.push({ id: uid, runtime })
         return {} as never
       }) as never,
+      onPersistentRuntimeUpdated: () => { throw new Error('injected runtime sync failure') },
       clearRuntimeAndRoutes: async () => {},
     })
     supervisors.push(sup)
     await sup.startByUid(PERSISTENT_UID)
     await waitFor(() => sup.list()[0]?.state === 'running')
 
+    await expect(sup.pinUpstream('f'.repeat(32), 8000)).rejects.toThrow('unknown service uid')
+    // Clearing when there is no pin is a harmless re-discovery, not an error.
+    await expect(sup.pinUpstream(PERSISTENT_UID, null)).resolves.toBeDefined()
     await sup.pinUpstream(PERSISTENT_UID, 5678)
     expect(proc.signals).toEqual([])
     expect(published.at(-1)?.PORT).toBe(5678)
@@ -1606,12 +1610,17 @@ describe('SiteSupervisor upstream selection', () => {
     await mkdir()
     const proc = fakeProc(4242)
     let listening: number[] = []
+    let failScan = false
     const sup = new SiteSupervisor({
       resolver: resolverFor(registrySite()),
       rpxDir,
       launcher: () => proc.handle,
       discoverUpstreams: twoPorts,
-      discoverListenPorts: async () => listening,
+      discoverListenPorts: async () => {
+        if (failScan)
+          throw new Error('injected ownership scan failure')
+        return listening
+      },
       probePort: async () => true,
       pollIntervalMs: 1,
       upstreamSettleMs: 5,
@@ -1622,11 +1631,20 @@ describe('SiteSupervisor upstream selection', () => {
     supervisors.push(sup)
     await sup.startByUid(PERSISTENT_UID)
     await waitFor(() => sup.list()[0]?.state === 'running')
+    await expect(sup.pinUpstream(PERSISTENT_UID, 0)).rejects.toThrow('invalid upstream port')
     // No listeners visible: fail closed rather than trusting any arbitrary port.
     await expect(sup.pinUpstream(PERSISTENT_UID, 5678)).rejects.toThrow('not owned by this service')
-    listening = [5678, 8000]
-    // 8001 belongs to another process on this machine.
-    await expect(sup.pinUpstream(PERSISTENT_UID, 8001)).rejects.toThrow('not owned by this service')
+    failScan = true
+    await expect(sup.pinUpstream(PERSISTENT_UID, 5678)).rejects.toThrow('cannot verify ownership')
+    failScan = false
+    listening = [5678, 8000, 8001]
+    // 8002 belongs to another process on this machine.
+    await expect(sup.pinUpstream(PERSISTENT_UID, 8002)).rejects.toThrow('not owned by this service')
+    // A port not in the classified list is still accepted when the child owns it.
+    await sup.pinUpstream(PERSISTENT_UID, 8001)
+    expect(sup.upstreamsFor(PERSISTENT_UID).find(item => item.port === 8001)).toMatchObject({
+      kind: 'other', selected: true, pinned: true,
+    })
     // Its own auxiliary port is fine.
     await sup.pinUpstream(PERSISTENT_UID, 5678)
     expect(sup.upstreamsFor(PERSISTENT_UID).find(item => item.selected)?.port).toBe(5678)
@@ -1795,6 +1813,30 @@ describe('SiteSupervisor upstream selection', () => {
     expect(published.at(-1)?.PORT).toBe(9999)
   })
 
+  it('keeps a pinned port that discovery cannot classify', async () => {
+    await mkdir()
+    const proc = fakeProc(4242)
+    const sup = new SiteSupervisor({
+      resolver: resolverFor(registrySite({ pinnedUpstreamPort: 8001 })),
+      rpxDir,
+      launcher: () => proc.handle,
+      discoverUpstreams: async () => [{ port: 8000, kind: 'web' }],
+      discoverListenPorts: async () => [8000, 8001],
+      probePort: async () => true,
+      pollIntervalMs: 1,
+      upstreamSettleMs: 5,
+      publishRuntime: async () => {},
+      clearRuntimeAndRoutes: async () => {},
+    })
+    supervisors.push(sup)
+    await sup.startByUid(PERSISTENT_UID)
+    await waitFor(() => sup.list()[0]?.state === 'running')
+    const list = sup.upstreamsFor(PERSISTENT_UID)
+    expect(list.find(item => item.selected)?.port).toBe(8001)
+    expect(list.find(item => item.port === 8001)).toMatchObject({ kind: 'other', selected: true, pinned: true })
+    expect(list.find(item => item.port === 8000)?.selected).toBe(false)
+  })
+
   it('clears a stale pin without publishing it when rediscovery is empty', async () => {
     await mkdir()
     const proc = fakeProc(4242)
@@ -1941,6 +1983,24 @@ describe('SiteSupervisor upstream selection', () => {
     await Bun.sleep(30)
     expect(sup.list()[0]?.status).toBe('ready')
     expect(proc.signals).toEqual([])
+  })
+
+  it('refuses to pin a self-registering service without a routable backend', async () => {
+    await mkdir()
+    const proc = fakeProc(4242)
+    const sup = new SiteSupervisor({
+      resolver: resolverFor(registrySite({ routes: [], selfRegisters: true })),
+      rpxDir,
+      launcher: () => proc.handle,
+      isHostRoutable: () => true,
+      probePort: async () => true,
+      publishRuntime: async () => {},
+      clearRuntimeAndRoutes: async () => {},
+    })
+    supervisors.push(sup)
+    await sup.startByUid(PERSISTENT_UID)
+    await waitFor(() => sup.list()[0]?.state === 'running')
+    await expect(sup.pinUpstream(PERSISTENT_UID, 8000)).rejects.toThrow('no routable backend')
   })
 
   it('refuses to pin a service whose definition fixes the upstream port', async () => {

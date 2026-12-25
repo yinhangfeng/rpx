@@ -446,6 +446,15 @@ describe('startManagementListener', () => {
     const acted = await fetch(`${base}/api/sites/${uid}/action/start`, { method: 'POST', headers: { 'X-RPX-Action': '1' }, ...tls })
     expect(acted.status).toBe(200)
 
+    const badPin = await fetch(`${base}/api/sites/${uid}/action/pin-upstream?port=nope`, {
+      method: 'POST', headers: { 'X-RPX-Action': '1' }, ...tls,
+    })
+    expect(badPin.status).toBe(400)
+    const pin = await fetch(`${base}/api/sites/${uid}/action/pin-upstream?port=8000`, {
+      method: 'POST', headers: { 'X-RPX-Action': '1' }, ...tls,
+    })
+    expect(pin.status).toBe(200)
+
     expect((await fetch(`${base}/nope`, tls)).status).toBe(404)
 
     handle.stop()

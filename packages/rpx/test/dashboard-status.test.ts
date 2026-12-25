@@ -101,6 +101,9 @@ describe('buildSiteStatus', () => {
     expect(isSiteStatusDto(dto)).toBe(true)
     expect(isSiteStatusDto({ ...dto, upstreams: [{ port: 0, kind: 'web', selected: true, pinned: false }] })).toBe(false)
     expect(isSiteStatusDto({ ...dto, upstreams: [{ port: 8000, kind: 'huh', selected: true, pinned: false }] })).toBe(false)
+    expect(isSiteStatusDto({ ...dto, upstreams: {} })).toBe(false)
+    expect(isSiteStatusDto({ ...dto, upstreams: ['bad'] })).toBe(false)
+    expect(isSiteStatusDto({ ...dto, upstreams: [{ port: 8000, kind: 'web', selected: true, pinned: false, extra: true }] })).toBe(false)
   })
 
   it('maps a running managed service with process fields and clear-text env', () => {

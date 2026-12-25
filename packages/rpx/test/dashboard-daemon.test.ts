@@ -689,6 +689,12 @@ describe('daemon dashboard site prefix', () => {
       await waitForStatus(s => s.state === 'running' && (s.upstreams?.length ?? 0) === 2)
       expect((await status()).upstreams?.find(item => item.selected)?.port).toBe(8000)
 
+      const unowned = await fetch(`${base}__rpx__/action/pin-upstream?port=9999`, {
+        method: 'POST',
+        headers: { host, 'X-RPX-Action': '1' },
+      })
+      expect(unowned.status).toBe(400)
+
       const pinned = await fetch(`${base}__rpx__/action/pin-upstream?port=5678`, {
         method: 'POST',
         headers: { host, 'X-RPX-Action': '1' },
