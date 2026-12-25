@@ -2268,6 +2268,7 @@ fn sample_tree(root: u32) -> Option<HashMap<u32, ProcSample>> {
 /// (children created during the window start at zero), RSS is summed from
 /// `statm`, and a reused root pid invalidates the sample.
 #[allow(clippy::cast_precision_loss)]
+#[cfg_attr(not(target_os = "linux"), allow(clippy::unused_async))]
 pub(crate) async fn process_resource_dto(pid: u32) -> Value {
     #[cfg(target_os = "linux")]
     {

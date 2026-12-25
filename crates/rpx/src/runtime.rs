@@ -818,8 +818,13 @@ impl Runtime {
                 crate::dns::teardown(&self.rpx_dir, self.verbose);
                 return;
             }
-            let mut guard = self.dns_server.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.is_none() {
+            // Never hold the std MutexGuard across an await: clone the Arc out,
+            // then update the domain set (or install a freshly started server)
+            // after the lock has been released.
+            let existing = self.dns_server.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            if let Some(server) = existing {
+                server.set_domains(&domains).await;
+            } else {
                 match crate::dns::DnsServer::start(
                     domains.clone(),
                     crate::dns::default_port(),
@@ -827,16 +832,16 @@ impl Runtime {
                 )
                 .await
                 {
-                    Ok(server) => *guard = Some(Arc::new(server)),
+                    Ok(server) => {
+                        *self.dns_server.lock().unwrap_or_else(PoisonError::into_inner) =
+                            Some(Arc::new(server));
+                    }
                     Err(error) => {
                         self.log(format!("failed to start development DNS: {error}"));
                         return;
                     }
                 }
-            } else if let Some(server) = guard.as_ref() {
-                server.set_domains(&domains).await;
             }
-            drop(guard);
             let basenames = crate::dns::resolver_basenames(&domains);
             let changed = previous
                 .as_ref()
