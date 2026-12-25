@@ -608,6 +608,29 @@ fn request_host(request: &Request<Incoming>) -> String {
     }
 }
 
+/// Render a transport failure the way Bun's `fetch` renders it in the TS
+/// baseline (`Proxy Error: ${fetchErr}` + `new Response(string)` headers).
+fn proxy_fetch_error(error: &(dyn std::error::Error + 'static), host: &str) -> Response<RespBody> {
+    let mut detail = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        detail.push_str(": ");
+        detail.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    let message = if detail.contains("Connection refused") {
+        "ECONNREFUSED: Unable to connect. Is the computer able to access the url?".to_owned()
+    } else if detail.contains("failed to lookup address")
+        || detail.contains("Name or service not known")
+        || detail.to_ascii_lowercase().contains("dns error")
+    {
+        format!("getaddrinfo ENOTFOUND {host}")
+    } else {
+        error.to_string()
+    };
+    text_response(StatusCode::BAD_GATEWAY, format!("Proxy Error: TypeError: {message}"))
+}
+
 /// Forward a plain HTTP request to the selected upstream, streaming both bodies.
 #[allow(clippy::too_many_lines)]
 async fn proxy_http(
@@ -619,6 +642,7 @@ async fn proxy_http(
     _is_https: bool,
 ) -> Result<Response<RespBody>> {
     let upstream = choose_upstream(record, default_port, request.uri().path(), &ctx.runtime);
+    let path_rewrite = upstream.path_rewrite;
     let mut pool_guard = upstream.guard();
     let target_path = rewritten_path(record, &upstream, request.uri().path());
     let query = request.uri().query().map(|query| format!("?{query}")).unwrap_or_default();
@@ -679,16 +703,19 @@ async fn proxy_http(
         Some(duration) => {
             match tokio::time::timeout(duration, ctx.client.request(outbound)).await {
                 Ok(Ok(response)) => response,
-                Ok(Err(error)) => return Err(error).context("upstream request"),
+                Ok(Err(error)) => return Ok(proxy_fetch_error(&error, &host)),
                 Err(_) => {
-                    return Ok(text_response(
+                    return Ok(crate::http_util::bare_text_response(
                         StatusCode::GATEWAY_TIMEOUT,
-                        "Gateway Timeout".to_owned(),
+                        "Gateway Timeout",
                     ));
                 }
             }
         }
-        None => ctx.client.request(outbound).await.context("upstream request")?,
+        None => match ctx.client.request(outbound).await {
+            Ok(response) => response,
+            Err(error) => return Ok(proxy_fetch_error(&error, &host)),
+        },
     };
 
     pool_guard.success();
@@ -724,11 +751,36 @@ async fn proxy_http(
         || response.status() == StatusCode::NO_CONTENT
         || response.status() == StatusCode::NOT_MODIFIED
     {
-        response
+        crate::http_util::bodyless_response(response)
+    } else if path_rewrite {
+        // Path-rewrite routes go through the baseline's `fetch` wrapper, which
+        // always drops the declared length and frames the body as chunked.
+        crate::http_util::streamed_response_body(response)
+    } else if record.kind == rpx_core::registry::RecordKind::Static
+        && !response.headers().contains_key(http::header::CONTENT_ENCODING)
+        && !response.headers().contains_key("x-rpx-imgx")
+    {
+        crate::http_util::pass_through_response_body(response)
     } else {
         crate::http_util::framed_response_body(response).await
     };
     Ok(crate::upstream_admission::hold_slot(response, slot))
+}
+
+#[allow(clippy::too_many_lines)]
+/// Maximum bytes buffered between the client WS upgrade and the upstream open.
+///
+/// Mirrors the baseline's `RPX_MAX_WS_PENDING_BYTES`: an invalid/non-positive
+/// value falls back to 8 MiB, matching `Math.max(0, Number(env)) || 8 MiB`.
+fn ws_pending_limit() -> usize {
+    parse_ws_pending_limit(std::env::var("RPX_MAX_WS_PENDING_BYTES").ok().as_deref())
+}
+
+fn parse_ws_pending_limit(raw: Option<&str>) -> usize {
+    const DEFAULT: usize = 8 * 1024 * 1024;
+    raw.and_then(|raw| raw.trim().parse::<i64>().ok()).map_or(DEFAULT, |value| {
+        if value > 0 { usize::try_from(value).unwrap_or(DEFAULT) } else { DEFAULT }
+    })
 }
 
 #[allow(clippy::too_many_lines)]
@@ -796,9 +848,9 @@ async fn proxy_websocket(
             Ok(Ok(response)) => response,
             Ok(Err(error)) => return Err(error).context("upstream ws request"),
             Err(_) => {
-                return Ok(text_response(
+                return Ok(crate::http_util::bare_text_response(
                     StatusCode::GATEWAY_TIMEOUT,
-                    "rpx: upstream ws response timed out\n".to_owned(),
+                    "Gateway Timeout",
                 ));
             }
         },
@@ -835,8 +887,40 @@ async fn proxy_websocket(
         else {
             return;
         };
-        let (client_r, client_w) = tokio::io::split(TokioIo::new(client_io));
-        let (up_r, up_w) = tokio::io::split(TokioIo::new(upstream_io));
+        let (mut client_r, mut client_w) = tokio::io::split(TokioIo::new(client_io));
+        let (up_r, mut up_w) = tokio::io::split(TokioIo::new(upstream_io));
+        // The baseline caps bytes queued between the HTTP upgrade and the
+        // upstream WS open. Hyper hands those read-ahead bytes to us with the
+        // upgraded stream, so drain what is immediately available and enforce
+        // the same 8 MiB/1009 contract before relaying.
+        let mut pending = Vec::new();
+        let limit = ws_pending_limit();
+        loop {
+            let mut chunk = [0u8; 16 * 1024];
+            match tokio::time::timeout(
+                Duration::from_millis(20),
+                tokio::io::AsyncReadExt::read(&mut client_r, &mut chunk),
+            )
+            .await
+            {
+                Ok(Ok(0)) | Err(_) => break,
+                Ok(Ok(read)) => {
+                    pending.extend_from_slice(&chunk[..read]);
+                    if pending.len() > limit {
+                        let _ =
+                            tokio::io::AsyncWriteExt::write_all(&mut client_w, &[0x88, 0x00]).await;
+                        let _ = tokio::io::AsyncWriteExt::flush(&mut client_w).await;
+                        return;
+                    }
+                }
+                Ok(Err(_)) => return,
+            }
+        }
+        if !pending.is_empty()
+            && tokio::io::AsyncWriteExt::write_all(&mut up_w, &pending).await.is_err()
+        {
+            return;
+        }
         let a = tokio::spawn(relay_tunnel(client_r, up_w));
         let b = tokio::spawn(relay_tunnel(up_r, client_w));
         let _ = a.await;
@@ -848,6 +932,8 @@ async fn proxy_websocket(
 struct SelectedUpstream {
     origin: String,
     pool: Option<Arc<crate::load_balance::UpstreamPool>>,
+    /// Selected by a `pathRewrites` entry rather than the record's main route.
+    path_rewrite: bool,
 }
 
 impl SelectedUpstream {
@@ -906,22 +992,30 @@ fn choose_upstream(
             }
         }
         if let Some((_, to)) = best {
-            return SelectedUpstream { origin: to, pool: None };
+            return SelectedUpstream { origin: to, pool: None, path_rewrite: true };
         }
     }
     if let Some(pool) = runtime.upstream_pool(record)
         && let Some(origin) = pool.select()
     {
-        return SelectedUpstream { origin, pool: Some(pool) };
+        return SelectedUpstream { origin, pool: Some(pool), path_rewrite: false };
     }
     if let Some(from) = &record.from {
         let candidates = upstream_candidates(from);
         if !candidates.is_empty() {
             let index = runtime.next_round_robin(candidates.len());
-            return SelectedUpstream { origin: candidates[index].clone(), pool: None };
+            return SelectedUpstream {
+                origin: candidates[index].clone(),
+                pool: None,
+                path_rewrite: false,
+            };
         }
     }
-    SelectedUpstream { origin: format!("127.0.0.1:{default_port}"), pool: None }
+    SelectedUpstream {
+        origin: format!("127.0.0.1:{default_port}"),
+        pool: None,
+        path_rewrite: false,
+    }
 }
 
 fn rewritten_path(
@@ -980,15 +1074,15 @@ async fn serve_static(
             options.dir.clone().unwrap_or_else(|| ".".to_owned()),
             options.spa.unwrap_or(false),
             options.max_age.unwrap_or(0),
-            options.clean_urls.unwrap_or_else(|| record.clean_urls.unwrap_or(false)),
+            record.clean_urls.unwrap_or(false),
             options.dotfiles.clone().unwrap_or_else(|| "allow".to_owned()),
             options.path_rewrite_style.clone().unwrap_or_else(|| "directory".to_owned()),
         ),
-        None => return Ok(text_response(StatusCode::NOT_FOUND, "not found\n".to_owned())),
+        None => return Ok(text_response(StatusCode::NOT_FOUND, "Not Found".to_owned())),
     };
     let base = static_base_dir(&dir, record.cwd.as_deref().map(Path::new));
     let Ok(base_real) = tokio::fs::canonicalize(&base).await else {
-        return Ok(text_response(StatusCode::NOT_FOUND, "not found\n".to_owned()));
+        return Ok(text_response(StatusCode::NOT_FOUND, "Not Found".to_owned()));
     };
     let mount =
         record.path.as_deref().filter(|prefix| *prefix != "/" && !prefix.is_empty()).unwrap_or("");
@@ -1000,12 +1094,12 @@ async fn serve_static(
         .and_then(|prefix| raw_path.strip_prefix(prefix))
         .unwrap_or(raw_path);
     let Some(rel) = safe_static_relative(path) else {
-        return Ok(text_response(StatusCode::FORBIDDEN, "forbidden path\n".to_owned()));
+        return Ok(text_response(StatusCode::FORBIDDEN, "Forbidden".to_owned()));
     };
     // Dotfiles are served by default (TS baseline); only an explicit `deny`
     // policy rejects them. `.well-known` stays allowed either way.
     if dotfiles == "deny" && has_hidden_static_segment(&rel) {
-        return Ok(text_response(StatusCode::FORBIDDEN, "forbidden path\n".to_owned()));
+        return Ok(text_response(StatusCode::FORBIDDEN, "Forbidden".to_owned()));
     }
     let rel_string = rel.to_string_lossy().into_owned();
 
@@ -1042,13 +1136,13 @@ async fn serve_static(
                 return Ok(response);
             }
         }
-        return Ok(text_response(StatusCode::NOT_FOUND, "not found\n".to_owned()));
+        return Ok(text_response(StatusCode::NOT_FOUND, "Not Found".to_owned()));
     };
     let Ok(file_real) = tokio::fs::canonicalize(&file_path).await else {
-        return Ok(text_response(StatusCode::NOT_FOUND, "not found\n".to_owned()));
+        return Ok(text_response(StatusCode::NOT_FOUND, "Not Found".to_owned()));
     };
     if !file_real.starts_with(&base_real) {
-        return Ok(text_response(StatusCode::FORBIDDEN, "forbidden path\n".to_owned()));
+        return Ok(text_response(StatusCode::FORBIDDEN, "Forbidden".to_owned()));
     }
     let bytes = tokio::fs::read(&file_real).await?;
     let mut response = Response::new(full_body(bytes));
@@ -1804,5 +1898,15 @@ mod tests {
         );
         assert!(parse_upstream_origin("://bad").is_err());
         assert!(parse_upstream_origin("http://[bad").is_err());
+    }
+
+    #[test]
+    fn ws_pending_limit_matches_baseline_parsing() {
+        assert_eq!(parse_ws_pending_limit(None), 8 * 1024 * 1024);
+        assert_eq!(parse_ws_pending_limit(Some("65536")), 65536);
+        assert_eq!(parse_ws_pending_limit(Some(" 12 ")), 12);
+        assert_eq!(parse_ws_pending_limit(Some("0")), 8 * 1024 * 1024);
+        assert_eq!(parse_ws_pending_limit(Some("-1")), 8 * 1024 * 1024);
+        assert_eq!(parse_ws_pending_limit(Some("nope")), 8 * 1024 * 1024);
     }
 }

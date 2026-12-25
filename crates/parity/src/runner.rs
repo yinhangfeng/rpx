@@ -269,6 +269,8 @@ pub(crate) fn run_case(
         } else if let Some(spec) = &step.write {
             sandbox.write_file(spec, &vars)?;
             Observation::empty(&label, "write")
+        } else if let Some(script) = &step.script {
+            run_script(sandbox, script, &label, &vars, &normalizer)?
         } else {
             bail!("step `{label}` on the {} side does not declare an action", sandbox.side.label());
         };
@@ -305,6 +307,8 @@ fn step_kind(step: &Step) -> &'static str {
         "sleep"
     } else if step.snapshot.is_some() {
         "snapshot"
+    } else if step.script.is_some() {
+        "script"
     } else {
         "write"
     }
@@ -357,6 +361,47 @@ fn run_cli(
         kind: "cli".to_owned(),
         exit: output.exit,
         stdout,
+        stderr: normalizer.text(&output.stderr),
+        status: None,
+        headers: Vec::new(),
+        body: String::new(),
+        body_is_json: false,
+        files: Vec::new(),
+    })
+}
+
+fn run_script(
+    sandbox: &Sandbox,
+    script: &[String],
+    label: &str,
+    vars: &BTreeMap<String, String>,
+    normalizer: &Normalizer,
+) -> Result<Observation> {
+    let words: Vec<String> = script.iter().map(|arg| substitute(arg, vars)).collect();
+    let (program, args) = words.split_first().context("script step needs a program")?;
+    let output = run_process(
+        Path::new(program),
+        &[],
+        args,
+        &sandbox.project,
+        &sandbox.home,
+        &BTreeMap::new(),
+        Duration::from_secs(30),
+    )?;
+    if output.exit != Some(0) {
+        bail!(
+            "script `{}` exited with {:?}\nstdout:\n{}\nstderr:\n{}",
+            words.join(" "),
+            output.exit,
+            output.stdout,
+            output.stderr
+        );
+    }
+    Ok(Observation {
+        step: label.to_owned(),
+        kind: "script".to_owned(),
+        exit: output.exit,
+        stdout: normalizer.text(&output.stdout),
         stderr: normalizer.text(&output.stderr),
         status: None,
         headers: Vec::new(),
@@ -722,6 +767,7 @@ fn http_request(
     // waiting for EOF would false-timeout on a valid response.
     let mut raw = Vec::new();
     let mut mode: Option<ReadMode> = None;
+    let mut head_seen = false;
     loop {
         let mut chunk = [0u8; 8192];
         match stream.read(&mut chunk) {
@@ -731,6 +777,7 @@ fn http_request(
                 if mode.is_none()
                     && let Some(head_end) = raw.windows(4).position(|window| window == b"\r\n\r\n")
                 {
+                    head_seen = true;
                     let head = String::from_utf8_lossy(&raw[..head_end]);
                     let declared = head.lines().find_map(|line| {
                         let (name, value) = line.split_once(':')?;
@@ -738,7 +785,10 @@ fn http_request(
                             .then(|| value.trim().parse::<usize>().ok())
                             .flatten()
                     });
-                    if let Some(length) = declared {
+                    if method.eq_ignore_ascii_case("HEAD") {
+                        // HEAD declares the GET length but never sends a body.
+                        mode = Some(ReadMode::Length(head_end + 4));
+                    } else if let Some(length) = declared {
                         mode = Some(ReadMode::Length(head_end + 4 + length));
                     } else if head.lines().any(|line| {
                         line.split_once(':').is_some_and(|(name, value)| {
@@ -749,11 +799,25 @@ fn http_request(
                         mode = Some(ReadMode::Chunked);
                     }
                 }
+                if head_seen && method.eq_ignore_ascii_case("HEAD") {
+                    break;
+                }
                 match mode {
                     Some(ReadMode::Length(total)) if raw.len() >= total => break,
                     Some(ReadMode::Chunked) if raw.ends_with(b"0\r\n\r\n") => break,
                     _ => {}
                 }
+            }
+            Err(error)
+                if head_seen
+                    && matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+            {
+                // A few lifecycle responses are close-delimited but keep the
+                // socket open. Once the headers are in, keep what arrived.
+                break;
             }
             Err(error) => return Err(error).context("read response"),
         }
@@ -852,7 +916,7 @@ pub(crate) fn cleanup(sandbox: &Sandbox, keep: bool) {
 }
 
 #[cfg(target_os = "linux")]
-fn kill_processes_referencing(root: &Path) {
+pub(crate) fn kill_processes_referencing(root: &Path) {
     let needle = root.to_string_lossy().into_owned();
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return;
@@ -862,9 +926,22 @@ fn kill_processes_referencing(root: &Path) {
         if name.parse::<u32>().is_err() {
             continue;
         }
+        if name.parse::<u32>() == Ok(std::process::id()) {
+            continue;
+        }
         let cmdline = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
         let text = String::from_utf8_lossy(&cmdline).replace('\0', " ");
-        if text.contains(&needle)
+        let cwd = std::fs::read_link(entry.path().join("cwd"))
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let environ = std::fs::read(entry.path().join("environ")).unwrap_or_default();
+        let env = String::from_utf8_lossy(&environ);
+        // Fixture children often run a relative script (`python3 serve.py`) from
+        // a copied project dir, so neither the command line nor the cwd contains
+        // the sandbox root. They do inherit the sandbox HOME.
+        let inherited_home = env.contains(&format!("HOME={needle}/home\0"));
+        let under_root = cwd == needle || cwd.starts_with(&format!("{needle}/"));
+        if (text.contains(&needle) || under_root || inherited_home)
             && let Ok(pid) = name.parse::<i32>()
         {
             let _ = Command::new("kill").arg("-KILL").arg(pid.to_string()).status();

@@ -15,7 +15,7 @@ use http::{HeaderValue, Response, StatusCode};
 use http_body_util::BodyExt as _;
 use tokio::sync::OwnedSemaphorePermit;
 
-use crate::http_util::{RespBody, text_response};
+use crate::http_util::RespBody;
 
 /// One upstream's bounded connection semaphore plus its waiter cap.
 struct Queue {
@@ -72,8 +72,10 @@ fn env_positive(name: &str) -> Option<usize> {
 
 /// Baseline saturation response.
 pub(crate) fn service_unavailable() -> Response<RespBody> {
-    let mut response =
-        text_response(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable".to_owned());
+    let mut response = crate::http_util::bare_text_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Service Unavailable",
+    );
     response.headers_mut().insert(http::header::RETRY_AFTER, HeaderValue::from_static("1"));
     response
 }

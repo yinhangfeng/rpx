@@ -1,0 +1,189 @@
+# Static file serving through a dedicated listener.
+
+[[case]]
+id = "proxy-static-files"
+matrix = "PROXY-06"
+title = "static routes serve index, cleanUrls, assets and SPA fallback"
+description = "Content types, redirects, SPA fallback and path clamping must match the baseline byte for byte."
+ts_evidence = [
+  "packages/rpx/src/static-files.ts",
+  "packages/rpx/test/static-files.test.ts",
+]
+
+[[case.ports]]
+name = "dashboard"
+
+[[case.ports]]
+name = "listen"
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{
+  "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": true, "host": "127.0.0.1", "port": ${dashboard} }, "tailLines": 20 },
+  "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 8000, "checkCwdOnIdle": false, "reapIdleDefinitions": false, "maxAutoStartServices": 3 }
+}
+"""
+
+[[case.files]]
+path = "project/public/index.html"
+content = "<!doctype html><title>home</title>home\n"
+
+[[case.files]]
+path = "project/public/about/index.html"
+content = "<!doctype html><title>about</title>about\n"
+
+[[case.files]]
+path = "project/public/assets/app.js"
+content = "console.log('app')\n"
+
+[[case.files]]
+path = "project/public/blog/index.html"
+content = "<!doctype html><title>blog</title>blog\n"
+
+[[case.files]]
+path = "project/public/_...grid_.js"
+content = "export default 1\n"
+
+[[case.files]]
+path = "state/registry.d/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1.json"
+content = """
+{
+  "uid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1",
+  "kind": "static",
+  "persistence": "persistent",
+  "id": "static-site",
+  "from": "${work}/project/public",
+  "cleanUrls": true,
+  "static": {
+    "dir": "${work}/project/public",
+    "spa": true,
+    "cleanUrls": true,
+    "pathRewriteStyle": "directory"
+  },
+  "listen": {
+    "protocol": "http",
+    "address": "127.0.0.1",
+    "port": ${listen},
+    "resolvedAddress": "127.0.0.1",
+    "resolvedPort": ${listen}
+  },
+  "generation": 1,
+  "createdAt": "2026-01-01T00:00:00.000Z"
+}
+"""
+
+[[case.steps]]
+name = "daemon-start"
+cli = [
+  "daemon:start",
+  "--http-port",
+  "0",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+]
+
+[[case.steps]]
+name = "root"
+http = { method = "GET", url = "http://127.0.0.1:${listen}/" }
+
+[[case.steps]]
+name = "about-clean"
+http = { method = "GET", url = "http://127.0.0.1:${listen}/about" }
+
+[[case.steps]]
+name = "about-html"
+http = { method = "GET", url = "http://127.0.0.1:${listen}/about.html" }
+
+[[case.steps]]
+name = "blog-html"
+http = { method = "GET", url = "http://127.0.0.1:${listen}/blog/index.html" }
+
+[[case.steps]]
+name = "asset"
+http = { method = "GET", url = "http://127.0.0.1:${listen}/assets/app.js" }
+
+[[case.steps]]
+name = "dotted-name"
+http = { method = "GET", url = "http://127.0.0.1:${listen}/_...grid_.js" }
+
+[[case.steps]]
+name = "spa-fallback"
+http = { method = "GET", url = "http://127.0.0.1:${listen}/route/deep" }
+
+[[case.steps]]
+name = "traversal"
+http = { method = "GET", url = "http://127.0.0.1:${listen}/%2e%2e/etc/passwd" }
+
+[[case.steps]]
+name = "daemon-stop"
+cli = ["daemon:stop"]
+
+[[case]]
+id = "proxy-static-maxage"
+matrix = "PROXY-06"
+title = "static maxAge emits the baseline Cache-Control and validators"
+description = "A positive static.maxAge must produce the same cache headers for a real file."
+ts_evidence = ["packages/rpx/src/static-files.ts"]
+
+[[case.ports]]
+name = "dashboard"
+[[case.ports]]
+name = "listen"
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{
+  "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": true, "host": "127.0.0.1", "port": ${dashboard} }, "tailLines": 20 },
+  "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 8000, "checkCwdOnIdle": false, "reapIdleDefinitions": false, "maxAutoStartServices": 3 }
+}
+"""
+
+[[case.files]]
+path = "project/public/assets/app.js"
+content = "console.log('cached')\n"
+
+[[case.files]]
+path = "state/registry.d/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2.json"
+content = """
+{
+  "uid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2",
+  "kind": "static",
+  "persistence": "persistent",
+  "id": "cached-site",
+  "from": "${work}/project/public",
+  "static": { "dir": "${work}/project/public", "maxAge": 3600 },
+  "listen": {
+    "protocol": "http",
+    "address": "127.0.0.1",
+    "port": ${listen},
+    "resolvedAddress": "127.0.0.1",
+    "resolvedPort": ${listen}
+  },
+  "generation": 1,
+  "createdAt": "2026-01-01T00:00:00.000Z"
+}
+"""
+
+[[case.steps]]
+name = "daemon-start"
+cli = [
+  "daemon:start",
+  "--http-port",
+  "0",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+]
+
+[[case.steps]]
+name = "asset"
+http = { method = "GET", url = "http://127.0.0.1:${listen}/assets/app.js" }
+
+[[case.steps]]
+name = "daemon-stop"
+cli = ["daemon:stop"]

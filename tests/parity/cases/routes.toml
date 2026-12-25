@@ -38,6 +38,7 @@ content = """
 import http.server, os, threading
 
 class Web(http.server.SimpleHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     def log_message(self, *args):
         pass
     def do_GET(self):
@@ -49,6 +50,7 @@ class Web(http.server.SimpleHTTPRequestHandler):
         self.wfile.write(body)
 
 class Api(http.server.SimpleHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     def log_message(self, *args):
         pass
     def do_GET(self):
@@ -94,7 +96,15 @@ content = """
 
 [[case.steps]]
 name = "daemon-start"
-cli = ["daemon:start", "--http-port", "0", "--https-port", "0", "--hostname", "127.0.0.1"]
+cli = [
+  "daemon:start",
+  "--http-port",
+  "0",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+]
 
 [[case.steps]]
 name = "start"

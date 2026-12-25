@@ -142,6 +142,12 @@ struct GatewayMeta {
     origin_guard: Option<OriginGuard>,
     /// `onDemandTls` enabled: a challenge miss is a 404, not an HTTPS redirect.
     on_demand: bool,
+    /// Contact address for ACME account registration.
+    on_demand_email: Option<String>,
+    /// Use Let's Encrypt staging.
+    on_demand_staging: bool,
+    /// Directory holding issued on-demand certificates.
+    certs_dir: PathBuf,
 }
 
 struct GatewaySnapshot {
@@ -227,7 +233,8 @@ fn load_snapshot(sites_dir: &Path, fallback_certs_dir: &Path) -> Result<GatewayS
     let mut seen_ids: HashMap<String, String> = HashMap::new();
     let mut seen_targets: HashMap<String, String> = HashMap::new();
     let mut suffixes: Vec<String> = Vec::new();
-    let mut on_demand = false;
+    let mut on_demand_email: Option<String> = None;
+    let mut any_production = false;
     let mut certs_dir = fallback_certs_dir.to_path_buf();
     let mut explicit_domains: Vec<(String, PathBuf, PathBuf)> = Vec::new();
     let mut seen_domains: HashSet<String> = HashSet::new();
@@ -300,10 +307,27 @@ fn load_snapshot(sites_dir: &Path, fallback_certs_dir: &Path) -> Result<GatewayS
                 routes.push(route);
             }
         }
-        if let Some(od) = fragment.get("onDemandTls").and_then(Value::as_object)
-            && od.get("enabled").and_then(Value::as_bool) != Some(false)
-        {
-            on_demand = true;
+        if let Some(od) = fragment.get("onDemandTls").and_then(Value::as_object) {
+            if od.get("staging").and_then(Value::as_bool) != Some(true) {
+                any_production = true;
+            }
+            if on_demand_email.is_none()
+                && let Some(email) = od
+                    .get("email")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|email| !email.is_empty())
+            {
+                on_demand_email = Some(email.to_owned());
+            }
+            if let Some(dir) = od
+                .get("certsDir")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|dir| !dir.is_empty())
+            {
+                certs_dir = PathBuf::from(dir);
+            }
             if let Some(items) = od.get("allowedSuffixes").and_then(Value::as_array) {
                 for item in items {
                     if let Some(suffix) =
@@ -426,7 +450,19 @@ fn load_snapshot(sites_dir: &Path, fallback_certs_dir: &Path) -> Result<GatewayS
         }
     }
 
-    let meta = GatewayMeta { acme_webroot, origin_guard: guard, on_demand };
+    // The baseline only enables on-demand TLS when at least one suffix was
+    // collected; `enabled` is not consulted during fragment merge, and any
+    // non-staging fragment forces the production directory.
+    let on_demand = !suffixes.is_empty();
+    let on_demand_staging = on_demand && !any_production;
+    let meta = GatewayMeta {
+        acme_webroot,
+        origin_guard: guard,
+        on_demand,
+        on_demand_email,
+        on_demand_staging,
+        certs_dir: certs_dir.clone(),
+    };
     Ok(GatewaySnapshot {
         routes,
         meta,
@@ -515,6 +551,42 @@ impl GatewayTls {
         }
     }
 
+    /// Whether an explicit or previously issued certificate covers `host`.
+    fn covers(&self, host: &str) -> bool {
+        let name = host.trim_end_matches('.').to_ascii_lowercase();
+        if self.certs.read().is_ok_and(|certs| certs.contains_key(&name)) {
+            return true;
+        }
+        if self.issued.lock().is_ok_and(|issued| issued.contains_key(&name)) {
+            return true;
+        }
+        self.certs.read().is_ok_and(|certs| {
+            certs.keys().any(|configured| {
+                configured
+                    .strip_prefix("*.")
+                    .is_some_and(|suffix| name.ends_with(&format!(".{suffix}")))
+            })
+        })
+    }
+
+    /// Hot-install a certificate written by the on-demand ACME task.
+    fn install_from_files(&self, host: &str, dir: &Path) -> Result<()> {
+        let key = certified_key_from_files(
+            &dir.join(format!("{host}.crt")),
+            &dir.join(format!("{host}.key")),
+        )?;
+        let mut cache =
+            self.issued.lock().map_err(|_| anyhow::anyhow!("issued certificate cache"))?;
+        if cache.len() >= self.max_contexts {
+            cache.clear();
+        }
+        cache.insert(
+            host.to_ascii_lowercase(),
+            CachedLeaf { key, expires_at: leaf_cache_deadline() },
+        );
+        Ok(())
+    }
+
     fn resolve_host(&self, raw_name: &str) -> Option<Arc<rustls::sign::CertifiedKey>> {
         let name = raw_name.trim_end_matches('.').to_ascii_lowercase();
         if let Ok(certs) = self.certs.read() {
@@ -588,6 +660,7 @@ struct GatewayState {
     routes: RwLock<Arc<Vec<GatewayRoute>>>,
     meta: RwLock<Arc<GatewayMeta>>,
     tls: Arc<GatewayTls>,
+    acme: Arc<crate::acme::OnDemandAcme>,
     connector: Arc<dyn UpstreamConnector>,
     pools: Mutex<HashMap<String, Arc<UpstreamPool>>>,
     admission: crate::upstream_admission::UpstreamAdmission,
@@ -824,6 +897,7 @@ pub(crate) fn run_gateway_command(
             routes: RwLock::new(Arc::new(Vec::new())),
             meta: RwLock::new(Arc::new(GatewayMeta::default())),
             tls: Arc::clone(&tls),
+            acme: Arc::new(crate::acme::OnDemandAcme::default()),
             connector: Arc::new(DefaultUpstreamConnector),
             pools: Mutex::new(HashMap::new()),
             admission: crate::upstream_admission::UpstreamAdmission::new(),
@@ -854,10 +928,11 @@ pub(crate) fn run_gateway_command(
                 }
             }
         });
+        let bind_hostname = crate::net::gateway_bind_hostname();
+        let reuse = crate::net::should_reuse_port();
         if http_enabled {
-            let listener = TcpListener::bind(("0.0.0.0", http_port))
-                .await
-                .with_context(|| format!("bind gateway HTTP :{http_port}"))?;
+            let listener = crate::net::bind_tcp(&bind_hostname, http_port, reuse)
+                .with_context(|| format!("bind gateway HTTP {bind_hostname}:{http_port}"))?;
             let state = Arc::clone(&state);
             tokio::spawn(async move {
                 serve_gateway_http(listener, state).await;
@@ -866,9 +941,8 @@ pub(crate) fn run_gateway_command(
         if https_enabled {
             let resolver = Arc::clone(&tls) as Arc<dyn rustls::server::ResolvesServerCert>;
             let config = crate::tls::server_config_with_resolver(resolver)?;
-            let listener = TcpListener::bind(("0.0.0.0", https_port))
-                .await
-                .with_context(|| format!("bind gateway HTTPS :{https_port}"))?;
+            let listener = crate::net::bind_tcp(&bind_hostname, https_port, reuse)
+                .with_context(|| format!("bind gateway HTTPS {bind_hostname}:{https_port}"))?;
             let acceptor = TlsAcceptor::from(config);
             let state = Arc::clone(&state);
             tokio::spawn(async move {
@@ -963,6 +1037,34 @@ async fn serve_gateway_https(
     }
 }
 
+/// First plaintext hit for an approved host starts issuance without blocking the
+/// redirect, matching the baseline's `onDemand.ensureCert(host)` fire-and-forget.
+fn maybe_ensure_on_demand(
+    state: &Arc<GatewayState>,
+    meta: &GatewayMeta,
+    host: &str,
+    is_https: bool,
+) {
+    if is_https || !meta.on_demand || host.is_empty() || state.tls.covers(host) {
+        return;
+    }
+    let suffixes =
+        state.tls.allowed_suffixes.read().map_or_else(|_| Vec::new(), |suffixes| suffixes.clone());
+    let policy = crate::acme::OnDemandPolicy {
+        enabled: true,
+        allowed_suffixes: suffixes,
+        email: meta.on_demand_email.clone(),
+        staging: meta.on_demand_staging,
+    };
+    let tls = Arc::clone(&state.tls);
+    let on_ready: crate::acme::InstallCallback = Arc::new(move |name, dir| {
+        if let Err(error) = tls.install_from_files(name, dir) {
+            crate::daemon_error!("[rpx acme] failed to install {name}: {error:#}");
+        }
+    });
+    state.acme.ensure(host, &policy, Some(on_ready), &meta.certs_dir);
+}
+
 async fn handle_gateway_request(
     request: Request<Incoming>,
     state: Arc<GatewayState>,
@@ -982,6 +1084,12 @@ async fn handle_gateway_request(
     let meta = state.current_meta();
     let path = request.uri().path().to_owned();
 
+    if let Some(token) = path.strip_prefix("/.well-known/acme-challenge/")
+        && acme_token_is_safe(token)
+        && let Some(key_authorization) = state.acme.challenge(token)
+    {
+        return acme_challenge_response(&key_authorization, request.method());
+    }
     if let Some(webroot) = &meta.acme_webroot
         && let Some(token) = path.strip_prefix("/.well-known/acme-challenge/")
         && acme_token_is_safe(token)
@@ -997,6 +1105,8 @@ async fn handle_gateway_request(
         *response.status_mut() = StatusCode::NOT_FOUND;
         return response;
     }
+
+    maybe_ensure_on_demand(&state, &meta, &host, is_https);
 
     if let Some(response) = gateway_https_redirect(&request, &state, &host, is_https) {
         return response;
@@ -1151,8 +1261,20 @@ async fn serve_acme_challenge(
     }));
     response
         .headers_mut()
-        .insert(http::header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+        .insert(http::header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
     Some(response)
+}
+
+fn acme_challenge_response(key_authorization: &str, method: &Method) -> Response<GatewayBody> {
+    let mut response = Response::new(full_body(if method == Method::HEAD {
+        Bytes::new()
+    } else {
+        Bytes::copy_from_slice(key_authorization.as_bytes())
+    }));
+    response
+        .headers_mut()
+        .insert(http::header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    response
 }
 
 /// Strip an optional `:port` from a gateway route host.
@@ -1880,7 +2002,7 @@ mod tests {
         write(
             &sites.join("a.json"),
             &json!({
-                "onDemandTls": {"allowedSuffixes": [" Test ", "test", "", "localhost"]},
+                "onDemandTls": {"allowedSuffixes": [" Test ", "test", "", "localhost"], "email": "ops@example.com", "staging": true, "certsDir": "/srv/acme"},
                 "acmeChallengeWebroot": "/www/acme",
                 "originGuard": {"header": "X-RPX-Token", "value": "secret", "hosts": ["App.Test", "", 3]}
             })
@@ -1897,6 +2019,9 @@ mod tests {
         let snapshot = load_snapshot(&sites, &dir.path().join("certs")).expect("snapshot");
         assert_eq!(snapshot.allowed_suffixes, ["Test", "localhost"]);
         assert_eq!(snapshot.meta.acme_webroot.as_deref(), Some(Path::new("/www/acme")));
+        assert_eq!(snapshot.meta.on_demand_email.as_deref(), Some("ops@example.com"));
+        assert!(snapshot.meta.on_demand_staging);
+        assert_eq!(snapshot.meta.certs_dir, Path::new("/srv/acme"));
         let guard = snapshot.meta.origin_guard.expect("guard");
         assert_eq!(guard.header.as_str(), "x-rpx-token");
         assert_eq!(guard.value, "secret");
@@ -1906,7 +2031,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_disabled_on_demand_and_conflicting_origin_guard_are_ignored() {
+    fn snapshot_merges_on_demand_suffixes_and_ignores_conflicting_origin_guard() {
         let dir = TempDir::new().expect("tempdir");
         let sites = dir.path().join("sites.d");
         write(
@@ -1926,7 +2051,7 @@ mod tests {
             .to_string(),
         );
         let snapshot = load_snapshot(&sites, &dir.path().join("certs")).expect("snapshot");
-        assert_eq!(snapshot.allowed_suffixes, ["other"]);
+        assert_eq!(snapshot.allowed_suffixes, ["test", "other"]);
         let guard = snapshot.meta.origin_guard.expect("guard");
         assert_eq!(guard.value, "one");
         assert!(guard.hosts.contains("a.test"));
@@ -2225,11 +2350,53 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
     }
+    #[tokio::test]
+    async fn in_memory_acme_challenge_is_plain_text_and_head_has_no_body() {
+        use http_body_util::BodyExt;
+        let response = acme_challenge_response("token.key-auth", &Method::GET);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[http::header::CONTENT_TYPE], "text/plain");
+        let body = response.into_body().collect().await.expect("body").to_bytes();
+        assert_eq!(&body[..], b"token.key-auth");
+
+        let response = acme_challenge_response("token.key-auth", &Method::HEAD);
+        let body = response.into_body().collect().await.expect("body").to_bytes();
+        assert!(body.is_empty());
+    }
+
     #[test]
     fn acme_tokens_are_flat_base64url_segments() {
         assert!(acme_token_is_safe("tok3n_AB-cd"));
         for bad in ["", "..", "../secret", "..%2fsecret", "a/b", ".", "a b"] {
             assert!(!acme_token_is_safe(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn snapshot_on_demand_email_first_wins_and_any_production_fragment_wins() {
+        let dir = TempDir::new().expect("tempdir");
+        let sites = dir.path().join("sites.d");
+        write(
+            &sites.join("a.json"),
+            &json!({
+                "onDemandTls": {
+                    "staging": true,
+                    "email": "first@example.com",
+                    "allowedSuffixes": ["a.test"]
+                }
+            })
+            .to_string(),
+        );
+        write(
+            &sites.join("b.json"),
+            &json!({
+                "onDemandTls": {"email": "second@example.com", "allowedSuffixes": ["b.test"]}
+            })
+            .to_string(),
+        );
+        let snapshot = load_snapshot(&sites, &dir.path().join("certs")).expect("snapshot");
+        assert_eq!(snapshot.allowed_suffixes, ["a.test", "b.test"]);
+        assert_eq!(snapshot.meta.on_demand_email.as_deref(), Some("first@example.com"));
+        assert!(!snapshot.meta.on_demand_staging);
     }
 }

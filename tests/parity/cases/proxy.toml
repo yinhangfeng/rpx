@@ -207,10 +207,14 @@ with socketserver.TCPServer(("127.0.0.1", PORT), H) as server:
 [[case.steps]]
 cli = [
   "daemon:start",
-  "--http-port", "${gateway}",
-  "--https-port", "0",
-  "--hostname", "127.0.0.1",
-  "--listen-port-start", "${alloc_start}",
+  "--http-port",
+  "${gateway}",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+  "--listen-port-start",
+  "${alloc_start}",
 ]
 [[case.steps]]
 sleep_ms = 1200
@@ -219,7 +223,19 @@ name = "start-rewrite"
 cli = ["start", "rewrite"]
 [[case.steps]]
 name = "start-api"
-cli = ["start", "--cwd", "${project}", "--id", "api", "--upstream-port", "${api}", "--", "python3", "api.py", "${api}"]
+cli = [
+  "start",
+  "--cwd",
+  "${project}",
+  "--id",
+  "api",
+  "--upstream-port",
+  "${api}",
+  "--",
+  "python3",
+  "api.py",
+  "${api}",
+]
 [[case.steps]]
 sleep_ms = 800
 [[case.steps]]
@@ -281,10 +297,14 @@ with socketserver.TCPServer(("127.0.0.1", PORT), H) as server:
 [[case.steps]]
 cli = [
   "daemon:start",
-  "--http-port", "0",
-  "--https-port", "0",
-  "--hostname", "127.0.0.1",
-  "--listen-port-start", "${alloc_start}",
+  "--http-port",
+  "0",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+  "--listen-port-start",
+  "${alloc_start}",
 ]
 env = { RPX_MAX_REQUEST_BODY_SIZE = "16" }
 [[case.steps]]
@@ -293,13 +313,22 @@ sleep_ms = 1200
 name = "start"
 cli = [
   "start",
-  "--cwd", "${project}",
-  "--id", "echo",
-  "--listen-port", "${site}",
-  "--listen-address", "127.0.0.1",
-  "--listen-protocol", "http",
-  "--upstream-port", "${upstream}",
-  "--", "python3", "echo.py", "${upstream}",
+  "--cwd",
+  "${project}",
+  "--id",
+  "echo",
+  "--listen-port",
+  "${site}",
+  "--listen-address",
+  "127.0.0.1",
+  "--listen-protocol",
+  "http",
+  "--upstream-port",
+  "${upstream}",
+  "--",
+  "python3",
+  "echo.py",
+  "${upstream}",
 ]
 [[case.steps]]
 name = "under"
@@ -308,4 +337,472 @@ http = { method = "POST", url = "http://127.0.0.1:${site}/upload", body = "01234
 name = "over"
 http = { method = "POST", url = "http://127.0.0.1:${site}/upload", body = "012345678901234567890123456789", headers = { "Content-Type" = "text/plain" } }
 [[case.steps]]
+cli = ["daemon:stop"]
+
+[[case]]
+id = "proxy-upstream-refused"
+matrix = "PROXY-04"
+title = "a refused upstream returns the baseline proxy error"
+description = "A static route to a closed loopback port must produce Bun fetch's ECONNREFUSED message and headers."
+ts_evidence = [
+  "packages/rpx/src/proxy-handler.ts:603",
+  "packages/rpx/src/proxy-handler.ts:609",
+]
+
+[[case.ports]]
+name = "dashboard"
+
+[[case.ports]]
+name = "listen"
+
+[[case.ports]]
+name = "dead"
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{
+  "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": true, "host": "127.0.0.1", "port": ${dashboard} }, "tailLines": 20 },
+  "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 8000, "checkCwdOnIdle": false, "reapIdleDefinitions": false, "maxAutoStartServices": 3 }
+}
+"""
+
+[[case.files]]
+path = "state/registry.d/ccccccccccccccccccccccccccccccc1.json"
+content = """
+{
+  "uid": "ccccccccccccccccccccccccccccccc1",
+  "kind": "static",
+  "persistence": "persistent",
+  "id": "dead",
+  "from": "127.0.0.1:${dead}",
+  "listen": {
+    "protocol": "http",
+    "address": "127.0.0.1",
+    "port": ${listen},
+    "resolvedAddress": "127.0.0.1",
+    "resolvedPort": ${listen}
+  },
+  "generation": 1,
+  "createdAt": "2026-01-01T00:00:00.000Z"
+}
+"""
+
+[[case.steps]]
+name = "daemon-start"
+cli = [
+  "daemon:start",
+  "--http-port",
+  "0",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+]
+
+[[case.steps]]
+name = "get"
+http = { method = "GET", url = "http://127.0.0.1:${listen}/" }
+
+[[case.steps]]
+name = "daemon-stop"
+cli = ["daemon:stop"]
+
+[[case]]
+id = "proxy-upstream-dns"
+matrix = "PROXY-05"
+title = "an unknown upstream host returns the baseline DNS error"
+description = "A static route to an unresolvable host must produce Bun fetch's getaddrinfo message."
+ts_evidence = [
+  "packages/rpx/src/proxy-handler.ts:603",
+  "packages/rpx/src/proxy-handler.ts:609",
+]
+
+[[case.ports]]
+name = "dashboard"
+
+[[case.ports]]
+name = "listen"
+
+[[case.ports]]
+name = "dead"
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{
+  "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": true, "host": "127.0.0.1", "port": ${dashboard} }, "tailLines": 20 },
+  "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 8000, "checkCwdOnIdle": false, "reapIdleDefinitions": false, "maxAutoStartServices": 3 }
+}
+"""
+
+[[case.files]]
+path = "state/registry.d/ccccccccccccccccccccccccccccccc1.json"
+content = """
+{
+  "uid": "ccccccccccccccccccccccccccccccc1",
+  "kind": "static",
+  "persistence": "persistent",
+  "id": "dns",
+  "from": "rpx-parity.invalid:80",
+  "listen": {
+    "protocol": "http",
+    "address": "127.0.0.1",
+    "port": ${listen},
+    "resolvedAddress": "127.0.0.1",
+    "resolvedPort": ${listen}
+  },
+  "generation": 1,
+  "createdAt": "2026-01-01T00:00:00.000Z"
+}
+"""
+
+[[case.steps]]
+name = "daemon-start"
+cli = [
+  "daemon:start",
+  "--http-port",
+  "0",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+]
+
+[[case.steps]]
+name = "get"
+http = { method = "GET", url = "http://127.0.0.1:${listen}/" }
+
+[[case.steps]]
+name = "daemon-stop"
+cli = ["daemon:stop"]
+
+[[case]]
+id = "proxy-upstream-timeout"
+matrix = "PROXY-01"
+title = "A hung upstream surfaces the baseline timeout envelope"
+description = "RPX_UPSTREAM_TIMEOUT bounds the upstream answer; the proxy must return the same status and body."
+ts_evidence = ["packages/rpx/src/proxy-pool.ts"]
+
+[[case.ports]]
+name = "dashboard"
+[[case.ports]]
+name = "site"
+[[case.ports]]
+name = "upstream"
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{
+  "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": true, "host": "127.0.0.1", "port": ${dashboard} }, "tailLines": 20 },
+  "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 12000, "checkCwdOnIdle": false, "reapIdleDefinitions": false, "maxAutoStartServices": 3 }
+}
+"""
+
+[[case.files]]
+path = "project/slow.py"
+content = """
+import http.server, socketserver, time
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def do_GET(self):
+        if self.path != "/slow":
+            body = b"ok"
+            self.send_response(200)
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        time.sleep(3.5)
+        body = b"late"
+        self.send_response(200)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+socketserver.TCPServer.allow_reuse_address = True
+socketserver.ThreadingTCPServer.daemon_threads = True
+with socketserver.ThreadingTCPServer(("127.0.0.1", ${upstream}), H) as server:
+    server.serve_forever()
+"""
+
+[[case.files]]
+path = "state/registry.d/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeee2.json"
+content = """
+{
+  "uid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeee2",
+  "kind": "managed",
+  "persistence": "persistent",
+  "id": "slow",
+  "cwd": "${work}/project",
+  "command": ["python3", "slow.py"],
+  "serviceType": "web",
+  "idleTimeoutMs": 900000,
+  "upstreamPort": ${upstream},
+  "listen": {
+    "protocol": "http",
+    "address": "127.0.0.1",
+    "port": ${site},
+    "resolvedAddress": "127.0.0.1",
+    "resolvedPort": ${site}
+  },
+  "generation": 1,
+  "createdAt": "2026-01-01T00:00:00.000Z"
+}
+"""
+
+[[case.steps]]
+name = "daemon-start"
+cli = { args = [
+  "daemon:start",
+  "--http-port",
+  "0",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+], env = { RPX_UPSTREAM_TIMEOUT = "1" } }
+
+[[case.steps]]
+name = "start"
+cli = ["start", "slow"]
+
+[[case.steps]]
+name = "slow"
+http = { method = "GET", url = "http://127.0.0.1:${site}/slow", timeout_ms = 6000 }
+
+[[case.steps]]
+name = "daemon-stop"
+cli = ["daemon:stop"]
+
+[[case]]
+id = "proxy-gzip-compression"
+matrix = "PROXY-03"
+title = "compressible text responses are gzip encoded at the proxy boundary"
+description = "The proxy compresses eligible text once, advertises the encoding, and leaves the decoded body intact."
+ts_evidence = ["packages/rpx/src/proxy-handler.ts"]
+
+[[case.ports]]
+name = "dashboard"
+[[case.ports]]
+name = "site"
+[[case.ports]]
+name = "upstream"
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{
+  "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": true, "host": "127.0.0.1", "port": ${dashboard} }, "tailLines": 20 },
+  "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 12000, "checkCwdOnIdle": false, "reapIdleDefinitions": false, "maxAutoStartServices": 3 }
+}
+"""
+
+[[case.files]]
+path = "project/gzserver.py"
+content = """
+import http.server, socketserver
+BODY = ("<p>compress me</p>" * 400).encode()
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("content-type", "text/html; charset=utf-8")
+        self.send_header("content-length", str(len(BODY)))
+        self.end_headers()
+        self.wfile.write(BODY)
+    def log_message(self, *args):
+        pass
+socketserver.TCPServer.allow_reuse_address = True
+socketserver.ThreadingTCPServer.daemon_threads = True
+with socketserver.ThreadingTCPServer(("127.0.0.1", ${upstream}), H) as server:
+    server.serve_forever()
+"""
+
+[[case.files]]
+path = "project/check_gzip.py"
+content = """
+import gzip, sys, urllib.request
+request = urllib.request.Request(f"http://127.0.0.1:{sys.argv[1]}/page", headers={"Accept-Encoding": "gzip"})
+with urllib.request.urlopen(request, timeout=5) as response:
+    body = response.read()
+    headers = sorted((k.lower(), v) for k, v in response.headers.items() if k.lower() in ("content-encoding", "vary", "content-type"))
+    print(response.status)
+    for name, value in headers:
+        print(f"{name}: {value}")
+    print(gzip.decompress(body).decode() if response.headers.get("content-encoding") == "gzip" else body.decode())
+"""
+
+[[case.files]]
+path = "state/registry.d/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeee3.json"
+content = """
+{
+  "uid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeee3",
+  "kind": "managed",
+  "persistence": "persistent",
+  "id": "gzip",
+  "cwd": "${work}/project",
+  "command": ["python3", "gzserver.py"],
+  "serviceType": "web",
+  "idleTimeoutMs": 900000,
+  "upstreamPort": ${upstream},
+  "listen": {
+    "protocol": "http",
+    "address": "127.0.0.1",
+    "port": ${site},
+    "resolvedAddress": "127.0.0.1",
+    "resolvedPort": ${site}
+  },
+  "generation": 1,
+  "createdAt": "2026-01-01T00:00:00.000Z"
+}
+"""
+
+[[case.steps]]
+name = "daemon-start"
+cli = [
+  "daemon:start",
+  "--http-port",
+  "0",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+]
+
+[[case.steps]]
+name = "start"
+cli = ["start", "gzip"]
+
+[[case.steps]]
+name = "page"
+script = ["python3", "check_gzip.py", "${site}"]
+
+[[case.steps]]
+name = "daemon-stop"
+cli = ["daemon:stop"]
+
+[[case]]
+id = "proxy-sse-streaming"
+matrix = "PROXY-03"
+title = "event-stream responses stay uncompressed and deliver every frame"
+description = "SSE is exempt from proxy compression and its chunks must reach the client unchanged."
+ts_evidence = ["packages/rpx/src/proxy-handler.ts"]
+
+[[case.ports]]
+name = "dashboard"
+[[case.ports]]
+name = "site"
+[[case.ports]]
+name = "upstream"
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{
+  "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": true, "host": "127.0.0.1", "port": ${dashboard} }, "tailLines": 20 },
+  "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 12000, "checkCwdOnIdle": false, "reapIdleDefinitions": false, "maxAutoStartServices": 3 }
+}
+"""
+
+[[case.files]]
+path = "project/sse.py"
+content = """
+import http.server, socketserver, time
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def do_GET(self):
+        body = b""
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.send_header("connection", "close")
+        self.end_headers()
+        for index in range(3):
+            frame = f"data: {index}\\n\\n".encode()
+            body += frame
+            self.wfile.write(frame)
+            self.wfile.flush()
+            time.sleep(0.15)
+    def log_message(self, *args):
+        pass
+socketserver.TCPServer.allow_reuse_address = True
+socketserver.ThreadingTCPServer.daemon_threads = True
+with socketserver.ThreadingTCPServer(("127.0.0.1", ${upstream}), H) as server:
+    server.serve_forever()
+"""
+
+[[case.files]]
+path = "project/read_sse.py"
+content = """
+import socket, sys
+sock = socket.create_connection(("127.0.0.1", int(sys.argv[1])), 5)
+sock.settimeout(5)
+sock.sendall(b"GET /events HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nAccept: text/event-stream\\r\\nConnection: close\\r\\n\\r\\n")
+raw = b""
+while True:
+    try:
+        chunk = sock.recv(4096)
+    except socket.timeout:
+        break
+    if not chunk:
+        break
+    raw += chunk
+head, body = raw.split(b"\\r\\n\\r\\n", 1)
+print(head.decode("latin-1").split("\\r\\n")[0])
+for line in head.decode("latin-1").split("\\r\\n")[1:]:
+    name = line.split(":", 1)[0].lower()
+    if name in ("content-type", "content-encoding", "connection"):
+        print(f"{name}: {line.split(':', 1)[1].strip()}")
+print(repr(body))
+"""
+
+[[case.files]]
+path = "state/registry.d/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeee4.json"
+content = """
+{
+  "uid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeee4",
+  "kind": "managed",
+  "persistence": "persistent",
+  "id": "sse",
+  "cwd": "${work}/project",
+  "command": ["python3", "sse.py"],
+  "serviceType": "web",
+  "idleTimeoutMs": 900000,
+  "upstreamPort": ${upstream},
+  "listen": {
+    "protocol": "http",
+    "address": "127.0.0.1",
+    "port": ${site},
+    "resolvedAddress": "127.0.0.1",
+    "resolvedPort": ${site}
+  },
+  "generation": 1,
+  "createdAt": "2026-01-01T00:00:00.000Z"
+}
+"""
+
+[[case.steps]]
+name = "daemon-start"
+cli = [
+  "daemon:start",
+  "--http-port",
+  "0",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+]
+
+[[case.steps]]
+name = "start"
+cli = ["start", "sse"]
+
+[[case.steps]]
+name = "events"
+script = ["python3", "read_sse.py", "${site}"]
+
+[[case.steps]]
+name = "daemon-stop"
 cli = ["daemon:stop"]

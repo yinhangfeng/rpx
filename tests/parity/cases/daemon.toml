@@ -138,10 +138,14 @@ content = """
 [[case.steps]]
 cli = [
   "daemon:start",
-  "--http-port", "${gateway}",
-  "--https-port", "0",
-  "--hostname", "127.0.0.1",
-  "--listen-port-start", "${alloc_start}",
+  "--http-port",
+  "${gateway}",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+  "--listen-port-start",
+  "${alloc_start}",
 ]
 [[case.steps]]
 sleep_ms = 1200

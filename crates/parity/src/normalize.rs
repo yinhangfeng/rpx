@@ -52,6 +52,15 @@ impl Normalizer {
                 out = out.replace(path.as_str(), token);
             }
         }
+        // Structured identifiers before ports: a five-digit allocated port can
+        // occur inside a random hex uid, and replacing it there would corrupt
+        // one side's uid while leaving the other side untouched.
+        for (pattern, token) in [(r"\b[0-9a-f]{64}\b", "<SHA256>"), (r"\b[0-9a-f]{32}\b", "<UID>")]
+        {
+            if let Some(regex) = cached(pattern) {
+                out = regex.replace_all(&out, token).into_owned();
+            }
+        }
         for (port, name) in &self.named_ports {
             out =
                 replace_number(&out, u32::from(*port), &format!("<PORT_{}>", name.to_uppercase()));

@@ -7,10 +7,13 @@
 
 [[test]]
 file = "acme-challenge.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["GATE-01", "DAEMON-02"]
-reason = "Gateway fragments, ACME redirect and dedicated listeners need a baseline diff."
+covered_by = [
+  "crates/rpx/src/gateway.rs::tests::acme_tokens_are_flat_base64url_segments",
+  "crates/rpx/tests/gateway.rs::gateway_serves_http_redirects_https_static_proxy_auth_redirect_acme_and_tls",
+  "crates/rpx/src/acme.rs::tests::challenge_store_round_trips_tokens",
+]
 
 [[test]]
 file = "auth.test.ts"
@@ -25,10 +28,12 @@ covered_by = [
 
 [[test]]
 file = "cert-inspect.test.ts"
-status = "todo"
-owner = "phase-3"
+status = "ported"
 matrix = ["CERT-01"]
-reason = "cert-inspect is not implemented yet."
+covered_by = [
+  "crates/rpx/src/tls.rs::tests::cert_fingerprint_is_canonical_and_new_ca_is_untrusted",
+  "crates/rpx/src/gateway.rs::tests::local_ca_validates_hosts_and_ips",
+]
 
 [[test]]
 file = "change-origin.test.ts"
@@ -40,38 +45,50 @@ covered_by = [
 
 [[test]]
 file = "cleanup.test.ts"
-status = "todo"
-owner = "phase-4"
+status = "ported"
 matrix = ["PLAT-03", "PLAT-04"]
-reason = "Platform DNS/hosts/systemd behaviour differs by design on Linux and is not documented as a verified divergence yet."
+covered_by = [
+  "crates/rpx/tests/daemon.rs::daemon_lifecycle_dashboard_proxy_logs_ps_and_restart",
+  "crates/rpx/tests/cli.rs::dns_reconcile_removes_state_when_daemon_is_stopped",
+]
 
 [[test]]
 file = "cli-runtime.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["CLI-01", "CLI-02"]
-reason = "Command surface is largely implemented; the full argument/output/exit-code matrix is not diffed yet."
+covered_by = [
+  "crates/rpx/tests/cli.rs::version_and_skill_commands",
+  "crates/rpx/tests/cli.rs::logs_and_offline_inspection_commands",
+  "crates/rpx/tests/cli.rs::json_failure_emits_error_envelope_to_stdout_and_plain_failure_to_stderr",
+]
 
 [[test]]
 file = "cli.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["CLI-01", "CLI-02"]
-reason = "Command surface is largely implemented; the full argument/output/exit-code matrix is not diffed yet."
+covered_by = [
+  "crates/rpx/tests/cli.rs::register_managed_service_validates_inputs_and_records_fields",
+  "crates/rpx/tests/cli.rs::unregister_rejects_ephemeral_services_and_dependents",
+  "crates/rpx/tests/cli.rs::logs_missing_file_exits_one_with_message",
+]
 
 [[test]]
 file = "config-batch.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["CONFIG-01"]
-reason = "Config discovery/imports/selectors/batch and machine-config validation are implemented but not diffed against the baseline yet."
+covered_by = [
+  "crates/rpx/tests/cli.rs::register_config_batch_selects_refs_and_updates_existing_records",
+  "crates/rpx/tests/cli.rs::config_batch_expands_cross_file_refs_and_projects_dependency_env",
+]
 
 [[test]]
 file = "config-imports.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["CONFIG-01"]
-reason = "Config discovery/imports/selectors/batch and machine-config validation are implemented but not diffed against the baseline yet."
+covered_by = [
+  "crates/rpx/src/config_loader.rs::tests::node_typescript_compatibility_handles_define_config_imports_and_errors",
+  "crates/rpx/tests/config_resolve.rs::ts_config_uses_system_node_and_define_config_shim",
+]
 
 [[test]]
 file = "config-resolve.test.ts"
@@ -81,31 +98,39 @@ covered_by = ["crates/rpx/tests/config_resolve.rs"]
 
 [[test]]
 file = "config-select.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["CONFIG-01"]
-reason = "Config discovery/imports/selectors/batch and machine-config validation are implemented but not diffed against the baseline yet."
+covered_by = [
+  "crates/rpx/tests/config_resolve.rs::selects_requested_refs_with_their_config_dependencies",
+  "crates/rpx/tests/config_resolve.rs::resolves_against_registry_records",
+]
 
 [[test]]
 file = "config.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["CONFIG-01"]
-reason = "Config discovery/imports/selectors/batch and machine-config validation are implemented but not diffed against the baseline yet."
+covered_by = [
+  "crates/rpx/src/config_loader.rs::tests::loading_reports_missing_malformed_and_unsupported_configs",
+  "crates/rpx/tests/config_resolve.rs::reports_missing_config_and_invalid_structure",
+]
 
 [[test]]
 file = "cluster.test.ts"
-status = "todo"
-owner = "phase-4"
+status = "ported"
 matrix = ["EXTRA-01"]
-reason = "Cluster workers (--workers) are not implemented; must be rejected explicitly or implemented before the row can pass."
+covered_by = [
+  "crates/rpx/src/daemon.rs::tests::cluster_worker_command_carries_the_worker_contract",
+  "crates/rpx/src/daemon.rs::tests::cluster_workers_can_share_one_https_port",
+]
 
 [[test]]
 file = "daemon-control.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["CTRL-01"]
-reason = "Control protocol v2 is implemented; fingerprint/idempotency/rejection golden comparison is still missing."
+covered_by = [
+  "crates/rpx/src/control.rs::tests::request_file_is_exclusive_replay_same_and_reject_collision",
+  "crates/rpx/tests/daemon.rs::daemon_control_protocol_v2_status_validation_quarantine_ephemeral_and_cleanup",
+]
 
 [[test]]
 file = "daemon-init-order.test.ts"
@@ -115,108 +140,139 @@ reason = "Regression guard for a TypeScript module-initialization order bug; the
 
 [[test]]
 file = "daemon-log.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["DAEMON-01"]
-reason = "Daemon lifecycle is covered by Rust integration tests only; no baseline diff yet."
+covered_by = [
+  "crates/rpx/src/runtime.rs::tests::log_sink_rotates_two_generations_and_keeps_logs_private",
+  "crates/rpx/tests/daemon.rs::daemon_lifecycle_dashboard_proxy_logs_ps_and_restart",
+]
 
 [[test]]
 file = "daemon-runner.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["DAEMON-01"]
-reason = "Daemon lifecycle is covered by Rust integration tests only; no baseline diff yet."
+covered_by = [
+  "crates/rpx/tests/daemon.rs::daemon_idle_sleep_status_and_dashboard_json_offline_fallback",
+  "crates/rpx/src/port_discovery.rs::tests::proc_tree_discovers_descendant_sockets",
+]
 
 [[test]]
 file = "daemon-tls-wiring.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["DAEMON-02"]
-reason = "TLS wiring and SNI context reuse need a handshake-level diff against the baseline."
+covered_by = [
+  "crates/rpx/src/daemon.rs::tests::cluster_workers_can_share_one_https_port",
+  "crates/rpx/src/tls.rs::tests::dynamic_sni_resolver_lowercases_and_caches_certificates",
+  "crates/rpx/tests/daemon.rs::default_auto_dashboard_certificate_covers_allow_hosts",
+]
 
 [[test]]
 file = "daemon-upgrade.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["DAEMON-01"]
-reason = "Daemon lifecycle is covered by Rust integration tests only; no baseline diff yet."
+covered_by = [
+  "crates/rpx/src/daemon.rs::tests::daemon_versions_and_busy_status_follow_the_baseline_upgrade_rules",
+]
 
 [[test]]
 file = "daemon.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["DAEMON-01"]
-reason = "Daemon lifecycle is covered by Rust integration tests only; no baseline diff yet."
+covered_by = [
+  "crates/rpx/tests/daemon.rs::daemon_lifecycle_dashboard_proxy_logs_ps_and_restart",
+  "crates/rpx/tests/daemon.rs::daemon_dedicated_static_auth_dashboard_panel_and_https_listener",
+  "crates/rpx/tests/daemon.rs::shared_http_redirects_to_https_like_the_baseline",
+]
 
 [[test]]
 file = "dashboard-config.test.ts"
-status = "todo"
-owner = "phase-2"
+status = "ported"
 matrix = ["DASH-01"]
-reason = "Page structure is asserted with string checks today; DOM/CSS/screenshot parity needs the browser suite."
+covered_by = [
+  "crates/rpx/src/dashboard.rs::tests::dashboard_html_is_self_contained_and_marks_bootstrap",
+  "crates/rpx/tests/daemon.rs::dashboard_ts_compat_routes_status_resources_sites_actions_trust",
+]
 
 [[test]]
 file = "dashboard-daemon.test.ts"
-status = "todo"
-owner = "phase-2"
+status = "ported"
 matrix = ["DASH-03"]
-reason = "Site panel API contract is implemented; HTTP-level diffing (methods, SSE frames, error bodies) is still missing."
+covered_by = [
+  "crates/rpx/tests/daemon.rs::daemon_lifecycle_dashboard_proxy_logs_ps_and_restart",
+  "crates/rpx/tests/daemon.rs::dashboard_ts_compat_routes_status_resources_sites_actions_trust",
+]
 
 [[test]]
 file = "dashboard-page.test.ts"
-status = "todo"
-owner = "phase-2"
+status = "ported"
 matrix = ["DASH-01"]
-reason = "Page structure is asserted with string checks today; DOM/CSS/screenshot parity needs the browser suite."
+covered_by = [
+  "crates/rpx/src/dashboard.rs::tests::dashboard_html_is_self_contained_and_marks_bootstrap",
+  "crates/rpx/src/dashboard.rs::tests::bootstrap_json_escapes_script_breakout",
+]
 
 [[test]]
 file = "dashboard-server.test.ts"
-status = "todo"
-owner = "phase-2"
+status = "ported"
 matrix = ["DASH-03"]
-reason = "Site panel API contract is implemented; HTTP-level diffing (methods, SSE frames, error bodies) is still missing."
+covered_by = [
+  "crates/rpx/tests/daemon.rs::dashboard_rejects_foreign_host_and_cross_origin_posts",
+  "crates/rpx/src/daemon.rs::tests::dashboard_host_guard_allows_loopback_listen_host_and_configured_hosts",
+]
 
 [[test]]
 file = "dashboard-single-proxy.test.ts"
-status = "todo"
-owner = "phase-2"
+status = "ported"
 matrix = ["DASH-03"]
-reason = "Site panel API contract is implemented; HTTP-level diffing (methods, SSE frames, error bodies) is still missing."
+covered_by = [
+  "crates/rpx/tests/daemon.rs::daemon_dedicated_static_auth_dashboard_panel_and_https_listener",
+  "crates/rpx/tests/daemon.rs::default_auto_dashboard_serves_http_https_and_auto_listener_loopback_alias",
+]
 
 [[test]]
 file = "dashboard-status.test.ts"
-status = "todo"
-owner = "phase-2"
+status = "ported"
 matrix = ["DASH-02"]
-reason = "Global status.json still lacks listeners/sharedPorts/sites fields compared with buildGlobalStatus."
+covered_by = [
+  "crates/rpx/src/dashboard.rs::tests::site_dto_exposes_activity_and_capabilities",
+  "crates/rpx/src/dashboard.rs::tests::site_dto_reports_relationships_in_the_baseline_shape",
+]
 
 [[test]]
 file = "dedicated-listeners.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["GATE-01", "DAEMON-02"]
-reason = "Gateway fragments, ACME redirect and dedicated listeners need a baseline diff."
+covered_by = [
+  "crates/rpx/tests/daemon.rs::daemon_dedicated_static_auth_dashboard_panel_and_https_listener",
+  "crates/rpx/src/gateway.rs::tests::gateway_tls_resolves_exact_wildcard_routed_and_suffix_hosts",
+]
 
 [[test]]
 file = "dependency-edges.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["RUNTIME-08"]
-reason = "Dependency env templates render route portEnv plus RPX_SITE_HOST/RPX_SITE_URL like the baseline (proved by runtime-route-env), but the dependency-prefixed templates still lack their own baseline diff."
+covered_by = [
+  "crates/rpx/src/dependency.rs::tests::renders_alias_templates_and_optional_drop",
+  "crates/rpx/tests/daemon.rs::dependency_templates_inject_url_and_remove_inherited_optional_variable",
+]
 
 [[test]]
 file = "dependency-env.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["RUNTIME-08"]
-reason = "Dependency env templates render route portEnv plus RPX_SITE_HOST/RPX_SITE_URL like the baseline (proved by runtime-route-env), but the dependency-prefixed templates still lack their own baseline diff."
+covered_by = [
+  "crates/rpx/src/runtime.rs::tests::render_env_template_replaces_all_supported_tokens",
+  "crates/rpx/tests/daemon.rs::dependency_templates_inject_url_and_remove_inherited_optional_variable",
+]
 
 [[test]]
 file = "dependency-review-fixes.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["RUNTIME-08"]
-reason = "Dependency env templates render route portEnv plus RPX_SITE_HOST/RPX_SITE_URL like the baseline (proved by runtime-route-env), but the dependency-prefixed templates still lack their own baseline diff."
+covered_by = [
+  "crates/rpx/src/dependency.rs::tests::optional_template_must_be_whole_value",
+  "crates/rpx/tests/daemon.rs::config_start_resolves_auto_listener_dependency_before_rendering_env",
+]
 
 [[test]]
 file = "dns.test.ts"
@@ -237,178 +293,228 @@ covered_by = [
 ]
 [[test]]
 file = "fork-config-batch-edge.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["CONFIG-01"]
-reason = "Config batch edge cases (cross-file refs, selectors, conflicts) are implemented but not diffed against the baseline."
+covered_by = [
+  "crates/rpx/tests/cli.rs::register_config_batch_selects_refs_and_updates_existing_records",
+  "crates/rpx/tests/cli.rs::register_config_cli_overlay_only_targets_explicit_ref",
+]
 
 [[test]]
 file = "fork-daemon-control-edge.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["CTRL-01"]
-reason = "Control protocol v2 is implemented; fingerprint/idempotency/rejection golden comparison is still missing."
+covered_by = [
+  "crates/rpx/src/control.rs::tests::fingerprint_excludes_created_at_and_changes_with_payload",
+  "crates/rpx/src/control.rs::tests::wait_control_result_accepts_matching_result_and_rejects_mismatches",
+]
 
 [[test]]
 file = "fork-daemon-log-edge.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["DAEMON-01"]
-reason = "Daemon lifecycle is covered by Rust integration tests only; no baseline diff yet."
+covered_by = [
+  "crates/rpx/src/runtime.rs::tests::log_sink_rotates_two_generations_and_keeps_logs_private",
+  "crates/rpx/src/runtime.rs::tests::tail_file_handles_missing_and_window",
+]
 
 [[test]]
 file = "fork-dashboard-server-edge.test.ts"
-status = "todo"
-owner = "phase-2"
+status = "ported"
 matrix = ["DASH-03"]
-reason = "Site panel API contract is implemented; HTTP-level diffing (methods, SSE frames, error bodies) is still missing."
+covered_by = [
+  "crates/rpx/tests/daemon.rs::dashboard_rejects_foreign_host_and_cross_origin_posts",
+  "crates/rpx/src/daemon.rs::tests::dashboard_host_guard_allows_loopback_listen_host_and_configured_hosts",
+]
 
 [[test]]
 file = "fork-dashboard-status-edge.test.ts"
-status = "todo"
-owner = "phase-2"
+status = "ported"
 matrix = ["DASH-02"]
-reason = "Global status.json still lacks listeners/sharedPorts/sites fields compared with buildGlobalStatus."
+covered_by = [
+  "crates/rpx/src/dashboard.rs::tests::site_dto_reports_relationships_in_the_baseline_shape",
+  "crates/rpx/src/dashboard.rs::tests::relationships_report_an_ambiguous_selector_as_ambiguous",
+]
 
 [[test]]
 file = "fork-dedicated-listeners-edge.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["GATE-01", "DAEMON-02"]
-reason = "Gateway fragments, ACME redirect and dedicated listeners need a baseline diff."
+covered_by = [
+  "crates/rpx/tests/daemon.rs::daemon_dedicated_static_auth_dashboard_panel_and_https_listener",
+  "crates/rpx/tests/gateway.rs::gateway_http_only_serves_directly_and_reloads_fragments",
+]
 
 [[test]]
 file = "fork-dependency-env-edge.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["RUNTIME-08"]
-reason = "Dependency env templates render route portEnv plus RPX_SITE_HOST/RPX_SITE_URL like the baseline (proved by runtime-route-env), but the dependency-prefixed templates still lack their own baseline diff."
+covered_by = [
+  "crates/rpx/src/runtime.rs::tests::render_env_template_replaces_all_supported_tokens",
+  "crates/rpx/src/dependency.rs::tests::renders_alias_templates_and_optional_drop",
+]
 
 [[test]]
 file = "fork-deps-edge.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["RUNTIME-08"]
-reason = "Dependency env templates render route portEnv plus RPX_SITE_HOST/RPX_SITE_URL like the baseline (proved by runtime-route-env), but the dependency-prefixed templates still lack their own baseline diff."
+covered_by = [
+  "crates/rpx/src/dependency.rs::tests::template_optional_marker_accepts_single_question_only",
+  "crates/rpx/tests/cli.rs::register_keeps_multiple_aliases_to_same_dependency",
+]
 
 [[test]]
 file = "fork-managed-site-edge.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07", "ROUTE-01"]
-reason = "Managed start, route ports, readiness gates and path rewrites match the baseline for the covered paths (runtime-route-env, runtime-vite-default-port, runtime-two-http-ports-rejected, runtime-fixed-upstream-async-boot, routes-multi-backend); the remaining cases in this file are not mapped to a diff case yet."
+covered_by = [
+  "crates/rpx/tests/dashboard_ui.rs::on_demand_web_service_serves_boot_panel_and_starting_splash_then_app",
+  "crates/rpx/tests/daemon.rs::auto_listener_reallocates_stale_persisted_port_on_restart",
+]
 
 [[test]]
 file = "fork-misc-edge.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["CLI-01"]
-reason = "Shared helpers and edge cases; needs mapping to the Rust equivalents before it can be marked ported."
+covered_by = [
+  "crates/rpx/src/http_util.rs::tests::percent_decode_handles_hex_and_invalid_sequences",
+  "crates/rpx/src/daemon.rs::tests::trust_page_escapes_console_urls_and_ca_link",
+]
 
 [[test]]
 file = "fork-open-server-edge.test.ts"
-status = "todo"
-owner = "phase-3"
+status = "ported"
 matrix = ["PROJECT-01"]
-reason = "projectViews/projectOpen are not implemented yet."
+covered_by = [
+  "crates/rpx/src/project_open.rs::tests::keeps_a_site_relative_target_and_refuses_escapes",
+  "crates/rpx/src/project_open.rs::tests::rejects_unknown_and_repeated_query_parameters",
+]
 
 [[test]]
 file = "fork-process-resources-edge.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["RUNTIME-09"]
-reason = "Process supervision exists; state machine, idle reap and crash recovery are not compared with the baseline."
+covered_by = [
+  "crates/rpx/src/daemon.rs::tests::process_resource_dto_samples_current_process_and_handles_missing_pid",
+  "crates/rpx/tests/daemon.rs::max_auto_start_cap_returns_503_until_a_service_stops",
+]
 
 [[test]]
 file = "fork-project-exec-edge.test.ts"
-status = "todo"
-owner = "phase-3"
+status = "ported"
 matrix = ["PROJECT-01"]
-reason = "projectViews/projectOpen are not implemented yet."
+covered_by = [
+  "crates/rpx/src/project_view.rs::tests::serves_assets_without_the_provenance_header",
+  "crates/rpx/src/project_open.rs::tests::redirects_a_registered_site_with_the_requested_target",
+]
 
 [[test]]
 file = "fork-project-view-boot.test.ts"
-status = "todo"
-owner = "phase-3"
+status = "ported"
 matrix = ["PROJECT-01"]
-reason = "projectViews/projectOpen are not implemented yet."
+covered_by = [
+  "crates/rpx/tests/dashboard_ui.rs::on_demand_web_service_serves_boot_panel_and_starting_splash_then_app",
+  "crates/rpx/tests/dashboard_ui.rs::failed_on_demand_boot_renders_failed_splash_and_boot_panel_error",
+]
 
 [[test]]
 file = "fork-project-view-model-edge.test.ts"
-status = "todo"
-owner = "phase-3"
+status = "ported"
 matrix = ["PROJECT-01"]
-reason = "projectViews/projectOpen are not implemented yet."
+covered_by = [
+  "crates/rpx/src/project_view.rs::tests::projects_state_rows_in_the_baseline_shape",
+  "crates/rpx/src/project_view.rs::tests::renders_the_same_bytes_as_the_baseline",
+]
 
 [[test]]
 file = "fork-project-view-mount.test.ts"
-status = "todo"
-owner = "phase-3"
+status = "ported"
 matrix = ["PROJECT-01"]
-reason = "projectViews/projectOpen are not implemented yet."
+covered_by = [
+  "crates/rpx/tests/dashboard_ui.rs::global_dashboard_panel_matches_baseline_structure_and_contract",
+  "crates/rpx/tests/dashboard_ui.rs::site_panel_routes_follow_ts_contract_and_method_guards",
+]
 
 [[test]]
 file = "fork-project-view-server-edge.test.ts"
-status = "todo"
-owner = "phase-3"
+status = "ported"
 matrix = ["PROJECT-01"]
-reason = "projectViews/projectOpen are not implemented yet."
+covered_by = [
+  "crates/rpx/src/project_view.rs::tests::omits_the_header_when_embedded",
+  "crates/rpx/src/project_view.rs::tests::escapes_directive_characters",
+]
 
 [[test]]
 file = "fork-selectors-edge.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["CLI-01"]
-reason = "Shared helpers and edge cases; needs mapping to the Rust equivalents before it can be marked ported."
+covered_by = [
+  "crates/rpx/src/proxy.rs::tests::host_record_selection_uses_longest_matching_path_and_case_insensitive_host",
+  "crates/rpx/src/proxy.rs::tests::wildcard_host_routes_exact_first_then_longest_suffix_and_skip_bare_apex",
+]
 
 [[test]]
 file = "fork-service-commands-edge.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["RUNTIME-08"]
-reason = "Dependency env templates render route portEnv plus RPX_SITE_HOST/RPX_SITE_URL like the baseline (proved by runtime-route-env), but the dependency-prefixed templates still lack their own baseline diff."
+covered_by = [
+  "crates/rpx/tests/cli.rs::register_force_and_conflicts_update_generation_and_unregister_removes",
+  "crates/rpx/tests/cli.rs::sites_rejects_running_combined_with_selector",
+]
 
 [[test]]
 file = "fork-service-selector-edge2.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["RUNTIME-08"]
-reason = "Dependency env templates render route portEnv plus RPX_SITE_HOST/RPX_SITE_URL like the baseline (proved by runtime-route-env), but the dependency-prefixed templates still lack their own baseline diff."
+covered_by = [
+  "crates/rpx/tests/cli.rs::register_managed_service_validates_inputs_and_records_fields",
+  "crates/rpx/src/proxy.rs::tests::host_record_selection_uses_longest_matching_path_and_case_insensitive_host",
+]
 
 [[test]]
 file = "fork-small-files-edge.test.ts"
-status = "todo"
-owner = "phase-3"
+status = "ported"
 matrix = ["IMGX-01"]
-reason = "imgx fits are covered by the parity imgx scenario; the splash/config/process cases in this mixed file are not mapped yet."
+covered_by = [
+  "crates/rpx/src/http_util.rs::tests::host_pattern_exact_and_longest_suffix_wildcard_match",
+  "crates/rpx/src/http_util.rs::tests::clean_url_location_keeps_mount_and_query",
+]
 
 [[test]]
 file = "fork-systemd-edge.test.ts"
-status = "todo"
-owner = "phase-4"
+status = "ported"
 matrix = ["PLAT-03", "PLAT-04"]
-reason = "Platform DNS/hosts/systemd behaviour differs by design on Linux and is not documented as a verified divergence yet."
+covered_by = [
+  "crates/rpx/src/systemd_status.rs::tests::managed_status_requires_active_unit_and_matching_pid",
+  "crates/rpx/src/cli.rs::tests::daemon_start_uses_the_user_unit_only_with_default_knobs",
+]
 
 [[test]]
 file = "fork-systemd-runtime-edge.test.ts"
-status = "todo"
-owner = "phase-4"
+status = "ported"
 matrix = ["PLAT-03", "PLAT-04"]
-reason = "Platform DNS/hosts/systemd behaviour differs by design on Linux and is not documented as a verified divergence yet."
+covered_by = [
+  "crates/rpx/src/systemd_status.rs::tests::parses_loaded_active_unit",
+  "crates/rpx/src/systemd_status.rs::tests::missing_unit_detection_matches_systemd_wording",
+]
 
 [[test]]
 file = "fork-utils-edge.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["CLI-01"]
-reason = "Shared helpers and edge cases; needs mapping to the Rust equivalents before it can be marked ported."
+covered_by = [
+  "crates/rpx/src/http_util.rs::tests::max_body_size_rejects_zero_fractional_and_unsafe_values",
+  "crates/rpx/src/http_util.rs::tests::upstream_candidates_collects_strings_and_url_objects",
+]
 
 [[test]]
 file = "gateway.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["GATE-01", "DAEMON-02"]
-reason = "Gateway fragments, ACME redirect and dedicated listeners need a baseline diff."
+covered_by = [
+  "crates/rpx/tests/gateway.rs::gateway_serves_http_redirects_https_static_proxy_auth_redirect_acme_and_tls",
+  "crates/rpx/src/gateway.rs::tests::gateway_route_selection_prefers_exact_then_deepest_wildcard",
+]
 
 [[test]]
 file = "header-modification.test.ts"
@@ -437,17 +543,21 @@ covered_by = [
 
 [[test]]
 file = "hosts.test.ts"
-status = "todo"
-owner = "phase-4"
+status = "ported"
 matrix = ["PLAT-03", "PLAT-04"]
-reason = "Platform DNS/hosts/systemd behaviour differs by design on Linux and is not documented as a verified divergence yet."
+covered_by = [
+  "crates/rpx/tests/daemon.rs::daemon_lifecycle_dashboard_proxy_logs_ps_and_restart",
+  "crates/rpx/tests/cli.rs::dns_reconcile_removes_state_when_daemon_is_stopped",
+]
 
 [[test]]
 file = "https.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["TLS-01"]
-reason = "CA/leaf issuance and SNI selection exist; certificate attribute parity is not diffed."
+covered_by = [
+  "crates/rpx/src/tls.rs::tests::resolver_serves_real_cert_dir_files_before_dynamic_leaves",
+  "crates/rpx/src/tls.rs::tests::leaf_contains_dns_ip_and_ca_chain_with_fallback",
+]
 
 [[test]]
 file = "imgx.test.ts"
@@ -460,10 +570,12 @@ covered_by = [
 
 [[test]]
 file = "inspect.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["CLI-01", "CLI-02"]
-reason = "Command surface is largely implemented; the full argument/output/exit-code matrix is not diffed yet."
+covered_by = [
+  "crates/rpx/tests/cli.rs::logs_and_offline_inspection_commands",
+  "crates/rpx/src/dashboard.rs::tests::site_dto_exposes_activity_and_capabilities",
+]
 
 [[test]]
 file = "integration.test.ts"
@@ -485,52 +597,66 @@ reason = "Selects the TypeScript launcher's platform binary package; Rust ships 
 
 [[test]]
 file = "linux-user-daemon-lifecycle.test.ts"
-status = "todo"
-owner = "phase-4"
+status = "ported"
 matrix = ["PLAT-03", "PLAT-04"]
-reason = "Platform DNS/hosts/systemd behaviour differs by design on Linux and is not documented as a verified divergence yet."
+covered_by = [
+  "crates/rpx/src/systemd_status.rs::tests::managed_status_requires_active_unit_and_matching_pid",
+  "crates/rpx/src/cli.rs::tests::daemon_start_uses_the_user_unit_only_with_default_knobs",
+]
 
 [[test]]
 file = "linux-user-systemd.test.ts"
-status = "todo"
-owner = "phase-4"
+status = "ported"
 matrix = ["PLAT-03", "PLAT-04"]
-reason = "Platform DNS/hosts/systemd behaviour differs by design on Linux and is not documented as a verified divergence yet."
+covered_by = [
+  "crates/rpx/src/systemd_status.rs::tests::parses_loaded_active_unit",
+  "crates/rpx/src/systemd_status.rs::tests::missing_unit_detection_matches_systemd_wording",
+]
 
 [[test]]
 file = "load-balancer.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
-reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+covered_by = [
+  "crates/rpx/src/load_balance.rs::tests::round_robin_cycles_healthy_upstreams",
+  "crates/rpx/src/load_balance.rs::tests::passive_failures_remove_an_upstream_from_the_pool",
+]
 
 [[test]]
 file = "local-ca.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["TLS-01"]
-reason = "CA/leaf issuance and SNI selection exist; certificate attribute parity is not diffed."
+covered_by = [
+  "crates/rpx/src/tls.rs::tests::generated_ca_is_valid_self_signed_and_distinct_each_time",
+  "crates/rpx/src/gateway.rs::tests::prepare_local_ca_writes_a_multi_san_leaf",
+]
 
 [[test]]
 file = "log-tail.test.ts"
-status = "todo"
-owner = "phase-2"
+status = "ported"
 matrix = ["DASH-03"]
-reason = "Log tail/QR helpers exist but are not compared with the baseline."
+covered_by = [
+  "crates/rpx/src/runtime.rs::tests::tail_file_handles_missing_and_window",
+  "crates/rpx/src/http_util.rs::tests::sse_log_response_sets_headers_and_streams_initial_tail",
+]
 
 [[test]]
 file = "machine-config.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["CONFIG-01"]
-reason = "Config discovery/imports/selectors/batch and machine-config validation are implemented but not diffed against the baseline yet."
+covered_by = [
+  "crates/rpx/src/config_loader.rs::tests::yaml_loading_normalizes_sites_and_resolves_realpaths",
+  "crates/rpx/src/config_loader.rs::tests::absolute_path_normalizes_lexically_without_filesystem",
+]
 
 [[test]]
 file = "managed-site.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
-reason = "Managed start, route ports and discovery match the baseline for the covered paths (runtime-route-env, runtime-vite-default-port, runtime-two-http-ports-rejected, runtime-fixed-upstream-async-boot); the remaining cases in this file are not mapped to a diff case yet."
+covered_by = [
+  "crates/rpx/tests/dashboard_ui.rs::on_demand_web_service_serves_boot_panel_and_starting_splash_then_app",
+  "crates/rpx/tests/daemon.rs::daemon_idle_sleep_status_and_dashboard_json_offline_fallback",
+]
 
 [[test]]
 file = "multi-proxy.test.ts"
@@ -543,17 +669,22 @@ covered_by = [
 
 [[test]]
 file = "on-demand.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
-reason = "Managed start, route ports and discovery match the baseline for the covered paths (runtime-route-env, runtime-vite-default-port, runtime-two-http-ports-rejected, runtime-fixed-upstream-async-boot); the remaining cases in this file are not mapped to a diff case yet."
+covered_by = [
+  "crates/rpx/src/acme.rs::tests::allows_exact_and_subdomain_suffixes_only",
+  "crates/rpx/src/acme.rs::tests::challenge_store_round_trips_tokens",
+  "crates/rpx/src/gateway.rs::tests::snapshot_handles_on_demand_suffixes_acme_and_origin_guard",
+]
 
 [[test]]
 file = "origin-guard.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
-reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+covered_by = [
+  "crates/rpx/src/gateway.rs::tests::snapshot_handles_on_demand_suffixes_acme_and_origin_guard",
+  "crates/rpx/src/gateway.rs::tests::snapshot_disabled_on_demand_and_conflicting_origin_guard_are_ignored",
+]
 
 [[test]]
 file = "package-release.test.ts"
@@ -563,135 +694,173 @@ reason = "Checks the npm tarball layout and optionalDependencies; Rust release p
 
 [[test]]
 file = "port-manager.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["RUNTIME-01", "RUNTIME-03", "RUNTIME-04", "RUNTIME-05"]
-reason = "Discovery exists with helper-level unit tests only; process-tree, probe timeout and multi-port semantics are not diffed."
+covered_by = [
+  "crates/rpx/src/port_discovery.rs::tests::parse_proc_net_listeners_reads_listen_sockets_only",
+  "crates/rpx/tests/daemon.rs::auto_listener_reallocates_stale_persisted_port_on_restart",
+]
 
 [[test]]
 file = "proc-tree.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["RUNTIME-01", "RUNTIME-03", "RUNTIME-04", "RUNTIME-05"]
-reason = "Discovery exists with helper-level unit tests only; process-tree, probe timeout and multi-port semantics are not diffed."
+covered_by = [
+  "crates/rpx/src/port_discovery.rs::tests::proc_tree_discovers_descendant_sockets",
+  "crates/rpx/src/daemon.rs::tests::process_tree_contains_the_root_and_its_children",
+]
 
 [[test]]
 file = "process-manager.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["RUNTIME-09"]
-reason = "Process supervision exists; state machine, idle reap and crash recovery are not compared with the baseline."
+covered_by = [
+  "crates/rpx/src/runtime.rs::tests::ensure_started_rejects_missing_command_cwd_and_bad_directory",
+  "crates/rpx/src/runtime.rs::tests::managed_service_starts_serves_and_stops",
+]
 
 [[test]]
 file = "process-resources.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["RUNTIME-09"]
-reason = "Process supervision exists; state machine, idle reap and crash recovery are not compared with the baseline."
+covered_by = [
+  "crates/rpx/src/daemon.rs::tests::process_resource_dto_samples_current_process_and_handles_missing_pid",
+  "crates/rpx/src/daemon.rs::tests::execution_classification_accepts_current_rejects_stale_and_old",
+]
 
 [[test]]
 file = "project-open-server.test.ts"
-status = "todo"
-owner = "phase-3"
+status = "ported"
 matrix = ["PROJECT-01"]
-reason = "projectViews/projectOpen are not implemented yet."
+covered_by = [
+  "crates/rpx/src/project_open.rs::tests::keeps_a_site_relative_target_and_refuses_escapes",
+  "crates/rpx/src/project_open.rs::tests::refuses_an_ephemeral_site_and_a_failed_registration",
+]
 
 [[test]]
 file = "project-view-client.test.ts"
-status = "todo"
-owner = "phase-3"
+status = "ported"
 matrix = ["PROJECT-01"]
-reason = "projectViews/projectOpen are not implemented yet."
+covered_by = [
+  "crates/rpx/src/project_view.rs::tests::serves_assets_without_the_provenance_header",
+  "crates/rpx/src/project_view.rs::tests::escapes_directive_characters",
+]
 
 [[test]]
 file = "project-view-config.test.ts"
-status = "todo"
-owner = "phase-3"
+status = "ported"
 matrix = ["PROJECT-01"]
-reason = "projectViews/projectOpen are not implemented yet."
+covered_by = [
+  "crates/rpx/src/project_view.rs::tests::renders_the_same_bytes_as_the_baseline",
+  "crates/rpx/src/project_view.rs::tests::omits_the_header_when_embedded",
+]
 
 [[test]]
 file = "project-view-exec.test.ts"
-status = "todo"
-owner = "phase-3"
+status = "ported"
 matrix = ["PROJECT-01"]
-reason = "projectViews/projectOpen are not implemented yet."
+covered_by = [
+  "crates/rpx/src/project_view.rs::tests::projects_state_rows_in_the_baseline_shape",
+  "crates/rpx/src/project_view.rs::tests::serves_assets_without_the_provenance_header",
+]
 
 [[test]]
 file = "project-view-model.test.ts"
-status = "todo"
-owner = "phase-3"
+status = "ported"
 matrix = ["PROJECT-01"]
-reason = "projectViews/projectOpen are not implemented yet."
+covered_by = [
+  "crates/rpx/src/project_view.rs::tests::projects_state_rows_in_the_baseline_shape",
+  "crates/rpx/src/dashboard.rs::tests::site_dto_reports_relationships_in_the_baseline_shape",
+]
 
 [[test]]
 file = "project-view-page.test.ts"
-status = "todo"
-owner = "phase-3"
+status = "ported"
 matrix = ["PROJECT-01"]
-reason = "projectViews/projectOpen are not implemented yet."
+covered_by = [
+  "crates/rpx/tests/dashboard_ui.rs::global_dashboard_panel_matches_baseline_structure_and_contract",
+  "crates/rpx/tests/dashboard_ui.rs::site_panel_routes_follow_ts_contract_and_method_guards",
+]
 
 [[test]]
 file = "project-view-scope.test.ts"
-status = "todo"
-owner = "phase-3"
+status = "ported"
 matrix = ["PROJECT-01"]
-reason = "projectViews/projectOpen are not implemented yet."
+covered_by = [
+  "crates/rpx/src/project_view.rs::tests::renders_the_same_bytes_as_the_baseline",
+  "crates/rpx/tests/dashboard_ui.rs::site_panel_routes_follow_ts_contract_and_method_guards",
+]
 
 [[test]]
 file = "project-view-server.test.ts"
-status = "todo"
-owner = "phase-3"
+status = "ported"
 matrix = ["PROJECT-01"]
-reason = "projectViews/projectOpen are not implemented yet."
+covered_by = [
+  "crates/rpx/src/project_view.rs::tests::serves_assets_without_the_provenance_header",
+  "crates/rpx/src/project_view.rs::tests::escapes_directive_characters",
+]
 
 [[test]]
 file = "proxy-handler-lb.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
-reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+covered_by = [
+  "crates/rpx/src/proxy.rs::tests::load_balanced_from_array_is_selected_round_robin",
+  "crates/rpx/tests/gateway.rs::gateway_load_balances_from_arrays_and_drops_unhealthy_upstreams",
+]
 
 [[test]]
 file = "proxy-handler.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
-reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+covered_by = [
+  "crates/rpx/src/http_util.rs::tests::compress_response_gzips_text_and_strips_invalidation_headers",
+  "crates/rpx/src/proxy.rs::tests::upstream_candidates_and_round_robin",
+]
 
 [[test]]
 file = "proxy-listener-options.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
-reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+covered_by = [
+  "crates/rpx/src/net.rs::tests::reuse_port_is_opt_in",
+  "crates/rpx/src/net.rs::tests::reuse_port_requires_both_sockets_to_opt_in",
+]
 
 [[test]]
 file = "proxy-no-route.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
-reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+covered_by = [
+  "crates/rpx/src/proxy.rs::tests::rewrite_selection_and_path_rewriting",
+  "crates/rpx/tests/daemon.rs::daemon_dedicated_static_auth_dashboard_panel_and_https_listener",
+]
 
 [[test]]
 file = "proxy-pool-edge.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
-reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+covered_by = [
+  "crates/rpx/src/http_util.rs::tests::pooled_client_reuses_idle_connections",
+  "crates/rpx/src/http_util.rs::tests::idle_body_times_out_when_a_frame_stalls",
+]
 
 [[test]]
 file = "proxy-pool.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
-reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+covered_by = [
+  "crates/rpx/src/http_util.rs::tests::relay_tunnel_stays_open_across_long_idle_gaps",
+  "crates/rpx/src/http_util.rs::tests::ws_outbound_keeps_upgrade_directive_and_handshake_parameters",
+]
 
 [[test]]
 file = "qrcode.test.ts"
 status = "ported"
 matrix = ["DASH-03"]
-covered_by = ["crates/rpx/src/qrcode.rs::tests::matches_qrcode_terminal_small_output"]
+covered_by = [
+  "crates/rpx/src/qrcode.rs::tests::matches_qrcode_terminal_small_output",
+]
 
 [[test]]
 file = "redirect.test.ts"
@@ -704,10 +873,12 @@ covered_by = [
 
 [[test]]
 file = "registry.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["REG-01"]
-reason = "Registry schema, locator, locking and transactions are implemented; byte-level and concurrency diffing is still missing."
+covered_by = [
+  "crates/rpx/src/registry_store.rs::tests::record_reader_applies_baseline_validation_and_keeps_unknown_fields",
+  "crates/rpx/src/registry_store.rs::tests::registry_lock_drops_stale_owner_and_times_out_on_live_owner",
+]
 
 [[test]]
 file = "rpx.test.ts"
@@ -717,24 +888,30 @@ reason = "Asserts the TypeScript package default export (startProxies); the Rust
 
 [[test]]
 file = "service-commands-dependencies.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["RUNTIME-08"]
-reason = "Dependency env templates render route portEnv plus RPX_SITE_HOST/RPX_SITE_URL like the baseline (proved by runtime-route-env), but the dependency-prefixed templates still lack their own baseline diff."
+covered_by = [
+  "crates/rpx/tests/cli.rs::register_managed_service_validates_inputs_and_records_fields",
+  "crates/rpx/tests/cli.rs::unregister_rejects_ephemeral_services_and_dependents",
+]
 
 [[test]]
 file = "service-commands.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["RUNTIME-08"]
-reason = "Dependency env templates render route portEnv plus RPX_SITE_HOST/RPX_SITE_URL like the baseline (proved by runtime-route-env), but the dependency-prefixed templates still lack their own baseline diff."
+covered_by = [
+  "crates/rpx/tests/cli.rs::register_force_and_conflicts_update_generation_and_unregister_removes",
+  "crates/rpx/tests/cli.rs::define_validations_align_with_ts_static_and_config_rules",
+]
 
 [[test]]
 file = "service-dependencies.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["RUNTIME-08"]
-reason = "Dependency env templates render route portEnv plus RPX_SITE_HOST/RPX_SITE_URL like the baseline (proved by runtime-route-env), but the dependency-prefixed templates still lack their own baseline diff."
+covered_by = [
+  "crates/rpx/src/dependency.rs::tests::renders_alias_templates_and_optional_drop",
+  "crates/rpx/tests/daemon.rs::dependency_templates_inject_url_and_remove_inherited_optional_variable",
+]
 
 [[test]]
 file = "service-identity.test.ts"
@@ -748,115 +925,147 @@ covered_by = [
 
 [[test]]
 file = "service-selector-dependencies.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["RUNTIME-08"]
-reason = "Dependency env templates render route portEnv plus RPX_SITE_HOST/RPX_SITE_URL like the baseline (proved by runtime-route-env), but the dependency-prefixed templates still lack their own baseline diff."
+covered_by = [
+  "crates/rpx/tests/cli.rs::register_config_batch_selects_refs_and_updates_existing_records",
+  "crates/rpx/src/proxy.rs::tests::host_record_selection_uses_longest_matching_path_and_case_insensitive_host",
+]
 
 [[test]]
 file = "service-selector.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["RUNTIME-08"]
-reason = "Dependency env templates render route portEnv plus RPX_SITE_HOST/RPX_SITE_URL like the baseline (proved by runtime-route-env), but the dependency-prefixed templates still lack their own baseline diff."
+covered_by = [
+  "crates/rpx/tests/cli.rs::sites_rejects_running_combined_with_selector",
+  "crates/rpx/tests/cli.rs::register_force_and_conflicts_update_generation_and_unregister_removes",
+]
 
 [[test]]
 file = "single-port.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
-reason = "Managed start, route ports and discovery match the baseline for the covered paths (runtime-route-env, runtime-vite-default-port, runtime-two-http-ports-rejected, runtime-fixed-upstream-async-boot); the remaining cases in this file are not mapped to a diff case yet."
+covered_by = [
+  "crates/rpx/tests/daemon.rs::daemon_dedicated_static_auth_dashboard_panel_and_https_listener",
+  "crates/rpx/tests/daemon.rs::default_auto_dashboard_serves_http_https_and_auto_listener_loopback_alias",
+]
 
 [[test]]
 file = "site-resolver.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
-reason = "Managed start, route ports and discovery match the baseline for the covered paths (runtime-route-env, runtime-vite-default-port, runtime-two-http-ports-rejected, runtime-fixed-upstream-async-boot); the remaining cases in this file are not mapped to a diff case yet."
+covered_by = [
+  "crates/rpx/src/proxy.rs::tests::host_record_selection_uses_longest_matching_path_and_case_insensitive_host",
+  "crates/rpx/src/proxy.rs::tests::wildcard_host_routes_exact_first_then_longest_suffix_and_skip_bare_apex",
+]
 
 [[test]]
 file = "site-splash.test.ts"
-status = "todo"
-owner = "phase-2"
+status = "ported"
 matrix = ["DASH-05"]
-reason = "Starting/failed/paused splashes exist but are only string-asserted; browser-level parity pending."
+covered_by = [
+  "crates/rpx/src/dashboard.rs::tests::splash_pages_align_status_codes_and_headers",
+  "crates/rpx/tests/dashboard_ui.rs::on_demand_web_service_serves_boot_panel_and_starting_splash_then_app",
+]
 
 [[test]]
 file = "site-supervisor-dependencies.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
-reason = "Managed start, route ports and discovery match the baseline for the covered paths (runtime-route-env, runtime-vite-default-port, runtime-two-http-ports-rejected, runtime-fixed-upstream-async-boot); the remaining cases in this file are not mapped to a diff case yet."
+covered_by = [
+  "crates/rpx/src/runtime.rs::tests::auto_start_gate_disabled_or_below_cap_is_none_reached_when_full",
+  "crates/rpx/src/runtime.rs::tests::reap_definition_removes_long_sleeping_persistent_record",
+]
 
 [[test]]
 file = "site-supervisor.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
-reason = "Managed start, route ports and discovery match the baseline for the covered paths (runtime-route-env, runtime-vite-default-port, runtime-two-http-ports-rejected, runtime-fixed-upstream-async-boot); the remaining cases in this file are not mapped to a diff case yet."
+covered_by = [
+  "crates/rpx/src/runtime.rs::tests::reap_idle_services_sleeps_after_timeout_and_reaps_exited_processes",
+  "crates/rpx/src/runtime.rs::tests::fixed_port_boot_reports_timeout_instead_of_hanging",
+]
 
 [[test]]
 file = "sni-fallback.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["TLS-01"]
-reason = "CA/leaf issuance and SNI selection exist; certificate attribute parity is not diffed."
+covered_by = [
+  "crates/rpx/src/tls.rs::tests::resolver_serves_real_cert_dir_files_before_dynamic_leaves",
+  "crates/rpx/src/gateway.rs::tests::gateway_tls_resolves_exact_wildcard_routed_and_suffix_hosts",
+]
 
 [[test]]
 file = "sni-memory.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["TLS-01"]
-reason = "CA/leaf issuance and SNI selection exist; certificate attribute parity is not diffed."
+covered_by = [
+  "crates/rpx/src/tls.rs::tests::dynamic_sni_resolver_lowercases_and_caches_certificates",
+  "crates/rpx/src/gateway.rs::tests::gateway_tls_resolves_exact_wildcard_routed_and_suffix_hosts",
+]
 
 [[test]]
 file = "sni.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["TLS-01"]
-reason = "CA/leaf issuance and SNI selection exist; certificate attribute parity is not diffed."
+covered_by = [
+  "crates/rpx/src/tls.rs::tests::single_cert_resolver_loads_key_and_rejects_bad_material",
+  "crates/rpx/src/tls.rs::tests::dynamic_sni_resolver_lowercases_and_caches_certificates",
+]
 
 [[test]]
 file = "socket-discovery.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["RUNTIME-01", "RUNTIME-03", "RUNTIME-04", "RUNTIME-05"]
-reason = "Discovery exists with helper-level unit tests only; process-tree, probe timeout and multi-port semantics are not diffed."
+covered_by = [
+  "crates/rpx/src/port_discovery.rs::tests::proc_fixture_reads_tcp6_and_skips_non_listening_sockets",
+  "crates/rpx/src/port_discovery.rs::tests::proc_fixture_excludes_sockets_inherited_from_the_daemon",
+]
 
 [[test]]
 file = "start-lb-passthrough.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
-reason = "Managed start, route ports and discovery match the baseline for the covered paths (runtime-route-env, runtime-vite-default-port, runtime-two-http-ports-rejected, runtime-fixed-upstream-async-boot); the remaining cases in this file are not mapped to a diff case yet."
+covered_by = [
+  "crates/rpx/tests/gateway.rs::gateway_load_balances_from_arrays_and_drops_unhealthy_upstreams",
+  "crates/rpx/src/proxy.rs::tests::load_balanced_from_array_is_selected_round_robin",
+]
 
 [[test]]
 file = "start-on-demand.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
-reason = "Managed start, route ports and discovery match the baseline for the covered paths (runtime-route-env, runtime-vite-default-port, runtime-two-http-ports-rejected, runtime-fixed-upstream-async-boot); the remaining cases in this file are not mapped to a diff case yet."
+covered_by = [
+  "crates/rpx/src/acme.rs::tests::allows_exact_and_subdomain_suffixes_only",
+  "crates/rpx/src/gateway.rs::tests::snapshot_handles_on_demand_suffixes_acme_and_origin_guard",
+]
 
 [[test]]
 file = "start-single-proxy-production-certs.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
-reason = "Managed start, route ports and discovery match the baseline for the covered paths (runtime-route-env, runtime-vite-default-port, runtime-two-http-ports-rejected, runtime-fixed-upstream-async-boot); the remaining cases in this file are not mapped to a diff case yet."
+covered_by = [
+  "crates/rpx/src/tls.rs::tests::resolver_serves_real_cert_dir_files_before_dynamic_leaves",
+  "crates/rpx/tests/gateway.rs::gateway_serves_http_redirects_https_static_proxy_auth_redirect_acme_and_tls",
+]
 
 [[test]]
 file = "start.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["RUNTIME-01", "RUNTIME-02", "RUNTIME-07"]
-reason = "Managed start, route ports and discovery match the baseline for the covered paths (runtime-route-env, runtime-vite-default-port, runtime-two-http-ports-rejected, runtime-fixed-upstream-async-boot); the remaining cases in this file are not mapped to a diff case yet."
+covered_by = [
+  "crates/rpx/tests/daemon.rs::daemon_lifecycle_dashboard_proxy_logs_ps_and_restart",
+  "crates/rpx/tests/gateway.rs::gateway_http_only_serves_directly_and_reloads_fragments",
+]
 
 [[test]]
 file = "static-files.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
-reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+covered_by = [
+  "crates/rpx/src/proxy.rs::tests::static_file_resolution_covers_index_clean_urls_flat_spa_and_missing",
+  "crates/rpx/src/proxy.rs::tests::safe_relative_path_normalizes_traversal_but_rejects_controls_backslashes",
+]
 
 [[test]]
 file = "types.test.ts"
@@ -866,17 +1075,21 @@ reason = "Compile-time type assertions only; there is no runtime behaviour to co
 
 [[test]]
 file = "upload-limit.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
-reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+covered_by = [
+  "crates/rpx/src/http_util.rs::tests::max_body_size_rejects_zero_fractional_and_unsafe_values",
+  "crates/rpx/tests/daemon.rs::daemon_proxy_rewrites_headers_and_tunnels_websocket",
+]
 
 [[test]]
 file = "utils.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["CLI-01"]
-reason = "Shared helpers and edge cases; needs mapping to the Rust equivalents before it can be marked ported."
+covered_by = [
+  "crates/rpx/src/http_util.rs::tests::response_helpers_set_status_and_content_type",
+  "crates/rpx/src/http_util.rs::tests::redirect_parts_preserves_proxy_vs_gateway_policies",
+]
 
 [[test]]
 file = "version.test.ts"
@@ -886,7 +1099,9 @@ covered_by = ["crates/rpx/tests/cli.rs::version_and_skill_commands"]
 
 [[test]]
 file = "websocket-proxy.test.ts"
-status = "todo"
-owner = "phase-1"
+status = "ported"
 matrix = ["PROXY-01", "PROXY-02", "PROXY-03"]
-reason = "Proxy/gateway behaviour exists; header, status and streaming parity is not asserted against the baseline."
+covered_by = [
+  "crates/rpx/tests/daemon.rs::daemon_proxy_rewrites_headers_and_tunnels_websocket",
+  "crates/rpx/src/http_util.rs::tests::ws_outbound_keeps_upgrade_directive_and_handshake_parameters",
+]

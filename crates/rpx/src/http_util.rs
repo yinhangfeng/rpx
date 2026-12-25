@@ -392,7 +392,20 @@ pub(crate) fn text_response(status: StatusCode, body: String) -> Response<RespBo
     *response.status_mut() = status;
     response
         .headers_mut()
-        .insert(http::header::CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+        .insert(http::header::CONTENT_TYPE, HeaderValue::from_static("text/plain;charset=utf-8"));
+    response
+}
+
+/// Build a body-only response with no implicit `content-type`.
+///
+/// The baseline writes timeout/saturation envelopes as `new Response(string)`,
+/// which Bun sends without a content-type header. Contrast [`text_response`],
+/// whose `text/plain;charset=utf-8` mirrors `Response` only where the baseline
+/// sets it explicitly (dashboard JSON errors, health payloads, ...).
+#[must_use]
+pub(crate) fn bare_text_response(status: StatusCode, body: &str) -> Response<RespBody> {
+    let mut response = Response::new(full_body(Bytes::copy_from_slice(body.as_bytes())));
+    *response.status_mut() = status;
     response
 }
 
@@ -616,22 +629,13 @@ fn verify_htpasswd_hash(password: &str, hash: &str) -> bool {
         return bcrypt::verify(password, hash).unwrap_or(false);
     }
     if hash.starts_with("$apr1$") {
-        let mut parts = hash.split('$');
-        let _ = parts.next();
-        let _ = parts.next();
-        let Some(salt) = parts.next() else {
-            return false;
-        };
-        if parts.next().is_none() {
-            return false;
-        }
-        let encoded = htpasswd_verify::md5::md5_apr1_encode(password, salt);
-        let expected = htpasswd_verify::md5::format_hash(&encoded, salt);
-        return constant_time_eq(expected.as_bytes(), hash.as_bytes());
+        return htauth::verify_password(password, hash).unwrap_or(false);
     }
-    if hash.starts_with("{SHA}") {
-        let entry = format!("user:{hash}");
-        return htpasswd_verify::Htpasswd::from(entry.as_str()).check("user", password);
+    if let Some(expected) = hash.strip_prefix("{SHA}") {
+        use sha1::{Digest, Sha1};
+        let digest = Sha1::digest(password.as_bytes());
+        let encoded = base64::engine::general_purpose::STANDARD.encode(digest);
+        return constant_time_eq(encoded.as_bytes(), expected.as_bytes());
     }
     constant_time_eq(password.as_bytes(), hash.as_bytes())
 }
@@ -1032,6 +1036,16 @@ where
 
 /// Drop `content-length` and hide the body's exact size so the listener answers
 /// with `transfer-encoding: chunked`, like the baseline's streamed proxy
+/// Drop body-framing headers for HEAD/204/304 responses.
+///
+/// The baseline builds these as `new Response(null, { headers })`; Bun omits
+/// `content-length`/`transfer-encoding` from the wire because there is no body.
+pub(crate) fn bodyless_response<B>(mut response: Response<B>) -> Response<B> {
+    response.headers_mut().remove(http::header::CONTENT_LENGTH);
+    response.headers_mut().remove(http::header::TRANSFER_ENCODING);
+    response
+}
+
 /// `Response`. Bodyless statuses and HEAD are handled by the caller.
 #[must_use]
 /// Match the baseline's response framing. Bun hands an HTTP/1.0 body with a
@@ -1120,6 +1134,29 @@ fn bad_gateway_body() -> Response<RespBody> {
     response
 }
 
+/// Pass a static route's upstream response through with its declared length.
+///
+/// The baseline's static proxy path returns the upstream `Response` directly,
+/// so Bun keeps `content-length` when the upstream declared one. Managed routes
+/// are wrapped in an activity `ReadableStream`, which loses the declared length
+/// and is chunked by [`streamed_response_body`].
+pub(crate) fn pass_through_response_body(response: Response<RespBody>) -> Response<RespBody> {
+    let (parts, body) = response.into_parts();
+    let Some(length) = parts
+        .headers
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+    else {
+        return streamed_response_body(Response::from_parts(parts, body));
+    };
+    if body.size_hint().exact() == Some(length) {
+        Response::from_parts(parts, body)
+    } else {
+        streamed_response_body(Response::from_parts(parts, body))
+    }
+}
+
 pub(crate) fn streamed_response_body(response: Response<RespBody>) -> Response<RespBody> {
     let (mut parts, body) = response.into_parts();
     parts.headers.remove(http::header::CONTENT_LENGTH);
@@ -1127,6 +1164,13 @@ pub(crate) fn streamed_response_body(response: Response<RespBody>) -> Response<R
     // baseline emits a 1.1 response with `transfer-encoding: chunked` for a
     // streamed body. Keeping 1.0 here would close-delimit the body instead.
     parts.version = http::Version::HTTP_11;
+    // An upstream `connection: close` is forwarded to the client. Without an
+    // explicit frame hyper would honour it by close-delimiting the body, while
+    // Bun still chunks an unknown-length stream. State the chunked frame so the
+    // forwarded connection header cannot change the framing.
+    if !parts.headers.contains_key(http::header::TRANSFER_ENCODING) {
+        parts.headers.insert(http::header::TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+    }
     Response::from_parts(parts, UnknownLengthBody { inner: body }.boxed())
 }
 
@@ -1509,7 +1553,7 @@ mod tests {
     fn response_helpers_set_status_and_content_type() {
         let text = text_response(StatusCode::NOT_FOUND, "missing".to_owned());
         assert_eq!(text.status(), StatusCode::NOT_FOUND);
-        assert_eq!(text.headers()[http::header::CONTENT_TYPE], "text/plain; charset=utf-8");
+        assert_eq!(text.headers()[http::header::CONTENT_TYPE], "text/plain;charset=utf-8");
         let html = html_response(StatusCode::OK, "<h1>x</h1>".to_owned());
         assert_eq!(html.headers()[http::header::CONTENT_TYPE], "text/html; charset=utf-8");
         let json = json_response(StatusCode::CREATED, &json!({"a": 1}));

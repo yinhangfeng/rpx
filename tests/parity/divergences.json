@@ -8,6 +8,15 @@
       "reason": "The pipeline contract (parameter grammar, fit math, cache hit/miss, `x-rpx-imgx`, `Vary`, status and content type) matches, but Rust encodes through the `image` crate while the baseline uses `ts-images`, so compressed bytes differ even at identical dimensions. The differential test compares status, contract headers, container format, dimensions, and PNG pixels (tolerance 2) instead of raw bytes; plain pass-through responses are still byte-identical.",
       "owner": "phase-2",
       "test": "tests/parity/pages/scenarios.mjs::imgx"
+    },
+    {
+      "id": "DIV-005",
+      "matrix": "CLI-01",
+      "case": "skill",
+      "title": "`rpx skill` documents Rust/Cargo and YAML instead of Bun/TypeScript",
+      "reason": "The embedded skill text is product documentation, not command behavior. It keeps the baseline's workflow and contracts but tells Rust users to run `cargo run -p rpx-cli --` and documents YAML config, because the Rust CLI does not execute TypeScript configs through Bun. All command semantics it documents are covered by the differential suite.",
+      "owner": "phase-2",
+      "test": "crates/rpx/src/cli.rs::SKILL_MARKDOWN"
     }
   ]
 }

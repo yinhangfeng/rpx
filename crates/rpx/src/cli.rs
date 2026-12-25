@@ -11,7 +11,8 @@ use rpx_core::config::CwdKeyValue;
 use rpx_core::config_resolve::{build_config_resolve_report, select_config_sites};
 use rpx_core::registry::{
     ListenValue, ListenerConfig, ListenerProtocol, Persistence, PersistentServiceRecord,
-    RecordKind, ServiceType, generate_service_uid, select_record,
+    RecordKind, RegistryError, ServiceType, generate_service_uid, record_matches_selector,
+    select_record,
 };
 use rpx_core::state::{
     ControlAction, ControlOutcome, ControlRequest, DashboardPublication, ProcessResourceTarget,
@@ -26,8 +27,8 @@ use crate::control::{
     write_control_request,
 };
 use crate::daemon::{
-    DaemonOptions, ensure_daemon_running, is_daemon_running, read_daemon_pid, run_daemon,
-    stop_daemon,
+    DaemonOptions, ensure_daemon_running, ensure_linux_user_daemon, is_daemon_running,
+    read_daemon_pid, run_daemon, stop_daemon,
 };
 use crate::registry_store::{
     acquire_registry_lock, default_rpx_dir, is_pid_alive, now_iso, read_registry_identities,
@@ -385,8 +386,8 @@ struct DaemonStopArgs {
     #[command(flatten)]
     common: DaemonCommonArgs,
     /// Max ms to wait for graceful shutdown
-    #[arg(long, default_value_t = 5000)]
-    timeout: u64,
+    #[arg(long)]
+    timeout: Option<u64>,
     /// Do not escalate to SIGKILL after timeout
     #[arg(long = "no-force")]
     no_force: bool,
@@ -468,7 +469,7 @@ pub fn run() -> Result<()> {
                 renew_before_days: args.local_ca_renew_before_days,
             },
             args.max_tls_contexts,
-            args.verbose,
+            verbose_enabled(args.verbose),
         )
         .map_err(|error| anyhow::anyhow!("Failed to start rpx gateway: {error}")),
         Command::DaemonStart(args) => run_daemon_start(&args),
@@ -1591,12 +1592,7 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
             if let Some(dir) = &args.common.registry_dir {
                 extra.extend(["--registry-dir".to_owned(), dir.to_string_lossy().into_owned()]);
             }
-            let (state, _) = block_on(ensure_daemon_running(
-                &rpx_dir,
-                &registry_dir,
-                &extra,
-                Duration::from_secs(15),
-            ))?;
+            let (state, _) = ensure_daemon_for_services(&rpx_dir, &registry_dir, &extra)?;
             if !state.on_demand {
                 bail!(
                     "daemon does not support service control; restart it with `rpx daemon:stop && rpx daemon:start`"
@@ -1700,6 +1696,7 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
                             pid: status.and_then(|status| status.pid),
                             code: None,
                             message: None,
+                            omit_code: false,
                         }
                         .render(),
                     );
@@ -1748,21 +1745,17 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
         if verb != "start" {
             bail!("register requires a command after -- or --config");
         }
+        warn_runtime_unavailable(&rpx_dir);
         let existing = resolve_selector(&records, args.selector.as_deref(), &args.common)?;
         {
             let mut extra = Vec::new();
             if let Some(dir) = &args.common.rpx_dir {
                 extra.extend(["--rpx-dir".to_owned(), dir.to_string_lossy().into_owned()]);
             }
-            let (state, _) = block_on(ensure_daemon_running(
-                &rpx_dir,
-                &registry_dir,
-                &extra,
-                Duration::from_secs(15),
-            ))?;
-            if existing.to.is_some() {
-                ensure_shared_gateway_available(&state)?;
-            }
+            let (state, _) = ensure_daemon_for_services(&rpx_dir, &registry_dir, &extra)?;
+            // The baseline only rejects a *new* `--to` definition when no shared
+            // gateway is planned; starting an existing hostname route is allowed
+            // even if that listener is disabled or failed to bind.
             // The baseline emits the state it saw *before* the control request.
             let before = live_statuses(&rpx_dir);
             let request =
@@ -1804,6 +1797,7 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
                     pid: status.and_then(|status| status.pid),
                     code: None,
                     message: None,
+                    omit_code: true,
                 }
                 .render();
                 println!("{}", serde_json::to_string_pretty(&row)?);
@@ -2036,6 +2030,7 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
             pid: None,
             code: None,
             message: None,
+            omit_code: false,
         }
         .render();
         println!("{}", serde_json::to_string_pretty(&row)?);
@@ -2466,6 +2461,8 @@ struct CommandRow<'a> {
     pid: Option<u32>,
     code: Option<&'a str>,
     message: Option<&'a str>,
+    /// The baseline's `manage()` renders a shorter row without `code`/`message`.
+    omit_code: bool,
 }
 
 impl CommandRow<'_> {
@@ -2503,7 +2500,9 @@ impl CommandRow<'_> {
                 row.insert("changedFields".to_owned(), json!(fields));
             }
         }
-        row.insert("code".to_owned(), self.code.map_or(Value::Null, |code| json!(code)));
+        if !self.omit_code {
+            row.insert("code".to_owned(), self.code.map_or(Value::Null, |code| json!(code)));
+        }
         if let Some(message) = self.message {
             row.insert("message".to_owned(), json!(message));
         }
@@ -2571,33 +2570,66 @@ fn short_uid_for<'a>(uid: &str, others: impl Iterator<Item = &'a str>) -> String
     uid[..length].to_owned()
 }
 
+/// CLI-facing selector resolution. The baseline prints its own conflict
+/// message and candidate rows instead of the registry helper's error text.
+fn select_for_cli<'a>(
+    records: &'a [PersistentServiceRecord],
+    selector: &str,
+) -> Result<&'a PersistentServiceRecord> {
+    match select_record(records, selector) {
+        Ok(record) => Ok(record),
+        Err(RegistryError::NotFound { .. } | RegistryError::SelectorEmpty) => {
+            bail!("not_found: no service matches selector")
+        }
+        Err(RegistryError::Multiple { .. } | RegistryError::Ambiguous { .. }) => {
+            let mut matched: Vec<&PersistentServiceRecord> =
+                records.iter().filter(|record| record_matches_selector(record, selector)).collect();
+            matched.sort_by(|left, right| left.uid.cmp(&right.uid));
+            let rows = matched
+                .iter()
+                .map(|record| {
+                    format!(
+                        "  {}  id={}  cwd={}  to={}",
+                        short_uid_for(&record.uid, records.iter().map(|other| other.uid.as_str())),
+                        record.id.as_deref().unwrap_or("-"),
+                        record.cwd.as_deref().unwrap_or("-"),
+                        record.to.as_deref().unwrap_or("-")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            bail!("multiple services match\n{rows}")
+        }
+    }
+}
+
 fn resolve_selector(
     records: &[PersistentServiceRecord],
     token: Option<&str>,
     common: &SelectorOptions,
 ) -> Result<PersistentServiceRecord> {
     if let Some(token) = token {
-        return Ok(select_record(records, token)?.clone());
+        return Ok(select_for_cli(records, token)?.clone());
     }
     if let Some(uid) = &common.uid {
-        return Ok(select_record(records, uid)?.clone());
+        return Ok(select_for_cli(records, uid)?.clone());
     }
     if let Some(id) = &common.id {
-        return Ok(select_record(records, id)?.clone());
+        return Ok(select_for_cli(records, id)?.clone());
     }
     if let Some(to) = &common.to {
-        return Ok(select_record(records, to)?.clone());
+        return Ok(select_for_cli(records, to)?.clone());
     }
     if let Some(port) = &common.listen_port {
-        return Ok(select_record(records, &format!(":{port}"))?.clone());
+        return Ok(select_for_cli(records, &format!(":{port}"))?.clone());
     }
     if let Some(cwd) = &common.cwd {
         let canonical = canonical_cwd(cwd)?;
-        return Ok(select_record(records, &canonical)?.clone());
+        return Ok(select_for_cli(records, &canonical)?.clone());
     }
     if common.cwd_key.is_some() {
         let canonical = canonical_cwd(Path::new("."))?;
-        return Ok(select_record(records, &canonical)?.clone());
+        return Ok(select_for_cli(records, &canonical)?.clone());
     }
     bail!("a service selector is required (uid, id, hostname, port, cwd, or positional token)")
 }
@@ -2642,6 +2674,9 @@ fn run_manage(verb: &str, args: &ManageArgs) -> Result<()> {
     {
         let cwd = record.cwd.as_deref().context("service has no recorded cwd")?;
         assert_project_scope(root, cwd)?;
+    }
+    if verb != "unregister" && record.kind == RecordKind::Static {
+        bail!("static service has no managed process");
     }
     match verb {
         "unregister" => {
@@ -2697,6 +2732,7 @@ fn run_manage(verb: &str, args: &ManageArgs) -> Result<()> {
                     pid: None,
                     code: None,
                     message: None,
+                    omit_code: false,
                 }
                 .render();
                 println!("{}", serde_json::to_string_pretty(&row)?);
@@ -2743,6 +2779,7 @@ fn run_manage(verb: &str, args: &ManageArgs) -> Result<()> {
                     pid: status.and_then(|status| status.pid),
                     code: None,
                     message: None,
+                    omit_code: true,
                 }
                 .render();
                 println!("{}", serde_json::to_string_pretty(&row)?);
@@ -2763,6 +2800,7 @@ fn run_manage(verb: &str, args: &ManageArgs) -> Result<()> {
 fn run_logs(args: &LogsArgs) -> Result<()> {
     let (rpx_dir, registry_dir) =
         paths_for(args.common.rpx_dir.as_ref(), args.common.registry_dir.as_ref());
+    warn_runtime_unavailable(&rpx_dir);
     let records = read_registry_records(&registry_dir)?;
     let record = resolve_selector(&records, args.selector.as_deref(), &args.common)?;
     let path = rpx_dir.join("sites").join(format!("{}.log", record.uid));
@@ -2986,7 +3024,7 @@ fn run_sites(args: &SitesArgs) -> Result<()> {
     Ok(())
 }
 
-fn daemon_status_snapshot(rpx_dir: &Path, registry_dir: &Path) -> Value {
+fn daemon_status_snapshot(rpx_dir: &Path, registry_dir: &Path, include_service: bool) -> Value {
     let pid = read_daemon_pid(rpx_dir);
     let running = pid.is_some_and(is_pid_alive);
     let entries: Vec<Value> = read_registry_records(registry_dir)
@@ -2998,7 +3036,11 @@ fn daemon_status_snapshot(rpx_dir: &Path, registry_dir: &Path) -> Value {
             serde_json::to_value(record).unwrap_or(Value::Null)
         })
         .collect();
-    let service = crate::systemd_status::read_user_daemon_status();
+    let service = if include_service {
+        crate::systemd_status::read_user_daemon_status()
+    } else {
+        crate::systemd_status::UserDaemonServiceStatus::unknown()
+    };
     let mut snapshot = serde_json::Map::new();
     snapshot.insert("running".to_owned(), json!(running));
     snapshot.insert("pid".to_owned(), if running { json!(pid) } else { Value::Null });
@@ -3162,6 +3204,51 @@ fn run_ps(args: &PsArgs) -> Result<()> {
     Ok(())
 }
 
+/// The baseline turns verbose logging on by default; `RPX_VERBOSE=false` is
+/// the only way to silence it, while the CLI flag always wins.
+fn verbose_enabled(flag: bool) -> bool {
+    flag || std::env::var("RPX_VERBOSE").as_deref() != Ok("false")
+}
+
+/// The baseline only delegates to the user unit when every daemon knob is at
+/// its default: any custom dir/port/hostname/certs/worker/no-on-demand flag
+/// keeps the direct process, and foreground always stays in this terminal.
+fn linux_user_daemon_start_eligible(args: &DaemonStartArgs) -> bool {
+    cfg!(target_os = "linux")
+        && !args.foreground
+        && std::env::var("RPX_DAEMON_FOREGROUND").as_deref() != Ok("1")
+        && args.common.rpx_dir.is_none()
+        && args.common.registry_dir.is_none()
+        && args.https_port.is_none()
+        && args.http_port.is_none()
+        && args.hostname.is_none()
+        && args.listen_port_start.is_none()
+        && args.certs_dir.is_none()
+        && args.workers.is_none()
+        && !args.no_on_demand
+}
+
+fn linux_user_daemon_service_eligible(common: &DaemonCommonArgs) -> bool {
+    cfg!(target_os = "linux") && common.rpx_dir.is_none() && common.registry_dir.is_none()
+}
+
+/// Ensure a daemon for ordinary service commands. With no custom paths the
+/// baseline prefers the user unit, so `rpx start` on a fresh machine installs
+/// and starts `rpx-daemon.service` instead of detaching a second process.
+fn ensure_daemon_for_services(
+    rpx_dir: &Path,
+    registry_dir: &Path,
+    extra: &[String],
+) -> Result<(rpx_core::state::DaemonState, bool)> {
+    if cfg!(target_os = "linux")
+        && extra.is_empty()
+        && std::env::var("RPX_DAEMON_FOREGROUND").as_deref() != Ok("1")
+    {
+        return block_on(ensure_linux_user_daemon(rpx_dir, Duration::from_secs(15)));
+    }
+    block_on(ensure_daemon_running(rpx_dir, registry_dir, extra, Duration::from_secs(15)))
+}
+
 fn run_daemon_start(args: &DaemonStartArgs) -> Result<()> {
     let (rpx_dir, registry_dir) =
         paths_for(args.common.rpx_dir.as_ref(), args.common.registry_dir.as_ref());
@@ -3178,11 +3265,30 @@ fn run_daemon_start(args: &DaemonStartArgs) -> Result<()> {
             .workers
             .or_else(|| std::env::var("RPX_WORKERS").ok().and_then(|raw| raw.trim().parse().ok())),
         worker: args.worker,
-        verbose: args.common.verbose,
+        verbose: verbose_enabled(args.common.verbose),
         certs_dir: args.certs_dir.clone(),
     };
     if args.foreground || std::env::var("RPX_DAEMON_FOREGROUND").as_deref() == Ok("1") {
         return block_on(run_daemon(options));
+    }
+    if linux_user_daemon_start_eligible(args) {
+        // A direct daemon left over from an older invocation is migrated to the
+        // unit before enabling it, matching `startExplicitLinuxUserDaemon`.
+        if let Some(pid) = read_daemon_pid(&rpx_dir)
+            && is_pid_alive(pid)
+        {
+            let status = crate::systemd_status::read_user_daemon_status();
+            if !crate::systemd_status::is_managed(&status, pid) {
+                let _ = block_on(stop_daemon(&rpx_dir, 5_000, true));
+            }
+        }
+        let (state, _) = block_on(ensure_linux_user_daemon(&rpx_dir, Duration::from_secs(15)))?;
+        println!(
+            "rpx daemon active (pid={}) — service: rpx-daemon.service; logs: {}",
+            state.pid,
+            rpx_dir.join("daemon.log").display()
+        );
+        return Ok(());
     }
     let mut extra = Vec::new();
     if let Some(host) = &args.hostname {
@@ -3225,7 +3331,21 @@ fn run_daemon_start(args: &DaemonStartArgs) -> Result<()> {
 
 fn run_daemon_stop(args: &DaemonStopArgs) -> Result<()> {
     let (rpx_dir, _) = paths_for(args.common.rpx_dir.as_ref(), args.common.registry_dir.as_ref());
-    let result = block_on(stop_daemon(&rpx_dir, args.timeout, !args.no_force))?;
+    if linux_user_daemon_service_eligible(&args.common) {
+        let status = crate::systemd_status::read_user_daemon_status();
+        if status.installed && status.active_state.as_deref() == Some("active") {
+            if args.timeout.is_some() || args.no_force {
+                bail!(
+                    "--timeout and --no-force apply only to direct daemon processes, not rpx-daemon.service"
+                );
+            }
+            crate::systemd_status::stop_user_daemon().map_err(anyhow::Error::msg)?;
+            println!("rpx-daemon.service stopped and remains enabled for future user sessions");
+            return Ok(());
+        }
+    }
+    let timeout = args.timeout.unwrap_or(5000);
+    let result = block_on(stop_daemon(&rpx_dir, timeout, !args.no_force))?;
     if result.stopped {
         println!(
             "rpx daemon pid={} stopped{}",
@@ -3243,6 +3363,26 @@ fn run_daemon_stop(args: &DaemonStopArgs) -> Result<()> {
 fn run_daemon_restart(args: &DaemonRestartArgs) -> Result<()> {
     let (rpx_dir, registry_dir) =
         paths_for(args.common.rpx_dir.as_ref(), args.common.registry_dir.as_ref());
+    if linux_user_daemon_service_eligible(&args.common) {
+        let status = crate::systemd_status::read_user_daemon_status();
+        if status.installed && status.active_state.as_deref() == Some("active") {
+            let status =
+                crate::systemd_status::restart_user_daemon().map_err(anyhow::Error::msg)?;
+            let pid =
+                status.main_pid.context("rpx-daemon.service did not leave an active main PID")?;
+            if status.active_state.as_deref() != Some("active") {
+                bail!("restarting rpx-daemon.service did not leave the unit active");
+            }
+            let state = block_on(crate::daemon::wait_for_daemon_state(
+                &rpx_dir,
+                pid,
+                Duration::from_secs(15),
+            ))
+            .context("rpx-daemon.service did not publish daemon.state")?;
+            println!("rpx daemon restarted (pid={})", state.pid);
+            return Ok(());
+        }
+    }
     let _ = block_on(stop_daemon(&rpx_dir, 5000, true))?;
     let mut extra = Vec::new();
     if args.common.verbose {
@@ -3257,7 +3397,11 @@ fn run_daemon_restart(args: &DaemonRestartArgs) -> Result<()> {
 fn run_daemon_status(args: &DaemonStatusArgs) -> Result<()> {
     let (rpx_dir, registry_dir) =
         paths_for(args.common.rpx_dir.as_ref(), args.common.registry_dir.as_ref());
-    let snapshot = daemon_status_snapshot(&rpx_dir, &registry_dir);
+    let snapshot = daemon_status_snapshot(
+        &rpx_dir,
+        &registry_dir,
+        linux_user_daemon_service_eligible(&args.common),
+    );
     if args.json {
         println!("{}", serde_json::to_string_pretty(&snapshot)?);
         return Ok(());
@@ -3516,6 +3660,58 @@ mod tests {
     use rpx_core::config::{NormalizedConfigSite, NormalizedServiceInput};
     use rpx_core::state::DaemonState;
     use tempfile::TempDir;
+
+    fn default_daemon_start_args() -> DaemonStartArgs {
+        DaemonStartArgs {
+            common: DaemonCommonArgs { rpx_dir: None, registry_dir: None, verbose: false },
+            https_port: None,
+            http_port: None,
+            hostname: None,
+            listen_port_start: None,
+            certs_dir: None,
+            foreground: false,
+            no_on_demand: false,
+            workers: None,
+            worker: false,
+        }
+    }
+
+    #[test]
+    fn daemon_start_uses_the_user_unit_only_with_default_knobs() {
+        let plain = default_daemon_start_args();
+        assert_eq!(linux_user_daemon_start_eligible(&plain), cfg!(target_os = "linux"));
+        let mut cases = Vec::new();
+        let mut args = default_daemon_start_args();
+        args.hostname = Some("127.0.0.1".to_owned());
+        cases.push(args);
+        let mut args = default_daemon_start_args();
+        args.http_port = Some(8080);
+        cases.push(args);
+        let mut args = default_daemon_start_args();
+        args.https_port = Some(8443);
+        cases.push(args);
+        let mut args = default_daemon_start_args();
+        args.listen_port_start = Some(4000);
+        cases.push(args);
+        let mut args = default_daemon_start_args();
+        args.common.rpx_dir = Some(PathBuf::from("/tmp/rpx"));
+        cases.push(args);
+        let mut args = default_daemon_start_args();
+        args.common.registry_dir = Some(PathBuf::from("/tmp/registry"));
+        cases.push(args);
+        let mut args = default_daemon_start_args();
+        args.no_on_demand = true;
+        cases.push(args);
+        let mut args = default_daemon_start_args();
+        args.workers = Some(2);
+        cases.push(args);
+        let mut args = default_daemon_start_args();
+        args.foreground = true;
+        cases.push(args);
+        for args in cases {
+            assert!(!linux_user_daemon_start_eligible(&args));
+        }
+    }
 
     fn create_args() -> ServiceCreateArgs {
         ServiceCreateArgs {
@@ -3941,7 +4137,7 @@ mod tests {
             serde_json::to_string(&record).expect("json"),
         )
         .expect("record");
-        let snapshot = daemon_status_snapshot(&rpx_dir, &registry);
+        let snapshot = daemon_status_snapshot(&rpx_dir, &registry, true);
         assert_eq!(snapshot["running"], false);
         assert_eq!(snapshot["pid"], Value::Null);
         assert_eq!(snapshot["rpxDir"], rpx_dir.to_string_lossy().as_ref());

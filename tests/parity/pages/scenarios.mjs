@@ -690,6 +690,10 @@ export const SCENARIOS = [
     async prepare(sandbox) {
       await sandbox.cliOk(['start', 'imgx'])
       await waitForState(sandbox, 'running', { id: 'imgx' })
+      // Let the daemon's post-start reconcile settle: a route table rebuilt
+      // between the two identical image requests would reset the baseline's
+      // in-memory transform cache and turn the hit into a miss.
+      await new Promise(resolve => setTimeout(resolve, 300))
     },
     requests: [
       { name: 'plain', url: sandbox => serviceURL(sandbox, '/logo.png') },

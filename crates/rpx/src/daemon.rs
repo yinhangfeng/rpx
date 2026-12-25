@@ -2,7 +2,6 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write as _;
-use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
@@ -191,6 +190,33 @@ pub(crate) async fn wait_for_daemon_state(
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+}
+
+/// Start or reuse the Linux `systemd --user` unit. Mirrors the baseline's
+/// `startOrReuseLinuxUserDaemon`: an already-running direct daemon wins, a
+/// missing unit is installed and enabled, and readiness waits for the unit's
+/// main pid to publish daemon.state.
+pub(crate) async fn ensure_linux_user_daemon(
+    rpx_dir: &Path,
+    startup_timeout: Duration,
+) -> Result<(DaemonState, bool)> {
+    if let Some(pid) = read_daemon_pid(rpx_dir)
+        && is_pid_alive(pid)
+    {
+        let state = wait_for_daemon_state(rpx_dir, pid, startup_timeout)
+            .await
+            .context("rpx daemon is running but did not publish daemon.state")?;
+        return Ok((state, false));
+    }
+    let status = crate::systemd_status::ensure_user_daemon().map_err(anyhow::Error::msg)?;
+    let pid = status.main_pid.context("rpx-daemon.service did not leave an active main PID")?;
+    if status.active_state.as_deref() != Some("active") {
+        bail!("starting rpx-daemon.service did not leave the unit active");
+    }
+    let state = wait_for_daemon_state(rpx_dir, pid, startup_timeout)
+        .await
+        .context("rpx-daemon.service did not publish daemon.state")?;
+    Ok((state, true))
 }
 
 /// Ensure a background daemon is running, spawning the current executable in
@@ -582,7 +608,8 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
     let mut shared_ports = Vec::new();
     let mut shared_gateway_port: Option<Option<u16>> = Some(None);
     if shared_https_port > 0 && !cluster {
-        match TcpListener::bind((hostname.as_str(), shared_https_port)).await {
+        let reuse = crate::net::should_reuse_port();
+        match crate::net::bind_tcp(&hostname, shared_https_port, reuse) {
             Ok(listener) => {
                 let resolver = Arc::new(DynamicSniResolver::new_with_certs_dir(
                     runtime.ca.clone(),
@@ -614,10 +641,11 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
         ));
     }
     if shared_http_port > 0 {
-        match TcpListener::bind((hostname.as_str(), shared_http_port)).await {
+        let reuse = crate::net::should_reuse_port();
+        let mode = RouteMode::RedirectHttps;
+        match crate::net::bind_tcp(&hostname, shared_http_port, reuse) {
             Ok(listener) => {
                 let ctx_clone = Arc::clone(&ctx);
-                let mode = RouteMode::RedirectHttps;
                 tokio::spawn(async move {
                     let _ = serve_http(listener, ctx_clone, mode).await;
                 });
@@ -926,24 +954,6 @@ async fn supervise_cluster_workers(
     }
 }
 
-fn bind_reuse_port(hostname: &str, port: u16) -> Result<TcpListener> {
-    let address = format!("{hostname}:{port}")
-        .to_socket_addrs()
-        .with_context(|| format!("resolve {hostname}:{port}"))?
-        .next()
-        .context("no socket address")?;
-    let domain = socket2::Domain::for_address(address);
-    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))
-        .context("create worker socket")?;
-    socket.set_reuse_address(true)?;
-    #[cfg(unix)]
-    socket.set_reuse_port(true)?;
-    socket.bind(&address.into()).with_context(|| format!("bind worker {address}"))?;
-    socket.listen(1024)?;
-    socket.set_nonblocking(true)?;
-    TcpListener::from_std(socket.into()).context("register worker listener")
-}
-
 /// Keep the local development DNS responder and `/etc/resolver` state in sync
 /// with `to` domains in the registry (baseline `syncDevelopmentDnsFromRegistry`).
 fn start_dns_supervisor(inner: Arc<DaemonInner>) {
@@ -1040,7 +1050,7 @@ async fn run_cluster_worker(options: DaemonOptions) -> Result<()> {
         ssl_dir.clone(),
         Arc::new(crate::http_util::DefaultUpstreamConnector),
     ));
-    let listener = bind_reuse_port(&hostname, https_port)?;
+    let listener = crate::net::bind_tcp(&hostname, https_port, true)?;
     let resolver = Arc::new(DynamicSniResolver::new_with_certs_dir(
         runtime.ca.clone(),
         options.certs_dir.as_deref(),
@@ -3420,9 +3430,9 @@ mod tests {
 
     #[tokio::test]
     async fn cluster_workers_can_share_one_https_port() {
-        let first = bind_reuse_port("127.0.0.1", 0).expect("first");
+        let first = crate::net::bind_tcp("127.0.0.1", 0, true).expect("first");
         let port = first.local_addr().expect("addr").port();
-        let second = bind_reuse_port("127.0.0.1", port).expect("second");
+        let second = crate::net::bind_tcp("127.0.0.1", port, true).expect("second");
         assert_eq!(second.local_addr().expect("addr").port(), port);
     }
     #[test]

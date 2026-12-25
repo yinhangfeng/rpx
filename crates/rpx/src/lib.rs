@@ -9,6 +9,7 @@ macro_rules! daemon_error {
     };
 }
 
+pub(crate) mod acme;
 pub mod cli;
 pub mod config_loader;
 pub mod control;

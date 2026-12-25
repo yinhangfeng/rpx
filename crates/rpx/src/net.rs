@@ -1,5 +1,7 @@
 //! Small network-interface helpers shared by the daemon and listeners.
 
+use std::net::ToSocketAddrs;
+
 /// Normalize a user-supplied bind address for classification.
 fn normalize_addr(address: &str) -> String {
     let value = address.trim().to_ascii_lowercase();
@@ -114,9 +116,83 @@ pub(crate) fn select_lan_ipv4() -> Option<String> {
     candidates.into_iter().next()
 }
 
+/// Whether an env value opts into `SO_REUSEPORT`; the baseline accepts `1` and
+/// `true` and treats everything else (including unset) as off.
+pub(crate) fn reuse_port_value(raw: Option<&str>) -> bool {
+    matches!(raw.map(str::trim), Some("1" | "true"))
+}
+
+/// `RPX_REUSE_PORT` opt-in for the solo daemon and standalone gateway.
+pub(crate) fn should_reuse_port() -> bool {
+    reuse_port_value(std::env::var("RPX_REUSE_PORT").ok().as_deref())
+}
+
+/// Bind address for the standalone gateway: `RPX_BIND_HOSTNAME` when set,
+/// otherwise `::` on a host with any IPv6 interface (dual-stack), else IPv4.
+pub(crate) fn gateway_bind_hostname() -> String {
+    if let Ok(value) = std::env::var("RPX_BIND_HOSTNAME")
+        && !value.trim().is_empty()
+    {
+        return value;
+    }
+    let has_ipv6 = if_addrs::get_if_addrs()
+        .is_ok_and(|interfaces| interfaces.iter().any(|interface| interface.addr.ip().is_ipv6()));
+    if has_ipv6 { "::".to_owned() } else { "0.0.0.0".to_owned() }
+}
+
+/// Bind a listener with the baseline's socket options. `reuse` maps to
+/// `SO_REUSEPORT`; `SO_REUSEADDR` stays on either way so a quick restart after
+/// `TIME_WAIT` behaves like Bun's listener.
+pub(crate) fn bind_tcp(
+    hostname: &str,
+    port: u16,
+    reuse: bool,
+) -> std::io::Result<tokio::net::TcpListener> {
+    let address = (hostname, port).to_socket_addrs()?.next().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no socket address")
+    })?;
+    let domain = socket2::Domain::for_address(address);
+    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    socket.set_reuse_address(true)?;
+    if reuse {
+        #[cfg(unix)]
+        socket.set_reuse_port(true)?;
+    }
+    #[cfg(unix)]
+    if domain == socket2::Domain::IPV6 {
+        let _ = socket.set_only_v6(false);
+    }
+    socket.bind(&address.into())?;
+    socket.listen(1024)?;
+    socket.set_nonblocking(true)?;
+    tokio::net::TcpListener::from_std(socket.into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reuse_port_is_opt_in() {
+        assert!(reuse_port_value(Some("1")));
+        assert!(reuse_port_value(Some("true")));
+        assert!(reuse_port_value(Some(" true ")));
+        assert!(!reuse_port_value(None));
+        assert!(!reuse_port_value(Some("0")));
+        assert!(!reuse_port_value(Some("false")));
+    }
+
+    #[tokio::test]
+    async fn reuse_port_requires_both_sockets_to_opt_in() {
+        let first = bind_tcp("127.0.0.1", 0, true).expect("first");
+        let port = first.local_addr().expect("addr").port();
+        let second = bind_tcp("127.0.0.1", port, true).expect("opt-in second");
+        assert_eq!(second.local_addr().expect("addr").port(), port);
+        let plain = bind_tcp("127.0.0.1", port, false);
+        assert!(plain.is_err(), "a non-reuse socket must still conflict");
+        drop(second);
+        drop(first);
+    }
 
     #[test]
     fn classifies_bind_addresses() {

@@ -7,7 +7,7 @@
 
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:net'
-import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 import { baselineCli, rustBinary, workRoot } from './paths.mjs'
@@ -113,9 +113,25 @@ export function killProcessesMentioning(marker) {
     catch {
       continue
     }
-    if (!command.includes(marker))
+    let cwd = ''
+    try {
+      cwd = readlinkSync(`/proc/${entry}/cwd`)
+    }
+    catch {
       continue
-    if (!/rpx|daemon|cli\.ts/.test(command))
+    }
+    const underRoot = cwd === marker || cwd.startsWith(`${marker}/`)
+    let env = ''
+    try {
+      env = readFileSync(`/proc/${entry}/environ`, 'utf8')
+    }
+    catch {
+      continue
+    }
+    const inheritedHome = env.includes(`HOME=${marker}/home\0`)
+    if (!command.includes(marker) && !underRoot && !inheritedHome)
+      continue
+    if (!underRoot && !inheritedHome && !/rpx|daemon|cli\.ts/.test(command))
       continue
     try {
       process.kill(pid, 'SIGKILL')

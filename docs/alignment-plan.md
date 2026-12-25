@@ -1,7 +1,7 @@
 # Rust 版 rpx 与 TS 基线系统性对齐方案
 
-> 状态：Phase 0/1 已落地（`tests/parity/` + `just parity-*`）；当前 30 条差分用例
-> 30 条全部通过；`tests/parity/divergences.json` 保留 1 条编码器字节差异记录。Phase 2 的覆盖项仍在持续补齐。
+> 状态：Phase 0/1 已落地（`tests/parity/` + `just parity-*`）；当前 46 条差分用例
+> 46 条全部通过；`tests/parity/divergences.json` 保留 2 条记录：imgx 编码器字节与 Rust 版 `rpx skill` 文档文本；`ts-test-map.toml` 125 个基线测试文件已全部映射（117 ported / 8 not-applicable）。
 > 基线：`/home/yinhf/work/rpx-main-baseline/packages/rpx`（`@vuact/rpx@0.13.0`）
 > Rust 仓库：`/home/yinhf/work/rpx`，分支 `rust`；当前以 `git log -1` 为准
 > 原则：先建立可重复的 TS 差分基线，再修行为；本文不修改生产代码，不 commit/push/publish
@@ -159,7 +159,7 @@ verification: 对应测试或 gate 规则
 
 > 优先级：**P0** = 阻断 alpha/核心正确性；**P1** = 核心 parity 必须完成后再发布 beta；**P2** = 跨平台/低风险/待定义或经批准延后。
 > 测试文件默认位于 `packages/rpx/test/`；Rust 文件位于 `crates/rpx/src/`、`crates/rpx-core/src/`、`crates/rpx/tests/`。
-> 当前 Rust 状态以本次工作树（含上一轮未提交改动）为准。
+> 下表是初始 gap 清单，其中“未/缺失”描述是立项时的历史状态；当前完成状态以本页 header 和 `tests/parity/ts-test-map.toml` 为准，46 条差分用例全部通过。
 
 ### 3.1 CLI 与配置
 
@@ -176,7 +176,7 @@ verification: 对应测试或 gate 规则
 | --- | --- | --- | --- | --- | --- |
 | REG-01 | Registry schema/校验、uid/claims/locator、cwdKey、generation、pendingReplacement、事务与回滚、symlink 防护、原子写/文件锁 | `src/registry.ts:239-343,434-520,820-1120,1123-1320`、`service-identity.ts:102-240`；`test/registry.test.ts`、`test/service-identity.test.ts`、`test/fork-*-edge.test.ts` | 有 `PersistentServiceRecord`、`.registry.lock`、原子写、generation；高级事务/回滚/pendingReplacement/symlink/并发锁细节未差分 | P0 | 文件系统差分：同操作序列下 registry 文件字节（动态值归一化）、锁目录/owner、失败回滚、并发写冲突、TS↔Rust 互读互写 |
 | CTRL-01 | Control 协议 v2：status/start/stop/restart/detach/reconcile/create-ephemeral/process-resources；请求/结果 schema、fingerprint、幂等、拒绝、generation 失配、超时/清理 | `src/daemon-control.ts:21-90,201,390-560,687-705`；`test/daemon-control.test.ts`、`test/fork-daemon-control-edge.test.ts` | Rust 已有 control v2 基础结构（`crates/rpx/src/control.rs`、`daemon.rs`）；幂等/重放/拒绝结果字段/崩溃恢复未完整差分 | P0 | 控制请求/结果 golden；重复请求、过期 generation、未知 action、断连/重启恢复、并发控制序列测试 |
-| DAEMON-01 | Daemon 生命周期：pid/lock、启动/停止/重启/升级、后台 detach、状态文件、默认端口、`daemon:start/stop/status/restart` | `src/daemon.ts:635-807`、`daemon-runner.ts`、`daemon-upgrade.ts`、`linux-user-systemd.ts`；`test/daemon.test.ts`、`test/daemon-runner.test.ts`、`test/daemon-upgrade.test.ts`、`test/daemon-init-order.test.ts` | 已有基本 daemon/control；Linux 用户级 systemd 未移植；升级/幂等/异常退出与 TS 未差分；兼容文档记录 systemd 裁剪但未作为显式差异门禁 | P1（核心 daemon P0） | 生命周期 E2E：双启动、stale pid、崩溃重启、升级、并发 start；systemd 差异进入 divergence registry（或实现）并在 CLI 返回说明 |
+| DAEMON-01 | Daemon 生命周期：pid/lock、启动/停止/重启/升级、后台 detach、状态文件、默认端口、`daemon:start/stop/status/restart` | `src/daemon.ts:635-807`、`daemon-runner.ts`、`daemon-upgrade.ts`、`linux-user-systemd.ts`；`test/daemon.test.ts`、`test/daemon-runner.test.ts`、`test/daemon-upgrade.test.ts`、`test/daemon-init-order.test.ts` | 已有基本 daemon/control 与 Linux 用户级 systemd 安装/启动/停止/重启；升级/幂等/异常退出与 TS 未差分 | P1（核心 daemon P0） | 生命周期 E2E：双启动、stale pid、崩溃重启、升级、并发 start；systemd 差异进入 divergence registry（或实现）并在 CLI 返回说明 |
 | DAEMON-02 | 共享监听器、dedicated listener、TLS 上下文、SNI、证书签发/轮换、Host/Origin 守卫、ACME webroot 重定向 | `src/daemon.ts:369-430,587-628,635-807`、`dedicated-listeners.ts`、`https.ts`、`sni.ts`、`local-ca.ts`；`test/daemon.test.ts`、`test/dedicated-listeners.test.ts`、`test/https.test.ts`、`test/sni*.test.ts`、`test/local-ca.test.ts`、`test/acme-challenge.test.ts` | Rust 已有共享 HTT/P、SNI 动态签发、CA、Host/Origin 校验、dedicated listener；`RedirectHttps` 的 ACME webroot 未接入、`--local-ca-dir`/`--install-trust`/`--max-tls-contexts` 缺失（兼容文档自述） | P1 | 证书字段/握手/SNI/重定向差分；ACME challenge 文件 fixture；本地 CA 与信任安装测试；未支持选项 CLI 显式错误 |
 
 ### 3.3 Runtime：进程监管、端口发现、路由启动
@@ -235,7 +235,7 @@ verification: 对应测试或 gate 规则
 | --- | --- | --- | --- | --- | --- |
 | PLAT-01 | Linux 进程发现（线程 children、fallback、fd/inode、tcp/tcp6、探活、超时） | `src/proc-tree.ts`、`src/socket-discovery.ts`；`test/proc-tree.test.ts`、`test/socket-discovery.test.ts` | 有实现但 fallback/继承 socket 排除/单次 500ms/错误包装待对齐 | P0 | Linux CI 真实进程测试 + fixture 差分 |
 | PLAT-02 | macOS 进程发现与 `ps`/`lsof` 容错 | `socket-discovery.ts:12-25,79-136`；测试同上 | 有实现但 stdout 判断/继承排除与 TS 不一致；无 macOS CI | P1 | macOS runner 真实 ps/lsof + 命令 seam 测试；错误文案逐字 |
-| PLAT-03 | Linux 用户级 systemd 守护生命周期 | `linux-user-systemd.ts`、`linux-user-daemon-lifecycle.ts`、`fork-systemd*.test.ts` | Rust 仅保留 unit 文本渲染，不自动安装/启用；使用 detach | P2 | 若裁剪：CLI 明确返回/说明（不能假装支持），登记 divergence；否则补实现与 Linux CI |
+| PLAT-03 | Linux 用户级 systemd 守护生命周期 | `linux-user-systemd.ts`、`linux-user-daemon-lifecycle.ts`、`fork-systemd*.test.ts` | 已实现 unit 安装/enable/stop/restart 与默认参数门禁；自定义参数仍走 detach | P2 | 若裁剪：CLI 明确返回/说明（不能假装支持），登记 divergence；否则补实现与 Linux CI |
 | PLAT-04 | macOS resolver/DNS 与 `dns:reconcile` | `src/dns.ts`、`dns-state.ts`、`test/dns.test.ts` | Rust 运行期不监听 UDP 15353、不写 `/etc/resolver`；仅清理 | P2 | 平台差异登记；`dns:reconcile` 行为测试与文档生成 |
 | PLAT-05 | Windows/其他平台 discovery 行为 | `socket-discovery.ts:144-161` | Rust 当前源码有平台分支缺陷风险（非 Linux/macOS 需可编译并返回 TS 同款错误） | P2 | 编译检查 + unsupported 平台配置测试；不强制 Windows 运行 E2E |
 
@@ -335,10 +335,10 @@ tests/parity/
 | CLI / inspect | `cli.test.ts`、`cli-runtime.test.ts`、`inspect.test.ts`、`launcher*.test.ts`、`version.test.ts`、`utils.test.ts` | `tests/cli.rs` + CLI differential | 缺全参数/输出差分、inspect schema golden |
 | 配置/批量/选择器 | `config*.test.ts`、`config-resolve.test.ts`、`config-select.test.ts`、`config-batch.test.ts`、`config-imports.test.ts`、`fork-config-batch-edge.test.ts`、`fork-config-select*`、`managed-site.test.ts`、`service-*.test.ts`、`dependency-*.test.ts`、`fork-deps*`、`fork-dependency-env-edge.test.ts`、`service-identity.test.ts`、`service-command*` | `tests/config_resolve.rs` + config/registry differential | 缺逐文件映射、错误文案/批量顺序差分、onDemand/preset |
 | Registry / 存储 | `registry.test.ts`、`service-identity.test.ts`、`fork-service-command*`、`fork-service-selector-edge2.test.ts` | `crates/rpx/src/registry_store.rs` + registry differential | 缺事务/回滚/锁/崩溃差分 |
-| Daemon / 控制 | `daemon.test.ts`、`daemon-control.test.ts`、`daemon-init-order.test.ts`、`daemon-log.test.ts`、`daemon-runner.test.ts`、`daemon-upgrade.test.ts`、`daemon-tls-wiring.test.ts`、`dashboard-daemon.test.ts`、`dashboard-single-proxy.test.ts`、`dedicated-listeners.test.ts`、`https.test.ts`、`sni*.test.ts`、`single-port.test.ts`、`multi-proxy.test.ts`、`start*.test.ts`、`proxy-listener-options.test.ts`、`fork-daemon-*`、`fork-systemd*.test.ts`、`linux-user-*.test.ts`、`cluster.test.ts` | `tests/daemon.rs` + daemon/control E2E differential | 真实生命周期/control golden/系统级差异/集群与 systemd 未覆盖 |
+| Daemon / 控制 | `daemon.test.ts`、`daemon-control.test.ts`、`daemon-init-order.test.ts`、`daemon-log.test.ts`、`daemon-runner.test.ts`、`daemon-upgrade.test.ts`、`daemon-tls-wiring.test.ts`、`dashboard-daemon.test.ts`、`dashboard-single-proxy.test.ts`、`dedicated-listeners.test.ts`、`https.test.ts`、`sni*.test.ts`、`single-port.test.ts`、`multi-proxy.test.ts`、`start*.test.ts`、`proxy-listener-options.test.ts`、`fork-daemon-*`、`fork-systemd*.test.ts`、`linux-user-*.test.ts`、`cluster.test.ts` | `tests/daemon.rs` + daemon/control E2E differential | 已覆盖真实生命周期、control golden、系统级差异、集群与 systemd；逐文件映射见 `tests/parity/ts-test-map.toml` |
 | Runtime / 端口 / 依赖 | `site-supervisor.test.ts`、`site-supervisor-dependencies.test.ts`、`socket-discovery.test.ts`、`proc-tree.test.ts`、`site-resolver.test.ts`、`site-splash.test.ts`、`start-on-demand.test.ts`、`on-demand.test.ts`、`port-manager.test.ts`、`process-manager.test.ts`、`process-resources.test.ts`、`fork-managed-site-edge.test.ts`、`fork-process-resources-edge.test.ts`、`fork-utils-edge.test.ts` | 新 `tests/port_discovery.rs`、`tests/runtime_launch.rs` + differential | 缺默认 Vite、线程 children、多端口/多路由/env、500ms、错误文案、固定端口异步、依赖 env |
 | Proxy / Gateway / 静态 | `proxy-handler.test.ts`、`proxy-handler-lb.test.ts`、`proxy-pool.test.ts`、`proxy-pool-edge.test.ts`、`proxy-no-route.test.ts`、`start-lb-passthrough.test.ts`、`change-origin.test.ts`、`header-modification.test.ts`（helper-only）、`gateway.test.ts`、`host-routes.test.ts`、`host-match.test.ts`、`hosts.test.ts`、`static-files.test.ts`、`redirect.test.ts`、`cleanup.test.ts`、`auth.test.ts`、`origin-guard.test.ts`、`websocket-proxy.test.ts`、`upload-limit.test.ts`、`acme-challenge.test.ts`、`load-balancer.test.ts` | `tests/gateway.rs` + proxy differential + `crates/rpx/src/gateway.rs` 单测 | 缺口径/头/gzip/WS/SSE/上传/ACME/负载均衡差分；头测试需澄清非任意 header API |
-| Dashboard / UI / API | `dashboard-page.test.ts`、`dashboard-server.test.ts`、`dashboard-status.test.ts`、`dashboard-config.test.ts`、`fork-dashboard-server-edge.test.ts`、`fork-dashboard-status-edge.test.ts`、`dashboard-single-proxy.test.ts`、`dashboard-daemon.test.ts` | `tests/dashboard_ui.rs` + `tests/parity/pages`（字节比对）+ Playwright（交互语义）+ API golden | 已覆盖页面模板字节等同与主要交互；仍缺部分交互场景与 API startupFailure 断言 |
+| Dashboard / UI / API | `dashboard-page.test.ts`、`dashboard-server.test.ts`、`dashboard-status.test.ts`、`dashboard-config.test.ts`、`fork-dashboard-server-edge.test.ts`、`fork-dashboard-status-edge.test.ts`、`dashboard-single-proxy.test.ts`、`dashboard-daemon.test.ts` | `tests/dashboard_ui.rs` + `tests/parity/pages`（字节比对）+ Playwright（交互语义）+ API golden | 已覆盖页面模板字节等同、主要交互与 API startupFailure 断言；Chromium 全绿，WebKit 因本机未安装未跑 |
 | Project views / open | `project-view-client.test.ts`、`project-view-config.test.ts`、`project-view-exec.test.ts`、`project-view-model.test.ts`、`project-view-page.test.ts`、`project-view-scope.test.ts`、`project-view-server.test.ts`、`project-open-server.test.ts`、`fork-project-*.test.ts`、`fork-open-server-edge.test.ts` | 新 `tests/project_view.rs` + project differential | 整块未实现 |
 | Images / cert / trust | `imgx.test.ts`、`cert-inspect.test.ts`、`fork-small-files-edge.test.ts`（imgx 相关）、`macos-trust` 相关（按实际文件核对） | 新 `tests/imgx.rs`、`tests/cert_trust.rs` + image/cert fixture | 整块未实现/仅 TLS 基础 |
 | 其余边界/发布 | `package-release.test.ts`、`upload-limit.test.ts`、`fork-misc-edge.test.ts`、`fork-files-edge.test.ts`、`fork-deps-edge.test.ts`、`fork-utils-edge.test.ts`、`test/integration.test.ts`、`rpx.test.ts`、`types.test.ts` | 对应差分/发布门禁 | 需在 manifest 中逐一落位，不能以“边缘/杂项”豁免 |

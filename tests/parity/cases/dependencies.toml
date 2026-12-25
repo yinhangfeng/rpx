@@ -1,0 +1,159 @@
+# Dependency startup and `${alias.*}` environment rendering.
+
+[[case]]
+id = "runtime-dependency-env"
+matrix = "RUNTIME-DEP"
+title = "starting a dependent service boots its dependency and renders alias env"
+description = "`start web` must start `api` first, then render url/host/port/publicUrl from the dependency listener."
+ts_evidence = [
+  "packages/rpx/src/dependency-env.ts",
+  "packages/rpx/test/dependency-env.test.ts",
+  "packages/rpx/test/service-commands-dependencies.test.ts",
+]
+
+[[case.ports]]
+name = "dashboard"
+[[case.ports]]
+name = "web"
+[[case.ports]]
+name = "api"
+
+[[case.ports]]
+name = "web_up"
+
+[[case.ports]]
+name = "api_up"
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{
+  "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": true, "host": "127.0.0.1", "port": ${dashboard} }, "tailLines": 40 },
+  "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 12000, "checkCwdOnIdle": false, "reapIdleDefinitions": false, "maxAutoStartServices": 3 }
+}
+"""
+
+[[case.files]]
+path = "project/api.py"
+content = """
+import http.server, socketserver
+PORT = ${api_up}
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"api"
+        self.send_response(200)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(("127.0.0.1", PORT), H) as server:
+    server.serve_forever()
+"""
+
+[[case.files]]
+path = "project/web.py"
+content = """
+import http.server, json, os, socketserver
+PORT = ${web_up}
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        payload = json.dumps({
+            "API_URL": os.environ.get("API_URL"),
+            "API_HOST": os.environ.get("API_HOST"),
+            "API_PORT": os.environ.get("API_PORT"),
+            "API_PUBLIC": os.environ.get("API_PUBLIC"),
+        }, sort_keys=True).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+    def log_message(self, *args):
+        pass
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(("127.0.0.1", PORT), H) as server:
+    server.serve_forever()
+"""
+
+[[case.files]]
+path = "state/registry.d/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1.json"
+content = """
+{
+  "uid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1",
+  "kind": "managed",
+  "persistence": "persistent",
+  "id": "api",
+  "cwd": "${work}/project",
+  "command": ["python3", "api.py"],
+  "serviceType": "web",
+  "idleTimeoutMs": 900000,
+  "routes": [{ "path": "/", "portEnv": "PORT", "defaultPort": ${api_up} }],
+  "listen": {
+    "protocol": "http",
+    "address": "127.0.0.1",
+    "port": ${api},
+    "resolvedAddress": "127.0.0.1",
+    "resolvedPort": ${api}
+  },
+  "generation": 1,
+  "createdAt": "2026-01-01T00:00:00.000Z"
+}
+"""
+
+[[case.files]]
+path = "state/registry.d/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2.json"
+content = """
+{
+  "uid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2",
+  "kind": "managed",
+  "persistence": "persistent",
+  "id": "web",
+  "cwd": "${work}/project",
+  "command": ["python3", "web.py"],
+  "serviceType": "web",
+  "idleTimeoutMs": 900000,
+  "routes": [{ "path": "/", "portEnv": "PORT", "defaultPort": ${web_up} }],
+  "listen": {
+    "protocol": "http",
+    "address": "127.0.0.1",
+    "port": ${web},
+    "resolvedAddress": "127.0.0.1",
+    "resolvedPort": ${web}
+  },
+  "dependsOn": [{ "uid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1", "alias": "api" }],
+  "env": {
+    "API_URL": "${api.url}",
+    "API_HOST": "${api.host}",
+    "API_PORT": "${api.port}",
+    "API_PUBLIC": "${api.publicUrl}"
+  },
+  "generation": 1,
+  "createdAt": "2026-01-01T00:00:00.000Z"
+}
+"""
+
+[[case.steps]]
+name = "daemon-start"
+cli = [
+  "daemon:start",
+  "--http-port",
+  "0",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+]
+
+[[case.steps]]
+name = "start-web"
+cli = ["start", "web", "--json"]
+
+[[case.steps]]
+name = "env"
+http = { method = "GET", url = "http://127.0.0.1:${web}/" }
+
+[[case.steps]]
+name = "daemon-stop"
+cli = ["daemon:stop"]

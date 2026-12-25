@@ -229,7 +229,9 @@ fn daemon_lifecycle_dashboard_proxy_logs_ps_and_restart() {
     let plain_dashboard = env.run_ok(&["dashboard"]);
     assert!(String::from_utf8_lossy(&plain_dashboard.stdout).contains("CA download"));
 
-    let second_start = env.run_ok(&["daemon:start"]);
+    // A no-flag start would migrate to the user unit (baseline behavior); this
+    // fixture keeps the direct daemon by pinning the bind host.
+    let second_start = env.run_ok(&["daemon:start", "--hostname", "127.0.0.1"]);
     assert!(String::from_utf8_lossy(&second_start.stdout).contains("already running"));
 
     let status = env.run_json(&["daemon:status", "--json"]);

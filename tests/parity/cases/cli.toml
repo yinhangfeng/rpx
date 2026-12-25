@@ -164,8 +164,16 @@ ts_evidence = ["packages/rpx/bin/cli.ts:1118"]
 
 [[case.steps]]
 name = "hosts-without-dir"
-cli = { args = ["gateway", "--local-ca-hosts", "pi.local"], allow_failure = true }
+cli = { args = [
+  "gateway",
+  "--local-ca-hosts",
+  "pi.local",
+], allow_failure = true }
 
 [[case.steps]]
 name = "dir-without-hosts"
-cli = { args = ["gateway", "--local-ca-dir", "${work}/local-ca"], allow_failure = true }
+cli = { args = [
+  "gateway",
+  "--local-ca-dir",
+  "${work}/local-ca",
+], allow_failure = true }

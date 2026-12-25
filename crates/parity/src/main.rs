@@ -58,6 +58,9 @@ struct Options {
 
 fn run() -> Result<()> {
     let options = parse_args()?;
+    // Fixture children outlive a failed run inside their process group; a
+    // later run that reuses the same work tree must not inherit their ports.
+    runner::kill_processes_referencing(&options.root.join("target/parity/work"));
     let lock_path = options.root.join("tests/parity/baseline.lock.json");
     if options.write_lock {
         return write_lock(&options, &lock_path);
@@ -331,6 +334,9 @@ fn run_side_case(
     let alloc_range = (alloc_range.0, alloc_range.0 + 150);
     let work = options.root.join("target/parity/work").join(&case.id);
     if work.exists() {
+        // A failed earlier run can leave a fixture child behind in the same
+        // recycled work path; kill it before its port is handed out again.
+        runner::kill_processes_referencing(&work);
         let _ = std::fs::remove_dir_all(&work);
     }
     // Shared-state cases give one sandbox to both implementations so a step can
@@ -354,9 +360,9 @@ fn run_side_case(
 
 fn allocate_ports(case: &Case) -> Result<BTreeMap<String, u16>> {
     let mut ports = BTreeMap::new();
-    let mut cursor = 41_000_u16;
+    let mut cursor = 20_000_u16;
     for decl in &case.ports {
-        let port = runner::free_port_in(cursor, 46_000)?;
+        let port = runner::free_port_in(cursor, 25_000)?;
         cursor = port.saturating_add(1);
         ports.insert(decl.name.clone(), port);
     }

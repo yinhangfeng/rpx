@@ -1,0 +1,119 @@
+# Service selector conflicts and kind errors.
+
+[[case]]
+id = "cli-selector-ambiguous"
+matrix = "CLI-03"
+title = "an ambiguous id lists the candidate services"
+description = "Two records sharing an id must produce the baseline's `multiple services match` error and row format."
+ts_evidence = [
+  "packages/rpx/src/service-selector.ts",
+  "packages/rpx/test/service-selector.test.ts",
+  "packages/rpx/bin/cli.ts:539",
+]
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{ "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": true, "host": "127.0.0.1", "port": 45560 } } }
+"""
+
+[[case.files]]
+path = "state/registry.d/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1.json"
+content = """
+{
+  "uid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1",
+  "kind": "managed",
+  "persistence": "persistent",
+  "id": "dup",
+  "to": "one.test",
+  "cwd": "${work}/project",
+  "command": ["true"],
+  "serviceType": "web",
+  "generation": 1,
+  "createdAt": "2026-01-01T00:00:00.000Z"
+}
+"""
+
+[[case.files]]
+path = "state/registry.d/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2.json"
+content = """
+{
+  "uid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2",
+  "kind": "managed",
+  "persistence": "persistent",
+  "id": "dup",
+  "to": "two.test",
+  "cwd": "${work}/project",
+  "command": ["true"],
+  "serviceType": "web",
+  "generation": 1,
+  "createdAt": "2026-01-01T00:00:00.000Z"
+}
+"""
+
+[[case.files]]
+path = "state/registry.d/ccccccccccccccccccccccccccccccc3.json"
+content = """
+{
+  "uid": "ccccccccccccccccccccccccccccccc3",
+  "kind": "static",
+  "persistence": "persistent",
+  "id": "static-id",
+  "to": "static.test",
+  "from": "127.0.0.1:4010",
+  "generation": 1,
+  "createdAt": "2026-01-01T00:00:00.000Z"
+}
+"""
+
+[[case.files]]
+path = "state/registry.d/ddddddddddddddddddddddddddddddd4.json"
+content = """
+{
+  "uid": "ddddddddddddddddddddddddddddddd4",
+  "kind": "managed",
+  "persistence": "ephemeral",
+  "id": "ephemeral",
+  "to": "ephemeral.test",
+  "cwd": "${work}/project",
+  "command": ["true"],
+  "serviceType": "web",
+  "generation": 1,
+  "createdAt": "2026-01-01T00:00:00.000Z"
+}
+"""
+
+[[case.files]]
+path = "state/sites/ccccccccccccccccccccccccccccccc3.log"
+content = "line1\nline2\nline3\nline4\nline5\n"
+[[case.steps]]
+name = "ambiguous"
+cli = { args = ["start", "dup"], allow_failure = true }
+
+[[case.steps]]
+name = "unknown"
+cli = { args = ["start", "zzz"], allow_failure = true }
+
+[[case.steps]]
+name = "static-stop"
+cli = { args = ["stop", "static-id"], allow_failure = true }
+
+[[case.steps]]
+name = "ephemeral-unregister"
+cli = { args = ["unregister", "ephemeral"], allow_failure = true }
+
+[[case.steps]]
+name = "logs-missing"
+cli = { args = ["logs", "static-id"], allow_failure = true }
+
+[[case.steps]]
+name = "ps-offline"
+cli = { args = ["ps"], allow_failure = true }
+
+[[case.steps]]
+name = "sites-offline"
+cli = ["sites"]
+
+[[case.steps]]
+name = "logs-tail"
+cli = ["logs", "static-id", "--lines", "3"]

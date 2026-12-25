@@ -106,6 +106,9 @@ pub(crate) struct Step {
     /// Write a file mid-case.
     #[serde(default)]
     pub(crate) write: Option<FileSpec>,
+    /// Run a helper program from the side's project directory (not the CLI).
+    #[serde(default)]
+    pub(crate) script: Option<Vec<String>>,
     /// Which implementation runs this step inside a `shared-state` case:
     /// `primary` (the side whose run this is) or `other` (the opposite one).
     /// `isolated` cases always use `primary`.

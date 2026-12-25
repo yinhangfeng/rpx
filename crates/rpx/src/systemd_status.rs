@@ -40,7 +40,7 @@ pub(crate) struct UserDaemonServiceStatus {
 }
 
 impl UserDaemonServiceStatus {
-    fn unknown() -> Self {
+    pub(crate) fn unknown() -> Self {
         Self {
             name: UNIT_NAME,
             installed: false,
@@ -131,6 +131,107 @@ fn parse_status(output: &str) -> UserDaemonServiceStatus {
     status
 }
 
+/// A unit is managed by systemd when it is active with the pid we know.
+pub(crate) fn is_managed(status: &UserDaemonServiceStatus, pid: u32) -> bool {
+    status.active_state.as_deref() == Some("active") && status.main_pid == Some(pid)
+}
+
+fn run_systemctl(args: &[&str]) -> std::io::Result<std::process::Output> {
+    Command::new("systemctl").arg("--user").args(args).output()
+}
+
+fn checked_systemctl(args: &[&str]) -> Result<(), String> {
+    let output = run_systemctl(args)
+        .map_err(|error| format!("failed to launch systemctl --user: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let diagnostic = if stderr.trim().is_empty() {
+        if stdout.trim().is_empty() {
+            "no diagnostic output".to_owned()
+        } else {
+            stdout.trim().to_owned()
+        }
+    } else {
+        stderr.trim().to_owned()
+    };
+    Err(format!(
+        "systemctl --user {} failed (exit {}): {diagnostic}",
+        args.join(" "),
+        output.status.code().unwrap_or(-1)
+    ))
+}
+
+fn resolve_installed_rpx() -> Result<String, String> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for directory in std::env::split_paths(&path) {
+        let candidate = directory.join("rpx");
+        if candidate.is_file() {
+            let resolved = candidate
+                .canonicalize()
+                .map_err(|error| format!("resolve {}: {error}", candidate.display()))?;
+            let resolved = resolved.to_string_lossy().into_owned();
+            if resolved.contains("/oneteam_workspaces/") || resolved.contains("/workdir/") {
+                return Err(format!(
+                    "refusing to install a user service from task/worktree launcher: {resolved}"
+                ));
+            }
+            return Ok(resolved);
+        }
+    }
+    Err("cannot resolve installed rpx from PATH; install @vuact/rpx before starting the Linux user service".to_owned())
+}
+
+fn unit_path() -> Result<std::path::PathBuf, String> {
+    let home = std::env::var_os("HOME").ok_or_else(|| "HOME is not set".to_owned())?;
+    Ok(std::path::PathBuf::from(home).join(".config/systemd/user").join(UNIT_NAME))
+}
+
+/// Restart the installed user unit in place, preserving its enablement.
+pub(crate) fn restart_user_daemon() -> Result<UserDaemonServiceStatus, String> {
+    checked_systemctl(&["restart", UNIT_NAME])?;
+    Ok(read_user_daemon_status())
+}
+
+/// Write the unit (0600 temp → rename → 0644) and enable/start it.
+pub(crate) fn ensure_user_daemon() -> Result<UserDaemonServiceStatus, String> {
+    let path = unit_path()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("create {}: {error}", parent.display()))?;
+    }
+    let executable = resolve_installed_rpx()?;
+    let unit = rpx_core::resolver::render_linux_user_daemon_unit(
+        &executable,
+        std::env::var("PATH").ok().as_deref(),
+    )
+    .map_err(|error| error.to_string())?;
+    let temporary = path.with_file_name(format!("{UNIT_NAME}.{}.tmp", std::process::id()));
+    std::fs::write(&temporary, unit)
+        .map_err(|error| format!("write {}: {error}", temporary.display()))?;
+    std::fs::set_permissions(&temporary, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+        .map_err(|error| format!("chmod {}: {error}", temporary.display()))?;
+    std::fs::rename(&temporary, &path)
+        .map_err(|error| format!("rename {}: {error}", path.display()))?;
+    let _ = std::fs::remove_file(&temporary);
+    checked_systemctl(&["daemon-reload"])?;
+    checked_systemctl(&["enable", "--now", UNIT_NAME])?;
+    let status = read_user_daemon_status();
+    if let Some(error) = status.error {
+        return Err(error);
+    }
+    if !status.installed {
+        return Err(format!("systemctl did not load {UNIT_NAME} after it was started"));
+    }
+    Ok(status)
+}
+
+pub(crate) fn stop_user_daemon() -> Result<(), String> {
+    checked_systemctl(&["stop", UNIT_NAME])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,6 +246,17 @@ mod tests {
         assert_eq!(status.active_state.as_deref(), Some("active"));
         assert_eq!(status.main_pid, Some(4242));
         assert!(status.error.is_none());
+    }
+
+    #[test]
+    fn managed_status_requires_active_unit_and_matching_pid() {
+        let mut status = parse_status(
+            "LoadState=loaded\nUnitFileState=enabled\nActiveState=active\nMainPID=4242\n",
+        );
+        assert!(is_managed(&status, 4242));
+        assert!(!is_managed(&status, 4243));
+        status.active_state = Some("inactive".to_owned());
+        assert!(!is_managed(&status, 4242));
     }
 
     #[test]
