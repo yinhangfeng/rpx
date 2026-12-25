@@ -832,9 +832,12 @@ mod tests {
         assert_eq!(*stub.loads.lock().unwrap(), 2);
         let registrations = stub.registrations.lock().unwrap();
         assert_eq!(registrations.len(), 1);
-        assert_eq!(registrations[0].0, config);
+        assert_eq!(registrations[0].0, std::fs::canonicalize(&config).expect("canonical config"));
         assert_eq!(registrations[0].1, "web");
-        assert_eq!(registrations[0].2, dir.0.display().to_string());
+        assert_eq!(
+            registrations[0].2,
+            std::fs::canonicalize(&dir.0).expect("canonical dir").display().to_string()
+        );
     }
 
     #[tokio::test]

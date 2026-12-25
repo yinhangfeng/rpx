@@ -3258,6 +3258,7 @@ mod tests {
         assert!(!wildcard.iter().any(|url| url.starts_with("http://")), "{wildcard:?}");
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn process_resource_dto_samples_current_process_and_handles_missing_pid() {
         let dto = process_resource_dto(std::process::id()).await;
