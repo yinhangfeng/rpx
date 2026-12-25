@@ -39,6 +39,12 @@ export type UpstreamKind = 'web' | 'json' | 'other'
 export interface DiscoveredPort {
   port: number
   kind: UpstreamKind
+  /**
+   * False when the HTTP probe failed and the listener was kept only as a
+   * fallback (`kind` is then a guess, not a classification). Absent means the
+   * port answered HTTP and `kind` came from {@link classifyHttpProbe}.
+   */
+  probed?: boolean
 }
 
 /** What `GET /` on a candidate port answered. */
@@ -51,15 +57,46 @@ export interface HttpProbe {
 
 const PROBE_BODY_LIMIT = 2048
 
+/** Read at most `limit` bytes of a response body, then cancel the stream. */
+async function readBodyPrefix(response: Response, limit: number): Promise<string> {
+  const reader = response.body?.getReader()
+  if (!reader)
+    return ''
+  const decoder = new TextDecoder()
+  let text = ''
+  let read = 0
+  try {
+    while (read < limit) {
+      const chunk = await reader.read()
+      if (chunk.done)
+        break
+      if (chunk.value) {
+        const take = chunk.value.subarray(0, limit - read)
+        text += decoder.decode(take, { stream: true })
+        read += take.length
+      }
+    }
+    // Flush a trailing multibyte sequence if the loop stopped at the limit.
+    text += decoder.decode()
+  }
+  catch {
+    // A timeout/abort while reading still leaves the prefix we captured.
+  }
+  finally {
+    await reader.cancel().catch(() => {})
+  }
+  return text
+}
+
 const defaultProbeDetail = async (port: number): Promise<HttpProbe | null> => {
   try {
     const response = await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(1_500) })
     const contentType = response.headers.get('content-type') ?? ''
-    const body = await response.text().catch(() => '')
+    const body = await readBodyPrefix(response, PROBE_BODY_LIMIT)
     return {
       status: response.status,
       contentType,
-      html: /<!doctype\s+html|<html[\s>]/i.test(body.slice(0, PROBE_BODY_LIMIT)),
+      html: /<!doctype\s+html|<html[\s>]/i.test(body),
     }
   }
   catch { return null }
@@ -82,7 +119,7 @@ export interface DiscoverOptions {
   procRoot?: string
   /** External-command runner (the macOS `ps`/`lsof` test seam). */
   runCommand?: RunCommand
-  /** HTTP liveness probe; defaults to a 700ms GET on loopback. */
+  /** HTTP liveness probe; defaults to a 1500ms GET on loopback. */
   probe?: (port: number) => Promise<boolean>
   /** Classifying HTTP probe; takes precedence over {@link probe}. */
   probeDetail?: (port: number) => Promise<HttpProbe | null>
@@ -192,12 +229,6 @@ async function discoverViaLsof(rootPid: number, run: RunCommand): Promise<number
 }
 
 /**
- * HTTP listeners owned by a process or its descendants, with a classification.
- *
- * Linux reads `/proc`; macOS shells out to `ps` + `lsof`. Both paths probe each
- * candidate port with an HTTP GET so only live HTTP servers are returned.
- */
-/**
  * Every TCP listen port owned by a process or its descendants, without the HTTP
  * probe. Used to check that a pinned upstream really belongs to the child
  * (a port can be taken by another service after a restart).
@@ -212,6 +243,14 @@ export async function discoverChildListenPorts(rootPid: number, options: Discove
     : discoverViaLsof(rootPid, options.runCommand ?? defaultRunCommand)
 }
 
+/**
+ * HTTP listeners owned by a process or its descendants, with a classification.
+ *
+ * Linux reads `/proc`; macOS shells out to `ps` + `lsof`. Both paths probe each
+ * candidate port with an HTTP GET. A listener whose probe fails is kept as an
+ * unprobed `other` candidate when no probe succeeded, so a busy dev server that
+ * times out is not mistaken for "no listener at all".
+ */
 export async function discoverChildHttpPortsDetailed(rootPid: number, options: DiscoverOptions = {}): Promise<DiscoveredPort[]> {
   const ports = await discoverChildListenPorts(rootPid, options)
 
@@ -232,12 +271,17 @@ export async function discoverChildHttpPortsDetailed(rootPid: number, options: D
     // Every probe failed (a busy dev server can exceed the timeout). Keep the
     // listeners as unclassified candidates rather than reporting "no port",
     // which would leave a service stuck without an upstream.
-    return ports.map(port => ({ port, kind: 'other' as const })).sort((a, b) => a.port - b.port)
+    return ports.map(port => ({ port, kind: 'other' as const, probed: false })).sort((a, b) => a.port - b.port)
   }
   return found.sort((a, b) => a.port - b.port)
 }
 
-/** {@link discoverChildHttpPortsDetailed} without the classification. */
+/**
+ * HTTP listeners owned by a process or its descendants (probed only).
+ * {@link discoverChildHttpPortsDetailed} without the classification fallback.
+ */
 export async function discoverChildHttpPorts(rootPid: number, options: DiscoverOptions = {}): Promise<number[]> {
-  return (await discoverChildHttpPortsDetailed(rootPid, options)).map(item => item.port)
+  return (await discoverChildHttpPortsDetailed(rootPid, options))
+    .filter(item => item.probed !== false)
+    .map(item => item.port)
 }

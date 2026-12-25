@@ -22,6 +22,7 @@ import type { ListenerTarget, ManagedRegistryEntry, RegistryEntry } from './regi
 import type { PersistentServiceRecord, ServicePersistence, ServiceUid } from './service-identity'
 import type { OnDemandSitesConfig, ServiceType, SiteConfig, SiteRouteTemplate } from './types'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { isPinableDefinition } from './service-identity'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { matchHost } from './host-match'
@@ -548,6 +549,9 @@ export function resolvedSiteFromRegistry(entry: ManagedRegistryEntry): ResolvedS
   const routes: SiteRouteTemplate[] = selfRegisters
     ? []
     : entry.routes ?? [{ path: '/', portEnv: 'PORT', defaultPort: entry.upstreamPort ?? 3000, readyGate: true }]
+  // Only a persistent single-backend definition can carry a dashboard pin; an
+  // explicit definition upstreamPort always wins and makes an old pin inert.
+  const pinAllowed = (entry.persistence ?? 'persistent') === 'persistent' && isPinableDefinition(entry)
   return {
     uid,
     persistence: entry.persistence ?? 'persistent',
@@ -563,8 +567,7 @@ export function resolvedSiteFromRegistry(entry: ManagedRegistryEntry): ResolvedS
       env: entry.env,
       idleTimeoutMs: entry.idleTimeoutMs,
       checkCwdOnIdle: entry.checkCwdOnIdle,
-      // A dashboard pin behaves like a fixed upstream for this run.
-      upstreamPort: entry.upstreamPort ?? entry.pinnedUpstreamPort,
+      upstreamPort: entry.upstreamPort,
       listenPortStart: entry.listenPortStart,
       routes: entry.routes,
       selfRegisters: entry.selfRegisters,
@@ -587,10 +590,10 @@ export function resolvedSiteFromRegistry(entry: ManagedRegistryEntry): ResolvedS
     generation: entry.generation,
     checkCwdOnIdle: entry.checkCwdOnIdle,
     sleepingSinceAt: entry.sleepingSinceAt,
-    upstreamPort: entry.upstreamPort ?? entry.pinnedUpstreamPort,
-    // The dashboard pin is only in effect when the definition has no fixed
-    // upstream of its own; the supervisor checks ownership only for this pin.
-    pinnedUpstreamPort: entry.upstreamPort === undefined ? entry.pinnedUpstreamPort : undefined,
+    upstreamPort: entry.upstreamPort,
+    // A dashboard pin is separate from a definition port: pinned sites still
+    // discover their candidates so the panel can show and switch between them.
+    pinnedUpstreamPort: pinAllowed ? entry.pinnedUpstreamPort : undefined,
     listen: entry.listen,
   }
 }

@@ -938,23 +938,42 @@ const APP_SCRIPT = `
     if (kind === 'json') return 'API'
     return 'unclear'
   }
+  function upstreamsEditable(s) {
+    // Only a persistent managed single-backend service can pin an upstream. Other
+    // services may discover candidates internally for proxying, but the panel
+    // must not offer buttons that the pin action will always reject.
+    if (!s || s.kind !== 'managed' || s.persistence !== 'persistent') return false
+    var reg = s.registration || {}
+    if (reg.upstreamPort !== undefined) return false
+    if (reg.selfRegisters === true || reg.listen === false) return false
+    if (reg.routes !== undefined && reg.routes.length !== 1) return false
+    return true
+  }
   function upstreamsRegionHtml(s) {
+    if (!upstreamsEditable(s)) return ''
     var list = s.upstreams || []
-    // A pinned service may report only the pinned port (discovery is skipped on
-    // restart); still render the region so the Auto reset stays reachable.
     var pinned = list.some(function (u) { return u.pinned })
     if (list.length < 2 && !pinned) return ''
     var current = null
     for (var i = 0; i < list.length; i++) if (list[i].selected) current = list[i]
-    var html = '<div data-region="upstreams" data-sig="' + esc(upstreamsSig(s)) + '"><h2>Upstream ports</h2>'
-      + '<p class="meta">This dev server listens on ' + list.length + ' HTTP port' + (list.length === 1 ? '' : 's') + '. '
-      + (current
-        ? 'rpx proxies <code>' + esc(current.port) + '</code>' + (pinned ? ' (your choice).' : ' (picked automatically).')
-        : 'rpx has not picked a port yet.')
-      + ' The other ports keep running but are not reachable through this URL.'
-      + (!pinned && current && current.kind === 'unclear'
-        ? ' rpx keeps watching for the app port and switches automatically when one answers.'
-        : '') + '</p>'
+    var intro
+    if (list.length === 1) {
+      intro = current
+        ? 'rpx proxies <code>' + esc(current.port) + '</code>' + (pinned ? ' (your chosen port).' : ' (picked automatically).')
+        : 'rpx has not picked a port yet.'
+    }
+    else {
+      intro = 'This dev server listens on ' + list.length + ' HTTP ports. '
+        + (current
+          ? 'rpx proxies <code>' + esc(current.port) + '</code>' + (pinned ? ' (your choice).' : ' (picked automatically).')
+          : 'rpx has not picked a port yet.')
+        + ' The other ports keep running but are not reachable through this URL.'
+        + (!pinned && current && current.kind === 'other'
+          ? ' The app port has not answered yet; rpx will prefer it when it does.'
+          : '')
+    }
+    var html = '<div data-region="upstreams" data-sig="' + esc(upstreamsSig(s)) + '" data-boot-hide><h2>Upstream ports</h2>'
+      + '<p class="meta">' + intro + '</p>'
       + '<ul class="upstream-list">'
     html += list.map(function (u) {
       return '<li class="upstream-row' + (u.selected ? ' selected' : '') + '">'

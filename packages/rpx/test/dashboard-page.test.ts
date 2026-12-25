@@ -87,6 +87,13 @@ describe('renderDashboardHtml', () => {
     expect(html).toContain('data-upstream="')
     expect(html).toContain('data-upstream="auto"')
     expect(html).toContain('pin-upstream')
+    // The panel hides the upstream controls for services the pin action cannot
+    // target, hides the block in boot mode, and compares the real kind (`other`).
+    expect(html).toContain('upstreamsEditable')
+    expect(html).toContain('data-boot-hide')
+    expect(html).toContain("current.kind === 'other'")
+    expect(html).not.toContain("current.kind === 'unclear'")
+    expect(html).toContain('The app port has not answered yet')
   })
 
   it('renders the services table only in global scope', async () => {

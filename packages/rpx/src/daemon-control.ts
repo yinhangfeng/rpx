@@ -311,7 +311,7 @@ function isLoadBalancer(value: unknown): boolean {
     && (value.healthCheck === undefined || isHealthCheck(value.healthCheck))
 }
 
-const SERVICE_VIEW_KEYS = ['uid', 'kind', 'persistence', 'id', 'to', 'cwd', 'cwdKey', 'from', 'path', 'pathRewrites', 'cleanUrls', 'changeOrigin', 'imgx', 'static', 'auth', 'loadBalancer', 'command', 'serviceType', 'env', 'idleTimeoutMs', 'checkCwdOnIdle', 'upstreamPort', 'routes', 'selfRegisters', 'listen', 'listenPortStart', 'dependsOn', 'dependsOnSelector', 'pid', 'sleepingSinceAt', 'generation', 'createdAt', 'state', 'publicUrl'] as const
+const SERVICE_VIEW_KEYS = ['uid', 'kind', 'persistence', 'id', 'to', 'cwd', 'cwdKey', 'from', 'path', 'pathRewrites', 'cleanUrls', 'changeOrigin', 'imgx', 'static', 'auth', 'loadBalancer', 'command', 'serviceType', 'env', 'idleTimeoutMs', 'checkCwdOnIdle', 'upstreamPort', 'pinnedUpstreamPort', 'routes', 'selfRegisters', 'listen', 'listenPortStart', 'dependsOn', 'dependsOnSelector', 'pid', 'sleepingSinceAt', 'generation', 'createdAt', 'state', 'publicUrl'] as const
 
 function isServiceView(value: unknown): value is ServiceView {
   if (!isPlainObject(value) || !hasOnlyKeys(value, SERVICE_VIEW_KEYS))
@@ -344,6 +344,9 @@ function isServiceView(value: unknown): value is ServiceView {
     && (value.idleTimeoutMs === undefined || isNonNegativeFiniteNumber(value.idleTimeoutMs))
     && (value.checkCwdOnIdle === undefined || typeof value.checkCwdOnIdle === 'boolean')
     && (value.upstreamPort === undefined || isPort(value.upstreamPort))
+    // New daemons strip the runtime pin from control status for older CLIs; a
+    // new CLI talking to an older daemon may still see it on the record.
+    && (value.pinnedUpstreamPort === undefined || isPort(value.pinnedUpstreamPort))
     && (value.selfRegisters === undefined || typeof value.selfRegisters === 'boolean')
     && (value.listen === undefined || value.listen === false || isListenerTarget(value.listen))
     && (value.listenPortStart === undefined || (typeof value.listenPortStart === 'number' && Number.isInteger(value.listenPortStart) && value.listenPortStart >= 1024 && value.listenPortStart <= 65535))

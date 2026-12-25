@@ -1442,6 +1442,7 @@ describe('SiteSupervisor upstream selection', () => {
       rpxDir,
       launcher: () => proc.handle,
       discoverUpstreams: twoPorts,
+      discoverListenPorts: async () => [5678, 8000],
       probePort: async () => true,
       pollIntervalMs: 1,
       upstreamSettleMs: 5,
@@ -1541,12 +1542,13 @@ describe('SiteSupervisor upstream selection', () => {
     const updates: Array<Record<string, unknown>> = []
     const published: Array<Record<string, number>> = []
     const sup = new SiteSupervisor({
-      // A dashboard pin: the effective upstream + its pin marker.
-      resolver: resolverFor(registrySite({ upstreamPort: 8000, pinnedUpstreamPort: 8000 })),
+      // A dashboard pin: runtime overlay only; discovery still runs for it.
+      resolver: resolverFor(registrySite({ pinnedUpstreamPort: 8000 })),
       rpxDir,
       launcher: () => proc.handle,
       // The pinned port is no longer bound by this process; 9999 is.
       discoverListenPorts: async () => [9999],
+      probePinnedPort: async () => false,
       discoverUpstreams: async () => [{ port: 9999, kind: 'web' }],
       probePort: async () => true,
       pollIntervalMs: 1,
@@ -1574,7 +1576,7 @@ describe('SiteSupervisor upstream selection', () => {
     const proc = fakeProc(4242)
     const updates: Array<Record<string, unknown>> = []
     const sup = new SiteSupervisor({
-      resolver: resolverFor(registrySite({ upstreamPort: 8000, pinnedUpstreamPort: 8000 })),
+      resolver: resolverFor(registrySite({ pinnedUpstreamPort: 8000 })),
       rpxDir,
       launcher: () => proc.handle,
       discoverListenPorts: async () => [5678, 8000],
@@ -1603,12 +1605,13 @@ describe('SiteSupervisor upstream selection', () => {
   it('refuses to pin a port the live service does not own', async () => {
     await mkdir()
     const proc = fakeProc(4242)
+    let listening: number[] = []
     const sup = new SiteSupervisor({
       resolver: resolverFor(registrySite()),
       rpxDir,
       launcher: () => proc.handle,
       discoverUpstreams: twoPorts,
-      discoverListenPorts: async () => [5678, 8000],
+      discoverListenPorts: async () => listening,
       probePort: async () => true,
       pollIntervalMs: 1,
       upstreamSettleMs: 5,
@@ -1619,6 +1622,9 @@ describe('SiteSupervisor upstream selection', () => {
     supervisors.push(sup)
     await sup.startByUid(PERSISTENT_UID)
     await waitFor(() => sup.list()[0]?.state === 'running')
+    // No listeners visible: fail closed rather than trusting any arbitrary port.
+    await expect(sup.pinUpstream(PERSISTENT_UID, 5678)).rejects.toThrow('not owned by this service')
+    listening = [5678, 8000]
     // 8001 belongs to another process on this machine.
     await expect(sup.pinUpstream(PERSISTENT_UID, 8001)).rejects.toThrow('not owned by this service')
     // Its own auxiliary port is fine.
@@ -1670,6 +1676,7 @@ describe('SiteSupervisor upstream selection', () => {
       discoverUpstreams: async () => (degrade
         ? [{ port: 5678, kind: 'other' }, { port: 8000, kind: 'other' }]
         : [{ port: 5678, kind: 'other' }, { port: 8000, kind: 'web' }]),
+      discoverListenPorts: async () => [5678, 8000],
       probePort: async () => true,
       pollIntervalMs: 1,
       upstreamSettleMs: 5,
@@ -1689,6 +1696,246 @@ describe('SiteSupervisor upstream selection', () => {
     await sup.pinUpstream(PERSISTENT_UID, null)
     // 5678 is the lowest port, but the site already used 8000: stay there.
     expect(sup.upstreamsFor(PERSISTENT_UID).find(item => item.selected)?.port).toBe(8000)
+  })
+
+  it('lists discovered candidates and keeps the pin selected when it was set at boot', async () => {
+    await mkdir()
+    const proc = fakeProc(4242)
+    const sup = new SiteSupervisor({
+      resolver: resolverFor(registrySite({ pinnedUpstreamPort: 5678 })),
+      rpxDir,
+      launcher: () => proc.handle,
+      discoverUpstreams: twoPorts,
+      discoverListenPorts: async () => [5678, 8000],
+      probePort: async () => true,
+      pollIntervalMs: 1,
+      upstreamSettleMs: 5,
+      upstreamWatchIntervalMs: 1,
+      upstreamUpgradeWindowMs: 50,
+      publishRuntime: async () => {},
+      clearRuntimeAndRoutes: async () => {},
+    })
+    supervisors.push(sup)
+    await sup.startByUid(PERSISTENT_UID)
+    await waitFor(() => sup.list()[0]?.state === 'running')
+    const list = sup.upstreamsFor(PERSISTENT_UID)
+    expect(list.map(item => item.port).sort()).toEqual([5678, 8000])
+    expect(list.find(item => item.selected)?.port).toBe(5678)
+    expect(list.find(item => item.port === 5678)?.pinned).toBe(true)
+    expect(list.find(item => item.port === 8000)?.kind).toBe('web')
+  })
+
+  it('waits for a slow pinned port instead of clearing the pin early', async () => {
+    await mkdir()
+    const proc = fakeProc(4242)
+    let scans = 0
+    const cleared: Array<Record<string, unknown>> = []
+    const sup = new SiteSupervisor({
+      resolver: resolverFor(registrySite({ pinnedUpstreamPort: 8000 })),
+      rpxDir,
+      launcher: () => proc.handle,
+      discoverUpstreams: async () => [{ port: 8000, kind: 'web' }],
+      discoverListenPorts: async () => (++scans >= 3 ? [8000] : []),
+      probePinnedPort: async () => false,
+      probePort: async () => true,
+      pollIntervalMs: 1,
+      upstreamSettleMs: 5,
+      pinOwnershipTimeoutMs: 5_000,
+      publishRuntime: async () => {},
+      updatePersistentRuntime: (async (_uid: string, _gen: number, runtime: Record<string, unknown>) => {
+        if (runtime.pinnedUpstreamPort === undefined)
+          cleared.push(runtime)
+        return {} as never
+      }) as never,
+      clearRuntimeAndRoutes: async () => {},
+    })
+    supervisors.push(sup)
+    await sup.startByUid(PERSISTENT_UID)
+    await waitFor(() => sup.list()[0]?.state === 'running')
+    expect(sup.upstreamsFor(PERSISTENT_UID).find(item => item.selected)?.port).toBe(8000)
+    expect(sup.upstreamsFor(PERSISTENT_UID).find(item => item.port === 8000)?.pinned).toBe(true)
+    expect(cleared).toHaveLength(0)
+  })
+
+  it('clears a pin that became stale after boot and republishes', async () => {
+    await mkdir()
+    const proc = fakeProc(4242)
+    let owned = [8000]
+    const published: Array<Record<string, number>> = []
+    const updates: Array<Record<string, unknown>> = []
+    const sup = new SiteSupervisor({
+      resolver: resolverFor(registrySite({ pinnedUpstreamPort: 8000 })),
+      rpxDir,
+      launcher: () => proc.handle,
+      discoverUpstreams: async () => (owned.includes(9999)
+        ? [{ port: 9999, kind: 'web' }]
+        : [{ port: 8000, kind: 'web' }]),
+      discoverListenPorts: async () => owned,
+      probePinnedPort: async () => true,
+      probePort: async () => true,
+      pollIntervalMs: 1,
+      upstreamSettleMs: 5,
+      upstreamWatchIntervalMs: 20,
+      upstreamUpgradeWindowMs: 200,
+      publishRuntime: async (_site, runtime) => { published.push(runtime.ports) },
+      updatePersistentRuntime: (async (_uid: string, _gen: number, runtime: Record<string, unknown>) => {
+        updates.push(runtime)
+        return {} as never
+      }) as never,
+      clearRuntimeAndRoutes: async () => {},
+    })
+    supervisors.push(sup)
+    await sup.startByUid(PERSISTENT_UID)
+    await waitFor(() => sup.list()[0]?.state === 'running')
+    expect(sup.upstreamsFor(PERSISTENT_UID).find(item => item.selected)?.port).toBe(8000)
+    owned = [9999]
+    await waitFor(() => sup.upstreamsFor(PERSISTENT_UID).find(item => item.selected)?.port === 9999)
+    expect(sup.upstreamsFor(PERSISTENT_UID).some(item => item.pinned)).toBe(false)
+    expect(updates.some(runtime => 'pinnedUpstreamPort' in runtime && runtime.pinnedUpstreamPort === undefined)).toBe(true)
+    expect(published.at(-1)?.PORT).toBe(9999)
+  })
+
+  it('clears a stale pin without publishing it when rediscovery is empty', async () => {
+    await mkdir()
+    const proc = fakeProc(4242)
+    const published: Array<Record<string, number>> = []
+    const updates: Array<Record<string, unknown>> = []
+    const sup = new SiteSupervisor({
+      resolver: resolverFor(registrySite({ pinnedUpstreamPort: 8000 })),
+      rpxDir,
+      launcher: () => proc.handle,
+      discoverUpstreams: async () => [],
+      discoverListenPorts: async () => [],
+      probePinnedPort: async () => false,
+      probePort: async () => true,
+      pollIntervalMs: 1,
+      upstreamSettleMs: 5,
+      pinOwnershipTimeoutMs: 5,
+      startupTimeoutMs: 40,
+      publishRuntime: async (_site, runtime) => { published.push(runtime.ports) },
+      updatePersistentRuntime: (async (_uid: string, _gen: number, runtime: Record<string, unknown>) => {
+        updates.push(runtime)
+        return {} as never
+      }) as never,
+      clearRuntimeAndRoutes: async () => {},
+    })
+    supervisors.push(sup)
+    await sup.startByUid(PERSISTENT_UID)
+    await waitFor(() => sup.list()[0]?.status === 'failed')
+    expect(published).toHaveLength(0)
+    expect(updates.some(runtime => 'pinnedUpstreamPort' in runtime && runtime.pinnedUpstreamPort === undefined)).toBe(true)
+    expect(sup.upstreamsFor(PERSISTENT_UID).some(item => item.pinned)).toBe(false)
+  })
+
+  it('keeps discovering after a stale pin is cleared and upgrades to a late app port', async () => {
+    await mkdir()
+    const proc = fakeProc(4242)
+    let cleared = false
+    const published: Array<Record<string, number>> = []
+    const sup = new SiteSupervisor({
+      resolver: resolverFor(registrySite({ pinnedUpstreamPort: 8000 })),
+      rpxDir,
+      launcher: () => proc.handle,
+      discoverListenPorts: async () => [5678],
+      probePinnedPort: async () => false,
+      discoverUpstreams: async () => (cleared
+        ? [{ port: 5678, kind: 'other' }, { port: 9999, kind: 'web' }]
+        : [{ port: 5678, kind: 'other' }]),
+      probePort: async () => true,
+      pollIntervalMs: 1,
+      upstreamSettleMs: 100,
+      pinOwnershipTimeoutMs: 5,
+      publishRuntime: async (_site, runtime) => { published.push(runtime.ports) },
+      updatePersistentRuntime: (async (_uid: string, _gen: number, runtime: Record<string, unknown>) => {
+        if (runtime.pinnedUpstreamPort === undefined)
+          cleared = true
+        return {} as never
+      }) as never,
+      clearRuntimeAndRoutes: async () => {},
+    })
+    supervisors.push(sup)
+    await sup.startByUid(PERSISTENT_UID)
+    await waitFor(() => sup.list()[0]?.state === 'running')
+    expect(sup.upstreamsFor(PERSISTENT_UID).find(item => item.selected)?.port).toBe(9999)
+    expect(sup.upstreamsFor(PERSISTENT_UID).some(item => item.pinned)).toBe(false)
+    expect(published.at(-1)?.PORT).toBe(9999)
+  })
+
+  it('does not settle on unprobed TCP listeners when the HTTP app appears later', async () => {
+    await mkdir()
+    const proc = fakeProc(4242)
+    let polls = 0
+    const sup = new SiteSupervisor({
+      resolver: resolverFor(registrySite()),
+      rpxDir,
+      launcher: () => proc.handle,
+      discoverUpstreams: async () => (++polls === 1
+        ? [{ port: 3000, kind: 'other' as const, probed: false }]
+        : [{ port: 4000, kind: 'web' as const }]),
+      probePort: async () => true,
+      pollIntervalMs: 1,
+      upstreamSettleMs: 5,
+      publishRuntime: async () => {},
+      clearRuntimeAndRoutes: async () => {},
+    })
+    supervisors.push(sup)
+    await sup.startByUid(PERSISTENT_UID)
+    await waitFor(() => sup.list()[0]?.state === 'running')
+    expect(sup.upstreamsFor(PERSISTENT_UID).find(item => item.selected)?.port).toBe(4000)
+  })
+
+  it('does not publish from an in-flight watcher pass after a stop', async () => {
+    await mkdir()
+    const proc = fakeProc(4242)
+    const published: Array<Record<string, number>> = []
+    let polls = 0
+    let release!: (ports: Array<{ port: number, kind: 'other' | 'web' }>) => void
+    const pending = new Promise<Array<{ port: number, kind: 'other' | 'web' }>>((resolve) => { release = resolve })
+    const sup = new SiteSupervisor({
+      resolver: resolverFor(registrySite()),
+      rpxDir,
+      launcher: () => proc.handle,
+      discoverUpstreams: async () => {
+        polls++
+        if (polls >= 3)
+          return pending
+        return [{ port: 5678, kind: 'other' }, { port: 8000, kind: 'web' }]
+      },
+      probePort: async () => true,
+      pollIntervalMs: 1,
+      upstreamSettleMs: 5,
+      upstreamWatchIntervalMs: 1,
+      upstreamUpgradeWindowMs: 50,
+      publishRuntime: async (_site, runtime) => { published.push(runtime.ports) },
+      clearRuntimeAndRoutes: async () => {},
+    })
+    supervisors.push(sup)
+    await sup.startByUid(PERSISTENT_UID)
+    await waitFor(() => sup.list()[0]?.state === 'running')
+    await waitFor(() => polls >= 3)
+    const before = published.length
+    await sup.stopByUid(PERSISTENT_UID, { explicit: true })
+    release([{ port: 5678, kind: 'other' }, { port: 9999, kind: 'web' }])
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(published).toHaveLength(before)
+  })
+
+  it('refuses to pin a service whose definition fixes the upstream port', async () => {
+    await mkdir()
+    const proc = fakeProc(4242)
+    const sup = new SiteSupervisor({
+      resolver: resolverFor(registrySite({ upstreamPort: 3000 })),
+      rpxDir,
+      launcher: () => proc.handle,
+      pickPort: async preferred => preferred,
+      probePort: async () => true,
+      publishRuntime: async () => {},
+      clearRuntimeAndRoutes: async () => {},
+    })
+    supervisors.push(sup)
+    await sup.startByUid(PERSISTENT_UID)
+    await waitFor(() => sup.list()[0]?.state === 'running')
+    await expect(sup.pinUpstream(PERSISTENT_UID, 5678)).rejects.toThrow('fixed by the service definition')
   })
 
   it('refuses to pin an ephemeral or non-registry site', async () => {

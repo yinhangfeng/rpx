@@ -1,6 +1,24 @@
 import type { ServiceType } from './types'
 import { randomBytes } from 'node:crypto'
 
+/**
+ * Whether a definition can carry a dashboard upstream pin: exactly one backend
+ * and no explicit fixed upstream port. A pin is a runtime overlay, not part of
+ * the definition; replacing the definition with a multi-route or fixed-port
+ * shape must drop it.
+ */
+export function isPinableDefinition(input: {
+  upstreamPort?: number
+  selfRegisters?: boolean
+  listen?: false | unknown
+  routes?: readonly unknown[]
+}): boolean {
+  return input.upstreamPort === undefined
+    && input.selfRegisters !== true
+    && input.listen !== false
+    && (input.routes === undefined || input.routes.length === 1)
+}
+
 export type ServiceUid = string
 export type ServiceKind = 'managed' | 'static'
 export type ServicePersistence = 'persistent' | 'ephemeral'

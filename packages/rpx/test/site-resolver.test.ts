@@ -57,12 +57,19 @@ describe('resolvedSiteFromRegistry', () => {
       createdAt: '2026-09-13T00:00:00.000Z',
     }
     const pinned = resolvedSiteFromRegistry({ ...base, pinnedUpstreamPort: 8000 })
-    expect(pinned.upstreamPort).toBe(8000)
+    // A dashboard pin is a runtime overlay, not a definition port: it does not
+    // suppress upstream discovery.
+    expect(pinned.upstreamPort).toBeUndefined()
     expect(pinned.pinnedUpstreamPort).toBe(8000)
     // A definition port wins; the stale pin is not effective and is not checked.
     const fixed = resolvedSiteFromRegistry({ ...base, upstreamPort: 3000, pinnedUpstreamPort: 8000 })
     expect(fixed.upstreamPort).toBe(3000)
     expect(fixed.pinnedUpstreamPort).toBeUndefined()
+    // A pin on a multi-backend definition is inert.
+    const multi = resolvedSiteFromRegistry({ ...base, pinnedUpstreamPort: 8000, routes: [
+      { path: '/', portEnv: 'PORT' }, { path: '/api', portEnv: 'PORT_API' },
+    ] })
+    expect(multi.pinnedUpstreamPort).toBeUndefined()
   })
 
   it('carries API type and defaults legacy registry records to web', () => {

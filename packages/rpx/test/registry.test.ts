@@ -123,6 +123,34 @@ describe('persistent registry transactions', () => {
     expect(after?.command).toEqual(['fixture', 'updated'])
   })
 
+  it('drops a dashboard pin when a replacement adds a backend or fixes upstreamPort', async () => {
+    const multiUid = 'e'.repeat(32)
+    await createPersistentService(persistentRecord(multiUid), { dir: registryDir })
+    await updatePersistentRuntime(multiUid, 1, { pinnedUpstreamPort: 8000 }, { dir: registryDir })
+    await withRegistryTransaction({ dir: registryDir }, transaction => transaction.applyManagedBatch([{
+      record: persistentRecord(multiUid, {
+        routes: [{ path: '/', portEnv: 'PORT' }, { path: '/api', portEnv: 'PORT_API' }],
+      }),
+      operation: 'replace',
+      expectedGeneration: 1,
+    }]))
+    expect((await readEntry(multiUid, registryDir))?.pinnedUpstreamPort).toBeUndefined()
+
+    const fixedUid = 'd'.repeat(32)
+    await createPersistentService(persistentRecord(fixedUid), { dir: registryDir })
+    await updatePersistentRuntime(fixedUid, 1, { pinnedUpstreamPort: 8000 }, { dir: registryDir })
+    await withRegistryTransaction({ dir: registryDir }, transaction =>
+      transaction.replace(fixedUid, 1, persistentRecord(fixedUid, { upstreamPort: 3000 }), false))
+    expect((await readEntry(fixedUid, registryDir))?.pinnedUpstreamPort).toBeUndefined()
+    // A single-backend replacement without a fixed port still keeps the pin.
+    const keptUid = 'c'.repeat(32)
+    await createPersistentService(persistentRecord(keptUid), { dir: registryDir })
+    await updatePersistentRuntime(keptUid, 1, { pinnedUpstreamPort: 8000 }, { dir: registryDir })
+    await withRegistryTransaction({ dir: registryDir }, transaction =>
+      transaction.replace(keptUid, 1, persistentRecord(keptUid, { command: ['fixture', 'updated'] }), false))
+    expect((await readEntry(keptUid, registryDir))?.pinnedUpstreamPort).toBe(8000)
+  })
+
   it('cleans a lock when initialization fails before writing its owner', async () => {
     const chmod = fsp.chmod
     const spy = spyOn(fsp, 'chmod').mockImplementation(async (target, mode) => {

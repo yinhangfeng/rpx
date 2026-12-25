@@ -626,6 +626,91 @@ describe('daemon dashboard site prefix', () => {
     }
   }, 30_000)
 
+  it('keeps a dashboard pin through a crash and on-demand wake in the same daemon', async () => {
+    const webPort = await freePort()
+    const auxPort = await freePort()
+    const appDir = path.join(rpxDir, 'pinned-app')
+    await fsp.mkdir(appDir, { recursive: true })
+    const fixture = path.join(appDir, 'server.ts')
+    await fsp.writeFile(fixture, `
+      const isExit = (req: Request) => new URL(req.url).pathname === '/exit'
+      Bun.serve({ hostname: '127.0.0.1', port: ${webPort}, fetch(req) {
+        if (isExit(req)) { setTimeout(() => process.exit(0), 5); return new Response('bye') }
+        return new Response('<!doctype html><html><body>web app</body></html>', { headers: { 'content-type': 'text/html' } })
+      } })
+      Bun.serve({ hostname: '127.0.0.1', port: ${auxPort}, fetch(req) {
+        if (isExit(req)) { setTimeout(() => process.exit(0), 5); return new Response('bye') }
+        return new Response('{"kind":"aux"}', { headers: { 'content-type': 'application/json' } })
+      } })
+    `)
+    const host = 'pinned-action.localhost'
+    const uid = 'd'.repeat(32)
+    await writeEntry({
+      uid,
+      id: 'pinned-action',
+      kind: 'managed',
+      persistence: 'persistent',
+      from: `127.0.0.1:${webPort}`,
+      to: host,
+      command: [process.execPath, fixture],
+      cwd: appDir,
+      generation: 1,
+      idleTimeoutMs: 0,
+      createdAt: new Date().toISOString(),
+    }, path.join(rpxDir, 'registry.d'))
+
+    const daemon = await startPlainDaemon({
+      onDemand: true,
+      supervisorOptions: { upstreamSettleMs: 80, upstreamWatchIntervalMs: 120, upstreamUpgradeWindowMs: 500 },
+    })
+    type Status = { state: string, upstreams?: Array<{ port: number, selected: boolean, pinned: boolean }> }
+    const base = `http://127.0.0.1:${daemon.httpPort}/`
+    const status = () => fetch(`${base}__rpx__/status.json`, { headers: { host } })
+      .then(r => r.json() as Promise<Status>)
+    const waitForStatus = async (predicate: (status: Status) => boolean): Promise<Status> => {
+      let last: Status = { state: '' }
+      for (let i = 0; i < 150; i++) {
+        last = await status()
+        if (predicate(last))
+          return last
+        await Bun.sleep(100)
+      }
+      throw new Error(`status wait timed out: ${JSON.stringify(last)}`)
+    }
+    try {
+      const started = await fetch(`${base}__rpx__/action/start`, {
+        method: 'POST',
+        headers: { host, 'X-RPX-Action': '1' },
+      })
+      expect(started.status).toBe(200)
+      await waitForStatus(s => s.state === 'running' && (s.upstreams?.length ?? 0) === 2)
+      expect((await status()).upstreams?.find(item => item.selected)?.port).toBe(webPort)
+
+      const pinned = await fetch(`${base}__rpx__/action/pin-upstream?port=${auxPort}`, {
+        method: 'POST',
+        headers: { host, 'X-RPX-Action': '1' },
+      })
+      expect(pinned.status).toBe(200)
+      const afterPin = await waitForStatus(s => s.upstreams?.some(item => item.selected && item.port === auxPort) ?? false)
+      expect(afterPin.upstreams?.find(item => item.port === auxPort)?.pinned).toBe(true)
+      expect(await fetch(base, { headers: { host } }).then(r => r.text())).toContain('"kind":"aux"')
+
+      // Crash the child; the daemon's live entry must still carry the pin for the
+      // next on-demand wake.
+      await fetch(`${base}exit`, { headers: { host } }).then(r => r.text())
+      await waitForStatus(s => s.state !== 'running')
+      await fetch(base, { headers: { host } }).then(r => r.text())
+      const woken = await waitForStatus(s => s.state === 'running'
+        && (s.upstreams?.length ?? 0) === 2
+        && (s.upstreams?.some(item => item.selected && item.port === auxPort) ?? false))
+      expect(woken.upstreams?.find(item => item.port === auxPort)?.pinned).toBe(true)
+      expect(await fetch(base, { headers: { host } }).then(r => r.text())).toContain('"kind":"aux"')
+    }
+    finally {
+      await daemon.stop()
+    }
+  }, 40_000)
+
   it('serves the dashboard boot panel while a discovered site boots, with working status/log and non-HTML splash', async () => {
     const projectRoot = path.join(rpxDir, 'projects')
     const projectDir = path.join(projectRoot, 'booting')

@@ -97,7 +97,7 @@ export interface DaemonOptions {
   isRoot?: () => boolean
   /** Default first port for automatic dedicated listeners. */
   listenPortStart?: number
-  supervisorOptions?: Pick<SiteSupervisorOptions, 'launcher' | 'probePort' | 'pickPort' | 'discoverPorts' | 'discoverUpstreams' | 'discoverListenPorts' | 'upstreamSettleMs' | 'upstreamUpgradeWindowMs' | 'upstreamWatchIntervalMs' | 'reapIntervalMs' | 'pollIntervalMs' | 'restartDelayMs' | 'killGraceMs' | 'now' | 'checkCwdOnIdleDefault' | 'reapIdleDefinitions' | 'reapIdleDefinitionsAfterMs' | 'maxAutoStartServices' | 'markSleepingSince'>
+  supervisorOptions?: Pick<SiteSupervisorOptions, 'launcher' | 'probePort' | 'pickPort' | 'discoverPorts' | 'discoverUpstreams' | 'discoverListenPorts' | 'probePinnedPort' | 'upstreamSettleMs' | 'upstreamUpgradeWindowMs' | 'upstreamWatchIntervalMs' | 'pinOwnershipTimeoutMs' | 'reapIntervalMs' | 'pollIntervalMs' | 'restartDelayMs' | 'killGraceMs' | 'now' | 'checkCwdOnIdleDefault' | 'reapIdleDefinitions' | 'reapIdleDefinitionsAfterMs' | 'maxAutoStartServices' | 'markSleepingSince'>
   /** Inject process resource sampling and time for deterministic tests. */
   processResourceOptions?: ProcessResourceCoordinatorOptions
   /** Override `~/.stacks/rpx`. Used by tests to avoid touching the real dir. */
@@ -876,6 +876,16 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       maxAutoStartServices: opts.supervisorOptions?.maxAutoStartServices ?? machineConfig.daemon.maxAutoStartServices,
       publishRuntime,
       clearRuntimeAndRoutes,
+      // A pin is persisted by the supervisor; keep the daemon's in-memory live
+      // entry / managed resolver in sync so a crash-wake or control start in the
+      // same daemon still resolves the pin instead of an old record.
+      onPersistentRuntimeUpdated: (record) => {
+        const current = live.get(record.uid)
+        if (!current)
+          return
+        live.set(record.uid, { ...current, ...record, source: current.source } as RegistryEntry)
+        refreshRoutes()
+      },
       closeListener: deleteEphemeral,
       resolver,
       registryDir,

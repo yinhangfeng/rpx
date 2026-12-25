@@ -23,7 +23,7 @@ export interface SiteActivityDto {
 /**
  * One HTTP port the managed process opened, as shown in the `/__rpx__` panel.
  * `selected` marks the port rpx proxies to; `pinned` marks a manual choice that
- * survives restarts (stored as the service's `upstreamPort`).
+ * survives restarts (stored as the runtime `pinnedUpstreamPort`).
  */
 export interface UpstreamCandidateDto {
   port: number

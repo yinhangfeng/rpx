@@ -44,7 +44,7 @@ import { dependencyStartupOrder } from './dependency-selectors'
 import { chownToInvokingUser, invokingUser } from './file-owner'
 import { normalizePathPrefix } from './host-routes'
 import { log } from './logger'
-import { findAvailablePort } from './port-manager'
+import { findAvailablePort, testPortConnectivity } from './port-manager'
 import { getRegistryDir, readAll, removeEntry as defaultRemoveEntry, removeManagedEntry as defaultRemoveManagedEntry, removePersistentService as defaultRemovePersistentService, updateManagedRuntime as defaultUpdateManagedRuntime, updatePersistentRuntime as defaultUpdatePersistentRuntime, writeEntry as defaultWriteEntry } from './registry'
 import { generateServiceUid } from './service-identity'
 import { discoverChildHttpPortsDetailed, discoverChildListenPorts, type DiscoveredPort, type UpstreamKind } from './socket-discovery'
@@ -160,6 +160,8 @@ export interface SiteSupervisorOptions {
   discoverUpstreams?: (pid: number) => Promise<DiscoveredPort[]>
   /** Raw listen ports of the process tree (no HTTP probe), for pin ownership checks. */
   discoverListenPorts?: (pid: number) => Promise<number[]>
+  /** Non-binding connectivity probe used to detect another process on a pin port. */
+  probePinnedPort?: (port: number) => Promise<boolean>
   /**
    * How long after readiness rpx keeps watching for a better upstream. A cold
    * dev server can take many seconds to bind its app port while a plugin's
@@ -172,10 +174,10 @@ export interface SiteSupervisorOptions {
   /** Poll interval of the post-boot upstream watcher. Default 3000ms. */
   upstreamWatchIntervalMs?: number
   /**
-   * How long a pinned upstream may take to bind before it is considered stale
-   * and the site falls back to discovery. The app can bind after an auxiliary
-   * port, so waiting the full window is what keeps a pin from being cleared
-   * early. Default 5000ms.
+   * How long a pinned upstream may take to bind before the pin is dropped and
+   * the site falls back to discovery. A cold dev server can bind its app port
+   * many seconds after an auxiliary server; a port another process already
+   * answers on is dropped earlier. Default 60000ms.
    */
   pinOwnershipTimeoutMs?: number
   /**
@@ -200,6 +202,11 @@ export interface SiteSupervisorOptions {
   removePersistentService?: typeof defaultRemovePersistentService
   updateManagedRuntime?: typeof defaultUpdateManagedRuntime
   updatePersistentRuntime?: typeof defaultUpdatePersistentRuntime
+  /**
+   * Called after a persistent runtime write (e.g. a dashboard pin change) so the
+   * daemon can keep its in-memory live entry / resolver in sync with the record.
+   */
+  onPersistentRuntimeUpdated?: (record: PersistentServiceRecord) => void | Promise<void>
   /** Persist when a registry-owned service became sleeping; defaults to a uid/generation runtime update. */
   markSleepingSince?: (site: ResolvedSite, sleptAt: string) => Promise<void>
   generateUid?: () => ServiceUid
@@ -250,7 +257,7 @@ const UPSTREAM_UPGRADE_WINDOW_MS = 60_000
 /** Poll interval of that watcher. */
 const UPSTREAM_WATCH_INTERVAL_MS = 3_000
 /** How long a pinned site waits to see its pinned port before re-discovering. */
-const PIN_OWNERSHIP_TIMEOUT_MS = 5_000
+const PIN_OWNERSHIP_TIMEOUT_MS = 60_000
 const DEFAULT_REAP_INTERVAL_MS = 30_000
 const DEFAULT_RESTART_DELAY_MS = 3_000
 const KILL_GRACE_MS = 4_000
@@ -259,13 +266,15 @@ const MAX_SITE_LOG_BYTES = 5 * 1024 * 1024
 const DEFAULT_REAP_IDLE_DEFINITIONS_AFTER_MS = 10 * 24 * 60 * 60_000
 
 /**
- * True when the site's upstream was pinned from the dashboard (a runtime
- * overlay) rather than fixed by the definition (`--upstream-port`). Only the
- * former is re-checked for ownership: a definition port is the user's own
- * choice and may legitimately not answer HTTP.
+ * Whether rpx should discover this site's upstream ports. A dashboard pin is a
+ * runtime overlay, not a fixed definition port: pinned sites still discover so
+ * the panel keeps its candidate list and the pin can be checked for ownership.
  */
-function hasDashboardPin(site: RuntimeResolvedSite): boolean {
-  return site.source === 'registry' && site.pinnedUpstreamPort !== undefined
+function canDiscoverUpstreams(site: RuntimeResolvedSite): boolean {
+  return site.source === 'registry'
+    && site.upstreamPort === undefined
+    && !site.selfRegisters
+    && site.routes.length === 1
 }
 
 /**
@@ -296,11 +305,9 @@ export function selectUpstreamPort(
 ): number | undefined {
   if (candidates.length === 0)
     return undefined
-  const score = (kind: UpstreamKind): number => {
-    if (serviceType === 'api')
-      return kind === 'json' ? 2 : kind === 'web' ? 1 : 0
-    return kind === 'web' ? 2 : kind === 'json' ? 1 : 0
-  }
+  // Only the preferred backend (HTML for web, JSON for api) outranks the rest;
+  // when it is absent the lowest port wins, matching the documented tie rule.
+  const score = (kind: UpstreamKind): number => (isDecisiveKind(kind, serviceType) ? 1 : 0)
   let best = candidates[0]!
   for (const candidate of candidates.slice(1)) {
     if (score(candidate.kind) > score(best.kind))
@@ -329,6 +336,7 @@ export class SiteSupervisor {
   private readonly pickPort: (preferred: number) => Promise<number>
   private readonly discoverUpstreams: (pid: number) => Promise<DiscoveredPort[]>
   private readonly discoverListenPorts: (pid: number) => Promise<number[]>
+  private readonly probePinnedPort: (port: number) => Promise<boolean>
   private readonly upstreamSettleMs: number
   private readonly upstreamUpgradeWindowMs: number
   private readonly upstreamWatchIntervalMs: number
@@ -343,6 +351,7 @@ export class SiteSupervisor {
   private readonly removePersistentService: typeof defaultRemovePersistentService
   private readonly updateManagedRuntime: typeof defaultUpdateManagedRuntime
   private readonly updatePersistentRuntime: typeof defaultUpdatePersistentRuntime
+  private readonly onPersistentRuntimeUpdated?: SiteSupervisorOptions['onPersistentRuntimeUpdated']
   private readonly markSleepingSince: (site: ResolvedSite, sleptAt: string) => Promise<void>
   private readonly generateUid: () => ServiceUid
   private readonly publishRuntimeCallback?: SiteSupervisorOptions['publishRuntime']
@@ -377,6 +386,7 @@ export class SiteSupervisor {
       ? async (pid: number) => (await opts.discoverPorts!(pid)).map(port => ({ port, kind: 'other' as const }))
       : (pid: number) => discoverChildHttpPortsDetailed(pid))
     this.discoverListenPorts = opts.discoverListenPorts ?? (pid => discoverChildListenPorts(pid))
+    this.probePinnedPort = opts.probePinnedPort ?? (port => testPortConnectivity(port, '127.0.0.1', 250, this.verbose))
     this.upstreamSettleMs = opts.upstreamSettleMs ?? 1_500
     this.upstreamUpgradeWindowMs = opts.upstreamUpgradeWindowMs ?? UPSTREAM_UPGRADE_WINDOW_MS
     this.upstreamWatchIntervalMs = opts.upstreamWatchIntervalMs ?? UPSTREAM_WATCH_INTERVAL_MS
@@ -391,6 +401,7 @@ export class SiteSupervisor {
     this.removePersistentService = opts.removePersistentService ?? defaultRemovePersistentService
     this.updateManagedRuntime = opts.updateManagedRuntime ?? defaultUpdateManagedRuntime
     this.updatePersistentRuntime = opts.updatePersistentRuntime ?? defaultUpdatePersistentRuntime
+    this.onPersistentRuntimeUpdated = opts.onPersistentRuntimeUpdated
     this.markSleepingSince = opts.markSleepingSince ?? (async (site, sleptAt) => {
       if (site.uid && site.generation)
         await this.updatePersistentRuntime(site.uid, site.generation, { sleepingSinceAt: sleptAt }, { dir: this.registryDir, verbose: this.verbose })
@@ -640,13 +651,13 @@ export class SiteSupervisor {
   }
 
   /**
-   * Point a running service at another discovered upstream port, or clear a
-   * manual choice with `null` (re-discover and auto-pick).
+   * Point a discovered single-backend persistent service at another port it
+   * owns, or clear the dashboard pin with `null` (re-discover and auto-pick).
    *
-   * The dev process is left running: every candidate port already belongs to
-   * it, so switching is a route update, not a restart. A concrete port is
-   * persisted as the service's `upstreamPort`, so the choice survives restarts;
-   * `null` clears it and returns the service to automatic discovery.
+   * The dev process is left running: every candidate port belongs to it, so a
+   * switch is a route update, not a restart. The choice is stored as the runtime
+   * field `pinnedUpstreamPort`, so it survives restarts without counting as a
+   * definition change; `null` clears it and returns to auto-discovery.
    */
   async pinUpstream(uid: ServiceUid, port: number | null): Promise<SiteSnapshot> {
     const state = this.sites.get(uid)
@@ -655,36 +666,44 @@ export class SiteSupervisor {
     const site = state.site
     if (site.source !== 'registry' || site.persistence === 'ephemeral' || !site.generation)
       throw new Error('upstream selection requires a persistent managed service')
+    // A definition-fixed upstream always wins; a runtime pin on top of it would
+    // silently stop working on the next start.
+    if (site.upstreamPort !== undefined)
+      throw new Error('upstream port is fixed by the service definition')
     if (site.selfRegisters || site.routes.length === 0)
       throw new Error('service has no routable backend to select an upstream for')
-    // `upstreamPort` applies to every route, so pinning a multi-backend site
-    // would force all of them onto one port on the next start.
+    // A dashboard pin only describes one backend; route injection still applies
+    // to every route, so multi-backend sites are not pinnable.
     if (site.routes.length > 1)
       throw new Error('upstream selection is only available for single-backend services')
     if (port !== null && (!Number.isInteger(port) || port < 1 || port > 65535))
       throw new Error(`invalid upstream port: ${port}`)
-    // A live service must own the port it is pinned to; otherwise rpx would proxy
-    // to whatever else happens to listen there (another worktree, another app).
-    if (port !== null && state.handle && (state.status === 'ready' || state.status === 'starting')) {
-      const owned = await this.discoverListenPorts(state.handle.pid).catch(() => null)
-      if (owned !== null && owned.length > 0 && !owned.includes(port))
-        throw new Error(`port ${port} is not owned by this service (listening: ${owned.join(', ')})`)
-    }
 
-    // Persist before touching memory: a failed write (stale generation, lock
-    // timeout) must leave the running selection untouched.
-    await this.persistUpstreamPin(state, port, port ?? undefined)
-    site.upstreamPort = port ?? undefined
-    site.pinnedUpstreamPort = port ?? undefined
     if (port === null) {
-      state.upstreams = state.upstreams.map(item => ({ ...item, pinned: false }))
+      await this.clearPinnedUpstream(state)
       if (state.handle) {
-        const discovered = await this.discoverUpstreams(state.handle.pid)
-        if (discovered.length > 0)
-          this.applyUpstreams(state, discovered, state.autoSelectedPort)
+        const discovered = await this.discoverUpstreams(state.handle.pid).catch(() => [])
+        if (this.sites.get(uid) === state) {
+          const confirmed = discovered.filter(item => item.probed !== false)
+          if (confirmed.length > 0)
+            this.applyUpstreams(state, confirmed, state.autoSelectedPort)
+        }
       }
     }
     else {
+      // A live service must own the port it is pinned to; otherwise rpx would
+      // proxy to whatever else listens there (another worktree, another app).
+      if (state.handle && (state.status === 'ready' || state.status === 'starting')) {
+        const owned = await this.discoverListenPorts(state.handle.pid).catch(() => null)
+        if (owned === null)
+          throw new Error(`cannot verify ownership of port ${port}`)
+        if (!owned.includes(port))
+          throw new Error(`port ${port} is not owned by this service (listening: ${owned.join(', ') || 'none'})`)
+      }
+      // Persist before touching memory: a failed write (stale generation, lock
+      // timeout) must leave the running selection untouched.
+      await this.persistUpstreamPin(state, port, port)
+      site.pinnedUpstreamPort = port
       const candidates = state.upstreams.some(item => item.port === port)
         ? state.upstreams
         : [...state.upstreams, { port, kind: 'other' as UpstreamKind, selected: false, pinned: false }]
@@ -709,25 +728,32 @@ export class SiteSupervisor {
   /**
    * Store (or clear) the manual upstream choice on the persistent record.
    * `updateRuntime` overwrites `from`/`pid` wholesale, so pass the live route
-   * together with the pin instead of leaving them undefined.
+   * together with the pin instead of leaving them undefined. `clearRoute` is
+   * used when a stale pin must stop being published before a replacement exists.
    */
-  private async persistUpstreamPin(state: SiteState, port: number | null, nextPort?: number): Promise<void> {
+  private async persistUpstreamPin(state: SiteState, port: number | null, nextPort?: number, clearRoute = false): Promise<void> {
     const site = state.site
     if (site.source !== 'registry' || site.persistence === 'ephemeral' || !site.generation)
       return
     const defaultRoute = site.routes.find(route => normalizePathPrefix(route.path) === '/') ?? site.routes[0]
     const live = (state.status === 'ready' || state.status === 'starting') && state.handle !== null
     // `nextPort` is the port this pin selects; without it the current one stays.
-    const current = live && defaultRoute ? (nextPort ?? state.ports.get(defaultRoute.portEnv)) : undefined
+    const current = !clearRoute && live && defaultRoute ? (nextPort ?? state.ports.get(defaultRoute.portEnv)) : undefined
     // Records are keyed by uid; `id` is optional (a config batch may omit it).
     // `from` is only meaningful for a live process: writing it while sleeping
     // would persist a route to a dead port and block on-demand wake-ups.
-    await this.updatePersistentRuntime(site.uid, site.generation, {
+    const updated = await this.updatePersistentRuntime(site.uid, site.generation, {
       from: current === undefined ? undefined : `localhost:${current}`,
       pid: live ? state.handle?.pid : undefined,
       listen: site.listen,
       pinnedUpstreamPort: port ?? undefined,
     }, { dir: this.registryDir, verbose: this.verbose })
+    try {
+      await this.onPersistentRuntimeUpdated?.(updated)
+    }
+    catch (error) {
+      debugLog('sites', `failed to sync runtime update for ${site.uid}: ${error}`, this.verbose)
+    }
   }
 
   async detachByUid(uid: ServiceUid, generation: number): Promise<void> {
@@ -813,7 +839,7 @@ export class SiteSupervisor {
     catch { /* best-effort cert pre-warm */ }
 
     const ports = new Map<string, number>()
-    const discoversUpstream = site.source === 'registry' && !site.upstreamPort && !site.selfRegisters && site.routes.length === 1
+    const discoversUpstream = canDiscoverUpstreams(site)
     if (!site.selfRegisters && !discoversUpstream) {
       // Distinct free port per env name; routes that share an env share a port.
       for (const route of site.routes) {
@@ -915,22 +941,18 @@ export class SiteSupervisor {
       })
       return state
     }
-    // A pinned port may have been taken by another service since the last run:
-    // check ownership before publishing, not after (a stale pin would otherwise
-    // proxy someone else's app for a few seconds).
-    if (hasDashboardPin(site) && !site.selfRegisters)
-      await this.verifyPinnedOwnership(state)
     // Ports came from config (routes/env or a fixed upstreamPort): there is
-    // nothing to choose, but the panel still shows which port is in use.
+    // nothing to discover, but the panel still shows which port is in use.
+    // Pinned sites take the discovery path above instead, so their candidates
+    // and the pin's ownership are always checked there.
     const defaultRoute = site.routes.find(route => normalizePathPrefix(route.path) === '/') ?? site.routes[0]
     const primaryPort = defaultRoute ? ports.get(defaultRoute.portEnv) : undefined
     if (primaryPort !== undefined) {
       state.upstreams = [{
         port: primaryPort,
-        kind: site.serviceType === 'api' ? 'json' : 'web',
+        kind: 'other',
         selected: true,
-        // Only a dashboard pin is shown as pinned; a definition upstreamPort is fixed config.
-        pinned: site.pinnedUpstreamPort !== undefined && site.source === 'registry' && site.persistence !== 'ephemeral',
+        pinned: false,
       }]
     }
     state.ready = this.driveReadiness(state).catch((err) => {
@@ -1034,51 +1056,107 @@ export class SiteSupervisor {
    * A dev command may open several HTTP ports (a plugin's companion server,
    * an API, docs). Auxiliary servers usually bind first, so the first non-empty
    * poll is not trustworthy: keep polling until the set repeats and either an
-   * HTML backend showed up or the settle window elapsed. The chosen port and
-   * every candidate are kept on the state so the dashboard can offer a switch.
+   * HTML backend showed up or the settle window elapsed. A pin is preferred
+   * when the child owns it, but the candidate list still comes from discovery.
    */
   private async discoverAndDriveReadiness(state: SiteState): Promise<void> {
     const deadline = this.now() + this.startupTimeoutMs
-    const settleDeadline = this.now() + this.upstreamSettleMs
+    let settleDeadline = this.now() + this.upstreamSettleMs
+    let pinDeadline = Math.min(this.now() + this.pinOwnershipTimeoutMs, deadline)
     let previousKey: string | null = null
+    let previousPin = state.site.pinnedUpstreamPort
     let latest: DiscoveredPort[] = []
-    while (this.now() < deadline && this.isCurrentStartingState(state)) {
-      latest = await this.discoverUpstreams(state.handle!.pid)
-      if (!this.isCurrentStartingState(state))
+    let pinOwned = false
+    const alive = () => this.isCurrentStartingState(state)
+
+    while (this.now() < deadline && alive()) {
+      const handle = state.handle
+      if (!handle)
         return
-      const key = latest.map(item => `${item.port}:${item.kind}`).join(',')
-      const stable = latest.length > 0 && key === previousKey
+      latest = await this.discoverUpstreams(handle.pid)
+      if (!alive())
+        return
+      const pin = state.site.pinnedUpstreamPort
+      if (pin !== previousPin) {
+        // A pin applied while starting gets a fresh ownership window.
+        previousPin = pin
+        pinDeadline = Math.min(this.now() + this.pinOwnershipTimeoutMs, deadline)
+        settleDeadline = this.now() + this.upstreamSettleMs
+        previousKey = null
+      }
+      pinOwned = false
+      if (pin !== undefined) {
+        const ownership = await this.pinOwnership(state, pin)
+        if (!alive())
+          return
+        if (state.site.pinnedUpstreamPort !== pin)
+          continue
+        if (ownership === 'owned') {
+          pinOwned = true
+        }
+        else if (ownership === 'foreign' || this.now() >= pinDeadline) {
+          log.warn(`rpx: ${state.site.host} pinned upstream ${pin} is not owned by its process; re-discovering`)
+          await this.clearPinnedUpstream(state, pin)
+          if (!alive())
+            return
+          settleDeadline = this.now() + this.upstreamSettleMs
+          previousKey = null
+          previousPin = undefined
+          continue
+        }
+        else {
+          // Not bound yet (or unverifiable): keep waiting; never publish an
+          // unowned pin just because some other port already answered.
+          previousKey = null
+          await delay(this.pollIntervalMs)
+          continue
+        }
+      }
+      const confirmed = latest.filter(item => item.probed !== false)
+      const key = latest.map(item => `${item.port}:${item.kind}:${item.probed === false ? 'u' : 'c'}`).join(',')
+      const stable = confirmed.length > 0 && key === previousKey
       previousKey = key
       const settled = this.now() >= settleDeadline
-      if (stable && (settled || isDecisive(latest, state.site.serviceType)))
+      const decisive = isDecisive(confirmed, state.site.serviceType)
+      if (stable && (pinOwned || decisive || settled))
         break
-      // Past the settle window a flapping set still resolves to the last sample
-      // instead of burning the whole startup timeout.
-      if (settled && latest.length > 0)
-        break
+      // Only settle with a confirmed HTTP listener: a list of unprobed TCP
+      // listeners (all probes failed) must keep polling instead of locking onto
+      // a non-HTTP port.
       await delay(this.pollIntervalMs)
     }
-    if (!this.isCurrentStartingState(state))
+    if (!alive())
       return
-    if (latest.length === 0) {
+    // A pin that never became owned by the deadline must not be published.
+    const pin = state.site.pinnedUpstreamPort
+    if (pin !== undefined) {
+      const ownership = await this.pinOwnership(state, pin)
+      if (!alive())
+        return
+      if (ownership !== 'owned' && state.site.pinnedUpstreamPort === pin)
+        await this.clearPinnedUpstream(state, pin)
+      if (!alive())
+        return
+    }
+    const confirmed = latest.filter(item => item.probed !== false)
+    if (confirmed.length === 0 && state.site.pinnedUpstreamPort === undefined) {
       this.fail(state, `did not discover an HTTP listener within ${Math.round(this.startupTimeoutMs / 1000)}s`)
       return
     }
-    this.applyUpstreams(state, latest)
+    this.applyUpstreams(state, confirmed)
     await this.driveReadiness(state)
   }
 
   /**
-   * Record the discovered candidates and point the default route at the best
-   * one: an HTML backend for `web` services, JSON for `api` services, lowest
-   * port on a tie.
+   * Record the discovered candidates and point the default route at the pinned
+   * port when present, else the best backend: HTML for `web` services, JSON for
+   * `api` services, lowest port on a tie.
    */
   private applyUpstreams(state: SiteState, candidates: DiscoveredPort[], preferredPort?: number): number | undefined {
     const defaultRoute = state.site.routes.find(route => normalizePathPrefix(route.path) === '/') ?? state.site.routes[0]
     if (!defaultRoute)
       return undefined
-    // A pin is authoritative: never fall back to the auto pick for it.
-    const pinnedPort = state.site.upstreamPort
+    const pinnedPort = state.site.pinnedUpstreamPort
     const port = pinnedPort ?? selectUpstreamPort(candidates, state.site.serviceType, preferredPort)
     if (port === undefined)
       return undefined
@@ -1088,13 +1166,13 @@ export class SiteSupervisor {
       ? [...candidates, { port: pinnedPort, kind: 'other' as UpstreamKind }]
       : candidates
     state.ports.set(defaultRoute.portEnv, port)
-    if (state.site.upstreamPort === undefined)
+    if (pinnedPort === undefined)
       state.autoSelectedPort = port
     state.upstreams = effective.map(item => ({
       port: item.port,
       kind: item.kind,
       selected: item.port === port,
-      pinned: state.site.upstreamPort !== undefined && item.port === state.site.upstreamPort,
+      pinned: pinnedPort !== undefined && item.port === pinnedPort,
     }))
     const summary = effective.map(item => `${item.port}${item.kind === 'web' ? ' (web)' : item.kind === 'json' ? ' (json)' : ''}`).join(', ')
     log.info(`rpx: ${state.site.host} upstream ${port} of ${summary}`)
@@ -1102,78 +1180,83 @@ export class SiteSupervisor {
   }
 
   /**
-   * Before readiness: make sure the pinned port belongs to the child process.
-   * On mismatch (another worktree took it) the pin is dropped and the port is
-   * re-discovered, so rpx never publishes a route to a foreign server.
+   * Positive ownership proof for a pin: the child currently owns `pin`
+   * ('owned'), another process answers on it ('foreign'), or it is not bound
+   * yet / cannot be checked ('pending'). Only 'owned' allows using the pin.
    */
-  private async verifyPinnedOwnership(state: SiteState): Promise<void> {
+  private async pinOwnership(state: SiteState, pin: number): Promise<'owned' | 'foreign' | 'pending'> {
     const handle = state.handle
     if (!handle)
-      return
-    const pin = state.site.upstreamPort
-    if (pin === undefined)
-      return
-    const deadline = Date.now() + this.pinOwnershipTimeoutMs
-    while (Date.now() < deadline) {
-      if (!this.isCurrentStartingState(state))
-        return
-      const owned = await this.discoverListenPorts(handle.pid).catch(() => null)
-      if (owned === null)
-        return
-      if (owned.includes(pin))
-        return
-      // Keep waiting: a plugin's companion port often binds before the app, and
-      // seeing that port says nothing about the pinned one.
-      await delay(this.pollIntervalMs)
-    }
-    if (!this.isCurrentStartingState(state))
-      return
-    log.warn(`rpx: ${state.site.host} pinned upstream ${pin} is not owned by its process; re-discovering`)
-    state.site.upstreamPort = undefined
-    state.site.pinnedUpstreamPort = undefined
-    state.upstreams = state.upstreams.map(item => ({ ...item, pinned: false }))
-    const discovered = await this.discoverUpstreams(handle.pid).catch(() => [])
-    if (discovered.length === 0)
-      return
-    this.applyUpstreams(state, discovered, state.autoSelectedPort)
-    await this.persistUpstreamPin(state, null, state.ports.values().next().value as number | undefined)
+      return 'pending'
+    const owned = await this.discoverListenPorts(handle.pid).catch(() => null)
+    if (owned === null)
+      return 'pending'
+    if (owned.includes(pin))
+      return 'owned'
+    if (!(await this.probePinnedPort(pin).catch(() => false)))
+      return 'pending'
+    // The child may have bound the port between the scan and the connectivity
+    // probe; confirm with a fresh scan before calling it foreign.
+    const again = await this.discoverListenPorts(handle.pid).catch(() => null)
+    if (again === null)
+      return 'pending'
+    return again.includes(pin) ? 'owned' : 'foreign'
   }
 
   /**
-   * Watch the live process after boot. Two jobs:
-   *
-   * - A pinned upstream must still belong to this process (another service can
-   *   take the port between restarts); a stolen pin is cleared and re-discovered.
-   * - Until a decisive backend appears (HTML for `web`, JSON for `api`), a
-   *   non-pinned site keeps looking: a cold dev server often binds its app port
-   *   many seconds after a plugin's companion server, and the first decision
-   *   would otherwise stick to the companion port forever.
+   * Watch the live process after boot. A pinned site gets its pin re-checked
+   * and its candidate list refreshed; a non-pinned site keeps looking until a
+   * decisive backend appears (a cold app can bind after a companion server).
    */
   private async watchUpstreams(state: SiteState): Promise<void> {
-    if (!state.handle)
+    if (!state.handle || !canDiscoverUpstreams(state.site))
       return
-    const alive = () => !this.stopped && !state.exited && state.status === 'ready'
+    const alive = () => !this.stopped && !state.exited && !state.intentionalStop && state.status === 'ready'
       && this.sites.get(state.site.uid) === state && state.handle !== null
 
-    if (hasDashboardPin(state.site)) {
+    const watchedPin = state.site.pinnedUpstreamPort
+    if (watchedPin !== undefined) {
       await delay(this.upstreamWatchIntervalMs)
       if (!alive())
         return
-      const owned = await this.discoverListenPorts(state.handle!.pid).catch(() => null)
-      const pin = state.site.upstreamPort
-      if (owned === null || pin === undefined || owned.includes(pin))
+      if (state.site.pinnedUpstreamPort !== watchedPin)
         return
-      log.warn(`rpx: ${state.site.host} pinned upstream ${state.site.upstreamPort} is not owned by its process; re-discovering`)
-      state.site.upstreamPort = undefined
-      state.site.pinnedUpstreamPort = undefined
-      state.upstreams = state.upstreams.map(item => ({ ...item, pinned: false }))
+      const ownership = await this.pinOwnership(state, watchedPin)
+      if (!alive())
+        return
+      if (state.site.pinnedUpstreamPort !== watchedPin)
+        return
+      if (ownership === 'owned') {
+        // The pin is still ours. Fill the candidate list with real kinds
+        // without moving the selected port.
+        const discovered = await this.discoverUpstreams(state.handle!.pid).catch(() => [])
+        if (!alive())
+          return
+        if (state.site.pinnedUpstreamPort !== watchedPin)
+          return
+        const confirmed = discovered.filter(item => item.probed !== false)
+        if (confirmed.length > 0)
+          this.applyUpstreams(state, confirmed, state.autoSelectedPort)
+        return
+      }
+      if (ownership !== 'foreign')
+        return
+      log.warn(`rpx: ${state.site.host} pinned upstream ${watchedPin} is not owned by its process; re-discovering`)
+      await this.clearPinnedUpstream(state, watchedPin)
+      if (!alive())
+        return
       const discovered = await this.discoverUpstreams(state.handle!.pid).catch(() => [])
-      if (discovered.length === 0)
+      if (!alive())
         return
-      this.applyUpstreams(state, discovered, state.autoSelectedPort)
-      await this.persistUpstreamPin(state, null, state.ports.values().next().value as number | undefined)
+      const confirmed = discovered.filter(item => item.probed !== false)
+      if (confirmed.length === 0) {
+        this.fail(state, `pinned upstream ${watchedPin} is no longer owned and no HTTP listener was found`)
+        return
+      }
+      this.applyUpstreams(state, confirmed, state.autoSelectedPort)
       await this.publishRoutes(state)
-      return
+      if (!alive())
+        return
     }
 
     // Real clock: the loop sleeps on real timers, so an injected test clock must
@@ -1184,29 +1267,36 @@ export class SiteSupervisor {
       if (!alive())
         return
       // A manual choice made while we were watching wins: stop upgrading.
-      if (state.site.upstreamPort !== undefined)
+      if (state.site.pinnedUpstreamPort !== undefined)
         return
-      const discovered = await this.discoverUpstreams(state.handle!.pid).catch(() => [])
-      // A pin applied while discovery was in flight wins over this pass.
-      if (state.site.upstreamPort !== undefined)
+      const handle = state.handle
+      if (!handle)
         return
-      if (discovered.length === 0)
+      const discovered = await this.discoverUpstreams(handle.pid).catch(() => [])
+      if (!alive())
+        return
+      if (state.site.pinnedUpstreamPort !== undefined)
+        return
+      const confirmed = discovered.filter(item => item.probed !== false)
+      if (confirmed.length === 0)
         continue
       const selected = state.upstreams.find(item => item.selected)
       if (selected && isDecisiveKind(selected.kind, state.site.serviceType)) {
-        this.refreshCandidates(state, discovered)
+        this.refreshCandidates(state, confirmed)
         return
       }
-      if (isDecisive(discovered, state.site.serviceType)) {
+      if (isDecisive(confirmed, state.site.serviceType)) {
         const previous = selected?.port
-        const applied = this.applyUpstreams(state, discovered, state.autoSelectedPort)
+        const applied = this.applyUpstreams(state, confirmed, state.autoSelectedPort)
         if (applied !== undefined && applied !== previous) {
           log.info(`rpx: ${state.site.host} upstream ${applied} replaces ${previous ?? '-'} (app appeared after boot)`)
           await this.publishRoutes(state)
+          if (!alive())
+            return
         }
         return
       }
-      this.refreshCandidates(state, discovered)
+      this.refreshCandidates(state, confirmed)
     }
   }
 
@@ -1219,8 +1309,22 @@ export class SiteSupervisor {
       port: item.port,
       kind: item.kind,
       selected: item.port === selected,
-      pinned: state.site.upstreamPort !== undefined && item.port === state.site.upstreamPort,
+      pinned: state.site.pinnedUpstreamPort !== undefined && item.port === state.site.pinnedUpstreamPort,
     }))
+  }
+
+  /**
+   * Clear the dashboard pin in memory and on the persistent record, with no
+   * route (the caller publishes a replacement when one exists).
+   */
+  private async clearPinnedUpstream(state: SiteState, expectedPin?: number): Promise<boolean> {
+    const pin = state.site.pinnedUpstreamPort
+    if (pin === undefined || (expectedPin !== undefined && pin !== expectedPin))
+      return false
+    state.site.pinnedUpstreamPort = undefined
+    state.upstreams = state.upstreams.map(item => ({ ...item, pinned: false }))
+    await this.persistUpstreamPin(state, null, undefined, true)
+    return true
   }
 
   private async onProcessExit(state: SiteState, code: number | null): Promise<void> {
@@ -1323,6 +1427,12 @@ export class SiteSupervisor {
    */
   private async publishRoutes(state: SiteState): Promise<void> {
     const { site, ports } = state
+    // Never (re)publish a route after a stop / shutdown or while the state is
+    // no longer live; an in-flight watcher can otherwise resurrect a dead route.
+    if (this.stopped || state.exited || state.intentionalStop)
+      return
+    if (state.status !== 'ready' && !this.isCurrentStartingState(state))
+      return
     if (this.publishRuntimeCallback) {
       await this.publishRuntimeCallback(site, { pid: state.handle?.pid, ports: Object.fromEntries(ports) })
       return

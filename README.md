@@ -441,7 +441,8 @@ The daemon serves a built-in dashboard — no extra process:
 
 - **Per-site panel**: open `https://<any proxied host>/__rpx__/` to see that
   service's state, PID, upstream, command, working directory, environment,
-  active HTTP/WS connections, current persistent registration JSON, aggregated
+  active HTTP/WS connections, upstream port candidates (with a switch control
+  for single-backend services), current persistent registration JSON, aggregated
   process-tree CPU/RSS, and a live log. Start/restart/stop buttons act on managed
   services. Visiting the panel never wakes a sleeping site.
 - **Global console**: a separate management listener, default

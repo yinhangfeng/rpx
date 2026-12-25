@@ -12,7 +12,7 @@ import { homedir } from 'node:os'
 import { listenerBindAddresses } from './dedicated-listeners'
 import { DANGLING_SELECTOR_KINDS, hasDependentReferences, parseDependencySelector, resolveSelector } from './dependency-selectors'
 import { chownToInvokingUser } from './file-owner'
-import { claimsForService, generateServiceUid, isServiceUid } from './service-identity'
+import { claimsForService, generateServiceUid, isPinableDefinition, isServiceUid } from './service-identity'
 import { debugLog } from './utils'
 
 export interface RegistryEntry {
@@ -962,8 +962,9 @@ export async function withRegistryTransaction<T>(
             generation: current.generation + 1,
             listen: normalizeDefinitionListener(current.listen, requested.listen),
             // A port picked in the dashboard is a user decision, not part of the
-            // config file: re-applying a batch must not silently drop it.
-            pinnedUpstreamPort: current.pinnedUpstreamPort,
+            // config file: re-applying a batch must not silently drop it — unless
+            // the new definition can no longer carry a single-backend pin.
+            pinnedUpstreamPort: isPinableDefinition(requested) ? current.pinnedUpstreamPort : undefined,
             pendingReplacement: undefined,
           }
           if (!isValidPersistentRecord(replacement))
@@ -1038,8 +1039,9 @@ export async function withRegistryTransaction<T>(
           createdAt: current.createdAt,
           generation: expectedGeneration + 1,
           listen: normalizeDefinitionListener(current.listen, definition.listen),
-          // Keep a dashboard-picked upstream unless the new definition sets one.
-          pinnedUpstreamPort: current.pinnedUpstreamPort,
+          // Keep a dashboard-picked upstream only while the new definition can
+          // still carry one (single backend, no explicit fixed port).
+          pinnedUpstreamPort: isPinableDefinition(definition) ? current.pinnedUpstreamPort : undefined,
           pendingReplacement: reservePrevious ? { previous: current } : undefined,
         }
         if (!isValidPersistentRecord(next))
