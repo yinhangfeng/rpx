@@ -22,6 +22,7 @@ import type { ListenerTarget, ManagedRegistryEntry, RegistryEntry } from './regi
 import type { PersistentServiceRecord, ServicePersistence, ServiceUid } from './service-identity'
 import type { OnDemandSitesConfig, ServiceType, SiteConfig, SiteRouteTemplate } from './types'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { isPinableDefinition } from './service-identity'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { matchHost } from './host-match'
@@ -72,6 +73,8 @@ export interface ResolvedSite {
   sleepingSinceAt?: string
   /** Fixed upstream requested by a registry definition. */
   upstreamPort?: number
+  /** Dashboard-picked upstream overlay (runtime, not a definition field). */
+  pinnedUpstreamPort?: number
   /** Optional dedicated public listener. */
   listen?: false | ListenerTarget
   /** Starting port for automatic listener allocation; not a claim or selector. */
@@ -546,6 +549,9 @@ export function resolvedSiteFromRegistry(entry: ManagedRegistryEntry): ResolvedS
   const routes: SiteRouteTemplate[] = selfRegisters
     ? []
     : entry.routes ?? [{ path: '/', portEnv: 'PORT', defaultPort: entry.upstreamPort ?? 3000, readyGate: true }]
+  // Only a persistent single-backend definition can carry a dashboard pin; an
+  // explicit definition upstreamPort always wins and makes an old pin inert.
+  const pinAllowed = (entry.persistence ?? 'persistent') === 'persistent' && isPinableDefinition(entry)
   return {
     uid,
     persistence: entry.persistence ?? 'persistent',
@@ -585,6 +591,9 @@ export function resolvedSiteFromRegistry(entry: ManagedRegistryEntry): ResolvedS
     checkCwdOnIdle: entry.checkCwdOnIdle,
     sleepingSinceAt: entry.sleepingSinceAt,
     upstreamPort: entry.upstreamPort,
+    // A dashboard pin is separate from a definition port: pinned sites still
+    // discover their candidates so the panel can show and switch between them.
+    pinnedUpstreamPort: pinAllowed ? entry.pinnedUpstreamPort : undefined,
     listen: entry.listen,
   }
 }

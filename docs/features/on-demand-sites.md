@@ -154,6 +154,58 @@ Each entry in a project's `routes` is one backend mapped to a request path:
 
 rpx picks a free port per `portEnv`, exports it into the command's env, and publishes the routes once every `readyGate` backend answers — so a slow docs build never holds the frontend behind the splash.
 
+### Several HTTP ports from one command
+
+A dev command may open more than one HTTP port — Vite plus a plugin's companion
+server, an API, a docs server. When a managed service is single-route (`routes`
+omitted or one entry) and has no `upstreamPort`, rpx discovers the child's
+listening ports and proxies exactly one of them:
+
+- **Classification** — each candidate gets a `GET /` probe: an HTML root is
+  `web`, a JSON root is `json`, anything else (4xx/5xx, plain text) is `other`.
+  A probe that fails outright is retried once first: a dev server can drop the
+  very first request while it warms up.
+- **Settling** — auxiliary servers usually bind before the app, so rpx keeps
+  watching until the candidate set repeats and either an HTML backend appeared or
+  a short settle window elapsed (about 1.5s). The first sighting is never trusted.
+  If every probe fails, the raw TCP listeners are kept only as unprobed fallbacks:
+  they are never auto-selected and discovery keeps polling for a real HTTP answer.
+- **Selection** — `web` services prefer an HTML backend, `api` services prefer a
+  JSON one; when that preferred kind is absent, the lowest port breaks the tie.
+
+Every discovered candidate is kept with the service and shown in the `/__rpx__`
+panel under **Upstream ports**. Choosing another port re-points the route in place
+(the dev process keeps running) and pins the choice on the record, so it survives
+restarts; **Auto** clears the pin and lets discovery pick again. Pinned services
+still discover their candidates (the pin only overrides the selected port), so a
+restart keeps the full list and the real classifications. The choice is stored as
+the runtime field `pinnedUpstreamPort`, so it never counts as a definition change
+(re-applying the same config does not restart the service); the definition's own
+`upstreamPort` (`rpx register --upstream-port`) still wins when set and cannot be
+overridden from the panel.
+
+Constraints worth knowing:
+
+- Pinning is only offered for persistent single-backend services with no fixed
+  definition `upstreamPort`. `upstreamPort` applies to every route, so pinning a
+  multi-backend site (Stacks' `PORT`/`PORT_API`/…) would collapse them onto one
+  port on the next start; replacing a definition with multiple routes or a fixed
+  port drops an old pin, and the panel hides the controls for such services.
+- Pinning a sleeping service that the current daemon knows about records the
+  choice for the next boot; it never publishes a route while nothing is listening.
+- A pinned port is checked against the child process before readiness and again
+  after boot. If another process answers on it, rpx logs a warning, persists the
+  cleared pin and re-discovers; if the child simply has not bound it yet, rpx
+  waits (up to a minute) rather than dropping a slow cold-start pin. A cleared or
+  unowned pin is never published.
+- When the first decision is not decisive (only auxiliary ports answered), rpx
+  keeps watching for up to a minute and switches to the app port as soon as one
+  appears.
+
+The candidate list is dashboard data only. It is deliberately kept out of the
+daemon's control-status payload, which is a strictly validated CLI/daemon
+contract: an extra field there makes older CLIs reject the whole status.
+
 ## Disabling discovery
 
 Remove the `daemon.onDemand` object from machine config and restart the daemon

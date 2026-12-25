@@ -406,15 +406,19 @@ describe('uid lifecycle CLI against real daemon', () => {
     const entries = sites()
     const api = entries.find((entry: any) => entry.id === 'api')
     const web = entries.find((entry: any) => entry.id === 'web')
+    // The dependency state in `sites --json` is a live projection: wait for the
+    // prerequisite to actually run before asserting that projection.
+    await waitForState(api.uid, 'running')
+    const settled = sites()
+    const settledWeb = settled.find((entry: any) => entry.id === 'web')
     // `sites --json` projects each edge with its target's checkout and state.
-    expect(web?.dependsOn).toEqual([{
+    expect(settledWeb?.dependsOn).toEqual([{
       uid: api?.uid,
       alias: 'api',
       state: 'running',
       cwd: rpxDir,
       cwdKey: null,
     }])
-    await waitForState(api.uid, 'running')
     await waitForState(web.uid, 'running')
   }, scaledTimeout(20_000))
 

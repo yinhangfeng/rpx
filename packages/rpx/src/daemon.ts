@@ -97,7 +97,7 @@ export interface DaemonOptions {
   isRoot?: () => boolean
   /** Default first port for automatic dedicated listeners. */
   listenPortStart?: number
-  supervisorOptions?: Pick<SiteSupervisorOptions, 'launcher' | 'probePort' | 'pickPort' | 'discoverPorts' | 'reapIntervalMs' | 'pollIntervalMs' | 'restartDelayMs' | 'killGraceMs' | 'now' | 'checkCwdOnIdleDefault' | 'reapIdleDefinitions' | 'reapIdleDefinitionsAfterMs' | 'maxAutoStartServices' | 'markSleepingSince'>
+  supervisorOptions?: Pick<SiteSupervisorOptions, 'launcher' | 'probePort' | 'pickPort' | 'discoverPorts' | 'discoverUpstreams' | 'discoverListenPorts' | 'probePinnedPort' | 'upstreamSettleMs' | 'upstreamUpgradeWindowMs' | 'upstreamWatchIntervalMs' | 'pinOwnershipTimeoutMs' | 'reapIntervalMs' | 'pollIntervalMs' | 'restartDelayMs' | 'killGraceMs' | 'now' | 'checkCwdOnIdleDefault' | 'reapIdleDefinitions' | 'reapIdleDefinitionsAfterMs' | 'maxAutoStartServices' | 'markSleepingSince'>
   /** Inject process resource sampling and time for deterministic tests. */
   processResourceOptions?: ProcessResourceCoordinatorOptions
   /** Override `~/.stacks/rpx`. Used by tests to avoid touching the real dir. */
@@ -876,6 +876,16 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
       maxAutoStartServices: opts.supervisorOptions?.maxAutoStartServices ?? machineConfig.daemon.maxAutoStartServices,
       publishRuntime,
       clearRuntimeAndRoutes,
+      // A pin is persisted by the supervisor; keep the daemon's in-memory live
+      // entry / managed resolver in sync so a crash-wake or control start in the
+      // same daemon still resolves the pin instead of an old record.
+      onPersistentRuntimeUpdated: (record) => {
+        const current = live.get(record.uid)
+        if (!current)
+          return
+        live.set(record.uid, { ...current, ...record, source: current.source } as RegistryEntry)
+        refreshRoutes()
+      },
       closeListener: deleteEphemeral,
       resolver,
       registryDir,
@@ -1043,7 +1053,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     return buildSiteStatus({
       entry,
       site: site
-        ? { state: site.status, pid: site.pid, uptimeMs: site.uptimeMs, idleMs: site.idleMs, ports: site.ports, error: site.error }
+        ? { state: site.status, pid: site.pid, uptimeMs: site.uptimeMs, idleMs: site.idleMs, ports: site.ports, upstreams: supervisor?.upstreamsFor(entry.uid!), error: site.error }
         : undefined,
       activity,
       publicUrl,
@@ -1219,6 +1229,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
         uptimeMs: snap.uptimeMs,
         idleMs: snap.idleMs,
         ports: snap.ports,
+        upstreams: supervisor?.upstreamsFor(snap.uid),
         error: snap.error,
       },
       activity: supervisor?.activitySnapshotFor(snap.uid),
@@ -1258,18 +1269,28 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<DaemonHandle>
     return snap ? siteDtoForSnapshot(snap) : null
   }
 
-  function runDashboardAction(uid: ServiceUid, verb: ActionVerb): Promise<ActionResult> {
+  function runDashboardAction(uid: ServiceUid, verb: ActionVerb, upstreamPort?: number | null): Promise<ActionResult> {
     // A Dashboard request is not a registry transaction, even when the listener
     // that serves it was created inside one.
-    return runOutsideRegistryTransaction(() => runDashboardActionIn(uid, verb))
+    return runOutsideRegistryTransaction(() => runDashboardActionIn(uid, verb, upstreamPort))
   }
 
-  async function runDashboardActionIn(uid: ServiceUid, verb: ActionVerb): Promise<ActionResult> {
+  async function runDashboardActionIn(uid: ServiceUid, verb: ActionVerb, upstreamPort?: number | null): Promise<ActionResult> {
     if (!supervisor)
       return { status: 503, error: 'daemon does not support service control; restart with --on-demand' }
     const entry = entryForUid(uid)
     if (entry && entry.kind !== 'managed')
       return { status: 400, error: 'static service has no managed process' }
+    if (verb === 'pin-upstream') {
+      try {
+        await serialize(() => supervisor!.pinUpstream(uid, upstreamPort ?? null))
+        return { ok: true }
+      }
+      catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        return { status: /unknown service uid/.test(message) ? 404 : 400, error: message }
+      }
+    }
     if (startingServices.has(uid) && verb !== 'stop')
       return { status: 409, error: 'service operation in progress' }
     try {
@@ -2290,7 +2311,7 @@ const controlInterval = onDemandEnabled ? setInterval(() => {
           if (request.action === 'status') {
             const sites = supervisor!.list()
             const services = [...live.values(), ...ephemeral.values()].map(entry => {
-              const { source: _source, pendingReplacement: _pending, ...record } = entry
+              const { source: _source, pendingReplacement: _pending, pinnedUpstreamPort: _pinned, ...record } = entry
               return { ...record, state: sites.find(site => site.uid === entry.uid)?.state ?? (entry.kind === 'static' ? 'active' : 'sleeping') } as ServiceView
             })
             const sharedPorts = [httpsServer?.port, httpServer?.port].filter((port): port is number => typeof port === 'number')

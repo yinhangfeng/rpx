@@ -262,6 +262,19 @@ describe('createDashboardSiteMiddleware', () => {
     expect(conflict?.status).toBe(409)
   })
 
+  it('passes the selected port to the pin-upstream action and rejects bad ports', async () => {
+    const calls: Array<[string, string, number | null | undefined]> = []
+    const mw = createDashboardSiteMiddleware({
+      config, mode: 'daemon', resolveSite: () => site,
+      action: async (u, verb, port) => { calls.push([u, verb, port]); return { ok: true } },
+    })
+    const header = { [ACTION_HEADER]: '1' }
+    expect((await mw(req('POST', 'https://demo.localhost/__rpx__/action/pin-upstream?port=8000', { headers: header })))?.status).toBe(200)
+    expect((await mw(req('POST', 'https://demo.localhost/__rpx__/action/pin-upstream?port=auto', { headers: header })))?.status).toBe(200)
+    expect((await mw(req('POST', 'https://demo.localhost/__rpx__/action/pin-upstream?port=nope', { headers: header })))?.status).toBe(400)
+    expect(calls).toEqual([[uid, 'pin-upstream', 8000], [uid, 'pin-upstream', null]])
+  })
+
   it('refuses logs and actions in single-proxy mode', async () => {
     const mw = createDashboardSiteMiddleware({ config, mode: 'single', resolveSite: () => site })
     expect((await mw(req('GET', 'https://demo.localhost/__rpx__/log')))?.status).toBe(404)
@@ -432,6 +445,15 @@ describe('startManagementListener', () => {
     expect(noHeader.status).toBe(403)
     const acted = await fetch(`${base}/api/sites/${uid}/action/start`, { method: 'POST', headers: { 'X-RPX-Action': '1' }, ...tls })
     expect(acted.status).toBe(200)
+
+    const badPin = await fetch(`${base}/api/sites/${uid}/action/pin-upstream?port=nope`, {
+      method: 'POST', headers: { 'X-RPX-Action': '1' }, ...tls,
+    })
+    expect(badPin.status).toBe(400)
+    const pin = await fetch(`${base}/api/sites/${uid}/action/pin-upstream?port=8000`, {
+      method: 'POST', headers: { 'X-RPX-Action': '1' }, ...tls,
+    })
+    expect(pin.status).toBe(200)
 
     expect((await fetch(`${base}/nope`, tls)).status).toBe(404)
 

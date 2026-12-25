@@ -526,6 +526,8 @@ describe('versioned control requests', () => {
       { from: [], pathRewrites: [], routes: [], imgx: false, static: { dir: '/work/public', pathRewriteStyle: 'directory' }, auth: { users: [] }, loadBalancer: { strategy: 'round-robin', healthCheck: {} }, listen: {} },
       { imgx: {}, loadBalancer: { strategy: 'least-connections' }, listen: { protocol: 'http', address: 'auto', port: 'upstream' } },
       { listenPortStart: 8200 },
+      // An older daemon may leak the runtime pin in status; new CLIs must accept it.
+      { pinnedUpstreamPort: 8000 },
       {
         from: ['localhost:3000', { url: 'localhost:3001', weight: 2 }], path: '/api', cleanUrls: false, changeOrigin: true,
         pathRewrites: [{ from: '/api', to: 'localhost:3000', stripPrefix: false }],

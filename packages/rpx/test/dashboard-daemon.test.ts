@@ -626,6 +626,102 @@ describe('daemon dashboard site prefix', () => {
     }
   }, 30_000)
 
+  it('keeps a dashboard pin through a crash and relaunch in the same daemon', async () => {
+    const host = 'pinned-action.localhost'
+    const uid = 'd'.repeat(32)
+    const exits: Array<(code: number | null) => void> = []
+    let child = 0
+    await writeEntry({
+      uid,
+      id: 'pinned-action',
+      kind: 'managed',
+      persistence: 'persistent',
+      to: host,
+      command: ['true'],
+      cwd: rpxDir,
+      generation: 1,
+      idleTimeoutMs: 0,
+      createdAt: new Date().toISOString(),
+    }, path.join(rpxDir, 'registry.d'))
+
+    const daemon = await startPlainDaemon({
+      onDemand: true,
+      supervisorOptions: {
+        launcher: () => {
+          child++
+          let exit!: (code: number | null) => void
+          const exited = new Promise<number | null>((resolve) => { exit = resolve })
+          exits.push(exit)
+          return { pid: 4242 + child, exited, stop: () => exit(0) }
+        },
+        discoverUpstreams: async () => [
+          { port: 5678, kind: 'other' as const },
+          { port: 8000, kind: 'web' as const },
+        ],
+        discoverListenPorts: async () => [5678, 8000],
+        probePort: async () => true,
+        pollIntervalMs: 5,
+        upstreamSettleMs: 20,
+        upstreamWatchIntervalMs: 50,
+        upstreamUpgradeWindowMs: 200,
+      },
+    })
+    type Status = { state: string, upstreams?: Array<{ port: number, selected: boolean, pinned: boolean }> }
+    const base = `http://127.0.0.1:${daemon.httpPort}/`
+    const status = () => fetch(`${base}__rpx__/status.json`, { headers: { host } })
+      .then(r => r.json() as Promise<Status>)
+    const waitForStatus = async (predicate: (status: Status) => boolean): Promise<Status> => {
+      let last: Status = { state: '' }
+      for (let i = 0; i < 150; i++) {
+        last = await status()
+        if (predicate(last))
+          return last
+        await Bun.sleep(100)
+      }
+      throw new Error(`status wait timed out: ${JSON.stringify(last)}`)
+    }
+    try {
+      const started = await fetch(`${base}__rpx__/action/start`, {
+        method: 'POST',
+        headers: { host, 'X-RPX-Action': '1' },
+      })
+      expect(started.status).toBe(200)
+      await waitForStatus(s => s.state === 'running' && (s.upstreams?.length ?? 0) === 2)
+      expect((await status()).upstreams?.find(item => item.selected)?.port).toBe(8000)
+
+      const unowned = await fetch(`${base}__rpx__/action/pin-upstream?port=9999`, {
+        method: 'POST',
+        headers: { host, 'X-RPX-Action': '1' },
+      })
+      expect(unowned.status).toBe(400)
+
+      const pinned = await fetch(`${base}__rpx__/action/pin-upstream?port=5678`, {
+        method: 'POST',
+        headers: { host, 'X-RPX-Action': '1' },
+      })
+      expect(pinned.status).toBe(200)
+      const afterPin = await waitForStatus(s => s.upstreams?.some(item => item.selected && item.port === 5678) ?? false)
+      expect(afterPin.upstreams?.find(item => item.port === 5678)?.pinned).toBe(true)
+
+      // Crash the first child; the daemon's live entry must still carry the pin
+      // when the next launch resolves the sleeping definition.
+      exits[0]!(0)
+      await waitForStatus(s => s.state !== 'running')
+      const relaunched = await fetch(`${base}__rpx__/action/start`, {
+        method: 'POST',
+        headers: { host, 'X-RPX-Action': '1' },
+      })
+      expect(relaunched.status).toBe(200)
+      const woken = await waitForStatus(s => s.state === 'running'
+        && (s.upstreams?.length ?? 0) === 2
+        && (s.upstreams?.some(item => item.selected && item.port === 5678) ?? false))
+      expect(woken.upstreams?.find(item => item.port === 5678)?.pinned).toBe(true)
+    }
+    finally {
+      await daemon.stop()
+    }
+  }, 20_000)
+
   it('serves the dashboard boot panel while a discovered site boots, with working status/log and non-HTML splash', async () => {
     const projectRoot = path.join(rpxDir, 'projects')
     const projectDir = path.join(projectRoot, 'booting')
