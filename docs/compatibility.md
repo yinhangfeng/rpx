@@ -16,9 +16,9 @@
 
 Rust 实现不会向旧版共享 JSON 写入未知字段；新增状态使用单独文件。
 
-## Rust 版已明确裁剪/未移植的旧能力
+## Rust 版实现说明与有意差异
 
-以下旧能力在当前 Rust 实现中不提供（记录字段/磁盘文件仍会原样保留以免破坏兼容）：
+以下条目说明 Rust 版的实现方式、平台差异或经批准的产品差异；已实现项不再按“未移植”处理：
 
 - 开发 DNS：daemon 在共享 HTTPS 网关可用时按 registry 的 `to` 域名启动 `127.0.0.1:15353` UDP 应答器，并在 macOS 安装/清理 `/etc/resolver/*`；registry 变化每 2 秒同步一次（新增/删除域名、无域名时关闭并清状态）。Linux 上应答器同样运行，但域名解析仍以 `/etc/hosts` 为主。
 - Linux 用户级 systemd 守护生命周期（`linux-user-systemd.ts`、`linux-user-daemon-lifecycle.ts`）：默认参数下 `daemon:start` 安装/启用 `rpx-daemon.service`，`daemon:stop/restart` 走 systemctl；任何自定义目录/端口/hostname/证书/workers/`--no-on-demand` 或 `--foreground` 仍使用 detach 后台进程。
@@ -47,7 +47,7 @@ Rust 实现不会向旧版共享 JSON 写入未知字段；新增状态使用单
 - **WebSocket**：透传隧道无固定总时长/空闲硬超时；出站过滤只保留必需的升级头（`Upgrade`、`Connection`、`Sec-WebSocket-*`），并剥离其他 hop-by-hop 头（含 `proxy-connection`）。与 TS 的“终结式 WebSocket 客户端”不同，Rust 保持原始握手透明隧道。
 - **路由与静态**：主路由与 gateway 均支持通配符主机（精确优先、最长后缀优先、不匹配裸 apex）；`cleanUrls` 对 `/x.html` 返回 301 到相对 `/x`（含 query），覆盖 proxy/gateway；`dotfiles` 默认 `allow`（仅显式 `deny` 拒绝）；静态资源 `no-cache` + charset；`..` 路径归一化；站点面板前缀下 `/favicon.ico`（`Sec-Fetch-Dest: image` 且同面板 `Referer`）返回 204 吸收，其他请求正常转发。
 - **压缩**：请求 `Accept-Encoding: gzip` 的可压缩文本响应以缓冲式 gzip 输出并剥离 `Content-Length`/`ETag` 等失效头（非 TS 流式 CompressionStream；大响应首字节与内存占用有差异）。
-- **运行时与占位页**：managed 服务未固定上游端口时扫描子进程树实际监听的 loopback HTTP 端口（Linux `/proc`、macOS `lsof`/`ps`）并做 HTTP 探活，注入 `PORT`/`RPX_PORT` 仅作兼容提示；按需 web 服务异步启动，提供 503 starting（`Retry-After: 2` + 自动刷新）、502 failed（日志尾 + 下次请求重试）、503 paused（超过 `maxAutoStartServices`）占位页与 `Accept: text/html` 的 boot 模式站点面板；状态包含 `sleeping`/`starting`/`running`/`failed`/`active`。
+- **运行时与占位页**：managed 服务未固定上游端口时扫描子进程树实际监听的 loopback HTTP 端口（Linux `/proc`、macOS `lsof`/`ps`）并做 HTTP 探活，按路由注入 `PORT`（或声明的 `portEnv`）以及 `RPX_SITE_HOST`/`RPX_SITE_URL`，不再注入自造的 `RPX_PORT`；Linux 端口发现会排除 daemon 自身已持有、被子进程继承的非 CLOEXEC socket（Bun listener 默认 CLOEXEC，因此 TS 基线看不到这些 fd，这是运行时安全护栏而非额外产品规则）；按需 web 服务异步启动，提供 503 starting（`Retry-After: 2` + 自动刷新）、502 failed（日志尾 + 下次请求重试）、503 paused（超过 `maxAutoStartServices`）占位页与 `Accept: text/html` 的 boot 模式站点面板；状态包含 `sleeping`/`starting`/`running`/`failed`/`active`。
 - **管理台 API**：保留旧 `/api/*` 兼容路由，并新增 TS 风格 `/status.json`、`/resources.json`、`/api/sites/<uid>/status.json`、`/resources.json`、`/log`、`/deps`（POST 依赖编辑）、`/action/<verb>`；`/ca.crt` 返回 `cache-control: no-store`。
 - **CLI JSON 契约**：`--json` 下错误信封写入 stdout（`{"ok":false,"code":...,"message":...}`，非 JSON 模式走 stderr）；批量配置注册返回行数组；`inspect --json` 的 `services` 为数组；locator 优先解析为 `resolved`，否则回退 `requested`。
 

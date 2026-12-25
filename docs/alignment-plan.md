@@ -1,7 +1,7 @@
 # Rust 版 rpx 与 TS 基线系统性对齐方案
 
-> 状态：Phase 0/1 已落地（`tests/parity/` + `just parity-*`）；当前 46 条差分用例
-> 46 条全部通过；`tests/parity/divergences.json` 保留 1 条记录：Rust 版 `rpx skill` 文档文本；`imgx` 图像变换已按用户要求移除，不再作为对齐项；`ts-test-map.toml` 已将 `imgx.test.ts` 标为 not-applicable。
+> 状态：Phase 0/1/2 已落地（`tests/parity/` + `just parity-*`）；当前 48 条差分用例
+> 48 条全部通过（含新增空 registry 与 management listen-port 校验用例）；`tests/parity/divergences.json` 保留 1 条记录：Rust 版 `rpx skill` 文档文本；`imgx` 图像变换已按用户要求移除，不再作为对齐项；`ts-test-map.toml` 已将 `imgx.test.ts` 标为 not-applicable；真实 Vite 已进入 CI 门禁。
 > 基线：`/home/yinhf/work/rpx-main-baseline/packages/rpx`（`@vuact/rpx@0.13.0`）
 > Rust 仓库：`/home/yinhf/work/rpx`，分支 `rust`；当前以 `git log -1` 为准
 > 原则：先建立可重复的 TS 差分基线，再修行为；本文不修改生产代码，不 commit/push/publish
@@ -12,19 +12,19 @@
 
 ### 1.1 为什么有 200+ 单测仍会漏掉 Vite 打不开、Dashboard 不一致、端口发现语义偏差
 
-当前 Rust 测试规模并不小：源码与测试中约 **272 个 `#[test]` / `#[tokio::test]`**（其中真实 Vite 用例默认 `#[ignore]`）。TS 基线有 **125 个 `*.test.ts`，约 28,306 行测试**。但测试数量没有转化为行为一致性，根因不是“测得少”，而是**测试 oracle 错了**：大量测试以 Rust 当前实现和 Rust 自造的兼容假设为预期，而不是以 TS 行为为预期。
+当前 Rust 测试规模并不小：源码与测试中约 **272 个 `#[test]` / `#[tokio::test]`**（真实 Vite 用例由 `just vite-e2e`/CI 单独运行，不混进默认 nextest）。TS 基线有 **125 个 `*.test.ts`，约 28,306 行测试**。但测试数量没有转化为行为一致性，根因不是“测得少”，而是**测试 oracle 错了**：大量测试以 Rust 当前实现和 Rust 自造的兼容假设为预期，而不是以 TS 行为为预期。
 
 典型证据：
 
 1. **默认启动路径没有被测试覆盖。**
    - 上一轮 Vite 打不开的根因是：默认 managed 服务同时被注入 `PORT`/`RPX_PORT`，Rust 等待注入端口，但 Vite 6 忽略这些变量并监听 5173。
-   - `crates/rpx/src/runtime.rs` 的端口测试主要用显式命令 `python3 -m http.server ...`，验证“自己选端口”的单一路径；`crates/rpx/tests/vite_compat.rs` 有一个手写的 fixed-port 假 Vite 服务器，真实 Vite 用例需要外部项目路径且 `#[ignore]`。
+   - `crates/rpx/src/runtime.rs` 的端口测试主要用显式命令 `python3 -m http.server ...`，验证“自己选端口”的单一路径；`crates/rpx/tests/vite_compat.rs` 有一个手写的 fixed-port 假 Vite 服务器，真实 Vite 用例当时需要外部项目路径且 `#[ignore]`；现已改为仓库内 fixture + CI job。
    - 也就是说，`rpx start -- npm run dev` 这类**真实默认命令、默认配置、真实框架行为**从未进入必过门禁，直到手工运行真实项目才暴露。
 
 2. **测试把 Rust 的偏差固化成了“正确行为”。**
    - TS `socket-discovery.ts` 与 `site-supervisor.ts` 对多 HTTP 端口的语义是：只要候选端口数 > 1，一律报 `multiple HTTP ports found (...); provide --upstream-port`，即使候选里包含注入的 `PORT`。
    - Rust `runtime.rs` 当前 `select_discovered_port` 却“多个端口且包含 injected 时优先选 injected”，并且有单测 `select_discovered_port_prefers_injected_and_rejects_ambiguous_lists` 为该行为背书。这个单测越绿，离 TS 越远。
-   - 同类问题还包括：Rust 自造 `RPX_PORT` 并注入，而 TS 只注入各路由的 `portEnv`（默认 `PORT`）以及 `RPX_SITE_HOST`/`RPX_SITE_URL`；Rust 的 discovery 条件只判断 `upstream_port.is_none()`，没有 TS 的 `source === 'registry' && !upstreamPort && !selfRegisters && routes.length === 1` 限制；Rust 在 Linux 上排除了“当前进程已持有的 socket inode”，而 TS 基线并没有该排除逻辑。测试没有逐条对照 TS 源文件，因此这些差异全部存活。
+   - 同类问题还包括：Rust 自造 `RPX_PORT` 并注入，而 TS 只注入各路由的 `portEnv`（默认 `PORT`）以及 `RPX_SITE_HOST`/`RPX_SITE_URL`；Rust 的 discovery 条件只判断 `upstream_port.is_none()`，没有 TS 的 `source === 'registry' && !upstreamPort && !selfRegisters && routes.length === 1` 限制；Rust 在 Linux 上排除了“当前进程已持有的 socket inode”，而 TS 基线依赖 Bun listener 的 CLOEXEC 看不到这些 fd；该排除已保留为 Rust 运行时护栏，并在 `port_discovery.rs` 注释与测试中记录原因。测试没有逐条对照 TS 源文件，因此其他差异当时全部存活。
 
 3. **Dashboard 测试只锁住了“字符串存在”，没有锁住“页面可操作、样式一致”。**
    - `crates/rpx/tests/dashboard_ui.rs` 主要断言 `id="services-table"`、`id="services-body"`、若干列标题、内联脚本不含外链、关键 CSS/HTML 片段存在。
@@ -44,7 +44,7 @@
 5. **平台与生命周期测试不足。**
    - Linux `/proc` 测试只测解析函数和模拟树，没有在真实多线程子进程（children 挂在非 leader 线程）、继承 socket、daemon 自身监听 socket、端口竞争、启动超时、多端口、多路由下走完整启动流程。
    - macOS `ps`/`lsof` 只有字符串解析测试，没有真实的 `ps`/`lsof` 非零退出但 stdout 部分有效的容错验证，也没有 macOS CI。
-   - 真实 Vite 的 ignored E2E 需要手动传 `RPX_VITE_PROJECT`，不在 `just check` 中。
+   - 真实 Vite E2E 已改为仓库内 fixture + 独立 CI job，不再需要手动传 `RPX_VITE_PROJECT`；它仍不进 `just check`，避免本地每次跑 npm 安装。
 
 ### 1.2 缺口分类
 
@@ -159,7 +159,31 @@ verification: 对应测试或 gate 规则
 
 > 优先级：**P0** = 阻断 alpha/核心正确性；**P1** = 核心 parity 必须完成后再发布 beta；**P2** = 跨平台/低风险/待定义或经批准延后。
 > 测试文件默认位于 `packages/rpx/test/`；Rust 文件位于 `crates/rpx/src/`、`crates/rpx-core/src/`、`crates/rpx/tests/`。
-> 下表是初始 gap 清单，其中“未/缺失”描述是立项时的历史状态；当前完成状态以本页 header 和 `tests/parity/ts-test-map.toml` 为准，46 条差分用例全部通过。
+> 下表是初始 gap 清单，其中“未/缺失”描述是立项时的历史状态；当前完成状态以本页 header 和 `tests/parity/ts-test-map.toml` 为准，48 条差分用例全部通过。
+
+### 3.0 当前状态快照（2026-12-25）
+
+> 3.1–3.7 是立项时的原始 gap 清单，正文里的“未实现/缺失”只代表当时状态，保留作审计轨迹。下表是当前实际状态；更细的逐文件映射以 `tests/parity/ts-test-map.toml` 为准。
+
+| ID | 当前状态 | 主要证据 |
+| --- | --- | --- |
+| DAEMON-02 | 已实现共享/专用 listener、SNI 动态签发、CA、Host/Origin 守卫、ACME webroot/按需 ACME、`--local-ca-*`/`--install-trust`/`--max-tls-contexts` 与生产证书匹配 | `crates/rpx/src/gateway.rs`、`acme.rs`、`daemon.rs`；`crates/rpx/tests/gateway.rs`；`parity` PROXY/GATE 用例 |
+| RUNTIME-02 | 已实现按 `routes` 分配/共享端口、`portEnv` 注入、`RPX_SITE_HOST`/`RPX_SITE_URL`、`selfRegisters`、多路由 `pathRewrites`；不再注入自造 `RPX_PORT` | `runtime.rs::spawn_service_core`；`parity` `runtime-route-env`、LOAD-BALANCE 用例 |
+| RUNTIME-03 | 已实现 Linux 全线程 children、tcp/tcp6、fd inode、HTTP 探活；额外排除 daemon 自身被继承的非 CLOEXEC socket（Bun 侧默认 CLOEXEC，避免误报，属于运行时护栏） | `port_discovery.rs`；fixture + 真实子进程测试 |
+| RUNTIME-04 | 已实现 macOS `ps`/`lsof`、非零退出但 stdout 非空容错、继承端口排除；macOS CI 与 Linux 共用 `test` job | `port_discovery.rs`；`.github/workflows/ci.yml` |
+| RUNTIME-05 | 已改为整个 connect/write/read 共用一个 500ms 预算，与基线 `fetch` + abort 超时一致；4xx/5xx 仍算 HTTP | `probe_http` 及单测 |
+| RUNTIME-10 | 已纳入仓库内真实 Vite fixture；`just vite-e2e` 跑 dev/HMR/stop/restart/build/preview，CI `vite-e2e` job 必跑 | `tests/fixtures/vite-project`、`crates/rpx/tests/vite_compat.rs`、`justfile`、CI |
+| DASH-04 | 已实现 `apiStartupFailure` 502 JSON，含 `service_startup_failed`、message、dashboardUrl；WebSocket upgrade 不走该分支 | `proxy.rs::api_startup_failure`；`parity` `api-startup-failure-json` |
+| PROJECT-01 | 已实现 `projectViews` v2 `/config`、`projectOpen` v1 `/open`、元数据发布、项目范围校验；当前以单元测试为主，整页/交互差分仍可继续补 | `project_view.rs`、`project_open.rs`、`daemon.rs` |
+| CERT-01 | 已实现证书指纹/CN/SAN、信任检测与 Linux/macOS/Windows 安装根 CA；`cert-inspect` 等价的证书解析由 `tls.rs` 提供 | `tls.rs`、`gateway.rs`；`crates/rpx/tests/gateway.rs` |
+| TLS-01 | 已实现 CA 复用/互斥、leaf SAN/SNI、`--certs-dir`、https listener、`--install-trust` | `tls.rs`、`gateway.rs`、`daemon.rs` |
+| GATE-01 | 已实现 fragments、默认目录、gateway CLI、ACME webroot/按需签发、TLS/SNI | `gateway.rs`、`acme.rs`；gateway 集成测试 |
+| PLAT-03 | Linux 用户级 systemd 默认路径已实现；自定义参数仍走 detach，属于明确平台裁剪 | `systemd_status.rs`；CLI 启动选择测试 |
+| PLAT-04 | macOS resolver/DNS 已实现运行期应答器与 `/etc/resolver/*`；非 macOS 仅清理，按平台差异处理 | `dns.rs`、`runtime.rs` |
+| PLAT-05 | 非 Linux/macOS discovery 返回明确错误 `automatic upstream discovery is supported on Linux and macOS only; provide --upstream-port` | `port_discovery.rs` |
+| CLI-01 | 新增空 registry 下 `start/stop/restart/logs` 的 V8 TypeError 差分用例，以及 management `--listen-port` 的取值校验顺序；CLI 错误信封/退出码继续由 `cli-*` 用例覆盖 | `tests/parity/cases/cli.toml::cli-manage-empty-registry`、`cli-manage-listen-port-validation` |
+
+真实 Vite 回归说明：fixture 在 `tests/fixtures/vite-project`，首次运行自动 `npm ci`；本地用 `just vite-e2e`，CI 由独立 `vite-e2e` job 执行，不再依赖仓库外的 `RPX_VITE_PROJECT`。
 
 ### 3.1 CLI 与配置
 
@@ -363,7 +387,7 @@ tests/parity/
 9. **Dashboard 生命周期项目**：正常/慢启动/启动失败/超过 auto-start cap，浏览器检查占位页、自动重试和面板。
 10. **macOS 专项**：ps/lsof 真实进程发现、证书/信任 seam 或隔离 keychain 测试（CI macOS runner）。
 
-真实 Vite ignored E2E（现有 `RPX_VITE_PROJECT=/home/yinhf/work/rpx-vite-test cargo test -p rpx-cli --test vite_compat vite_real_project_config_start_hmr_stop_restart_build_preview -- --ignored --nocapture`）保留为发布门禁的一部分，但**不得替代仓库内 fixture**；发布前必须两者都跑。
+真实 Vite E2E 默认使用仓库内 `tests/fixtures/vite-project`（测试内自动 `npm ci`），`just vite-e2e` 与 CI `vite-e2e` job 是发布门禁的一部分；`RPX_VITE_PROJECT` 仅用于额外验证外部项目，不再要求两者都跑。
 
 ### 4.6 页面验收：模板逐字移植 + 字节比对（Dashboard / Trust / 占位页）
 
@@ -408,7 +432,7 @@ just release-gate           # 聚合以上 + fmt/lint/test/doc/typos/taplo + car
 
 - 任一 P0/P1 矩阵行无对应用例、用例失败、golden 未审阅变化、`ts-test-map` 有未映射/`todo`；
 - `docs/compatibility.md` 与 `tests/parity/divergences.json` 不一致，或出现无 owner/无测试的“已知裁剪”；
-- 真实 Vite E2E 或 Playwright 不稳定/flaky（重跑 3 次仍失败视为阻断，禁止用 `--ignored` 跳过）；
+- 真实 Vite E2E 或 Playwright 不稳定/flaky（重跑 3 次仍失败视为阻断；不得删除用例或用 `--exclude` 跳过）；
 - `cargo deny` 网络失败：CI 缓存 advisory-db + 有限重试，仍失败则标记基础设施阻断而不是静默跳过；本地 `just deny` 保留可诊断输出。
 
 ---
