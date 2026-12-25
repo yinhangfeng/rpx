@@ -48,15 +48,19 @@ sites:
     let output =
         rpx(&["config:resolve", "--json", "--rpx-dir", state.to_str().expect("path")], root.path());
     let report = stdout_json(&output);
+    let canonical_root = root.path().canonicalize().expect("canonical root");
     assert_eq!(report["schemaVersion"], 1);
-    assert_eq!(report["configPath"], root.path().join("rpx.config.yaml").to_str().expect("path"));
+    assert_eq!(
+        report["configPath"],
+        canonical_root.join("rpx.config.yaml").to_str().expect("path")
+    );
     let sites = report["sites"].as_array().expect("sites array");
     assert_eq!(sites.len(), 2);
     assert_eq!(sites[0]["index"], 0);
     assert_eq!(sites[0]["ref"], "api");
     assert_eq!(sites[0]["id"], Value::Null);
     assert_eq!(sites[0]["to"], Value::Null);
-    assert_eq!(sites[0]["cwd"], root.path().join("apps/api").to_str().expect("path"));
+    assert_eq!(sites[0]["cwd"], canonical_root.join("apps/api").to_str().expect("path"));
     assert_eq!(sites[0]["cwdKey"], Value::Null);
     assert_eq!(sites[0]["persistence"], "ephemeral");
     assert_eq!(sites[0]["dependsOn"], serde_json::json!([]));
