@@ -32,9 +32,9 @@ use crate::http_util::{
     connect_timeout, forwarded_host_name, full_body, gateway_static_candidates,
     has_hidden_static_segment, host_header, host_pattern_matches, insert_forwarded_headers,
     is_forwarded_address_header, is_hop_by_hop, is_websocket_upgrade, is_ws_special_header,
-    is_ws_upgrade_header, max_body_size, parse_upstream_origin, redirect_parts, relay_tunnel,
-    request_timeout, response_body_idle_timeout, safe_static_relative, static_base_dir,
-    static_file_response, text_response, tls_handshake_timeout, upstream_candidates,
+    is_ws_upgrade_header, max_body_size, parse_upstream_origin, redirect_parts, request_timeout,
+    response_body_idle_timeout, safe_static_relative, static_base_dir, static_file_response,
+    text_response, tls_handshake_timeout, upstream_candidates,
 };
 use crate::load_balance::UpstreamPool;
 use crate::tls::{LocalCa, certified_key_from_files, leaf_cache_deadline};
@@ -1809,12 +1809,9 @@ async fn proxy_gateway_websocket(
         else {
             return;
         };
-        let (client_r, client_w) = tokio::io::split(TokioIo::new(client_io));
-        let (up_r, up_w) = tokio::io::split(TokioIo::new(upstream_io));
-        let a = tokio::spawn(relay_tunnel(client_r, up_w));
-        let b = tokio::spawn(relay_tunnel(up_r, client_w));
-        let _ = a.await;
-        let _ = b.await;
+        let mut client_io = TokioIo::new(client_io);
+        let mut upstream_io = TokioIo::new(upstream_io);
+        let _ = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await;
     });
     out
 }

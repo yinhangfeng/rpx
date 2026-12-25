@@ -27,7 +27,6 @@ use rpx_core::registry::AuthConfig;
 use std::io::Write;
 
 use subtle::ConstantTimeEq as _;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_stream::StreamExt as _;
@@ -331,28 +330,6 @@ pub(crate) fn insert_forwarded_headers(
     if let Ok(value) = HeaderValue::from_str(forwarded_host) {
         headers.insert(HeaderName::from_static("x-forwarded-host"), value);
     }
-}
-
-/// Relay one direction of a tunneled WebSocket until either side closes.
-///
-/// Aligned with the TS baseline long-connection semantics: there is no idle
-/// frame timeout and no total lifetime cap; the relay just transparently
-/// forwards bytes until EOF or an I/O error.
-pub(crate) async fn relay_tunnel<R, W>(mut reader: R, mut writer: W) -> std::io::Result<()>
-where
-    R: tokio::io::AsyncRead + Unpin,
-    W: tokio::io::AsyncWrite + Unpin,
-{
-    let mut buf = vec![0u8; 8192];
-    loop {
-        let n = reader.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        writer.write_all(&buf[..n]).await?;
-        writer.flush().await?;
-    }
-    Ok(())
 }
 
 /// Hop-by-hop headers that describe the single proxy hop and must not be
@@ -2161,23 +2138,6 @@ mod tests {
         assert!(second.is_err(), "stalled stream must yield an idle timeout error");
         assert!(started.elapsed() >= Duration::from_millis(15));
         assert!(body.frame().await.is_none(), "body terminates after timeout");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn relay_tunnel_stays_open_across_long_idle_gaps() {
-        let (client_side, mut server_side) = tokio::io::duplex(64);
-        let (mut reader, client_writer) = tokio::io::split(client_side);
-        // Keep the client write half alive until the server writes its payload.
-        let server = async {
-            tokio::time::sleep(Duration::from_secs(301)).await;
-            server_side.write_all(b"late").await.expect("write");
-            drop(server_side);
-        };
-        let mut sink = Vec::new();
-        let (result, ()) = tokio::join!(relay_tunnel(&mut reader, &mut sink), server);
-        result.expect("relay");
-        assert_eq!(sink, b"late");
-        drop(client_writer);
     }
 
     #[tokio::test]

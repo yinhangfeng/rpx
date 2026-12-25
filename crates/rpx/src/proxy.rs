@@ -27,9 +27,9 @@ use crate::http_util::{
     check_basic_auth, clean_url_location, compress_response, connect_timeout, forwarded_host_name,
     has_hidden_static_segment, host_header, host_pattern_matches, insert_forwarded_headers,
     is_forwarded_address_header, is_hop_by_hop, is_websocket_upgrade, is_ws_special_header,
-    is_ws_upgrade_header, max_body_size, parse_upstream_origin, redirect_parts, relay_tunnel,
-    request_timeout, response_body_idle_timeout, safe_static_relative, sse_log_response,
-    static_base_dir, static_file_response, tls_handshake_timeout, upstream_candidates,
+    is_ws_upgrade_header, max_body_size, parse_upstream_origin, redirect_parts, request_timeout,
+    response_body_idle_timeout, safe_static_relative, sse_log_response, static_base_dir,
+    static_file_response, tls_handshake_timeout, upstream_candidates,
 };
 pub(crate) use crate::http_util::{
     RespBody, full_body, html_response, json_response, text_response,
@@ -866,8 +866,8 @@ async fn proxy_websocket(
         else {
             return;
         };
-        let (mut client_r, mut client_w) = tokio::io::split(TokioIo::new(client_io));
-        let (up_r, mut up_w) = tokio::io::split(TokioIo::new(upstream_io));
+        let mut client_io = TokioIo::new(client_io);
+        let mut upstream_io = TokioIo::new(upstream_io);
         // The baseline caps bytes queued between the HTTP upgrade and the
         // upstream WS open. Hyper hands those read-ahead bytes to us with the
         // upgraded stream, so drain what is immediately available and enforce
@@ -878,7 +878,7 @@ async fn proxy_websocket(
             let mut chunk = [0u8; 16 * 1024];
             match tokio::time::timeout(
                 Duration::from_millis(20),
-                tokio::io::AsyncReadExt::read(&mut client_r, &mut chunk),
+                tokio::io::AsyncReadExt::read(&mut client_io, &mut chunk),
             )
             .await
             {
@@ -886,9 +886,9 @@ async fn proxy_websocket(
                 Ok(Ok(read)) => {
                     pending.extend_from_slice(&chunk[..read]);
                     if pending.len() > limit {
-                        let _ =
-                            tokio::io::AsyncWriteExt::write_all(&mut client_w, &[0x88, 0x00]).await;
-                        let _ = tokio::io::AsyncWriteExt::flush(&mut client_w).await;
+                        let _ = tokio::io::AsyncWriteExt::write_all(&mut client_io, &[0x88, 0x00])
+                            .await;
+                        let _ = tokio::io::AsyncWriteExt::flush(&mut client_io).await;
                         return;
                     }
                 }
@@ -896,14 +896,11 @@ async fn proxy_websocket(
             }
         }
         if !pending.is_empty()
-            && tokio::io::AsyncWriteExt::write_all(&mut up_w, &pending).await.is_err()
+            && tokio::io::AsyncWriteExt::write_all(&mut upstream_io, &pending).await.is_err()
         {
             return;
         }
-        let a = tokio::spawn(relay_tunnel(client_r, up_w));
-        let b = tokio::spawn(relay_tunnel(up_r, client_w));
-        let _ = a.await;
-        let _ = b.await;
+        let _ = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await;
     });
     Ok(out)
 }
