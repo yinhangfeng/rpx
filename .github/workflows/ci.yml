@@ -96,7 +96,7 @@ jobs:
           node-version: 22
       - name: Fetch the pinned baseline
         run: |
-          git clone --depth 1 --branch v0.13.0 https://github.com/vuact/rpx.git "$RUNNER_TEMP/rpx-baseline"
+          git clone --depth 1 --branch v0.13.1 https://github.com/yinhangfeng/rpx.git "$RUNNER_TEMP/rpx-baseline"
           echo "RPX_PARITY_BASELINE=$RUNNER_TEMP/rpx-baseline" >> "$GITHUB_ENV"
       - run: node tests/parity/tools/extract-templates.mjs --check
 

@@ -297,11 +297,28 @@ fn splash_response(
     status: StatusCode,
     body: String,
     retry_after: Option<&str>,
+    security_headers: bool,
 ) -> http::Response<RespBody> {
     let mut response = html_response(status, body);
     response
         .headers_mut()
         .insert(http::header::CACHE_CONTROL, http::HeaderValue::from_static("no-store"));
+    if security_headers {
+        response.headers_mut().insert(
+            http::header::CONTENT_SECURITY_POLICY,
+            http::HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'"),
+        );
+        response.headers_mut().insert(
+            http::header::X_CONTENT_TYPE_OPTIONS,
+            http::HeaderValue::from_static("nosniff"),
+        );
+        response
+            .headers_mut()
+            .insert(http::header::X_FRAME_OPTIONS, http::HeaderValue::from_static("SAMEORIGIN"));
+        response
+            .headers_mut()
+            .insert(http::header::REFERRER_POLICY, http::HeaderValue::from_static("no-referrer"));
+    }
     if let Some(retry_after) = retry_after {
         let header = http::HeaderValue::from_str(retry_after)
             .unwrap_or_else(|_| http::HeaderValue::from_static("0"));
@@ -320,7 +337,9 @@ pub(crate) fn render_starting_page(
 ) -> http::Response<RespBody> {
     // Baseline `Math.round(sinceMs / 1000)` rounds half up, hence the +500.
     let seconds = std::cmp::max(1, since_ms.saturating_add(500) / 1000);
-    let log_block = log_tail
+    let clean_log = log_tail.map(strip_ansi_escapes::strip_str);
+    let log_block = clean_log
+        .as_deref()
         .filter(|tail| !tail.is_empty())
         .map(|tail| fill_template(SPLASH_STARTING_LOG, &[("log_tail", &escape_html(tail))]))
         .unwrap_or_default();
@@ -336,26 +355,34 @@ pub(crate) fn render_starting_page(
         StatusCode::SERVICE_UNAVAILABLE,
         splash_page(&format!("Starting {host}"), &body, 2),
         Some("2"),
+        true,
     )
 }
 
-/// Failure splash: HTTP 502, shows the log tail and keeps a slow refresh.
+/// Failure splash: HTTP 502, shows the log tail with no auto-refresh so a tab
+/// left open cannot cause an infinite restart crash loop.
 #[must_use]
 pub(crate) fn render_failed_page(
     host: &str,
     error: &str,
     log_tail: &str,
 ) -> http::Response<RespBody> {
-    let log_block = if log_tail.is_empty() {
+    let clean_log = strip_ansi_escapes::strip_str(log_tail);
+    let log_block = if clean_log.is_empty() {
         template_body(SPLASH_FAILED_EMPTY).to_owned()
     } else {
-        fill_template(SPLASH_FAILED_LOG, &[("log_tail", &escape_html(log_tail))])
+        fill_template(SPLASH_FAILED_LOG, &[("log_tail", &escape_html(&clean_log))])
     };
     let body = fill_template(
         SPLASH_FAILED,
         &[("host", &escape_html(host)), ("error", &escape_html(error)), ("log_block", &log_block)],
     );
-    splash_response(StatusCode::BAD_GATEWAY, splash_page(&format!("{host} failed"), &body, 5), None)
+    splash_response(
+        StatusCode::BAD_GATEWAY,
+        splash_page(&format!("{host} failed"), &body, 0),
+        None,
+        true,
+    )
 }
 
 /// "Auto-start paused" splash: HTTP 503, no auto-refresh. Shown once the machine
@@ -378,6 +405,7 @@ pub(crate) fn render_auto_start_paused_page(
         StatusCode::SERVICE_UNAVAILABLE,
         splash_page(&format!("{host} is not running"), &body, 0),
         None,
+        false,
     )
 }
 
@@ -409,6 +437,7 @@ const MANAGED_KEY_ORDER: &[&str] = &[
     "idleTimeoutMs",
     "checkCwdOnIdle",
     "upstreamPort",
+    "pinnedUpstreamPort",
     "routes",
     "selfRegisters",
     "listen",
@@ -492,6 +521,32 @@ fn host_of(record: &PersistentServiceRecord, public_url: Option<&str>) -> Option
             .and_then(|url| url.split_once("://").map(|(_, rest)| rest))
             .map(|rest| rest.split('/').next().unwrap_or(rest).to_owned())
     })
+}
+
+/// Parsed `port` query parameter of a `pin-upstream` action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PinPortQuery {
+    /// Pin this concrete port.
+    Port(u16),
+    /// Clear the pin and return to discovery (`port=auto`).
+    Auto,
+}
+
+/// Parse `pin-upstream?port=<n|auto>`.
+///
+/// A missing value is invalid on purpose: an accidental request must not clear
+/// a pin. Returns `None` for an invalid parameter.
+pub(crate) fn parse_pin_port_query(query: Option<&str>) -> Option<PinPortQuery> {
+    let value = url::form_urlencoded::parse(query?.as_bytes())
+        .find(|(key, _)| key == "port")
+        .map(|(_, value)| value)?;
+    if value == "auto" {
+        return Some(PinPortQuery::Auto);
+    }
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u16>().ok().filter(|port| *port >= 1).map(PinPortQuery::Port)
 }
 
 /// One dependency target, in the baseline's `DashboardRelationshipTarget` shape.
@@ -821,6 +876,12 @@ pub(crate) fn site_dto(
             .collect::<serde_json::Map<String, Value>>();
         object.insert("ports".to_owned(), Value::Object(ports));
     }
+    if let Some(status) = status.filter(|status| !status.upstreams.is_empty()) {
+        object.insert(
+            "upstreams".to_owned(),
+            serde_json::to_value(&status.upstreams).unwrap_or(Value::Null),
+        );
+    }
     if let Some(rewrites) = record.path_rewrites.as_ref().filter(|list| !list.is_empty()) {
         object.insert(
             "pathRewrites".to_owned(),
@@ -883,6 +944,78 @@ mod tests {
         );
         record.to = Some("demo.localhost".to_owned());
         record
+    }
+
+    #[test]
+    fn pin_port_query_accepts_a_port_or_auto_and_rejects_missing_values() {
+        assert_eq!(parse_pin_port_query(Some("port=5173")), Some(PinPortQuery::Port(5173)));
+        assert_eq!(parse_pin_port_query(Some("x=1&port=auto")), Some(PinPortQuery::Auto));
+        assert_eq!(parse_pin_port_query(Some("port=65535")), Some(PinPortQuery::Port(65535)));
+        assert_eq!(
+            parse_pin_port_query(Some("port=%36%35%35%33%35")),
+            Some(PinPortQuery::Port(65535))
+        );
+        assert_eq!(parse_pin_port_query(Some("port=0")), None);
+        assert_eq!(parse_pin_port_query(Some("port=65536")), None);
+        assert_eq!(parse_pin_port_query(Some("port=1.5")), None);
+        assert_eq!(parse_pin_port_query(Some("port=")), None);
+        assert_eq!(parse_pin_port_query(Some("other=1")), None);
+        assert_eq!(parse_pin_port_query(None), None);
+    }
+
+    #[test]
+    fn site_dto_includes_candidates_after_ports_and_keeps_the_pin_in_registration() {
+        let mut record = managed_record("9".repeat(32).as_str());
+        record.generation = 2;
+        record.routes = Some(vec![serde_json::json!({"path": "/", "portEnv": "PORT"})]);
+        record.pinned_upstream_port = Some(4101);
+        record.path_rewrites = Some(vec![rpx_core::registry::PathRewriteConfig {
+            from: Some("/api".to_owned()),
+            to: Some("127.0.0.1:4101".to_owned()),
+            strip_prefix: Some(true),
+            extra: serde_json::Map::new(),
+        }]);
+        let status = ServiceStatus {
+            uid: record.uid.clone(),
+            state: crate::runtime::ServiceState::Running,
+            pid: Some(42),
+            port: Some(4101),
+            ports: vec![("PORT".to_owned(), 4101)],
+            upstreams: vec![
+                crate::upstream::UpstreamCandidate {
+                    port: 4100,
+                    kind: crate::port_discovery::UpstreamKind::Web,
+                    selected: false,
+                    pinned: false,
+                },
+                crate::upstream::UpstreamCandidate {
+                    port: 4101,
+                    kind: crate::port_discovery::UpstreamKind::Other,
+                    selected: true,
+                    pinned: true,
+                },
+            ],
+            active_connections: 0,
+            active_websockets: 0,
+            uptime_seconds: 1,
+            idle_ms: 0,
+            last_access_ms: 0,
+            error: None,
+        };
+        let dto = site_dto(
+            &record,
+            Some(&status),
+            std::slice::from_ref(&status),
+            std::slice::from_ref(&record),
+            None,
+        );
+        let keys: Vec<&str> = dto.as_object().expect("object").keys().map(String::as_str).collect();
+        let ports = keys.iter().position(|key| *key == "ports").expect("ports");
+        let upstreams = keys.iter().position(|key| *key == "upstreams").expect("upstreams");
+        let rewrites = keys.iter().position(|key| *key == "pathRewrites").expect("pathRewrites");
+        assert!(ports < upstreams && upstreams < rewrites, "{keys:?}");
+        assert_eq!(dto["upstreams"][1]["pinned"], true);
+        assert_eq!(dto["registration"]["pinnedUpstreamPort"], 4101);
     }
 
     #[test]
@@ -1004,13 +1137,30 @@ mod tests {
         let starting = render_starting_page("demo.localhost", 4_000, Some("listening on 3000"));
         assert_eq!(starting.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(starting.headers().get("retry-after").and_then(|v| v.to_str().ok()), Some("2"));
+        assert_eq!(
+            starting.headers().get("content-security-policy").and_then(|v| v.to_str().ok()),
+            Some("default-src 'none'; style-src 'unsafe-inline'")
+        );
+        assert_eq!(
+            starting.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
         let starting_body = body_string(starting).await;
         assert!(starting_body.contains("Starting demo.localhost…"));
         assert!(starting_body.contains("http-equiv=\"refresh\""));
         assert!(starting_body.contains("listening on 3000"));
 
+        let ansi = render_starting_page("demo.localhost", 1_000, Some("\u{1b}[31mred\u{1b}[0m"));
+        let ansi_body = body_string(ansi).await;
+        assert!(ansi_body.contains("red"));
+        assert!(!ansi_body.contains("\u{1b}["));
+
         let failed = render_failed_page("<b>evil</b>", "boom & <x>", "");
         assert_eq!(failed.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            failed.headers().get("content-security-policy").and_then(|v| v.to_str().ok()),
+            Some("default-src 'none'; style-src 'unsafe-inline'")
+        );
         let failed_body = body_string(failed).await;
         assert!(!failed_body.contains("<b>evil</b>"));
         assert!(failed_body.contains("&lt;b&gt;evil&lt;/b&gt; failed to start"));
@@ -1019,6 +1169,7 @@ mod tests {
 
         let paused = render_auto_start_paused_page("demo.localhost", 5, 3);
         assert_eq!(paused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(paused.headers().get("content-security-policy").is_none());
         let paused_body = body_string(paused).await;
         assert!(paused_body.contains("3 of 5"));
         assert!(paused_body.contains("is not running"));

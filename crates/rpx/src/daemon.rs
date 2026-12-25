@@ -2744,7 +2744,7 @@ async fn site_action_response(
     record: &PersistentServiceRecord,
     verb: &str,
 ) -> Response<RespBody> {
-    if !matches!(verb, "start" | "stop" | "restart") {
+    if !matches!(verb, "start" | "stop" | "restart" | "pin-upstream") {
         return json_response(StatusCode::NOT_FOUND, &json!({ "error": "unknown action" }));
     }
     if request.method() != Method::POST {
@@ -2756,6 +2756,30 @@ async fn site_action_response(
             StatusCode::FORBIDDEN,
             &json!({ "error": format!("missing {ACTION_HEADER} header") }),
         );
+    }
+    if verb == "pin-upstream" {
+        let Some(pin) = crate::dashboard::parse_pin_port_query(request.uri().query()) else {
+            return json_response(StatusCode::BAD_REQUEST, &json!({ "error": "invalid port" }));
+        };
+        if record.kind != rpx_core::registry::RecordKind::Managed {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": "static service has no managed process" }),
+            );
+        }
+        let port = match pin {
+            crate::dashboard::PinPortQuery::Port(port) => Some(port),
+            crate::dashboard::PinPortQuery::Auto => None,
+        };
+        return match runtime.pin_upstream(&record.uid, port).await {
+            Ok(()) => json_response(StatusCode::OK, &json!({ "ok": true })),
+            Err(crate::runtime::PinUpstreamError::Unknown) => {
+                json_response(StatusCode::NOT_FOUND, &json!({ "error": "unknown service uid" }))
+            }
+            Err(error) => {
+                json_response(StatusCode::BAD_REQUEST, &json!({ "error": error.to_string() }))
+            }
+        };
     }
     if record.kind != rpx_core::registry::RecordKind::Managed {
         return json_response(
@@ -3051,13 +3075,25 @@ async fn dashboard_route(
                 // The baseline resolves an action against the supervisor, not the
                 // registry, so an unknown uid is a failed operation (500 with the
                 // uid), while reads answer 404 `unknown service`.
-                if let Some(verb) = tail.strip_prefix("action/")
-                    && matches!(verb, "start" | "stop" | "restart")
-                {
-                    return json_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        &json!({"error": format!("unknown service uid: {uid}")}),
-                    );
+                if let Some(verb) = tail.strip_prefix("action/") {
+                    if verb == "pin-upstream" {
+                        if crate::dashboard::parse_pin_port_query(request.uri().query()).is_none() {
+                            return json_response(
+                                StatusCode::BAD_REQUEST,
+                                &json!({ "error": "invalid port" }),
+                            );
+                        }
+                        return json_response(
+                            StatusCode::NOT_FOUND,
+                            &json!({ "error": format!("unknown service uid: {uid}") }),
+                        );
+                    }
+                    if matches!(verb, "start" | "stop" | "restart") {
+                        return json_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            &json!({"error": format!("unknown service uid: {uid}")}),
+                        );
+                    }
                 }
                 return not_found_json("unknown service");
             };
@@ -3122,6 +3158,33 @@ async fn dashboard_route(
             let Some(record) = records.iter().find(|record| record.uid == uid).cloned() else {
                 return text_response(StatusCode::NOT_FOUND, "service not found\n".to_owned());
             };
+            if action == "pin-upstream" {
+                let Some(pin) = crate::dashboard::parse_pin_port_query(request.uri().query())
+                else {
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        &json!({ "ok": false, "error": "invalid port" }),
+                    );
+                };
+                let port = match pin {
+                    crate::dashboard::PinPortQuery::Port(port) => Some(port),
+                    crate::dashboard::PinPortQuery::Auto => None,
+                };
+                return match runtime.pin_upstream(uid, port).await {
+                    Ok(()) => json_response(
+                        StatusCode::OK,
+                        &json!({ "ok": true, "uid": uid, "action": action }),
+                    ),
+                    Err(error) => json_response(
+                        if matches!(error, crate::runtime::PinUpstreamError::Unknown) {
+                            StatusCode::NOT_FOUND
+                        } else {
+                            StatusCode::BAD_REQUEST
+                        },
+                        &json!({ "ok": false, "error": error.to_string() }),
+                    ),
+                };
+            }
             let outcome = match action {
                 "start" => runtime.ensure_started(&record).await.map(|_| ()),
                 "stop" => runtime.stop_service(uid).await.map(|_| ()),

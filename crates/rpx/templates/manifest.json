@@ -29,7 +29,7 @@
   },
   "dashboard.css": {
     "provenance": "packages/rpx/src/dashboard-page.ts · const STYLE",
-    "sha256": "219efed29feb3e73a7042293b7cde44a359b4278a138bf58291776ac4c5fad84"
+    "sha256": "bf71f9f039a9eef0371f70a8c098821063009e2ddebfa9d8d084e9b9adb16cec"
   },
   "dashboard.html": {
     "provenance": "packages/rpx/src/dashboard-page.ts · renderDashboardHtml",
@@ -37,7 +37,7 @@
   },
   "dashboard.js": {
     "provenance": "packages/rpx/src/dashboard-page.ts · const APP_SCRIPT",
-    "sha256": "b293a8994e3a8692d70a761e1cff4579dba70998cc06076f39d7b4ccfa28e57d"
+    "sha256": "10fb17e32b91d91cbd636351c32e6e9909fe4879819922b286bf1bf10479d439"
   },
   "project-view-client.js": {
     "provenance": "packages/rpx/src/project-view-client.ts · Bun.Transpiler({ loader: ts, target: browser })",

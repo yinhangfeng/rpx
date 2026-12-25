@@ -13,11 +13,59 @@ use std::time::Duration;
 #[cfg(target_os = "macos")]
 use anyhow::bail;
 use anyhow::{Context, Result};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use http_body_util::{BodyExt, Empty};
+use hyper::Uri;
+use hyper::client::conn::http1 as client_http1;
+use hyper::header::{CONTENT_TYPE, HOST, LOCATION};
+use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
+use tokio::task::JoinSet;
 
-/// Per-port HTTP liveness probe timeout.
-const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Total budget for one classifying HTTP probe (`fetch` + abort in the baseline).
+const PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+/// Delay before retrying a probe that failed to answer at all.
+const PROBE_RETRY_DELAY: Duration = Duration::from_millis(150);
+
+/// Maximum response-body prefix kept for the HTML sniff.
+const PROBE_BODY_LIMIT: usize = 2_048;
+
+/// Maximum redirects followed by one probe, matching common fetch defaults.
+const PROBE_REDIRECT_LIMIT: usize = 20;
+
+/// Coarse classification of what a listening port serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum UpstreamKind {
+    /// Root document is HTML: the app the user wants to open.
+    Web,
+    /// Root answers JSON: an API-only backend.
+    Json,
+    /// Anything else (4xx/5xx, plain text, unknown): auxiliary server.
+    Other,
+}
+
+impl UpstreamKind {
+    /// Stable lowercase spelling used by the dashboard DTO.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Web => "web",
+            Self::Json => "json",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// A listener port plus its classification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DiscoveredPort {
+    /// Loopback port.
+    pub port: u16,
+    /// What the root document looked like.
+    pub kind: UpstreamKind,
+    /// False when every probe failed and this is a raw-listener fallback.
+    pub probed: bool,
+}
 
 /// Discover live HTTP listener ports owned by `root_pid` or its descendants.
 ///
@@ -28,7 +76,26 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 ///
 /// Returns an error on unsupported platforms or when the process snapshot
 /// cannot be collected.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn discover_child_http_ports(root_pid: u32) -> Result<Vec<u16>> {
+    Ok(discover_child_http_ports_detailed(root_pid)
+        .await?
+        .into_iter()
+        .filter(|item| item.probed)
+        .map(|item| item.port)
+        .collect())
+}
+
+/// Every TCP listen port owned by a process tree, without an HTTP probe.
+///
+/// Pin ownership checks use this raw set: a port can be taken by another
+/// process after a restart, and an HTTP probe alone cannot prove ownership.
+///
+/// # Errors
+///
+/// Returns an error on unsupported platforms or when the process snapshot
+/// cannot be collected.
+pub(crate) async fn discover_child_listen_ports(root_pid: u32) -> Result<Vec<u16>> {
     #[cfg(target_os = "linux")]
     let candidates =
         tokio::task::spawn_blocking(move || proc_listener_ports(root_pid, Path::new("/proc")))
@@ -39,39 +106,204 @@ pub(crate) async fn discover_child_http_ports(root_pid: u32) -> Result<Vec<u16>>
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let candidates: Vec<u16> = {
         let _ = root_pid;
-        bail!(
+        anyhow::bail!(
             "automatic upstream discovery is supported on Linux and macOS only; provide --upstream-port"
         )
     };
+    Ok(candidates)
+}
 
-    let mut valid = Vec::new();
-    for port in candidates {
-        if probe_http(port).await {
-            valid.push(port);
+/// HTTP listeners owned by a process tree, with a classification.
+///
+/// A listener whose probe fails is kept as an unprobed `other` candidate when
+/// *no* probe succeeded, so a busy dev server that times out is not mistaken
+/// for "no listener at all". When at least one port answers, failed ports are
+/// omitted, like the baseline's `discoverChildHttpPortsDetailed`.
+///
+/// # Errors
+///
+/// Returns an error on unsupported platforms or when the process snapshot
+/// cannot be collected.
+pub(crate) async fn discover_child_http_ports_detailed(
+    root_pid: u32,
+) -> Result<Vec<DiscoveredPort>> {
+    let ports = discover_child_listen_ports(root_pid).await?;
+    let mut tasks = JoinSet::new();
+    for port in ports.iter().copied() {
+        tasks.spawn(async move { (port, probe_and_retry(port).await) });
+    }
+    let mut found = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        let Ok((port, Some(probe))) = result else {
+            continue;
+        };
+        found.push(DiscoveredPort { port, kind: classify_http_probe_answer(&probe), probed: true });
+    }
+    found.sort_by_key(|item| item.port);
+    if found.is_empty() && !ports.is_empty() {
+        return Ok(ports
+            .into_iter()
+            .map(|port| DiscoveredPort { port, kind: UpstreamKind::Other, probed: false })
+            .collect());
+    }
+    Ok(found)
+}
+
+/// Retry one failed probe once after a short delay; a real HTTP answer is not
+/// retried even when it classifies as `other`.
+async fn probe_and_retry(port: u16) -> Option<HttpProbe> {
+    if let Some(probe) = probe_http_detail(port).await {
+        return Some(probe);
+    }
+    tokio::time::sleep(PROBE_RETRY_DELAY).await;
+    probe_http_detail(port).await
+}
+
+/// What `GET /` on a candidate port answered after redirects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HttpProbe {
+    status: u16,
+    content_type: String,
+    html: bool,
+}
+
+/// Classify one probe answer into an [`UpstreamKind`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn classify_http_probe(
+    probe_status: u16,
+    content_type: &str,
+    body: &[u8],
+) -> UpstreamKind {
+    let type_lower = content_type.to_ascii_lowercase();
+    if (200..400).contains(&probe_status) {
+        if type_lower.contains("text/html") || looks_like_html(body) {
+            return UpstreamKind::Web;
+        }
+        if type_lower.contains("application/json") {
+            return UpstreamKind::Json;
         }
     }
-    Ok(valid)
+    UpstreamKind::Other
+}
+
+fn classify_http_probe_answer(probe: &HttpProbe) -> UpstreamKind {
+    let type_lower = probe.content_type.to_ascii_lowercase();
+    if (200..400).contains(&probe.status) {
+        if type_lower.contains("text/html") || probe.html {
+            return UpstreamKind::Web;
+        }
+        if type_lower.contains("application/json") {
+            return UpstreamKind::Json;
+        }
+    }
+    UpstreamKind::Other
+}
+
+/// Baseline HTML sniff: `<!doctype\s+html` or `<html[\s>]`, case-insensitive.
+fn looks_like_html(body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    if let Some(at) = text.find("<!doctype") {
+        let rest = text[at + "<!doctype".len()..].trim_start();
+        if rest.starts_with("html") {
+            return true;
+        }
+    }
+    if let Some(at) = text.find("<html") {
+        return text[at + "<html".len()..]
+            .chars()
+            .next()
+            .is_none_or(|next| next.is_ascii_whitespace() || next == '>');
+    }
+    false
+}
+
+/// Probe a loopback port with an HTTP GET, following redirects within one
+/// 1500ms budget. `None` means the port did not answer HTTP at all.
+async fn probe_http_detail(port: u16) -> Option<HttpProbe> {
+    let exchange = async move {
+        let mut url = url::Url::parse(&format!("http://127.0.0.1:{port}/")).ok()?;
+        for _ in 0..=PROBE_REDIRECT_LIMIT {
+            let (status, content_type, body, location) = probe_once(&url).await?;
+            if (300..400).contains(&status)
+                && let Some(location) = location
+                && let Ok(next) = url.join(&location)
+            {
+                url = next;
+                continue;
+            }
+            return Some(HttpProbe { status, content_type, html: looks_like_html(&body) });
+        }
+        None
+    };
+    tokio::time::timeout(PROBE_TIMEOUT, exchange).await.ok().flatten()
+}
+
+/// One HTTP GET without redirect handling. Returns status, content type,
+/// body prefix and `Location`.
+async fn probe_once(url: &url::Url) -> Option<(u16, String, Vec<u8>, Option<String>)> {
+    if url.scheme() != "http" {
+        return None;
+    }
+    let host = url.host_str()?;
+    let port = url.port_or_known_default()?;
+    let stream = TcpStream::connect((host, port)).await.ok()?;
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = client_http1::handshake(io).await.ok()?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let authority = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    };
+    let target = match url.path() {
+        "" => "/".to_owned(),
+        path => match url.query() {
+            Some(query) => format!("{path}?{query}"),
+            None => path.to_owned(),
+        },
+    };
+    let uri = Uri::try_from(target).ok()?;
+    let request = hyper::Request::builder()
+        .method(hyper::Method::GET)
+        .uri(uri)
+        .header(HOST, authority)
+        .header("accept", "*/*")
+        .header("connection", "close")
+        .body(Empty::<bytes::Bytes>::new())
+        .ok()?;
+    let response = sender.send_request(request).await.ok()?;
+    let status = response.status().as_u16();
+    let content_type = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let location =
+        response.headers().get(LOCATION).and_then(|value| value.to_str().ok()).map(str::to_owned);
+    let mut body = response.into_body();
+    let mut prefix = Vec::new();
+    while prefix.len() < PROBE_BODY_LIMIT {
+        let Some(frame) = body.frame().await else {
+            break;
+        };
+        let Ok(frame) = frame else {
+            break;
+        };
+        if let Some(data) = frame.data_ref() {
+            let take = data.len().min(PROBE_BODY_LIMIT - prefix.len());
+            prefix.extend_from_slice(&data[..take]);
+        }
+    }
+    Some((status, content_type, prefix, location))
 }
 
 /// Probe `127.0.0.1:<port>` with a minimal HTTP GET; any valid HTTP response
-/// (including 4xx/5xx) means the port is an HTTP listener. The whole exchange
-/// shares one 500ms budget, matching the baseline's `fetch` + `AbortSignal`
-/// timeout rather than applying 500ms separately to connect/write/read.
+/// (including 4xx/5xx) means the port is an HTTP listener.
+#[cfg_attr(not(test), allow(dead_code))]
 async fn probe_http(port: u16) -> bool {
-    let exchange = async {
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.ok()?;
-        // HTTP/1.1 with an explicit `close`: the baseline probes with `fetch`, so it
-        // speaks 1.1. A managed server logs the request line, and those logs are part
-        // of the panel — `HTTP/1.0` there is a visible difference.
-        let request = format!(
-            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAccept: */*\r\n\r\n"
-        );
-        stream.write_all(request.as_bytes()).await.ok()?;
-        let mut buffer = [0u8; 16];
-        let count = stream.read(&mut buffer).await.ok()?;
-        Some(count >= 5 && &buffer[..5] == b"HTTP/")
-    };
-    matches!(tokio::time::timeout(PROBE_TIMEOUT, exchange).await, Ok(Some(true)))
+    probe_http_detail(port).await.is_some()
 }
 
 /// All listening TCP ports owned by the process tree rooted at `root_pid`,
@@ -325,6 +557,7 @@ async fn lsof_listener_ports(root_pid: u32) -> Result<Vec<u16>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
@@ -382,7 +615,7 @@ server.serve_forever()
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
-    async fn probe_uses_one_500ms_budget_for_the_whole_exchange() {
+    async fn probe_uses_one_1500ms_budget_for_the_whole_exchange() {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let server = tokio::spawn(async move {
@@ -393,7 +626,32 @@ server.serve_forever()
         assert!(!probe_http(port).await);
         let elapsed = started.elapsed();
         server.abort();
-        assert!(elapsed < Duration::from_millis(900), "probe took {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(1_900), "probe took {elapsed:?}");
+    }
+
+    #[test]
+    fn classifies_html_json_and_auxiliary_roots() {
+        assert_eq!(classify_http_probe(200, "text/html; charset=utf-8", b""), UpstreamKind::Web);
+        assert_eq!(
+            classify_http_probe(200, "text/plain", b"<!DOCTYPE html><html>"),
+            UpstreamKind::Web
+        );
+        assert_eq!(
+            classify_http_probe(200, "application/json", br#"{"ok":true}"#),
+            UpstreamKind::Json
+        );
+        assert_eq!(classify_http_probe(404, "text/html", b"<html>"), UpstreamKind::Other);
+        assert_eq!(classify_http_probe(500, "text/html", b"<html>"), UpstreamKind::Other);
+        assert_eq!(classify_http_probe(204, "text/plain", b"ok"), UpstreamKind::Other);
+    }
+
+    #[test]
+    fn html_sniff_matches_the_baseline_regex() {
+        assert!(looks_like_html(b"<!doctype   HTML>"));
+        assert!(looks_like_html(b"<html lang=\"en\">"));
+        assert!(looks_like_html(b"<HTML>"));
+        assert!(!looks_like_html(b"<htmlx>"));
+        assert!(!looks_like_html(b"not html"));
     }
 
     #[cfg(target_os = "linux")]

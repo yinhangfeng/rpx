@@ -773,6 +773,12 @@ fn record_from_site(
                 .collect(),
         );
     }
+    // A dashboard pin is a runtime overlay: re-applying the same config keeps
+    // it, but a replacement that can no longer carry a single-backend pin must
+    // drop it.
+    record.pinned_upstream_port = existing
+        .and_then(|current| current.pinned_upstream_port)
+        .filter(|_| record.is_pinable_definition());
     record
 }
 
@@ -1901,6 +1907,9 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
     record.sleeping_since_at = None;
     record.depends_on = None;
     record.depends_on_selector = None;
+    if !record.is_pinable_definition() {
+        record.pinned_upstream_port = None;
+    }
 
     let lock = acquire_registry_lock(&registry_dir, Duration::from_secs(5))?;
     let current_records = read_registry_records(&registry_dir)?;
@@ -2942,6 +2951,7 @@ fn live_statuses(rpx_dir: &Path) -> Vec<runtime::ServiceStatus> {
                     .and_then(Value::as_u64)
                     .and_then(|port| u16::try_from(port).ok()),
                 ports: Vec::new(),
+                upstreams: Vec::new(),
                 active_websockets: service
                     .get("activeWebSockets")
                     .and_then(Value::as_u64)
@@ -4003,6 +4013,31 @@ mod tests {
     }
 
     #[test]
+    fn record_from_site_keeps_or_drops_a_dashboard_pin_by_pinability() {
+        let mut site = sample_site(None, Some("web.test"), CwdKeyValue::Null);
+        site.input.upstream_port = None;
+        let mut existing = PersistentServiceRecord::new_managed(
+            "a".repeat(32),
+            "/old".to_owned(),
+            vec!["old".to_owned()],
+            "created".to_owned(),
+        );
+        existing.pinned_upstream_port = Some(5174);
+        let kept = record_from_site(&site, Some(&existing));
+        assert_eq!(kept.pinned_upstream_port, Some(5174));
+
+        site.input.upstream_port = Some(3000);
+        let dropped = record_from_site(&site, Some(&existing));
+        assert_eq!(dropped.pinned_upstream_port, None);
+
+        site.input.upstream_port = None;
+        site.input.routes =
+            Some(vec![json!({ "portEnv": "WEB_PORT" }), json!({ "portEnv": "API_PORT" })]);
+        let multi = record_from_site(&site, Some(&existing));
+        assert_eq!(multi.pinned_upstream_port, None);
+    }
+
+    #[test]
     fn find_config_target_matches_id_hostname_and_cwd_key_cases() {
         let mut by_id = PersistentServiceRecord::new_managed(
             "a".repeat(32),
@@ -4134,6 +4169,7 @@ mod tests {
             idle_ms: 0,
             last_access_ms: 0,
             ports: vec![("PORT".to_owned(), 8123)],
+            upstreams: Vec::new(),
             error: None,
         };
         let live = service_row(

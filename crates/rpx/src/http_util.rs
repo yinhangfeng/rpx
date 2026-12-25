@@ -832,6 +832,7 @@ pub(crate) fn static_base_dir(dir: &str, cwd: Option<&Path>) -> PathBuf {
 /// Candidate lookup order for the dedicated proxy (tries exact file, directory
 /// index, clean/flat `.html`, then SPA fallback).
 #[must_use]
+#[cfg(test)]
 pub(crate) fn proxy_static_candidates(
     rel: &str,
     spa: bool,
@@ -895,7 +896,7 @@ pub(crate) fn gateway_static_candidates(lookup: GatewayStaticLookup<'_>) -> Vec<
 
 /// Minimal extension → MIME map, aligned with the TS `contentTypeFor`.
 /// Textual types carry `charset=utf-8`; binary assets do not.
-fn content_type_for(file: &Path) -> &'static str {
+pub(crate) fn content_type_for(file: &Path) -> &'static str {
     let ext =
         file.extension().and_then(|ext| ext.to_str()).unwrap_or_default().to_ascii_lowercase();
     match ext.as_str() {

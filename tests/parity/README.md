@@ -3,13 +3,13 @@
 本目录是 `docs/alignment-plan.md` 第 4 节的落地实现：同一 fixture 分别跑
 TypeScript 基线与 Rust 二进制，把可观察输出规范化后逐字段比较。
 
-- 基线事实源：`tests/parity/baseline.lock.json` 固定 `@vuact/rpx@0.13.0`
-  的 `src/`、`bin/`、`test/` 与包元数据（当前 212 个文件 SHA-256），并记录上游
-  `tag` + `commit`（`v0.13.0` @ `9a84f05`，已用 `git ls-remote` 与
-  `raw.githubusercontent.com/<tag>/bun.lock` 的 SHA-256 双向核对）。
+- 基线事实源：`tests/parity/baseline.lock.json` 固定 `@vuact/rpx@0.13.1`
+  的 `src/`、`bin/`、`test/` 与包元数据（当前 214 个文件 SHA-256），并记录上游
+  `tag` + `commit`（`v0.13.1` @ `976f5a2`，已用 `yinhangfeng/rpx` 的
+  `v0.13.1` tag 与 `git archive` 核对）。
 - 用例：`cases/*.toml`，每个用例声明矩阵行（如 `RUNTIME-01`）与 TS 证据文件/行。
 - golden：`golden/*.json`，**只能**由 TypeScript 基线生成（`just parity-update`）。
-- 测试映射：`ts-test-map.toml` 覆盖基线全部 125 个 `*.test.ts`。
+- 测试映射：`ts-test-map.toml` 覆盖基线全部 126 个 `*.test.ts`。
 
 ## 命令
 
@@ -24,7 +24,7 @@ TypeScript 基线与 Rust 二进制，把可观察输出规范化后逐字段比
 | `just parity-report` | 跑全量但 `--report-only`：写 `target/parity/report.json`，不一致也退出 0，用于看整张矩阵 |
 | `just parity-templates` | 校验 `crates/rpx/templates/` 与 TS 基线模板一致（`--check`，漂移退出 1） |
 | `just parity-templates-update` | 从 TS 基线重新抽取模板资产（只有 TS 侧能定义模板） |
-| `just parity-pages` | 页面响应体字节比对（15 个页面状态，无需浏览器/特权端口） |
+| `just parity-pages` | 页面响应体字节比对（23 个场景 / 65 个响应，无需浏览器/特权端口） |
 
 直接调用二进制时可用 `--filter <子串>`（可重复）、`--list`、`--baseline <dir>`
 （或 `RPX_TS_BASELINE`）、`--rpx-bin <path>`（或 `RPX_BIN`）、`--report <path>`、
@@ -84,7 +84,7 @@ baseline 侧由 TS 写入、candidate 侧由 Rust 写入，再用 `as_side = "ts
 - **按运行时求值抽取**，不是抄源文本。响应体是模板求值后的字节，`\..` 会折叠成
   `..`、`\u2026` 会变成 `…`，抄源文本会立刻产生字节差异。做法是把 `${expr}` 换成
   `__RPXPLACEHOLDER<n>__` 标记后求值模板字面量，再把标记替换回 `{{name}}`。
-- 23 个资产 + `manifest.json`，每个资产头部带 provenance 注释（来源文件 + 重生成
+- 26 个资产 + `manifest.json`，每个资产头部带 provenance 注释（来源文件 + 重生成
   命令），Rust 侧 `template_body()` 在渲染前剥离，所以注释不进入响应体。
 - 空白、换行、属性顺序、注释一律原样保留；Rust 侧只做**单趟**占位符替换（插入值
   不重扫，未知或未闭合占位符直接 panic），手写 HTML/CSS/JS 常量已全部删除。
@@ -108,7 +108,7 @@ epoch，缺值 `0` 仍会暴露）、`uptimeMs`/`idleMs`、资源采样、PEM �
 的 side 路径。**出现新差异时先判断是"真动态值"还是 Rust 缺陷**：前者补规则（必须
 写理由），后者改代码；禁止放宽比较或删断言。
 
-覆盖的页面状态（15 个用例）：全局 Dashboard 空/休眠/运行、站点面板休眠/运行/失败/
+覆盖的页面状态（23 个场景 / 65 个响应）：全局 Dashboard 空/休眠/运行、站点面板休眠/运行/失败/
 启动中、boot 模式面板 starting/failed/paused、splash starting/failed/paused、
 `/trust`、`/ca.crt`。
 
@@ -155,6 +155,8 @@ name = "site"
 [[case.files]]
 path = "state/config.json"        # state/ = $HOME/.stacks/rpx, project/ = 工作目录
 content = """{ "daemon": { "startupTimeoutMs": 8000 } }"""
+# 可选：固定 mtime，给依赖 Last-Modified/ETag 的静态文件用例用
+# mtime_ms = 1700000000123
 
 [[case.steps]]
 cli = ["start", "--cwd", "${project}", "--", "python3", "server.py"]

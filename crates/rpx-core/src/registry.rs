@@ -725,6 +725,8 @@ fn common_fields_valid(record: &serde_json::Map<String, Value>) -> bool {
         record.get("serviceType").is_none_or(|value| matches!(value.as_str(), Some("web" | "api")));
     let upstream_port_ok =
         record.get("upstreamPort").is_none_or(|value| is_positive_integer(value, 65_535));
+    let pinned_upstream_port_ok =
+        record.get("pinnedUpstreamPort").is_none_or(|value| is_positive_integer(value, 65_535));
     let listen_port_start_ok = record.get("listenPortStart").is_none_or(|value| {
         value.as_u64().is_some_and(|port| (1024..=65_535).contains(&port)) && value.is_number()
     });
@@ -759,6 +761,7 @@ fn common_fields_valid(record: &serde_json::Map<String, Value>) -> bool {
         && self_registers_ok
         && service_type_ok
         && upstream_port_ok
+        && pinned_upstream_port_ok
         && listen_port_start_ok
         && listen_ok
         && depends_on_ok
@@ -964,6 +967,9 @@ pub struct PersistentServiceRecord {
     /// Fixed upstream port.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_port: Option<u16>,
+    /// Dashboard-picked upstream overlay; runtime only, never a definition field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_upstream_port: Option<u16>,
     /// Managed route templates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routes: Option<Vec<Value>>,
@@ -1029,6 +1035,7 @@ impl PersistentServiceRecord {
             idle_timeout_ms: None,
             check_cwd_on_idle: None,
             upstream_port: None,
+            pinned_upstream_port: None,
             routes: None,
             self_registers: None,
             listen: None,
@@ -1048,6 +1055,19 @@ impl PersistentServiceRecord {
     #[must_use]
     pub fn is_persistent_managed(&self) -> bool {
         self.kind == RecordKind::Managed && self.persistence == Persistence::Persistent
+    }
+
+    /// Whether a dashboard-picked upstream can apply to this definition.
+    ///
+    /// A pin only describes one backend, so a fixed `upstreamPort`, a
+    /// self-registering service, a disabled listener, or a multi-route service
+    /// cannot carry one (baseline `isPinableDefinition`).
+    #[must_use]
+    pub fn is_pinable_definition(&self) -> bool {
+        self.upstream_port.is_none()
+            && self.self_registers != Some(true)
+            && !matches!(self.listen, Some(ListenValue::Disabled(_)))
+            && self.routes.as_ref().is_none_or(|routes| routes.len() == 1)
     }
 
     /// Convert the record to the identity shape used by config resolution.
@@ -1302,12 +1322,40 @@ mod tests {
             Some(RecordRejection::FailedValidation)
         );
 
+        // A dashboard pin is a runtime port in the same 1..=65535 range.
+        let mut pinned = managed.clone();
+        pinned["pinnedUpstreamPort"] = json!(5174);
+        assert_eq!(validate_persistent_record(&pinned), None);
+        pinned["pinnedUpstreamPort"] = json!(0);
+        assert_eq!(validate_persistent_record(&pinned), Some(RecordRejection::FailedValidation));
+
         // A pending replacement's `previous` must be one generation earlier.
         let mut pending = valid_static.clone();
         let mut previous = valid_static.clone();
         previous["generation"] = json!(0);
         pending["pendingReplacement"] = json!({ "previous": previous });
         assert_eq!(validate_persistent_record(&pending), Some(RecordRejection::FailedValidation));
+    }
+
+    #[test]
+    fn pinable_definition_requires_one_discovered_backend() {
+        let mut record = record("0123456789abcdef0123456789abcdef", "app.test");
+        assert!(record.is_pinable_definition());
+        record.upstream_port = Some(5173);
+        assert!(!record.is_pinable_definition());
+        record.upstream_port = None;
+        record.self_registers = Some(true);
+        assert!(!record.is_pinable_definition());
+        record.self_registers = None;
+        record.listen = Some(ListenValue::Disabled(false));
+        assert!(!record.is_pinable_definition());
+        record.listen = None;
+        record.routes = Some(vec![json!({ "portEnv": "A" }), json!({ "portEnv": "B" })]);
+        assert!(!record.is_pinable_definition());
+        record.routes = Some(vec![]);
+        assert!(!record.is_pinable_definition());
+        record.routes = Some(vec![json!({ "portEnv": "PORT" })]);
+        assert!(record.is_pinable_definition());
     }
 
     #[test]

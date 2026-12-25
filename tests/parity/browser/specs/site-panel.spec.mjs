@@ -16,6 +16,7 @@ import {
   depsRequest,
   panelURL,
   quietServer,
+  multiPortServer,
   registerListenerService,
   registerPlainService,
   stepLog,
@@ -87,6 +88,60 @@ test.describe('site panel', () => {
         stepLog('state:running')
         const after = await collectSite(page)
         return { initial, after }
+      },
+    })
+  })
+
+
+
+  test('upstream ports pin a backend and return to auto-detection', async () => {
+    await scenario({
+      name: 'site-upstream-pin',
+      fixture: async (sandbox) => {
+        writeConfig(sandbox)
+        await registerListenerService(
+          sandbox,
+          multiPortServer(sandbox, {
+            htmlPort: sandbox.listenPortStart + 10,
+            jsonPort: sandbox.listenPortStart + 11,
+          }),
+        )
+      },
+      run: async ({ page, sandbox }) => {
+        stepLog('goto')
+        const response = await page.goto(panelURL(sandbox), { waitUntil: 'load' })
+        expect(response?.status(), 'panel status').toBe(200)
+        await page.waitForFunction(() => !!document.querySelector('[data-region="actions"] button[data-action="start"]'))
+        stepLog('start:present')
+        await clickAction(page, '[data-region="actions"] button[data-action="start"]')
+        await waitRequestFinished(page, actionRequest('start'))
+        stepLog('start:request-finished')
+        await page.waitForFunction(() =>
+          document.querySelectorAll('[data-region="upstreams"] .upstream-row').length >= 2)
+        stepLog('upstreams:present')
+        const initial = await collectSite(page)
+
+        const jsonPort = sandbox.listenPortStart + 11
+        await clickAction(page, `[data-region="upstreams"] button.upstream-switch[data-upstream="${jsonPort}"]`)
+        stepLog('clicked:pin')
+        await waitRequestFinished(page, request => request.method() === 'POST'
+          && new URL(request.url()).pathname.endsWith('/__rpx__/action/pin-upstream'))
+        await page.waitForFunction(port =>
+          document.querySelector('[data-region="upstreams"] .upstream-row.selected .upstream-port')?.textContent === String(port),
+        jsonPort)
+        stepLog('pinned')
+        const pinned = await collectSite(page)
+
+        await clickAction(page, '[data-region="upstreams"] button[data-upstream="auto"]')
+        stepLog('clicked:auto')
+        await waitRequestFinished(page, request => request.method() === 'POST'
+          && new URL(request.url()).pathname.endsWith('/__rpx__/action/pin-upstream'))
+        await page.waitForFunction(port =>
+          document.querySelector('[data-region="upstreams"] .upstream-row.selected .upstream-port')?.textContent === String(port),
+        sandbox.listenPortStart + 10)
+        stepLog('auto')
+        const auto = await collectSite(page)
+        return { initial, pinned, auto }
       },
     })
   })

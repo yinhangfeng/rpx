@@ -96,11 +96,14 @@ http = { method = "GET", url = "http://127.0.0.1:${dashboard}/status.json" }
 cli = ["daemon:stop"]
 
 [[case]]
-id = "runtime-two-http-ports-rejected"
+id = "runtime-two-http-ports-selects-one"
 matrix = "RUNTIME-01"
-title = "two HTTP listeners are rejected even when one is the injected PORT"
-description = "The baseline refuses ambiguous discovery with `multiple HTTP ports found (...); provide --upstream-port`; the injected PORT must not win."
-ts_evidence = ["packages/rpx/src/site-supervisor.ts:792"]
+title = "two unclassified HTTP listeners settle on the lowest port"
+description = "With no HTML/JSON backend the baseline keeps both candidates and proxies the lowest port instead of rejecting the ambiguous list."
+ts_evidence = [
+  "packages/rpx/src/site-supervisor.ts:1119",
+  "packages/rpx/src/site-supervisor.ts:1159",
+]
 
 [[case.ports]]
 name = "dashboard"
@@ -175,7 +178,7 @@ cli = { args = [
   "--",
   "python3",
   "two.py",
-], allow_failure = true, timeout_ms = 60000 }
+], timeout_ms = 60000 }
 
 [[case.steps]]
 name = "console"
@@ -460,6 +463,144 @@ sleep_ms = 1000
 [[case.steps]]
 name = "request"
 http = { method = "GET", url = "http://127.0.0.1:${site}/v1/items", allow_connect_error = true }
+
+[[case.steps]]
+cli = ["daemon:stop"]
+
+[[case]]
+id = "runtime-pick-and-pin-upstream"
+matrix = "RUNTIME-01"
+title = "HTML backend wins discovery and a dashboard pin switches the route"
+description = "Two HTTP ports: the HTML root is selected over an auxiliary server; pinning the auxiliary port switches the proxied route without a restart, and `port=auto` returns to the HTML backend."
+ts_evidence = [
+  "packages/rpx/src/site-supervisor.ts:1119",
+  "packages/rpx/src/site-supervisor.ts:1159",
+  "packages/rpx/src/site-supervisor.ts:659",
+  "packages/rpx/src/dashboard-server.ts:371",
+]
+
+[[case.ports]]
+name = "dashboard"
+[[case.ports]]
+name = "site"
+[[case.ports]]
+name = "upstream"
+[[case.ports]]
+name = "upstream2"
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{
+  "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": true, "host": "127.0.0.1", "port": ${dashboard} }, "tailLines": 40 },
+  "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 12000, "checkCwdOnIdle": false, "reapIdleDefinitions": false, "maxAutoStartServices": 3 }
+}
+"""
+
+[[case.files]]
+path = "project/two_kinds.py"
+content = """
+import http.server, socketserver, threading
+
+class Web(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"<html><body>web</body></html>"
+        self.send_response(200)
+        self.send_header("content-type", "text/html")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+
+class Aux(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"auxiliary"
+        self.send_response(200)
+        self.send_header("content-type", "text/plain")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+
+socketserver.TCPServer.allow_reuse_address = True
+def serve(port, handler):
+    with socketserver.TCPServer(("127.0.0.1", port), handler) as server:
+        server.serve_forever()
+
+threading.Thread(target=serve, args=(${upstream}, Web), daemon=True).start()
+threading.Thread(target=serve, args=(${upstream2}, Aux), daemon=True).start()
+threading.Event().wait()
+"""
+
+[[case.steps]]
+cli = [
+  "daemon:start",
+  "--http-port",
+  "0",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+  "--listen-port-start",
+  "${alloc_start}",
+]
+
+[[case.steps]]
+sleep_ms = 1500
+
+[[case.steps]]
+name = "start"
+cli = [
+  "start",
+  "--cwd",
+  "${project}",
+  "--id",
+  "picker",
+  "--listen-port",
+  "${site}",
+  "--listen-address",
+  "127.0.0.1",
+  "--listen-protocol",
+  "http",
+  "--json",
+  "--",
+  "python3",
+  "two_kinds.py",
+]
+
+[[case.steps]]
+name = "site-html"
+http = { method = "GET", url = "http://127.0.0.1:${site}/" }
+
+[[case.steps]]
+name = "status-picked"
+http = { method = "GET", url = "http://127.0.0.1:${site}/__rpx__/status.json" }
+
+[[case.steps]]
+name = "pin"
+http = { method = "POST", url = "http://127.0.0.1:${site}/__rpx__/action/pin-upstream?port=${upstream2}", headers = { "x-rpx-action" = "1" } }
+
+[[case.steps]]
+name = "site-pinned"
+http = { method = "GET", url = "http://127.0.0.1:${site}/" }
+
+[[case.steps]]
+name = "status-pinned"
+http = { method = "GET", url = "http://127.0.0.1:${site}/__rpx__/status.json" }
+
+[[case.steps]]
+name = "fail-bad-port"
+http = { method = "POST", url = "http://127.0.0.1:${site}/__rpx__/action/pin-upstream?port=0", headers = { "x-rpx-action" = "1" } }
+
+[[case.steps]]
+name = "auto"
+http = { method = "POST", url = "http://127.0.0.1:${site}/__rpx__/action/pin-upstream?port=auto", headers = { "x-rpx-action" = "1" } }
+
+[[case.steps]]
+name = "site-auto"
+http = { method = "GET", url = "http://127.0.0.1:${site}/" }
 
 [[case.steps]]
 cli = ["daemon:stop"]

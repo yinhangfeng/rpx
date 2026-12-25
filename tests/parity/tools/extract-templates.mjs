@@ -294,13 +294,13 @@ const paused = template(
   'site-splash.ts renderAutoStartPausedPage',
 )
 const startingLog = template(
-  literalAfter(splash, 'const logBlock = opts.logTail ?', 'site-splash.ts starting logBlock').body,
-  { 'escapeHtml(opts.logTail)': 'log_tail' },
+  literalAfter(splash, 'const logBlock = cleanLog ?', 'site-splash.ts starting logBlock').body,
+  { 'escapeHtml(cleanLog)': 'log_tail' },
   'site-splash.ts starting logBlock',
 )
 const failedLog = template(
-  literalAfter(splash, 'const logBlock = opts.logTail\n    ?', 'site-splash.ts failed logBlock').body,
-  { 'escapeHtml(opts.logTail)': 'log_tail' },
+  literalAfter(splash, 'const logBlock = cleanLog\n    ?', 'site-splash.ts failed logBlock').body,
+  { 'escapeHtml(cleanLog)': 'log_tail' },
   'site-splash.ts failed logBlock',
 )
 

@@ -18,10 +18,15 @@ rpx daemon:stop
 
 按需服务空闲超过 `idleTimeout`（默认 15 分钟，`0` 表示禁用）后进程停止并进入 sleeping，
 下次代理请求到达时自动重新拉起。未指定 `--upstream-port` 的 managed 服务会由子进程自行监听
-端口（例如 Vite 默认 5173）：daemon 仍会注入 `PORT`/`RPX_PORT` 作为提示，但实际以上游端口
-发现为准——Linux 扫描 `/proc/<pid>` 与 `/proc/net/tcp{,6}`，macOS 使用 `ps`/`lsof`，并对候选
-端口做 HTTP 探活。若子进程同时监听多个 HTTP 端口且都不等于注入端口，需要显式指定
-`--upstream-port`。
+端口（例如 Vite 默认 5173）：daemon 只按路由注入 `PORT`（或声明的 `portEnv`）以及
+`RPX_SITE_HOST`/`RPX_SITE_URL`，实际以上游端口发现为准——Linux 扫描 `/proc/<pid>` 与
+`/proc/net/tcp{,6}`，macOS 使用 `ps`/`lsof`，并对每个候选端口做 `GET /` 探活分类。
+
+子进程同时监听多个 HTTP 端口时，daemon 会等候选集合稳定后自动选一个：`web` 服务优先 HTML，
+`api` 服务优先 JSON，同类取最低端口；启动后还会继续观察 60 秒，应用端口晚绑定时自动切换。
+`/__rpx__` 面板的 “Upstream ports” 区可手动把代理切到任一已发现端口，或点 “Auto-detect again”
+回到自动选择。手动选择写入 runtime 字段 `pinnedUpstreamPort`，跨重启保留，但不算定义变更，
+不会重启进程；端口失效或被其它进程占用时会清除 pin 并重新发现。
 
 按需 web 服务首次请求会异步启动：普通请求立即收到 503 starting 占位页（`Retry-After: 2`，2 秒
 自动刷新），浏览器导航（`Accept: text/html`）收到带实时日志与自动跳转的 boot 模式站点面板；

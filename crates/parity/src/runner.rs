@@ -160,7 +160,16 @@ impl Sandbox {
                 .with_context(|| format!("create {}", parent.display()))?;
         }
         std::fs::write(&target, substitute(&spec.content, vars))
-            .with_context(|| format!("write {}", target.display()))
+            .with_context(|| format!("write {}", target.display()))?;
+        if let Some(mtime_ms) = spec.mtime_ms {
+            let modified = std::time::UNIX_EPOCH + Duration::from_millis(mtime_ms);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&target)
+                .and_then(|file| file.set_modified(modified))
+                .with_context(|| format!("set mtime on {}", target.display()))?;
+        }
+        Ok(())
     }
 
     /// Normalizer matching this sandbox.

@@ -80,6 +80,10 @@ pub(crate) struct FileSpec {
     pub(crate) path: String,
     /// File body, with `${var}` substitution applied.
     pub(crate) content: String,
+    /// Fixed modification time in UNIX milliseconds, so static validators match
+    /// across the two sandboxes.
+    #[serde(default)]
+    pub(crate) mtime_ms: Option<u64>,
 }
 
 /// One executed step.

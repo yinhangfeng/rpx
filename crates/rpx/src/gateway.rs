@@ -1322,7 +1322,7 @@ async fn gateway_static(
             options.spa.unwrap_or(false),
             options.max_age.unwrap_or(0),
             options.path_rewrite_style.as_deref() == Some("flat"),
-            options.dotfiles.as_deref() != Some("deny"),
+            options.dotfiles.as_deref() == Some("allow"),
         ),
     };
     let base = static_base_dir(&dir, None);

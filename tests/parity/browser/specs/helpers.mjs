@@ -31,6 +31,40 @@ export function quietServer(sandbox, rel = 'project/serve.py', port = sandbox.li
 }
 
 /**
+ * Write a child that serves HTML on one port and JSON on another, so upstream
+ * discovery has to classify and choose between two HTTP backends.
+ */
+export function multiPortServer(sandbox, { htmlPort, jsonPort }) {
+  sandbox.write('project/multi.py', [
+    'import http.server, sys, threading',
+    'class HTML(http.server.BaseHTTPRequestHandler):',
+    '    def log_message(self, *args): pass',
+    '    def do_GET(self):',
+    '        body = b"<!doctype html><title>app</title>app"',
+    '        self.send_response(200)',
+    '        self.send_header("content-type", "text/html; charset=utf-8")',
+    '        self.send_header("content-length", str(len(body)))',
+    '        self.end_headers()',
+    '        self.wfile.write(body)',
+    'class JSON(http.server.BaseHTTPRequestHandler):',
+    '    def log_message(self, *args): pass',
+    '    def do_GET(self):',
+    '        body = b"{ \\"ok\\": true }"',
+    '        self.send_response(200)',
+    '        self.send_header("content-type", "application/json")',
+    '        self.send_header("content-length", str(len(body)))',
+    '        self.end_headers()',
+    '        self.wfile.write(body)',
+    'html = http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), HTML)',
+    'json = http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[2])), JSON)',
+    'threading.Thread(target=json.serve_forever, daemon=True).start()',
+    'html.serve_forever()',
+    '',
+  ].join('\n'))
+  return ['python3', 'multi.py', String(htmlPort), String(jsonPort)]
+}
+
+/**
  * Write the shared dashboard config, optionally with a custom startup timeout.
  */
 export function writeConfig(sandbox, { startupTimeoutMs } = {}) {

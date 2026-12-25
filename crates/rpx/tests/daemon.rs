@@ -784,7 +784,7 @@ fn daemon_dedicated_static_auth_dashboard_panel_and_https_listener() {
             "cwd": static_root,
             "path": "/",
             "cleanUrls": true,
-            "static": {"dir": static_root},
+            "static": {"dir": static_root, "pathRewriteStyle": "flat"},
             "auth": {"realm": "Panel", "users": [{"username": "u", "password": "p"}]},
             "listen": {"protocol": "http", "address": "127.0.0.1", "port": http_port},
             "generation": 1,

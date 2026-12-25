@@ -28,22 +28,27 @@ content = """
 [[case.files]]
 path = "project/public/index.html"
 content = "<!doctype html><title>home</title>home\n"
+mtime_ms = 1700000000123
 
 [[case.files]]
 path = "project/public/about/index.html"
 content = "<!doctype html><title>about</title>about\n"
+mtime_ms = 1700000000123
 
 [[case.files]]
 path = "project/public/assets/app.js"
 content = "console.log('app')\n"
+mtime_ms = 1700000000123
 
 [[case.files]]
 path = "project/public/blog/index.html"
 content = "<!doctype html><title>blog</title>blog\n"
+mtime_ms = 1700000000123
 
 [[case.files]]
 path = "project/public/_...grid_.js"
 content = "export default 1\n"
+mtime_ms = 1700000000123
 
 [[case.files]]
 path = "state/registry.d/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1.json"
@@ -145,6 +150,7 @@ content = """
 [[case.files]]
 path = "project/public/assets/app.js"
 content = "console.log('cached')\n"
+mtime_ms = 1700000000123
 
 [[case.files]]
 path = "state/registry.d/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2.json"
@@ -183,6 +189,100 @@ cli = [
 [[case.steps]]
 name = "asset"
 http = { method = "GET", url = "http://127.0.0.1:${listen}/assets/app.js" }
+
+[[case.steps]]
+name = "daemon-stop"
+cli = ["daemon:stop"]
+
+[[case]]
+id = "proxy-static-dotfiles-spa-and-head"
+matrix = "PROXY-06"
+title = "default dotfile denial, .well-known exemption, uncached SPA fallback and HEAD"
+description = "The baseline denies hidden segments unless dotfiles=allow, always exempts .well-known, never caches the SPA fallback, and keeps the file length on HEAD."
+ts_evidence = ["packages/rpx/src/static-files.ts"]
+
+[[case.ports]]
+name = "dashboard"
+[[case.ports]]
+name = "listen"
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{
+  "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": true, "host": "127.0.0.1", "port": ${dashboard} }, "tailLines": 20 },
+  "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 8000, "checkCwdOnIdle": false, "reapIdleDefinitions": false, "maxAutoStartServices": 3 }
+}
+"""
+
+[[case.files]]
+path = "project/public/index.html"
+content = "<!doctype html><title>spa</title>spa\n"
+mtime_ms = 1700000000456
+
+[[case.files]]
+path = "project/public/.secret.txt"
+content = "hidden\n"
+mtime_ms = 1700000000456
+
+[[case.files]]
+path = "project/public/.well-known/asset"
+content = "well-known\n"
+mtime_ms = 1700000000456
+
+[[case.files]]
+path = "state/registry.d/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa3.json"
+content = """
+{
+  "uid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa3",
+  "kind": "static",
+  "persistence": "persistent",
+  "id": "spa-site",
+  "from": "${work}/project/public",
+  "static": { "dir": "${work}/project/public", "spa": true, "maxAge": 3600 },
+  "listen": {
+    "protocol": "http",
+    "address": "127.0.0.1",
+    "port": ${listen},
+    "resolvedAddress": "127.0.0.1",
+    "resolvedPort": ${listen}
+  },
+  "generation": 1,
+  "createdAt": "2026-01-01T00:00:00.000Z"
+}
+"""
+
+[[case.steps]]
+name = "daemon-start"
+cli = [
+  "daemon:start",
+  "--http-port",
+  "0",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+]
+
+[[case.steps]]
+name = "root"
+http = { method = "GET", url = "http://127.0.0.1:${listen}/" }
+
+[[case.steps]]
+name = "head-root"
+http = { method = "HEAD", url = "http://127.0.0.1:${listen}/" }
+
+[[case.steps]]
+name = "dotfile"
+http = { method = "GET", url = "http://127.0.0.1:${listen}/.secret.txt" }
+
+[[case.steps]]
+name = "well-known"
+http = { method = "GET", url = "http://127.0.0.1:${listen}/.well-known/asset" }
+
+[[case.steps]]
+name = "spa-fallback"
+http = { method = "GET", url = "http://127.0.0.1:${listen}/deep/route" }
 
 [[case.steps]]
 name = "daemon-stop"

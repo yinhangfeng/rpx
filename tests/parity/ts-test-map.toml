@@ -884,6 +884,13 @@ matrix = ["PKG-01"]
 reason = "Asserts the TypeScript package default export (startProxies); the Rust crate is a binary/library with a different API surface."
 
 [[test]]
+file = "scan.test.ts"
+status = "todo"
+matrix = ["SCAN-01"]
+owner = "phase-2"
+reason = "Per-route request-body malware scanning (`src/scan.ts`) was added to the baseline before the supervisor commit. The Rust proxy keeps the `scan` registry field round-tripping but does not run a scanner yet; implementing multipart/zavd/encoding handling is a separate feature slice, not part of the upstream-port migration."
+
+[[test]]
 file = "service-commands-dependencies.test.ts"
 status = "ported"
 matrix = ["RUNTIME-08"]

@@ -32,6 +32,7 @@ pub mod registry_store;
 pub mod runtime;
 mod systemd_status;
 pub mod tls;
+mod upstream;
 mod upstream_admission;
 
 #[doc(hidden)]

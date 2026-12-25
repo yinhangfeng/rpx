@@ -20,15 +20,16 @@ use serde_json::json;
 
 // Re-exported for modules (e.g. the daemon) that still refer to the proxy
 // module surface; the definitions themselves live in `crate::http_util`.
+#[cfg(test)]
+use crate::http_util::proxy_static_candidates;
 use crate::http_util::{
     RedirectMode, UpstreamConnector, auth_challenge, bounded_idle_body, check_basic_auth,
     clean_url_location, compress_response, connect_timeout, forwarded_host_name,
     has_hidden_static_segment, host_header, host_pattern_matches, insert_forwarded_headers,
-    insert_static_headers, is_forwarded_address_header, is_hop_by_hop, is_websocket_upgrade,
-    is_ws_special_header, is_ws_upgrade_header, max_body_size, parse_upstream_origin,
-    proxy_static_candidates, redirect_parts, relay_tunnel, request_timeout,
-    response_body_idle_timeout, safe_static_relative, sse_log_response, static_base_dir,
-    tls_handshake_timeout, upstream_candidates,
+    is_forwarded_address_header, is_hop_by_hop, is_websocket_upgrade, is_ws_special_header,
+    is_ws_upgrade_header, max_body_size, parse_upstream_origin, redirect_parts, relay_tunnel,
+    request_timeout, response_body_idle_timeout, safe_static_relative, sse_log_response,
+    static_base_dir, tls_handshake_timeout, upstream_candidates,
 };
 pub(crate) use crate::http_util::{
     RespBody, full_body, html_response, json_response, text_response,
@@ -720,8 +721,14 @@ async fn proxy_http(
     // Compress eligible text responses at the proxy boundary (TS
     // `compressResponseForClient`); exemptions live in the helper.
     let response = compress_response(&request_method, &request_headers, response).await?;
-    let response = if request_method == http::Method::HEAD
-        || response.status() == StatusCode::NO_CONTENT
+    let response = if request_method == http::Method::HEAD {
+        // Bun keeps the upstream `content-length` on HEAD responses: the
+        // declared representation length describes the GET body and must be
+        // forwarded even though the response itself carries no bytes.
+        let mut response = response;
+        response.headers_mut().remove(http::header::TRANSFER_ENCODING);
+        response
+    } else if response.status() == StatusCode::NO_CONTENT
         || response.status() == StatusCode::NOT_MODIFIED
     {
         crate::http_util::bodyless_response(response)
@@ -1039,7 +1046,7 @@ async fn serve_static(
             false,
             0u64,
             record.clean_urls.unwrap_or(false),
-            "allow".to_owned(),
+            "deny".to_owned(),
             "directory".to_owned(),
         ),
         Some(StaticConfig::Options(options)) => (
@@ -1047,7 +1054,7 @@ async fn serve_static(
             options.spa.unwrap_or(false),
             options.max_age.unwrap_or(0),
             record.clean_urls.unwrap_or(false),
-            options.dotfiles.clone().unwrap_or_else(|| "allow".to_owned()),
+            options.dotfiles.clone().unwrap_or_else(|| "deny".to_owned()),
             options.path_rewrite_style.clone().unwrap_or_else(|| "directory".to_owned()),
         ),
         None => return Ok(text_response(StatusCode::NOT_FOUND, "Not Found".to_owned())),
@@ -1068,8 +1075,8 @@ async fn serve_static(
     let Some(rel) = safe_static_relative(path) else {
         return Ok(text_response(StatusCode::FORBIDDEN, "Forbidden".to_owned()));
     };
-    // Dotfiles are served by default (TS baseline); only an explicit `deny`
-    // policy rejects them. `.well-known` stays allowed either way.
+    // The baseline denies hidden segments unless `dotfiles: "allow"`;
+    // `.well-known` stays exempt either way.
     if dotfiles == "deny" && has_hidden_static_segment(&rel) {
         return Ok(text_response(StatusCode::FORBIDDEN, "Forbidden".to_owned()));
     }
@@ -1088,40 +1095,170 @@ async fn serve_static(
         return Ok(response);
     }
 
-    let resolved = resolve_static_file(&base, &rel_string, spa, clean_urls, &rewrite_style);
-    let Some(file_path) = resolved else {
-        if spa {
-            let index = base.join("index.html");
-            if let Ok(index_real) = tokio::fs::canonicalize(&index).await
-                && index_real.starts_with(&base_real)
-            {
-                let bytes = tokio::fs::read(&index_real).await?;
-                let mut response = Response::new(full_body(bytes));
-                response.headers_mut().insert(
-                    http::header::CONTENT_TYPE,
-                    HeaderValue::from_static("text/html; charset=utf-8"),
-                );
-                // SPA fallback is never cached (TS `serveStaticFile`).
-                response
-                    .headers_mut()
-                    .insert(http::header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-                return Ok(response);
-            }
+    let (file_real, metadata, cache_control) = match lookup_static_asset(
+        &base,
+        &base_real,
+        &rel_string,
+        raw_path,
+        spa,
+        max_age,
+        &rewrite_style,
+    )
+    .await
+    {
+        StaticLookup::Found { file, metadata, cache_control } => (file, metadata, cache_control),
+        StaticLookup::Forbidden => {
+            return Ok(text_response(StatusCode::FORBIDDEN, "Forbidden".to_owned()));
         }
-        return Ok(text_response(StatusCode::NOT_FOUND, "Not Found".to_owned()));
+        StaticLookup::NotFound => {
+            return Ok(text_response(StatusCode::NOT_FOUND, "Not Found".to_owned()));
+        }
     };
-    let Ok(file_real) = tokio::fs::canonicalize(&file_path).await else {
-        return Ok(text_response(StatusCode::NOT_FOUND, "Not Found".to_owned()));
-    };
-    if !file_real.starts_with(&base_real) {
-        return Ok(text_response(StatusCode::FORBIDDEN, "Forbidden".to_owned()));
-    }
+
     let bytes = tokio::fs::read(&file_real).await?;
     let mut response = Response::new(full_body(bytes));
-    insert_static_headers(response.headers_mut(), &file_real, max_age);
+    insert_static_file_headers(
+        response.headers_mut(),
+        &file_real,
+        metadata.len(),
+        metadata.modified().ok(),
+        &cache_control,
+    );
     Ok(response)
 }
 
+enum StaticLookup {
+    Found { file: PathBuf, metadata: Box<std::fs::Metadata>, cache_control: String },
+    Forbidden,
+    NotFound,
+}
+
+/// Resolve the baseline's candidate order: primary rewrite, exact
+/// extensionless path, `<path>/index.html`, then the uncached SPA fallback.
+async fn lookup_static_asset(
+    base: &Path,
+    base_real: &Path,
+    rel: &str,
+    raw_path: &str,
+    spa: bool,
+    max_age: u64,
+    rewrite_style: &str,
+) -> StaticLookup {
+    let mut candidates = Vec::new();
+    let ext = Path::new(rel)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let primary = if rel.is_empty() || raw_path.ends_with('/') {
+        Some(PathBuf::from(rel).join("index.html"))
+    } else if !ext.is_empty() {
+        Some(PathBuf::from(rel))
+    } else if rewrite_style == "flat" {
+        Some(PathBuf::from(format!("{rel}.html")))
+    } else {
+        Some(PathBuf::from(rel).join("index.html"))
+    };
+    if let Some(primary) = primary {
+        candidates.push(base.join(primary));
+    }
+    if !rel.is_empty() && !raw_path.ends_with('/') {
+        let direct = base.join(rel);
+        if !candidates.contains(&direct) {
+            candidates.push(direct.clone());
+        }
+        let dir_index = direct.join("index.html");
+        if !candidates.contains(&dir_index) {
+            candidates.push(dir_index);
+        }
+    }
+
+    for candidate in candidates {
+        let Ok(file) = tokio::fs::canonicalize(&candidate).await else {
+            continue;
+        };
+        if !file.starts_with(base_real) {
+            return StaticLookup::Forbidden;
+        }
+        let Ok(metadata) = tokio::fs::metadata(&file).await else {
+            continue;
+        };
+        if metadata.is_file() {
+            let cache_control = if max_age > 0 {
+                format!("public, max-age={max_age}")
+            } else {
+                "no-cache".to_owned()
+            };
+            return StaticLookup::Found { file, metadata: Box::new(metadata), cache_control };
+        }
+    }
+
+    if spa {
+        let index = base.join("index.html");
+        let Ok(file) = tokio::fs::canonicalize(&index).await else {
+            return StaticLookup::NotFound;
+        };
+        if !file.starts_with(base_real) {
+            return StaticLookup::Forbidden;
+        }
+        let Ok(metadata) = tokio::fs::metadata(&file).await else {
+            return StaticLookup::NotFound;
+        };
+        if metadata.is_file() {
+            // SPA fallback is never cached (TS `serveStaticFile`).
+            return StaticLookup::Found {
+                file,
+                metadata: Box::new(metadata),
+                cache_control: "no-cache".to_owned(),
+            };
+        }
+    }
+    StaticLookup::NotFound
+}
+
+/// Headers emitted by the baseline's `buildStaticFileResponse`: the MIME type
+/// follows the requested candidate (falling back to the real path), and every
+/// file carries strong length plus a weak size/mtime validator and byte-range
+/// advertisement.
+fn insert_static_file_headers(
+    headers: &mut HeaderMap,
+    file: &Path,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    cache_control: &str,
+) {
+    let content_type = crate::http_util::content_type_for(file);
+    if let Ok(value) = HeaderValue::from_str(content_type) {
+        headers.insert(http::header::CONTENT_TYPE, value);
+    }
+    // Bun's file-backed responses add an inline disposition for opaque
+    // (`application/octet-stream`) payloads.
+    if content_type == "application/octet-stream"
+        && let Some(name) = file.file_name().and_then(|name| name.to_str())
+        && let Ok(value) = HeaderValue::from_str(&format!("inline; filename=\"{name}\""))
+    {
+        headers.insert(http::header::CONTENT_DISPOSITION, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(cache_control) {
+        headers.insert(http::header::CACHE_CONTROL, value);
+    }
+    headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from(size));
+    headers.insert(http::header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Some(modified) = modified {
+        let millis = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX));
+        let etag = format!("W/\"{size:x}-{millis:x}\"");
+        if let Ok(value) = HeaderValue::from_str(&etag) {
+            headers.insert(http::header::ETAG, value);
+        }
+        if let Ok(value) = HeaderValue::from_str(&httpdate::fmt_http_date(modified)) {
+            headers.insert(http::header::LAST_MODIFIED, value);
+        }
+    }
+}
+
+#[cfg(test)]
 fn resolve_static_file(
     base: &Path,
     rel: &str,
@@ -1231,7 +1368,7 @@ async fn site_action_response(
     record: &PersistentServiceRecord,
     verb: &str,
 ) -> Response<RespBody> {
-    if !matches!(verb, "start" | "stop" | "restart") {
+    if !matches!(verb, "start" | "stop" | "restart" | "pin-upstream") {
         return json_panel(StatusCode::NOT_FOUND, &json!({"error": "unknown action"}));
     }
     if request.method() != http::Method::POST {
@@ -1239,6 +1376,28 @@ async fn site_action_response(
     }
     if request.headers().get("x-rpx-action").and_then(|value| value.to_str().ok()) != Some("1") {
         return json_panel(StatusCode::FORBIDDEN, &json!({"error": "missing x-rpx-action header"}));
+    }
+    if verb == "pin-upstream" {
+        let Some(pin) = crate::dashboard::parse_pin_port_query(request.uri().query()) else {
+            return json_panel(StatusCode::BAD_REQUEST, &json!({"error": "invalid port"}));
+        };
+        if record.kind != rpx_core::registry::RecordKind::Managed {
+            return json_panel(
+                StatusCode::BAD_REQUEST,
+                &json!({"error": "static service has no managed process"}),
+            );
+        }
+        let port = match pin {
+            crate::dashboard::PinPortQuery::Port(port) => Some(port),
+            crate::dashboard::PinPortQuery::Auto => None,
+        };
+        return match runtime.pin_upstream(&record.uid, port).await {
+            Ok(()) => json_panel(StatusCode::OK, &json!({"ok": true})),
+            Err(crate::runtime::PinUpstreamError::Unknown) => {
+                json_panel(StatusCode::NOT_FOUND, &json!({"error": "unknown service uid"}))
+            }
+            Err(error) => json_panel(StatusCode::BAD_REQUEST, &json!({"error": error.to_string()})),
+        };
     }
     if record.kind != rpx_core::registry::RecordKind::Managed {
         return json_panel(

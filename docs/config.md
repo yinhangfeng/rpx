@@ -91,7 +91,7 @@ sites:
 | `from` | 静态路由上游地址（如 `localhost:3000`；也支持数组或 `{url}` 对象做多上游轮询） |
 | `path` | 请求路径前缀 |
 | `pathRewrites` | `[{ from, to, stripPrefix? }]` 路径重写 |
-| `static` | 静态目录：字符串或 `{ dir, spa, maxAge, cleanUrls, dotfiles, pathRewriteStyle }`；`dotfiles` 默认 `allow`，仅显式 `deny` 拒绝 |
+| `static` | 静态目录：字符串或 `{ dir, spa, maxAge, cleanUrls, dotfiles, pathRewriteStyle }`；`dotfiles` 默认 `deny`，仅显式 `allow` 放行（`.well-known` 例外） |
 | `cleanUrls` / `changeOrigin` | 静态路由与转发选项；`cleanUrls` 将 `/x.html` 301 到 `/x`，`changeOrigin` 将转发 Host/Origin 改写为上游地址 |
 | `redirect` | 重定向：字符串目标或 `{ to, status, preservePath }` |
 | `auth` | Basic Auth：`username`/`password`、`users[]`、`htpasswdFile`、`realm` |

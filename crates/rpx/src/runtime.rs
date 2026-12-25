@@ -25,11 +25,26 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
 use crate::config_loader::{ConfigSource, FsConfigSource};
+use crate::port_discovery::{
+    DiscoveredPort, UpstreamKind, discover_child_http_ports_detailed, discover_child_listen_ports,
+};
 use crate::registry_store::{FsRegistryStore, RegistryStore, now_iso};
 use crate::tls::LocalCa;
+use crate::upstream::{
+    UpstreamCandidate, candidates_for, is_decisive, is_decisive_kind, select_upstream_port,
+};
 
 /// Default start of auto-allocated upstream ports.
 pub(crate) const DEFAULT_PORT_SCAN_START: u16 = 3000;
+
+/// How long a booting site keeps looking for a better upstream.
+const UPSTREAM_UPGRADE_WINDOW: Duration = Duration::from_secs(60);
+/// Poll interval of the post-ready upstream watcher.
+const UPSTREAM_WATCH_INTERVAL: Duration = Duration::from_secs(3);
+/// How long a start waits for a pinned port to become owned by its child.
+const PIN_OWNERSHIP_TIMEOUT: Duration = Duration::from_secs(60);
+/// Candidate set settle window before readiness is allowed to proceed.
+const UPSTREAM_SETTLE_WINDOW: Duration = Duration::from_millis(1_500);
 
 /// Process launch description consumed by the supervisor seam.
 pub(crate) struct ServiceLaunch {
@@ -154,6 +169,13 @@ pub(crate) struct Runtime {
     /// On-demand service mode.
     pub on_demand: bool,
     services: Mutex<HashMap<String, RunningService>>,
+    /// Dashboard-only upstream candidates and the remembered auto choice.
+    ///
+    /// Kept out of `RunningService`/`ServiceStatus` on purpose: the file-control
+    /// status schema is strict and predates this feature.
+    upstreams: Mutex<HashMap<String, UpstreamState>>,
+    /// Serializes runtime-record writes (`from`/`pid`/pin) inside the daemon.
+    record_write_lock: StdMutex<()>,
     connections: Mutex<HashMap<String, Arc<AtomicU64>>>,
     /// Open WebSocket tunnels per service (TS `activeWebSockets`).
     websockets: Mutex<HashMap<String, Arc<AtomicU64>>>,
@@ -181,6 +203,8 @@ pub(crate) struct Runtime {
     /// Last failed on-demand boot per uid, cleared by a successful start.
     boot_failures: Mutex<HashMap<String, String>>,
     port_cursor: AtomicUsize,
+    /// Monotonic boot identifier for upstream watchers.
+    run_seq: AtomicU64,
     round_robin: AtomicUsize,
     /// Load-balancer pools keyed by service + `from` + config.
     upstream_pools: StdMutex<HashMap<String, Arc<crate::load_balance::UpstreamPool>>>,
@@ -237,7 +261,51 @@ struct RunningService {
     started_at: Instant,
     active: Arc<AtomicU64>,
     log_tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// Identifies this boot; watchers from an older boot must not publish.
+    run_id: u64,
+    /// Post-ready upstream observer, aborted on stop.
+    watch_task: Option<tokio::task::JoinHandle<()>>,
 }
+
+/// Runtime upstream view for one running service.
+#[derive(Debug, Clone, Default)]
+struct UpstreamState {
+    candidates: Vec<UpstreamCandidate>,
+    selected: Option<u16>,
+    /// Current dashboard pin, mirrored in memory so the watcher and action
+    /// handler do not depend on a cached registry read.
+    pinned: Option<u16>,
+    /// Last automatic choice; prevents a degraded re-scan from drifting to the
+    /// lowest auxiliary port.
+    auto_selected: Option<u16>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PinOwnership {
+    Owned,
+    Foreign,
+    Pending,
+}
+
+/// Why a dashboard upstream pin was rejected.
+#[derive(Debug)]
+pub(crate) enum PinUpstreamError {
+    /// No service with this uid is registered.
+    Unknown,
+    /// The definition or the live process cannot satisfy the pin.
+    Rejected(String),
+}
+
+impl std::fmt::Display for PinUpstreamError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unknown => formatter.write_str("unknown service uid"),
+            Self::Rejected(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for PinUpstreamError {}
 
 /// Public lifecycle state reported for a service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -347,6 +415,10 @@ pub(crate) struct ServiceStatus {
     pub port: Option<u16>,
     /// Ports exported to the child, keyed by env var (baseline `site.ports`).
     pub ports: Vec<(String, u16)>,
+    /// Dashboard-only upstream candidates (strict control schema must not see
+    /// them, hence `skip`).
+    #[serde(skip)]
+    pub upstreams: Vec<UpstreamCandidate>,
     /// Active proxied HTTP connections.
     pub active_connections: u64,
     /// Open proxied WebSocket tunnels.
@@ -549,6 +621,8 @@ impl Runtime {
             verbose,
             on_demand,
             services: Mutex::new(HashMap::new()),
+            upstreams: Mutex::new(HashMap::new()),
+            record_write_lock: StdMutex::new(()),
             connections: Mutex::new(HashMap::new()),
             websockets: Mutex::new(HashMap::new()),
             sleeping_stamps: StdMutex::new(HashMap::new()),
@@ -559,6 +633,7 @@ impl Runtime {
             boot_failures: Mutex::new(HashMap::new()),
             dependency_edits: Mutex::new(()),
             port_cursor: AtomicUsize::new(0),
+            run_seq: AtomicU64::new(1),
             round_robin: AtomicUsize::new(0),
             upstream_pools: StdMutex::new(HashMap::new()),
             dns_server: StdMutex::new(None),
@@ -1115,6 +1190,7 @@ impl Runtime {
     }
 
     /// List runtime status for every registered service.
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn statuses(&self) -> Vec<ServiceStatus> {
         let records = self.records_or_default();
         let starting = self.starting.lock().await.clone();
@@ -1124,7 +1200,7 @@ impl Runtime {
         let sockets = self.websockets.lock().await;
         let activity = self.last_activity.lock().await;
         let last_access = self.last_access_ms.lock().await.clone();
-        records
+        let mut statuses: Vec<ServiceStatus> = records
             .iter()
             .map(|record| {
                 let active = connections
@@ -1145,6 +1221,7 @@ impl Runtime {
                         pid: running.child.id(),
                         port: Some(running.port),
                         ports: running.ports.clone(),
+                        upstreams: Vec::new(),
                         active_connections: active,
                         active_websockets: websockets,
                         uptime_seconds: running.started_at.elapsed().as_secs(),
@@ -1159,6 +1236,7 @@ impl Runtime {
                         pid: None,
                         port: None,
                         ports: Vec::new(),
+                        upstreams: Vec::new(),
                         active_connections: active,
                         active_websockets: websockets,
                         uptime_seconds: 0,
@@ -1173,6 +1251,7 @@ impl Runtime {
                         pid: None,
                         port: None,
                         ports: Vec::new(),
+                        upstreams: Vec::new(),
                         active_connections: active,
                         active_websockets: websockets,
                         uptime_seconds: 0,
@@ -1196,6 +1275,7 @@ impl Runtime {
                         pid: None,
                         port: None,
                         ports: Vec::new(),
+                        upstreams: Vec::new(),
                         active_connections: active,
                         active_websockets: websockets,
                         uptime_seconds: 0,
@@ -1205,7 +1285,16 @@ impl Runtime {
                     }
                 }
             })
-            .collect()
+            .collect();
+        {
+            let upstreams = self.upstreams.lock().await;
+            for status in &mut statuses {
+                if let Some(state) = upstreams.get(&status.uid) {
+                    status.upstreams.clone_from(&state.candidates);
+                }
+            }
+        }
+        statuses
     }
 
     /// Stop a service process and mark its record sleeping.
@@ -1215,12 +1304,23 @@ impl Runtime {
             return Ok(false);
         };
         self.supervisor.terminate(&mut running.child).await;
+        if let Some(task) = running.watch_task.take() {
+            task.abort();
+        }
         for task in running.log_tasks {
             task.abort();
         }
-        self.forget_service_state(uid).await;
+        // A deliberate stop keeps the dashboard candidate list, like the
+        // baseline's sleeping `SiteState`; only the process-scoped counters go.
+        self.connections.lock().await.remove(uid);
+        self.websockets.lock().await.remove(uid);
+        self.last_activity.lock().await.remove(uid);
         self.clear_boot_failure(uid).await;
-        self.update_record_runtime(uid, None, Some(now_iso()));
+        self.mutate_runtime_record(uid, |record| {
+            record.pid = None;
+            record.from = None;
+            record.sleeping_since_at = Some(now_iso());
+        });
         self.log(format!("stopped service {uid}"));
         Ok(true)
     }
@@ -1230,6 +1330,7 @@ impl Runtime {
         self.connections.lock().await.remove(uid);
         self.websockets.lock().await.remove(uid);
         self.last_activity.lock().await.remove(uid);
+        self.upstreams.lock().await.remove(uid);
     }
 
     /// Stop every running service.
@@ -1257,20 +1358,42 @@ impl Runtime {
         managed: bool,
         path_rewrites: Option<Vec<PathRewriteConfig>>,
     ) {
-        let records = self.records_or_default();
-        let Some(mut record) = records.iter().find(|record| record.uid == uid).cloned() else {
-            return;
+        self.mutate_runtime_record(uid, |record| {
+            record.pid = pid;
+            record.sleeping_since_at = None;
+            if managed {
+                record.from = Some(serde_json::json!(format!("127.0.0.1:{port}")));
+            }
+            if path_rewrites.is_some() {
+                record.path_rewrites = path_rewrites;
+            }
+        });
+    }
+
+    /// Apply a partial runtime update to the freshest registry record.
+    ///
+    /// The baseline's `updateRuntime` merges fields rather than replacing a
+    /// stale snapshot, and a partial update that omits `pinnedUpstreamPort`
+    /// keeps it. Re-reading under one lock gives the same behavior without
+    /// adding a generation CAS to the storage trait.
+    fn mutate_runtime_record(
+        &self,
+        uid: &str,
+        mutate: impl FnOnce(&mut PersistentServiceRecord),
+    ) -> bool {
+        let _guard = self.record_write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let Ok(records) = self.registry.read_records() else {
+            return false;
         };
-        record.pid = pid;
-        record.sleeping_since_at = None;
-        if managed {
-            record.from = Some(serde_json::json!(format!("127.0.0.1:{port}")));
-        }
-        if path_rewrites.is_some() {
-            record.path_rewrites = path_rewrites;
-        }
+        let Some(mut record) = records.into_iter().find(|record| record.uid == uid) else {
+            return false;
+        };
+        mutate(&mut record);
         if self.registry.write_record(&record).is_ok() {
             self.invalidate_records_cache();
+            true
+        } else {
+            false
         }
     }
 
@@ -1296,15 +1419,10 @@ impl Runtime {
         pid: Option<u32>,
         sleeping_since_at: Option<String>,
     ) {
-        let records = self.records_or_default();
-        let Some(mut record) = records.iter().find(|record| record.uid == uid).cloned() else {
-            return;
-        };
-        record.pid = pid;
-        record.sleeping_since_at = sleeping_since_at;
-        if self.registry.write_record(&record).is_ok() {
-            self.invalidate_records_cache();
-        }
+        self.mutate_runtime_record(uid, |record| {
+            record.pid = pid;
+            record.sleeping_since_at = sleeping_since_at;
+        });
     }
 
     /// Ensure the record's process is running and return its upstream port.
@@ -1545,6 +1663,18 @@ impl Runtime {
         let mut ready_port: Option<u16> = None;
         let mut discovery_failure: Option<String> = None;
         let mut last_discovery_error: Option<String> = None;
+        // `pinnedUpstreamPort` only applies to a single discovered backend;
+        // fixed ports and self-registering sites have nothing to pin.
+        let mut pinned = latest
+            .pinned_upstream_port
+            .filter(|_| latest.persistence == Persistence::Persistent)
+            .filter(|_| latest.is_pinable_definition());
+        let service_type = latest.service_type.clone();
+        let mut discovered: Vec<DiscoveredPort> = Vec::new();
+        let mut settle_deadline = Instant::now() + UPSTREAM_SETTLE_WINDOW;
+        let pin_deadline = (Instant::now() + PIN_OWNERSHIP_TIMEOUT).min(deadline);
+        let mut previous_key: Option<String> = None;
+        let mut pin_owned = false;
         loop {
             if let Ok(Some(status)) = child.try_wait() {
                 self.spawning_pids.lock().await.remove(&latest.uid);
@@ -1569,18 +1699,63 @@ impl Runtime {
                     discovery_failure = Some("spawned process has no pid".to_owned());
                     break;
                 };
-                match crate::port_discovery::discover_child_http_ports(child_pid).await {
-                    Ok(ports) => match select_discovered_port(&ports) {
-                        Ok(Some(port)) => {
-                            ready_port = Some(port);
+                if let Some(pin) = pinned {
+                    let ownership = self.pin_ownership(child_pid, pin).await;
+                    match ownership {
+                        PinOwnership::Owned => pin_owned = true,
+                        PinOwnership::Foreign => {
+                            self.clear_pinned_upstream(&latest.uid, Some(pin)).await;
+                            pinned = None;
+                            pin_owned = false;
+                            previous_key = None;
+                            settle_deadline = Instant::now() + UPSTREAM_SETTLE_WINDOW;
+                            continue;
+                        }
+                        PinOwnership::Pending if Instant::now() >= pin_deadline => {
+                            self.clear_pinned_upstream(&latest.uid, Some(pin)).await;
+                            pinned = None;
+                            pin_owned = false;
+                            previous_key = None;
+                            settle_deadline = Instant::now() + UPSTREAM_SETTLE_WINDOW;
+                            continue;
+                        }
+                        PinOwnership::Pending => {
+                            // Never publish another port while the pinned one is
+                            // unverified; it may still be binding.
+                            previous_key = None;
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        }
+                    }
+                }
+                match discover_child_http_ports_detailed(child_pid).await {
+                    Ok(found) => {
+                        let key = found
+                            .iter()
+                            .map(|item| {
+                                format!(
+                                    "{}:{}:{}",
+                                    item.port,
+                                    item.kind.as_str(),
+                                    if item.probed { "c" } else { "u" }
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let confirmed: Vec<DiscoveredPort> =
+                            found.iter().filter(|item| item.probed).cloned().collect();
+                        let stable =
+                            !confirmed.is_empty() && previous_key.as_deref() == Some(key.as_str());
+                        previous_key = Some(key);
+                        let decisive = is_decisive(&confirmed, service_type.as_ref());
+                        if stable && (pin_owned || decisive || Instant::now() >= settle_deadline) {
+                            discovered = confirmed;
+                            ready_port = pinned.or_else(|| {
+                                select_upstream_port(&discovered, service_type.as_ref(), None)
+                            });
                             break;
                         }
-                        Ok(None) => {}
-                        Err(error) => {
-                            discovery_failure = Some(error.to_string());
-                            break;
-                        }
-                    },
+                    }
                     Err(error) => {
                         last_discovery_error = Some(error.to_string());
                     }
@@ -1603,7 +1778,16 @@ impl Runtime {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let Some(port) = ready_port else {
+        // A pinned raw/TCP upstream never enters `confirmed`, so the settle
+        // condition above can only be reached after the startup timeout. The
+        // baseline still publishes it once ownership was proven.
+        if ready_port.is_none()
+            && pin_owned
+            && let Some(pin) = pinned
+        {
+            ready_port = Some(pin);
+        }
+        let Some(mut port) = ready_port else {
             self.supervisor.terminate(&mut child).await;
             self.spawning_pids.lock().await.remove(&latest.uid);
             for task in log_tasks.drain(..) {
@@ -1638,6 +1822,52 @@ impl Runtime {
             ));
         }
         let path_rewrites = build_path_rewrites(&routes, &ports);
+        // A pin can be applied while the child is still starting. It is written
+        // to the registry (after an ownership check) but this loop captured the
+        // old value, so fold in the freshest pin before publishing.
+        let current_pin = self.registry_pin(&latest.uid);
+        if current_pin != pinned {
+            match current_pin {
+                Some(pin) => {
+                    if let Some(child_pid) = pid
+                        && self.pin_ownership(child_pid, pin).await == PinOwnership::Owned
+                    {
+                        pinned = Some(pin);
+                        port = pin;
+                    } else {
+                        self.clear_pinned_upstream(&latest.uid, Some(pin)).await;
+                        pinned = None;
+                    }
+                }
+                None => {
+                    pinned = None;
+                }
+            }
+        }
+        // Dashboard-only view. A fixed-route managed service still shows the
+        // port it uses, but it is not editable (registration reports the fixed
+        // `upstreamPort`). Discovered services keep every classified candidate.
+        let upstream_state = if latest.kind == RecordKind::Managed {
+            match candidates_for(&discovered, service_type.as_ref(), pinned, None) {
+                Some((selected, candidates, auto_selected)) if selected == port => {
+                    UpstreamState { candidates, selected: Some(selected), auto_selected, pinned }
+                }
+                _ => UpstreamState {
+                    candidates: vec![UpstreamCandidate {
+                        port,
+                        kind: UpstreamKind::Other,
+                        selected: true,
+                        pinned: false,
+                    }],
+                    selected: Some(port),
+                    auto_selected: None,
+                    pinned,
+                },
+            }
+        } else {
+            UpstreamState::default()
+        };
+        let run_id = self.run_seq.fetch_add(1, Ordering::Relaxed);
         self.spawning_pids.lock().await.remove(&latest.uid);
         {
             let mut services = self.services.lock().await;
@@ -1650,8 +1880,13 @@ impl Runtime {
                     started_at: Instant::now(),
                     active: Arc::clone(&active),
                     log_tasks,
+                    run_id,
+                    watch_task: None,
                 },
             );
+        }
+        if latest.kind == RecordKind::Managed {
+            self.upstreams.lock().await.insert(latest.uid.clone(), upstream_state);
         }
         {
             let mut connections = self.connections.lock().await;
@@ -1678,8 +1913,463 @@ impl Runtime {
             latest.kind == RecordKind::Managed,
             path_rewrites,
         );
+        if discovers_upstream {
+            let watch_task =
+                self.spawn_upstream_watcher(latest.uid.clone(), run_id, service_type.clone());
+            let mut services = self.services.lock().await;
+            if let Some(running) = services.get_mut(&latest.uid)
+                && running.run_id == run_id
+            {
+                running.watch_task = Some(watch_task);
+            } else {
+                watch_task.abort();
+            }
+        }
         self.log(format!("started service {} pid={pid:?} port={port}", latest.uid));
         Ok(port)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn spawn_upstream_watcher(
+        self: &Arc<Self>,
+        uid: String,
+        run_id: u64,
+        service_type: Option<rpx_core::registry::ServiceType>,
+    ) -> tokio::task::JoinHandle<()> {
+        let runtime = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(UPSTREAM_WATCH_INTERVAL).await;
+            if !runtime.upstream_run_is_current(&uid, run_id).await {
+                return;
+            }
+            let watched_pin =
+                runtime.upstreams.lock().await.get(&uid).and_then(|state| state.pinned);
+            if let Some(pin) = watched_pin {
+                let Some(pid) = runtime.live_pid(&uid).await else {
+                    return;
+                };
+                let ownership = runtime.pin_ownership(pid, pin).await;
+                if !runtime.upstream_run_is_current(&uid, run_id).await {
+                    return;
+                }
+                if !runtime.upstream_is_pinned(&uid, Some(pin)).await {
+                    return;
+                }
+                match ownership {
+                    PinOwnership::Owned => {
+                        let discovered =
+                            discover_child_http_ports_detailed(pid).await.unwrap_or_default();
+                        if !runtime.upstream_run_is_current(&uid, run_id).await
+                            || !runtime.upstream_is_pinned(&uid, Some(pin)).await
+                        {
+                            return;
+                        }
+                        let confirmed: Vec<DiscoveredPort> =
+                            discovered.into_iter().filter(|item| item.probed).collect();
+                        if !confirmed.is_empty() {
+                            runtime.refresh_upstream_candidates(&uid, &confirmed, Some(pin)).await;
+                        }
+                    }
+                    PinOwnership::Foreign => {
+                        if !runtime.clear_pinned_upstream(&uid, Some(pin)).await {
+                            return;
+                        }
+                        if !runtime.upstream_run_is_current(&uid, run_id).await {
+                            return;
+                        }
+                        let discovered =
+                            discover_child_http_ports_detailed(pid).await.unwrap_or_default();
+                        if !runtime.upstream_run_is_current(&uid, run_id).await
+                            || !runtime.upstream_is_pinned(&uid, None).await
+                        {
+                            return;
+                        }
+                        let confirmed: Vec<DiscoveredPort> =
+                            discovered.into_iter().filter(|item| item.probed).collect();
+                        if confirmed.is_empty() {
+                            runtime.fail_live_service(
+                                &uid,
+                                &format!(
+                                    "pinned upstream {pin} is no longer owned and no HTTP listener was found"
+                                ),
+                            ).await;
+                            return;
+                        }
+                        runtime.apply_upstreams(&uid, &confirmed, service_type.as_ref()).await;
+                    }
+                    PinOwnership::Pending => {}
+                }
+                return;
+            }
+            // Real clock: the baseline bounds this loop with `Date.now()`, not
+            // the injected supervisor clock.
+            let deadline = Instant::now() + UPSTREAM_UPGRADE_WINDOW;
+            while Instant::now() < deadline {
+                tokio::time::sleep(UPSTREAM_WATCH_INTERVAL).await;
+                if !runtime.upstream_run_is_current(&uid, run_id).await {
+                    return;
+                }
+                if runtime
+                    .upstreams
+                    .lock()
+                    .await
+                    .get(&uid)
+                    .is_some_and(|state| state.pinned.is_some())
+                {
+                    return;
+                }
+                let Some(pid) = runtime.live_pid(&uid).await else {
+                    return;
+                };
+                let discovered = discover_child_http_ports_detailed(pid).await.unwrap_or_default();
+                if !runtime.upstream_run_is_current(&uid, run_id).await {
+                    return;
+                }
+                if runtime
+                    .upstreams
+                    .lock()
+                    .await
+                    .get(&uid)
+                    .is_some_and(|state| state.pinned.is_some())
+                {
+                    return;
+                }
+                let confirmed: Vec<DiscoveredPort> =
+                    discovered.into_iter().filter(|item| item.probed).collect();
+                if confirmed.is_empty() {
+                    continue;
+                }
+                let selected =
+                    runtime.upstreams.lock().await.get(&uid).and_then(|state| state.selected);
+                let selected_kind = selected.and_then(|port| {
+                    confirmed.iter().find(|item| item.port == port).map(|item| item.kind)
+                });
+                if selected_kind.is_some_and(|kind| is_decisive_kind(kind, service_type.as_ref())) {
+                    runtime.refresh_upstream_candidates(&uid, &confirmed, None).await;
+                    return;
+                }
+                if is_decisive(&confirmed, service_type.as_ref()) {
+                    let previous =
+                        runtime.upstreams.lock().await.get(&uid).and_then(|state| state.selected);
+                    runtime.apply_upstreams(&uid, &confirmed, service_type.as_ref()).await;
+                    let applied =
+                        runtime.upstreams.lock().await.get(&uid).and_then(|state| state.selected);
+                    if applied.is_some() && applied != previous {
+                        runtime.log(format!(
+                            "upstream {applied:?} replaces {previous:?} for {uid} (app appeared after boot)"
+                        ));
+                    }
+                    return;
+                }
+                runtime.refresh_upstream_candidates(&uid, &confirmed, None).await;
+            }
+        })
+    }
+
+    /// Fail a ready service after its process lost the pinned upstream: kill
+    /// the child, keep the candidate list for the panel, and leave a `failed`
+    /// status with the error so the next request shows the failure splash.
+    async fn fail_live_service(&self, uid: &str, error: &str) {
+        let running = self.services.lock().await.remove(uid);
+        if let Some(mut running) = running {
+            self.supervisor.terminate(&mut running.child).await;
+            running.watch_task.take();
+            for task in running.log_tasks {
+                task.abort();
+            }
+        }
+        self.boot_failures.lock().await.insert(uid.to_owned(), error.to_owned());
+        self.update_record_runtime(uid, None, Some(now_iso()));
+        self.log(format!("site {uid} failed — {error}"));
+    }
+
+    async fn upstream_is_pinned(&self, uid: &str, pin: Option<u16>) -> bool {
+        self.upstreams.lock().await.get(uid).is_some_and(|state| state.pinned == pin)
+    }
+
+    async fn upstream_run_is_current(&self, uid: &str, run_id: u64) -> bool {
+        let mut services = self.services.lock().await;
+        match services.get_mut(uid) {
+            Some(running) if running.run_id == run_id => {
+                matches!(running.child.try_wait(), Ok(None))
+            }
+            _ => false,
+        }
+    }
+
+    /// Positive ownership proof for a dashboard pin.
+    async fn pin_ownership(&self, pid: u32, pin: u16) -> PinOwnership {
+        let Ok(owned) = discover_child_listen_ports(pid).await else {
+            return PinOwnership::Pending;
+        };
+        if owned.contains(&pin) {
+            return PinOwnership::Owned;
+        }
+        if !dial_ready(pin).await {
+            return PinOwnership::Pending;
+        }
+        // The child may have bound the port between the scan and the
+        // connectivity probe; confirm with a fresh scan before calling it
+        // foreign.
+        match discover_child_listen_ports(pid).await {
+            Ok(again) if again.contains(&pin) => PinOwnership::Owned,
+            Ok(_) => PinOwnership::Foreign,
+            Err(_) => PinOwnership::Pending,
+        }
+    }
+
+    fn registry_pin(&self, uid: &str) -> Option<u16> {
+        self.registry
+            .read_records()
+            .ok()?
+            .into_iter()
+            .find(|record| record.uid == uid)
+            .filter(|record| record.persistence == Persistence::Persistent)
+            .filter(PersistentServiceRecord::is_pinable_definition)
+            .and_then(|record| record.pinned_upstream_port)
+    }
+
+    /// Persist a pin clear and drop it from the runtime view. During startup
+    /// there is no `UpstreamState` yet, so the registry is the only copy.
+    async fn clear_pinned_upstream(&self, uid: &str, expected_pin: Option<u16>) -> bool {
+        let mut cleared = false;
+        {
+            let mut upstreams = self.upstreams.lock().await;
+            if let Some(state) = upstreams.get_mut(uid)
+                && let Some(pin) = state.pinned
+                && expected_pin.is_none_or(|expected| expected == pin)
+            {
+                state.pinned = None;
+                for candidate in &mut state.candidates {
+                    candidate.pinned = false;
+                }
+                cleared = true;
+            }
+        }
+        let mut record_cleared = false;
+        let written = self.mutate_runtime_record(uid, |record| {
+            if record.pinned_upstream_port.is_some()
+                && expected_pin.is_none_or(|expected| record.pinned_upstream_port == Some(expected))
+            {
+                record.pinned_upstream_port = None;
+                record_cleared = true;
+            }
+        });
+        written && (cleared || record_cleared)
+    }
+
+    /// Keep the candidate list current without moving the selected port.
+    async fn refresh_upstream_candidates(
+        &self,
+        uid: &str,
+        discovered: &[DiscoveredPort],
+        pinned: Option<u16>,
+    ) {
+        let mut upstreams = self.upstreams.lock().await;
+        let Some(state) = upstreams.get_mut(uid) else {
+            return;
+        };
+        let Some(selected) = state.selected else {
+            return;
+        };
+        if !discovered.iter().any(|item| item.port == selected) {
+            return;
+        }
+        state.candidates = discovered
+            .iter()
+            .map(|item| UpstreamCandidate {
+                port: item.port,
+                kind: item.kind,
+                selected: item.port == selected,
+                pinned: pinned == Some(item.port),
+            })
+            .collect();
+    }
+
+    /// Switch the default route to the newly selected candidate.
+    async fn apply_upstreams(
+        &self,
+        uid: &str,
+        discovered: &[DiscoveredPort],
+        service_type: Option<&rpx_core::registry::ServiceType>,
+    ) {
+        let applied = {
+            let mut upstreams = self.upstreams.lock().await;
+            let Some(state) = upstreams.get_mut(uid) else {
+                return;
+            };
+            let effective_pin = state.pinned;
+            let Some((port, candidates, auto_selected)) =
+                candidates_for(discovered, service_type, effective_pin, state.auto_selected)
+            else {
+                return;
+            };
+            state.candidates = candidates;
+            state.selected = Some(port);
+            state.auto_selected = auto_selected;
+            port
+        };
+        self.publish_upstream_port(uid, applied).await;
+    }
+
+    /// Point the live route at `port` and fold it into the durable record.
+    async fn publish_upstream_port(&self, uid: &str, port: u16) {
+        let run = {
+            let mut services = self.services.lock().await;
+            let Some(running) = services.get_mut(uid) else {
+                return;
+            };
+            running.port = port;
+            if let Some((_, injected)) = running.ports.first_mut() {
+                *injected = port;
+            }
+            (running.child.id(), running.ports.clone())
+        };
+        if let (Some(pid), _) = run {
+            self.publish_record_runtime(uid, Some(pid), port, true, None);
+        }
+    }
+
+    /// Pin a discovered single-backend service to one of its ports, or clear the
+    /// pin with `None` and return to automatic selection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PinUpstreamError::Unknown`] for an unknown uid and
+    /// [`PinUpstreamError::Rejected`] for a definition/live-process violation.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn pin_upstream(
+        &self,
+        uid: &str,
+        port: Option<u16>,
+    ) -> Result<(), PinUpstreamError> {
+        let record = self
+            .registry
+            .read_records()
+            .ok()
+            .and_then(|records| records.into_iter().find(|record| record.uid == uid))
+            .ok_or(PinUpstreamError::Unknown)?;
+        if record.kind != RecordKind::Managed
+            || record.persistence == Persistence::Ephemeral
+            || record.generation == 0
+        {
+            return Err(PinUpstreamError::Rejected(
+                "upstream selection requires a persistent managed service".to_owned(),
+            ));
+        }
+        if record.upstream_port.is_some() {
+            return Err(PinUpstreamError::Rejected(
+                "upstream port is fixed by the service definition".to_owned(),
+            ));
+        }
+        // A missing `routes` array is the implicit default `/` route in the
+        // runtime plan, so it is one routable backend, not zero.
+        let route_count = record.routes.as_ref().map_or(1, Vec::len);
+        if record.self_registers == Some(true) || route_count == 0 {
+            return Err(PinUpstreamError::Rejected(
+                "service has no routable backend to select an upstream for".to_owned(),
+            ));
+        }
+        if route_count > 1 {
+            return Err(PinUpstreamError::Rejected(
+                "upstream selection is only available for single-backend services".to_owned(),
+            ));
+        }
+        let live_pid = {
+            let services = self.services.lock().await;
+            services.get(uid).and_then(|running| running.child.id())
+        };
+        let live_pid = match live_pid {
+            Some(pid) => Some(pid),
+            None => self.spawning_pids.lock().await.get(uid).copied(),
+        };
+        if let (Some(pid), Some(port)) = (live_pid, port) {
+            let owned = discover_child_listen_ports(pid).await.map_err(|_| {
+                PinUpstreamError::Rejected(format!("cannot verify ownership of port {port}"))
+            })?;
+            if !owned.contains(&port) {
+                let list = owned.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
+                return Err(PinUpstreamError::Rejected(format!(
+                    "port {port} is not owned by this service (listening: {})",
+                    if list.is_empty() { "none".to_owned() } else { list }
+                )));
+            }
+        }
+        self.mutate_runtime_record(uid, |record| {
+            record.pinned_upstream_port = port;
+            if let (Some(port), Some(pid)) = (port, live_pid) {
+                record.from = Some(serde_json::json!(format!("127.0.0.1:{port}")));
+                record.pid = Some(pid);
+                record.sleeping_since_at = None;
+            }
+        });
+        let persisted = self.registry.read_records().is_ok_and(|records| {
+            records
+                .iter()
+                .find(|record| record.uid == uid)
+                .is_some_and(|record| record.pinned_upstream_port == port)
+        });
+        if !persisted {
+            return Err(PinUpstreamError::Rejected(
+                "failed to persist upstream selection".to_owned(),
+            ));
+        }
+        {
+            let mut upstreams = self.upstreams.lock().await;
+            if let Some(state) = upstreams.get_mut(uid) {
+                state.pinned = port;
+                match port {
+                    Some(port) => {
+                        if !state.candidates.iter().any(|candidate| candidate.port == port) {
+                            state.candidates.push(UpstreamCandidate {
+                                port,
+                                kind: UpstreamKind::Other,
+                                selected: false,
+                                pinned: false,
+                            });
+                        }
+                        for candidate in &mut state.candidates {
+                            candidate.selected = candidate.port == port;
+                            candidate.pinned = candidate.port == port;
+                        }
+                        state.selected = Some(port);
+                    }
+                    None => {
+                        for candidate in &mut state.candidates {
+                            candidate.pinned = false;
+                        }
+                    }
+                }
+            }
+        }
+        if port.is_none() && live_pid.is_some() {
+            let mut confirmed = Vec::new();
+            if let Some(pid) = live_pid {
+                confirmed = discover_child_http_ports_detailed(pid)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|candidate| candidate.probed)
+                    .collect();
+            }
+            if !confirmed.is_empty() {
+                self.apply_upstreams(uid, &confirmed, record.service_type.as_ref()).await;
+            }
+        }
+        if let Some(port) = port
+            && live_pid.is_some()
+        {
+            let mut services = self.services.lock().await;
+            if let Some(running) = services.get_mut(uid) {
+                running.port = port;
+                if let Some((_, injected)) = running.ports.first_mut() {
+                    *injected = port;
+                }
+            }
+            drop(services);
+        }
+        self.stamp_last_access(uid).await;
+        Ok(())
     }
 
     async fn living_port(&self, uid: &str) -> Option<u16> {
@@ -1822,17 +2512,6 @@ fn record_route_plan(record: &PersistentServiceRecord) -> Vec<RoutePortPlan> {
 /// A single listener is authoritative; several listeners are ambiguous even if
 /// one of them happens to be the port we injected, so the baseline asks for an
 /// explicit `--upstream-port` instead of guessing.
-fn select_discovered_port(ports: &[u16]) -> Result<Option<u16>> {
-    match ports {
-        [] => Ok(None),
-        [only] => Ok(Some(*only)),
-        many => {
-            let list = many.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
-            bail!("multiple HTTP ports found ({list}); provide --upstream-port")
-        }
-    }
-}
-
 fn render_env_template(
     value: &str,
     record: &PersistentServiceRecord,
@@ -2201,6 +2880,10 @@ pub(crate) fn service_json_with_records(
     let mut value = serde_json::to_value(record).unwrap_or_else(|_| json!({}));
     let (public_url, local_url) = record_urls(record);
     if let Some(object) = value.as_object_mut() {
+        // `pinnedUpstreamPort` is a dashboard-only runtime overlay; the file
+        // control `ServiceView` schema predates it and older CLIs reject
+        // unknown fields, so it must not leak into control results.
+        object.remove("pinnedUpstreamPort");
         object.insert("publicUrl".to_owned(), public_url.map_or(Value::Null, Value::String));
         object.insert("localUrl".to_owned(), local_url.map_or(Value::Null, Value::String));
         object.insert("dependsOn".to_owned(), dependency_projection(record, records));
@@ -2420,6 +3103,7 @@ mod tests {
             uptime_seconds: 9,
             idle_ms: 0,
             ports: vec![("PORT".to_owned(), 3100)],
+            upstreams: Vec::new(),
             error: None,
             last_access_ms: 0,
         };
@@ -2438,6 +3122,7 @@ mod tests {
             uptime_seconds: 0,
             idle_ms: 0,
             ports: Vec::new(),
+            upstreams: Vec::new(),
             error: None,
             last_access_ms: 0,
         };
@@ -2589,15 +3274,19 @@ mod tests {
     }
 
     #[test]
-    fn select_discovered_port_takes_a_single_listener_and_rejects_ambiguous_lists() {
-        assert_eq!(select_discovered_port(&[]).expect("none"), None);
-        assert_eq!(select_discovered_port(&[5173]).expect("single"), Some(5173));
-        // A list of listeners is ambiguous even when one of them is the port we
-        // handed to the child: the baseline asks for --upstream-port instead.
-        let error = select_discovered_port(&[3000, 5173]).expect_err("ambiguous");
-        assert!(error.to_string().contains("multiple HTTP ports found (3000, 5173)"));
-        let error = select_discovered_port(&[5173, 5174]).expect_err("ambiguous");
-        assert!(error.to_string().contains("multiple HTTP ports found (5173, 5174)"));
+    fn select_discovered_port_prefers_the_app_backend_over_an_auxiliary_listener() {
+        let candidates = vec![
+            DiscoveredPort { port: 3000, kind: UpstreamKind::Other, probed: true },
+            DiscoveredPort { port: 5173, kind: UpstreamKind::Web, probed: true },
+        ];
+        assert_eq!(
+            select_upstream_port(&candidates, Some(&rpx_core::registry::ServiceType::Web), None),
+            Some(5173)
+        );
+        assert_eq!(
+            select_upstream_port(&candidates, Some(&rpx_core::registry::ServiceType::Api), None),
+            Some(3000)
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2937,6 +3626,260 @@ mod tests {
         }];
         let ports = vec![("PORT".to_owned(), 4100)];
         assert!(build_path_rewrites(&routes, &ports).is_none());
+    }
+
+    #[tokio::test]
+    async fn clear_pinned_upstream_works_before_runtime_state_exists() {
+        let dir = TempDir::new().expect("tempdir");
+        let runtime = runtime(&dir);
+        let uid = "a".repeat(32);
+        let mut record = record(&uid, "managed", "persistent");
+        record.pinned_upstream_port = Some(4100);
+        write_registry_record(&runtime.registry_dir, &record).expect("write");
+
+        assert!(runtime.clear_pinned_upstream(&uid, Some(4100)).await);
+        let records = runtime.records_or_default();
+        let stored = records.iter().find(|item| item.uid == uid).expect("stored");
+        assert_eq!(stored.pinned_upstream_port, None);
+        assert!(!runtime.clear_pinned_upstream(&uid, Some(4100)).await);
+    }
+
+    #[tokio::test]
+    async fn pin_upstream_persists_clears_and_enforces_definition_rules() {
+        let dir = TempDir::new().expect("tempdir");
+        let runtime = runtime(&dir);
+        let uid = "9".repeat(32);
+        assert!(matches!(
+            runtime.pin_upstream(&uid, Some(4100)).await,
+            Err(PinUpstreamError::Unknown)
+        ));
+        let mut record = record(&uid, "managed", "persistent");
+        record.routes = Some(vec![serde_json::json!({"path": "/", "portEnv": "PORT"})]);
+        write_registry_record(&runtime.registry_dir, &record).expect("write");
+
+        runtime.pin_upstream(&uid, Some(4100)).await.expect("pin");
+        let records = runtime.records_or_default();
+        let stored = records.iter().find(|item| item.uid == uid).expect("stored");
+        assert_eq!(stored.pinned_upstream_port, Some(4100));
+
+        runtime.pin_upstream(&uid, None).await.expect("clear");
+        let records = runtime.records_or_default();
+        let stored = records.iter().find(|item| item.uid == uid).expect("stored");
+        assert_eq!(stored.pinned_upstream_port, None);
+
+        record.upstream_port = Some(4100);
+        write_registry_record(&runtime.registry_dir, &record).expect("write fixed");
+        assert!(matches!(
+            runtime.pin_upstream(&uid, Some(4101)).await,
+            Err(PinUpstreamError::Rejected(message)) if message.contains("fixed")
+        ));
+
+        record.upstream_port = None;
+        record.routes = Some(vec![
+            serde_json::json!({"path": "/", "portEnv": "PORT"}),
+            serde_json::json!({"path": "/api", "portEnv": "API"}),
+        ]);
+        write_registry_record(&runtime.registry_dir, &record).expect("write multi");
+        assert!(matches!(
+            runtime.pin_upstream(&uid, Some(4101)).await,
+            Err(PinUpstreamError::Rejected(message)) if message.contains("single-backend")
+        ));
+
+        record.routes = Some(vec![serde_json::json!({"path": "/", "portEnv": "PORT"})]);
+        record.self_registers = Some(true);
+        write_registry_record(&runtime.registry_dir, &record).expect("write self");
+        assert!(matches!(
+            runtime.pin_upstream(&uid, Some(4101)).await,
+            Err(PinUpstreamError::Rejected(message)) if message.contains("routable")
+        ));
+
+        let mut plain = tests::record(&uid, "static", "persistent");
+        plain.generation = 2;
+        write_registry_record(&runtime.registry_dir, &plain).expect("write static");
+        assert!(matches!(
+            runtime.pin_upstream(&uid, Some(4101)).await,
+            Err(PinUpstreamError::Rejected(message)) if message.contains("persistent managed")
+        ));
+    }
+
+    #[tokio::test]
+    async fn statuses_carry_dashboard_upstream_candidates() {
+        let dir = TempDir::new().expect("tempdir");
+        let runtime = runtime(&dir);
+        let uid = "8".repeat(32);
+        let record = record(&uid, "managed", "persistent");
+        write_registry_record(&runtime.registry_dir, &record).expect("write");
+        runtime.upstreams.lock().await.insert(
+            uid.clone(),
+            UpstreamState {
+                candidates: vec![UpstreamCandidate {
+                    port: 4100,
+                    kind: UpstreamKind::Web,
+                    selected: true,
+                    pinned: false,
+                }],
+                selected: Some(4100),
+                pinned: None,
+                auto_selected: Some(4100),
+            },
+        );
+        let statuses = runtime.statuses().await;
+        let status = statuses.iter().find(|status| status.uid == uid).expect("status");
+        assert_eq!(status.upstreams.len(), 1);
+        assert_eq!(status.upstreams[0].port, 4100);
+        assert_eq!(status.upstreams[0].kind, UpstreamKind::Web);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn discovered_upstreams_prefer_html_and_pin_switches_without_restart() {
+        let dir = TempDir::new().expect("tempdir");
+        let runtime = runtime(&dir);
+        let uid = "7".repeat(32);
+        let mut record = record(&uid, "managed", "persistent");
+        record.cwd = Some(dir.path().to_string_lossy().into_owned());
+        record.routes = Some(vec![serde_json::json!({"path": "/", "portEnv": "PORT"})]);
+        let script = r#"
+import http.server, json, threading
+
+class Web(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"<html><body>web</body></html>"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+
+class Json(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b'{"ok":true}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+
+web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Web)
+api = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Json)
+with open("ports.json", "w") as handle:
+    json.dump({"web": web.server_address[1], "json": api.server_address[1]}, handle)
+threading.Thread(target=web.serve_forever, daemon=True).start()
+threading.Thread(target=api.serve_forever, daemon=True).start()
+threading.Event().wait()
+"#;
+        record.command = Some(vec!["python3".to_owned(), "-c".to_owned(), script.to_owned()]);
+        write_registry_record(&runtime.registry_dir, &record).expect("write");
+        let port = runtime.ensure_started(&record).await.expect("start");
+        let ports: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("ports.json")).expect("ports"),
+        )
+        .expect("json");
+        let web = u16::try_from(ports["web"].as_u64().expect("web")).expect("u16");
+        let api = u16::try_from(ports["json"].as_u64().expect("json")).expect("u16");
+        assert_eq!(port, web);
+        let candidates =
+            runtime.upstreams.lock().await.get(&uid).expect("upstream state").candidates.clone();
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates.iter().any(|item| item.port == web && item.selected));
+
+        runtime.pin_upstream(&uid, Some(api)).await.expect("pin api");
+        assert_eq!(runtime.upstream_port(&record).await.expect("living"), api);
+        let candidates =
+            runtime.upstreams.lock().await.get(&uid).expect("upstream state").candidates.clone();
+        assert!(candidates.iter().any(|item| item.port == api && item.selected && item.pinned));
+
+        runtime.pin_upstream(&uid, None).await.expect("auto");
+        assert_eq!(runtime.upstream_port(&record).await.expect("living"), web);
+        runtime.stop_service(&uid).await.expect("stop");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn watcher_upgrades_to_the_app_backend_after_boot() {
+        let dir = TempDir::new().expect("tempdir");
+        let runtime = runtime(&dir);
+        let uid = "6".repeat(32);
+        let mut record = record(&uid, "managed", "persistent");
+        record.cwd = Some(dir.path().to_string_lossy().into_owned());
+        let script = r#"
+import http.server, json, threading, time
+
+class Aux(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"aux"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+
+class Web(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"<html><body>web</body></html>"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+
+aux = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Aux)
+with open("ports.json", "w") as handle:
+    json.dump({"aux": aux.server_address[1]}, handle)
+threading.Thread(target=aux.serve_forever, daemon=True).start()
+
+def later():
+    time.sleep(4)
+    web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Web)
+    with open("ports.json", "w") as handle:
+        json.dump({"aux": aux.server_address[1], "web": web.server_address[1]}, handle)
+    web.serve_forever()
+
+threading.Thread(target=later, daemon=True).start()
+threading.Event().wait()
+"#;
+        record.command = Some(vec!["python3".to_owned(), "-c".to_owned(), script.to_owned()]);
+        write_registry_record(&runtime.registry_dir, &record).expect("write");
+        let port = runtime.ensure_started(&record).await.expect("start");
+        let initial: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("ports.json")).expect("ports"),
+        )
+        .expect("json");
+        let aux = u16::try_from(initial["aux"].as_u64().expect("aux")).expect("u16");
+        assert_eq!(port, aux);
+
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut upgraded = None;
+        while Instant::now() < deadline {
+            let current = runtime.upstream_port(&record).await.expect("living");
+            if current != aux {
+                upgraded = Some(current);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let upgraded = upgraded.unwrap_or_else(|| {
+            let path = dir.path().join("ports.json");
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            panic!("watcher did not upgrade away from aux {aux}; ports={text}");
+        });
+        let final_ports: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("ports.json")).expect("ports"),
+        )
+        .expect("json");
+        assert_eq!(
+            Some(upgraded),
+            final_ports["web"].as_u64().and_then(|port| u16::try_from(port).ok())
+        );
+        runtime.stop_service(&uid).await.expect("stop");
     }
 
     #[tokio::test]

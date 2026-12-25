@@ -129,6 +129,17 @@
     .deps-editor [data-dep-selector] { grid-column: 1 / -1 }
     .deps-editor [data-dep-alias] { grid-column: 1 / 2 }
   }
+  .upstream-list { margin: .5rem 0 0; padding: 0; list-style: none; border: 1px solid #23262d; border-radius: 8px; overflow: hidden }
+  .upstream-row { display: flex; align-items: center; gap: .6rem; padding: .55rem .8rem; border-bottom: 1px solid #1c1f26 }
+  .upstream-row:last-child { border-bottom: 0 }
+  .upstream-row.selected { background: #131a24; box-shadow: inset 3px 0 0 #4ade80 }
+  .upstream-port { min-width: 4.6ch; color: #e7e9ee }
+  .upstream-kind { color: #9aa1ad; font-size: .92em }
+  .upstream-badge { margin-left: auto; color: #4ade80; font-size: .85em }
+  .upstream-switch { margin-left: auto }
+  .upstream-actions { display: flex; align-items: center; gap: .75rem; margin-top: .6rem }
+  .upstream-actions .meta { margin: 0 }
+  .dot.idle { background: #3f4652 }
   .hidden { display: none }
   /* Boot (interstitial) mode: the dashboard stands in for the app while it
     starts. A banner carries the boot state; incidental detail rows are hidden

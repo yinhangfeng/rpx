@@ -94,6 +94,10 @@
       : sitePath + suffix
   }
   function actionUrl(uid, verb) { return siteUrl(uid, '/action/' + verb) }
+  // Manual upstream switch: a concrete port pins it, 'auto' returns to discovery.
+  function upstreamActionUrl(uid, port) {
+    return actionUrl(uid, 'pin-upstream') + '?port=' + encodeURIComponent(port)
+  }
   function logUrl(uid) { return siteUrl(uid, '/log') }
 
   // Polling must not destroy DOM the user is interacting with: skip a text
@@ -732,6 +736,110 @@
       if (focusTarget) focusTarget.focus()
     })
   }
+  // #region upstreams
+  function upstreamsSig(s) {
+    var list = s.upstreams || []
+    return list.map(function (u) {
+      return u.port + ':' + u.kind + ':' + (u.selected ? '1' : '0') + ':' + (u.pinned ? '1' : '0')
+    }).join(',')
+  }
+  function upstreamKindLabel(kind) {
+    if (kind === 'web') return 'web app'
+    if (kind === 'json') return 'API'
+    return 'unclear'
+  }
+  function upstreamsEditable(s) {
+    // Only a persistent managed single-backend service can pin an upstream. Other
+    // services may discover candidates internally for proxying, but the panel
+    // must not offer buttons that the pin action will always reject.
+    if (!s || s.kind !== 'managed' || s.persistence !== 'persistent') return false
+    var reg = s.registration || {}
+    if (reg.upstreamPort !== undefined) return false
+    if (reg.selfRegisters === true || reg.listen === false) return false
+    if (reg.routes !== undefined && reg.routes.length !== 1) return false
+    return true
+  }
+  function upstreamsRegionHtml(s) {
+    if (!upstreamsEditable(s)) return ''
+    var list = s.upstreams || []
+    var pinned = list.some(function (u) { return u.pinned })
+    if (list.length < 2 && !pinned) return ''
+    var current = null
+    for (var i = 0; i < list.length; i++) if (list[i].selected) current = list[i]
+    var intro
+    if (list.length === 1) {
+      intro = current
+        ? 'rpx proxies <code>' + esc(current.port) + '</code>' + (pinned ? ' (your chosen port).' : ' (picked automatically).')
+        : 'rpx has not picked a port yet.'
+    }
+    else {
+      intro = 'This dev server listens on ' + list.length + ' HTTP ports. '
+        + (current
+          ? 'rpx proxies <code>' + esc(current.port) + '</code>' + (pinned ? ' (your choice).' : ' (picked automatically).')
+          : 'rpx has not picked a port yet.')
+        + ' The other ports keep running but are not reachable through this URL.'
+        + (!pinned && current && current.kind === 'other'
+          ? ' The app port has not answered yet; rpx will prefer it when it does.'
+          : '')
+    }
+    var html = '<div data-region="upstreams" data-sig="' + esc(upstreamsSig(s)) + '" data-boot-hide><h2>Upstream ports</h2>'
+      + '<p class="meta">' + intro + '</p>'
+      + '<ul class="upstream-list">'
+    html += list.map(function (u) {
+      return '<li class="upstream-row' + (u.selected ? ' selected' : '') + '">'
+        + '<span class="dot ' + (u.selected ? 'running' : 'idle') + '"></span>'
+        + '<code class="upstream-port">' + esc(u.port) + '</code>'
+        + '<span class="upstream-kind">' + esc(upstreamKindLabel(u.kind)) + '</span>'
+        + (u.selected
+          ? '<span class="upstream-badge">current' + (u.pinned ? ' · pinned' : '') + '</span>'
+          : '<button class="upstream-switch" data-upstream="' + esc(u.port) + '">Proxy this port</button>')
+        + '</li>'
+    }).join('')
+    html += '</ul>'
+    if (pinned)
+      html += '<div class="upstream-actions"><button data-upstream="auto">Auto-detect again</button><span class="meta">Your choice is remembered across restarts.</span></div>'
+    return html + '<div class="result"></div></div>'
+  }
+  // #endregion upstreams
+  function patchUpstreams(detail, s) {
+    var region = detail.querySelector('[data-region="upstreams"]')
+    var html = upstreamsRegionHtml(s)
+    if (!html) {
+      if (region) region.remove()
+      return
+    }
+    var holder = document.createElement('div')
+    holder.innerHTML = html
+    var next = holder.firstChild
+    if (!region) {
+      var actions = detail.querySelector('[data-region="actions"]')
+      detail.insertBefore(next, actions || null)
+      bindUpstreams(next, s)
+      return
+    }
+    if (region.dataset.sig !== upstreamsSig(s)) {
+      region.replaceWith(next)
+      bindUpstreams(next, s)
+    }
+  }
+  function bindUpstreams(region, s) {
+    if (!region) return
+    region.querySelectorAll('button[data-upstream]').forEach(function (button) {
+      button.addEventListener('click', function () {
+        var result = region.querySelector('.result')
+        if (!result) return
+        result.className = 'result'; result.textContent = '…'
+        fetch(upstreamActionUrl(s.uid, button.dataset.upstream), { method: 'POST', headers: { 'X-RPX-Action': '1' } })
+          .then(async function (res) {
+            var body = await res.text()
+            if (!res.ok) { result.className = 'error result'; result.textContent = body; return }
+            result.className = 'result'; result.textContent = 'ok'
+            refresh()
+          })
+          .catch(function (err) { result.className = 'error result'; result.textContent = String(err) })
+      })
+    })
+  }
   function actionsSig(s) {
     var c = s.capabilities || {}
     return (c.canStart ? '1' : '0') + (c.canRestart ? '1' : '0')
@@ -770,6 +878,7 @@
       + '<dt>CWD</dt><dd><code data-field="cwd">' + esc(s.cwd || '-') + '</code></dd>'
       + '<dt data-boot-hide>Connections</dt><dd data-field="connections" data-boot-hide>HTTP ' + esc(a.activeHttp || 0) + ' · WS ' + esc(a.activeWebSockets || 0) + '</dd>'
       + '</dl>'
+      + upstreamsRegionHtml(s)
       + '<div data-region="actions" data-sig="' + esc(actionsSig(s)) + '">' + actionsRegionHtml(s) + '</div>'
       + relationshipsRegionHtml(s.relationships)
       + '<div data-region="dependencies">' + dependenciesBodyHtml(s) + '</div>'
@@ -903,6 +1012,7 @@
     bindActions(container.querySelector('[data-region="actions"]'), s)
     bindDependencyList(s)
     bindDependencyEditors(s)
+    bindUpstreams(container.querySelector('[data-region="upstreams"]'), s)
     if (s.capabilities && s.capabilities.canTailLogs) tailLogs(s)
     if (bootMode) patchBootBanner(s)
   }
@@ -932,6 +1042,7 @@
     latestCandidates = s.dependencyCandidates || []
     latestUnboundAliases = unboundAliasesOf(s)
     patchDependencies(detail, s)
+    patchUpstreams(detail, s)
     patchRegistration(detail, s.registration)
     var actionsRegion = detail.querySelector('[data-region="actions"]')
     var sig = actionsSig(s)
