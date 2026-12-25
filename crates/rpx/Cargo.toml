@@ -37,8 +37,8 @@ if-addrs.workspace = true
 htauth.workspace = true
 instant-acme.workspace = true
 rcgen.workspace = true
-rpx-core = { path = "../rpx-core", version = "0.14.0-alpha.2" }
-rpx-storage = { path = "../rpx-storage", version = "0.14.0-alpha.2" }
+rpx-core = { path = "../rpx-core", version = "0.14.0-alpha.3" }
+rpx-storage = { path = "../rpx-storage", version = "0.14.0-alpha.3" }
 rustls.workspace = true
 rustls-native-certs.workspace = true
 serde.workspace = true

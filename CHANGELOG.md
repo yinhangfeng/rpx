@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.14.0-alpha.3
 
 ### 修复
 
@@ -17,7 +17,13 @@
 
 - Rust 管理台、站点面板、`/trust` 与 CA 页面按 TS 基线完整对齐：内联基线 CSS 与逐字 `APP_SCRIPT`、图标与 toast、13 列服务表、站点详情/依赖/日志/搜索/复制/启停/重启交互、`window.__RPX__` bootstrap 安全转义、`cache-control: no-store`。
 - 管理台 DTO 补齐 `activity` 与 `capabilities`；新增 `POST /deps` 与 `/api/sites/<uid>/deps` 依赖编辑（alias 校验、selector 解析、dangling 保留、同 alias 替换、环检测、generation+1、无变化 `changed:false`），要求 `X-RPX-Action: 1`。
-- 新增 `dashboard_ui` / `vite_compat` 集成回归测试，覆盖全局面板、站点面板、占位页、启停/重启/资源 API、依赖编辑、固定端口类 Vite 与真实 Vite 流程（ignored，需 `RPX_VITE_PROJECT`）。
+- 新增 `dashboard_ui` / `vite_compat` 集成回归测试，覆盖全局面板、站点面板、占位页、启停/重启/资源 API、依赖编辑、固定端口类 Vite 与真实 Vite 流程；真实 Vite 使用仓库内 fixture，由 `just vite-e2e` 和 CI 单独执行。
+- 新增 `projectViews` v2 `/config` 项目服务页与 `projectOpen` v1 `/open` 入口：项目元数据发布、项目范围校验、注册副作用、按 ref 启停与页面模板字节等同。
+- 证书检查与系统信任安装对齐：提供指纹/CN/SAN 解析、Linux/macOS/Windows 根 CA 安装与 `--install-trust`。
+- 新增 TypeScript 基线差分 harness：`@vuact/rpx@0.13.0` 锁定、48 条 case、125 个 TS 测试文件映射（116 ported / 9 not-applicable）、页面响应体字节比对与真实 Vite 回归。
+- macOS 本地验证通过：修复 BSD `kill` 进程组终止、`/proc` 代码编译隔离、`/private/var` realpath 与 DNS 锁跨 `await` 问题。
+
+[Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.14.0-alpha.2...v0.14.0-alpha.3)
 
 ## v0.14.0-alpha.2
 

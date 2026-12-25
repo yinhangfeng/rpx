@@ -13,7 +13,7 @@
 本地演练：
 
 ```bash
-scripts/publish-npm.sh 0.14.0-alpha.2 /path/to/dist --dry-run
+scripts/publish-npm.sh 0.14.0-alpha.3 /path/to/dist --dry-run
 scripts/publish-cargo.sh --dry-run       # 等价于 cargo publish --workspace --locked --dry-run
 ```
 
