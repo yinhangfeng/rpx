@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 use base64::Engine as _;
@@ -32,6 +32,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::ReceiverStream;
+use tower_http::services::ServeFile;
 use tower_service::Service;
 
 /// Boxed response body.
@@ -923,18 +924,357 @@ pub(crate) fn content_type_for(file: &Path) -> &'static str {
     }
 }
 
-/// Insert content-type and cache-control headers for a static file.
+/// One resolved static file, including the candidate path that selected it.
 ///
-/// `max_age == 0` (the TS default) serves `no-cache`; a positive value sends
-/// `public, max-age=N`.
-pub(crate) fn insert_static_headers(headers: &mut HeaderMap, file: &Path, max_age: u64) {
-    if let Ok(value) = HeaderValue::from_str(content_type_for(file)) {
+/// The candidate matters for MIME selection: a content-addressed symlink target
+/// may have no useful extension, while the requested candidate does.
+#[derive(Clone)]
+pub(crate) struct StaticFileMeta {
+    pub file: PathBuf,
+    pub candidate: PathBuf,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+    pub cache_control: String,
+}
+
+/// Serve one static file with the baseline's validators and range semantics.
+///
+/// `tower-http`'s [`ServeFile`] owns the file I/O and the 200/206 body stream;
+/// this wrapper keeps rpx's observable headers and the baseline's stricter
+/// `If-Range`/multi-range behavior.
+pub(crate) async fn static_file_response<B>(
+    request: &Request<B>,
+    meta: StaticFileMeta,
+) -> Result<Response<RespBody>> {
+    let method = request.method();
+    if method != http::Method::GET && method != http::Method::HEAD {
+        let mut response = Response::new(full_body(Bytes::from_static(b"Method Not Allowed")));
+        *response.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
+        response.headers_mut().insert(http::header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+        return Ok(response);
+    }
+
+    let (etag, last_modified) = static_validators(meta.size, meta.modified);
+    if let Some(response) = static_not_modified(
+        request,
+        etag.as_deref(),
+        last_modified.as_deref(),
+        meta.modified,
+        &meta.cache_control,
+    ) {
+        return Ok(response);
+    }
+
+    let byte_range = match request.headers().get(http::header::RANGE).and_then(|v| v.to_str().ok())
+    {
+        Some(value)
+            if if_range_allows_partial(
+                request.headers(),
+                last_modified.as_deref(),
+                meta.modified,
+            ) =>
+        {
+            match parse_single_byte_range(value, meta.size) {
+                ByteRange::Unsatisfiable => {
+                    let mut response = Response::new(full_body(if method == http::Method::HEAD {
+                        Bytes::new()
+                    } else {
+                        Bytes::from_static(b"Range Not Satisfiable")
+                    }));
+                    *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+                    if let Ok(value) = HeaderValue::from_str(&format!("bytes */{}", meta.size)) {
+                        response.headers_mut().insert(http::header::CONTENT_RANGE, value);
+                    }
+                    return Ok(response);
+                }
+                ByteRange::Partial { start, end } => Some((start, end)),
+                ByteRange::Ignore => None,
+            }
+        }
+        _ => None,
+    };
+
+    let mut serve_request =
+        Request::builder().method(method.clone()).uri(request.uri().clone()).body(())?;
+    if let Some((start, end)) = byte_range
+        && let Ok(value) = HeaderValue::from_str(&format!("bytes={start}-{end}"))
+    {
+        serve_request.headers_mut().insert(http::header::RANGE, value);
+    }
+
+    let mut service = ServeFile::new(&meta.file);
+    let served = service.try_call(serve_request).await.context("serve static file")?;
+    if served.status() != StatusCode::OK && served.status() != StatusCode::PARTIAL_CONTENT {
+        anyhow::bail!("static file service returned {}", served.status());
+    }
+
+    let content_type = static_content_type(&meta);
+    let content_length = byte_range.map_or(meta.size, |(start, end)| end - start + 1);
+    let headers = static_response_headers(
+        &meta,
+        content_type,
+        content_length,
+        etag,
+        last_modified,
+        byte_range,
+    );
+    let (parts, body) = served.into_parts();
+    let mut response = Response::new(ServeFileBody::new(body).boxed());
+    *response.status_mut() =
+        if byte_range.is_some() { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
+    *response.version_mut() = parts.version;
+    *response.headers_mut() = headers;
+    Ok(response)
+}
+
+fn static_content_type(meta: &StaticFileMeta) -> &'static str {
+    let candidate_type = content_type_for(&meta.candidate);
+    if meta.candidate.extension().is_some() && candidate_type != "application/octet-stream" {
+        candidate_type
+    } else {
+        content_type_for(&meta.file)
+    }
+}
+
+fn static_validators(size: u64, modified: Option<SystemTime>) -> (Option<String>, Option<String>) {
+    modified.map_or((None, None), |modified| {
+        (
+            Some(format!("W/\"{size:x}-{:x}\"", system_time_millis(modified))),
+            Some(httpdate::fmt_http_date(modified)),
+        )
+    })
+}
+
+fn static_response_headers(
+    meta: &StaticFileMeta,
+    content_type: &str,
+    content_length: u64,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    byte_range: Option<(u64, u64)>,
+) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    if let Ok(value) = HeaderValue::from_str(content_type) {
         headers.insert(http::header::CONTENT_TYPE, value);
     }
-    let cache_control =
-        if max_age > 0 { format!("public, max-age={max_age}") } else { "no-cache".to_owned() };
-    if let Ok(value) = HeaderValue::from_str(&cache_control) {
+    if content_type == "application/octet-stream"
+        && let Some(name) = meta.file.file_name().and_then(|name| name.to_str())
+        && let Ok(value) = HeaderValue::from_str(&format!("inline; filename=\"{name}\""))
+    {
+        headers.insert(http::header::CONTENT_DISPOSITION, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&meta.cache_control) {
         headers.insert(http::header::CACHE_CONTROL, value);
+    }
+    headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from(content_length));
+    headers.insert(http::header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Some(etag) = etag
+        && let Ok(value) = HeaderValue::from_str(&etag)
+    {
+        headers.insert(http::header::ETAG, value);
+    }
+    if let Some(last_modified) = last_modified
+        && let Ok(value) = HeaderValue::from_str(&last_modified)
+    {
+        headers.insert(http::header::LAST_MODIFIED, value);
+    }
+    if let Some((start, end)) = byte_range
+        && let Ok(value) = HeaderValue::from_str(&format!("bytes {start}-{end}/{}", meta.size))
+    {
+        headers.insert(http::header::CONTENT_RANGE, value);
+    }
+    headers
+}
+
+fn static_not_modified<B>(
+    request: &Request<B>,
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+    modified: Option<SystemTime>,
+    cache_control: &str,
+) -> Option<Response<RespBody>> {
+    if let Some(if_none_match) =
+        request.headers().get(http::header::IF_NONE_MATCH).and_then(|v| v.to_str().ok())
+    {
+        let matched = if_none_match.split(',').any(|tag| {
+            let tag = tag.trim();
+            tag == "*"
+                || etag.is_some_and(|etag| {
+                    tag == etag || etag.strip_prefix("W/").is_some_and(|strong| tag == strong)
+                })
+        });
+        if matched {
+            return Some(static_304(etag, last_modified, cache_control));
+        }
+        // RFC 9110: If-None-Match takes precedence over If-Modified-Since.
+        return None;
+    }
+    let modified = modified?;
+    let if_modified_since =
+        request.headers().get(http::header::IF_MODIFIED_SINCE).and_then(|v| v.to_str().ok())?;
+    let parsed = httpdate::parse_http_date(if_modified_since).ok()?;
+    (system_time_millis(modified) / 1000 * 1000 <= system_time_millis(parsed))
+        .then(|| static_304(etag, last_modified, cache_control))
+}
+
+fn static_304(
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+    cache_control: &str,
+) -> Response<RespBody> {
+    let mut response = Response::new(full_body(Bytes::new()));
+    *response.status_mut() = StatusCode::NOT_MODIFIED;
+    if let Some(etag) = etag
+        && let Ok(value) = HeaderValue::from_str(etag)
+    {
+        response.headers_mut().insert(http::header::ETAG, value);
+    }
+    if let Some(last_modified) = last_modified
+        && let Ok(value) = HeaderValue::from_str(last_modified)
+    {
+        response.headers_mut().insert(http::header::LAST_MODIFIED, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(cache_control) {
+        response.headers_mut().insert(http::header::CACHE_CONTROL, value);
+    }
+    bodyless_response(response)
+}
+
+fn if_range_allows_partial(
+    headers: &HeaderMap,
+    last_modified: Option<&str>,
+    modified: Option<SystemTime>,
+) -> bool {
+    let Some(value) = headers.get(http::header::IF_RANGE).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let value = value.trim();
+    if value.is_empty() {
+        return true;
+    }
+    // The baseline only emits weak ETags; a strong comparison against them can
+    // never succeed, so any entity-tag If-Range disables the partial response.
+    if value.starts_with('"') || value.starts_with("W/\"") {
+        return false;
+    }
+    if last_modified.is_some_and(|last_modified| value == last_modified) {
+        return true;
+    }
+    let Some(modified) = modified else {
+        return false;
+    };
+    let Ok(parsed) = httpdate::parse_http_date(value) else {
+        return false;
+    };
+    system_time_millis(modified) / 1000 * 1000 == system_time_millis(parsed)
+}
+
+enum ByteRange {
+    Ignore,
+    Unsatisfiable,
+    Partial { start: u64, end: u64 },
+}
+
+const JS_MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+
+fn parse_single_byte_range(header: &str, size: u64) -> ByteRange {
+    let trimmed = header.trim();
+    let is_bytes_prefix =
+        trimmed.get(..6).is_some_and(|prefix| prefix.eq_ignore_ascii_case("bytes="));
+    if !is_bytes_prefix {
+        return ByteRange::Ignore;
+    }
+    let spec = trimmed.get(6..).unwrap_or_default().trim();
+    // Only a single byte range is supported; multi-range falls back to 200.
+    if spec.is_empty() || spec.contains(',') {
+        return ByteRange::Ignore;
+    }
+    let Some((start_str, end_str)) = spec.split_once('-') else {
+        return ByteRange::Ignore;
+    };
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+    if start_str.is_empty() && end_str.is_empty() {
+        return ByteRange::Ignore;
+    }
+    if (!start_str.is_empty() && !start_str.bytes().all(|byte| byte.is_ascii_digit()))
+        || (!end_str.is_empty() && !end_str.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return ByteRange::Ignore;
+    }
+    if size == 0 {
+        return ByteRange::Unsatisfiable;
+    }
+    if start_str.is_empty() {
+        let Ok(suffix) = end_str.parse::<u64>() else {
+            return ByteRange::Unsatisfiable;
+        };
+        if suffix == 0 || suffix > JS_MAX_SAFE_INTEGER {
+            return ByteRange::Unsatisfiable;
+        }
+        return ByteRange::Partial { start: size.saturating_sub(suffix), end: size - 1 };
+    }
+    let Ok(start) = start_str.parse::<u64>() else {
+        return ByteRange::Unsatisfiable;
+    };
+    if start > JS_MAX_SAFE_INTEGER {
+        return ByteRange::Unsatisfiable;
+    }
+    if end_str.is_empty() {
+        if start >= size {
+            return ByteRange::Unsatisfiable;
+        }
+        return ByteRange::Partial { start, end: size - 1 };
+    }
+    let Ok(end_raw) = end_str.parse::<u64>() else {
+        return ByteRange::Ignore;
+    };
+    if end_raw > JS_MAX_SAFE_INTEGER {
+        return ByteRange::Ignore;
+    }
+    if end_raw < start {
+        return ByteRange::Ignore;
+    }
+    if start >= size {
+        return ByteRange::Unsatisfiable;
+    }
+    ByteRange::Partial { start, end: end_raw.min(size - 1) }
+}
+
+fn system_time_millis(time: SystemTime) -> u64 {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Adapter that makes `tower-http`'s non-`Sync` file body usable in rpx's
+/// `BoxBody` responses. The mutex is never locked: `get_mut` gives exclusive
+/// access through `&mut self`, and it only exists to satisfy the `Sync` bound.
+struct ServeFileBody {
+    inner: tokio::sync::Mutex<tower_http::services::fs::ServeFileSystemResponseBody>,
+}
+
+impl ServeFileBody {
+    fn new(inner: tower_http::services::fs::ServeFileSystemResponseBody) -> Self {
+        Self { inner: tokio::sync::Mutex::new(inner) }
+    }
+}
+
+impl http_body::Body for ServeFileBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        let inner = this.inner.get_mut();
+        match Pin::new(inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
+            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(Box::new(error)))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 
@@ -2045,5 +2385,207 @@ mod tests {
             assert_eq!(&body[..], b"ok");
         }
         assert_eq!(accepts.load(Ordering::SeqCst), 1, "three requests must share one socket");
+    }
+
+    fn static_meta(dir: &TempDir, name: &str, content: &[u8]) -> StaticFileMeta {
+        let file = dir.path().join(name);
+        std::fs::write(&file, content).expect("write static fixture");
+        let metadata = std::fs::metadata(&file).expect("metadata");
+        StaticFileMeta {
+            file: file.clone(),
+            candidate: file,
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+            cache_control: "no-cache".to_owned(),
+        }
+    }
+
+    fn static_request(method: http::Method, headers: &[(&str, &str)]) -> Request<()> {
+        let mut builder = Request::builder().method(method).uri("/asset.txt");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        builder.body(()).expect("static request")
+    }
+
+    async fn static_body(response: Response<RespBody>) -> Bytes {
+        response.into_body().collect().await.expect("body").to_bytes()
+    }
+
+    #[tokio::test]
+    async fn static_file_serves_head_and_single_ranges() {
+        let dir = TempDir::new().expect("tempdir");
+        let meta = static_meta(&dir, "asset.txt", b"0123456789");
+
+        let response = static_file_response(&static_request(http::Method::GET, &[]), meta.clone())
+            .await
+            .expect("get");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[http::header::CONTENT_LENGTH], "10");
+        assert_eq!(response.headers()[http::header::ACCEPT_RANGES], "bytes");
+        assert!(response.headers()[http::header::ETAG].to_str().unwrap_or("").starts_with("W/"));
+        assert_eq!(&static_body(response).await[..], b"0123456789");
+
+        let response = static_file_response(&static_request(http::Method::HEAD, &[]), meta.clone())
+            .await
+            .expect("head");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[http::header::CONTENT_LENGTH], "10");
+        assert!(static_body(response).await.is_empty());
+
+        let response = static_file_response(
+            &static_request(http::Method::GET, &[("range", "bytes=2-5")]),
+            meta.clone(),
+        )
+        .await
+        .expect("range");
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers()[http::header::CONTENT_LENGTH], "4");
+        assert_eq!(response.headers()[http::header::CONTENT_RANGE], "bytes 2-5/10");
+        assert_eq!(&static_body(response).await[..], b"2345");
+
+        let response = static_file_response(
+            &static_request(http::Method::HEAD, &[("range", "bytes=2-5")]),
+            meta.clone(),
+        )
+        .await
+        .expect("head range");
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers()[http::header::CONTENT_LENGTH], "4");
+        assert_eq!(response.headers()[http::header::CONTENT_RANGE], "bytes 2-5/10");
+        assert!(static_body(response).await.is_empty());
+
+        let response = static_file_response(
+            &static_request(http::Method::GET, &[("range", "bytes=-3")]),
+            meta.clone(),
+        )
+        .await
+        .expect("suffix range");
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers()[http::header::CONTENT_RANGE], "bytes 7-9/10");
+        assert_eq!(&static_body(response).await[..], b"789");
+
+        let response = static_file_response(
+            &static_request(http::Method::GET, &[("range", "bytes=20-")]),
+            meta.clone(),
+        )
+        .await
+        .expect("unsatisfiable");
+        assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(response.headers()[http::header::CONTENT_RANGE], "bytes */10");
+        assert_eq!(&static_body(response).await[..], b"Range Not Satisfiable");
+
+        // Multi-range and malformed specs fall back to the full representation.
+        for range in ["bytes=0-1,4-5", "bytes=abc", "bytes=5-3"] {
+            let response = static_file_response(
+                &static_request(http::Method::GET, &[("range", range)]),
+                meta.clone(),
+            )
+            .await
+            .expect("ignored range");
+            assert_eq!(response.status(), StatusCode::OK, "{range}");
+            assert_eq!(&static_body(response).await[..], b"0123456789", "{range}");
+        }
+    }
+
+    #[tokio::test]
+    async fn static_file_conditionals_and_if_range_match_the_baseline() {
+        let dir = TempDir::new().expect("tempdir");
+        let meta = static_meta(&dir, "asset.txt", b"0123456789");
+        let first = static_file_response(&static_request(http::Method::GET, &[]), meta.clone())
+            .await
+            .expect("first");
+        let etag = first.headers()[http::header::ETAG].to_str().expect("etag").to_owned();
+        let last_modified = first.headers()[http::header::LAST_MODIFIED]
+            .to_str()
+            .expect("last-modified")
+            .to_owned();
+
+        let response = static_file_response(
+            &static_request(http::Method::GET, &[("if-none-match", &etag)]),
+            meta.clone(),
+        )
+        .await
+        .expect("if-none-match");
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(response.headers()[http::header::ETAG], etag);
+        assert_eq!(response.headers()[http::header::CACHE_CONTROL], "no-cache");
+        assert!(!response.headers().contains_key(http::header::CONTENT_LENGTH));
+        assert!(static_body(response).await.is_empty());
+
+        // The baseline accepts both the weak tag and its strong form.
+        let strong = etag.strip_prefix("W/").expect("weak etag");
+        let response = static_file_response(
+            &static_request(http::Method::GET, &[("if-none-match", strong)]),
+            meta.clone(),
+        )
+        .await
+        .expect("strong form");
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+
+        let response = static_file_response(
+            &static_request(http::Method::GET, &[("if-modified-since", &last_modified)]),
+            meta.clone(),
+        )
+        .await
+        .expect("if-modified-since");
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+
+        // If-None-Match wins over If-Modified-Since when it does not match.
+        let response = static_file_response(
+            &static_request(
+                http::Method::GET,
+                &[("if-none-match", "\"other\""), ("if-modified-since", &last_modified)],
+            ),
+            meta.clone(),
+        )
+        .await
+        .expect("precedence");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(&static_body(response).await[..], b"0123456789");
+
+        // Weak ETags never satisfy If-Range; an exact Last-Modified does.
+        let response = static_file_response(
+            &static_request(http::Method::GET, &[("range", "bytes=2-5"), ("if-range", &etag)]),
+            meta.clone(),
+        )
+        .await
+        .expect("weak if-range");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(&static_body(response).await[..], b"0123456789");
+
+        let response = static_file_response(
+            &static_request(
+                http::Method::GET,
+                &[("range", "bytes=2-5"), ("if-range", &last_modified)],
+            ),
+            meta.clone(),
+        )
+        .await
+        .expect("date if-range");
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(&static_body(response).await[..], b"2345");
+    }
+
+    #[tokio::test]
+    async fn static_file_rejects_other_methods_and_marks_opaque_payloads() {
+        let dir = TempDir::new().expect("tempdir");
+        let text = static_meta(&dir, "asset.txt", b"0123456789");
+        let response = static_file_response(&static_request(http::Method::POST, &[]), text)
+            .await
+            .expect("post");
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(response.headers()[http::header::ALLOW], "GET, HEAD");
+        assert_eq!(&static_body(response).await[..], b"Method Not Allowed");
+
+        let binary = static_meta(&dir, "blob.bin", b"\x00\x01");
+        let response = static_file_response(&static_request(http::Method::GET, &[]), binary)
+            .await
+            .expect("binary");
+        assert_eq!(response.headers()[http::header::CONTENT_TYPE], "application/octet-stream");
+        assert_eq!(
+            response.headers()[http::header::CONTENT_DISPOSITION],
+            "inline; filename=\"blob.bin\""
+        );
     }
 }

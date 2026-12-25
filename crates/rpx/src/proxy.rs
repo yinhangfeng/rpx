@@ -23,13 +23,13 @@ use serde_json::json;
 #[cfg(test)]
 use crate::http_util::proxy_static_candidates;
 use crate::http_util::{
-    RedirectMode, UpstreamConnector, auth_challenge, bounded_idle_body, check_basic_auth,
-    clean_url_location, compress_response, connect_timeout, forwarded_host_name,
+    RedirectMode, StaticFileMeta, UpstreamConnector, auth_challenge, bounded_idle_body,
+    check_basic_auth, clean_url_location, compress_response, connect_timeout, forwarded_host_name,
     has_hidden_static_segment, host_header, host_pattern_matches, insert_forwarded_headers,
     is_forwarded_address_header, is_hop_by_hop, is_websocket_upgrade, is_ws_special_header,
     is_ws_upgrade_header, max_body_size, parse_upstream_origin, redirect_parts, relay_tunnel,
     request_timeout, response_body_idle_timeout, safe_static_relative, sse_log_response,
-    static_base_dir, tls_handshake_timeout, upstream_candidates,
+    static_base_dir, static_file_response, tls_handshake_timeout, upstream_candidates,
 };
 pub(crate) use crate::http_util::{
     RespBody, full_body, html_response, json_response, text_response,
@@ -1095,7 +1095,7 @@ async fn serve_static(
         return Ok(response);
     }
 
-    let (file_real, metadata, cache_control) = match lookup_static_asset(
+    let (file_real, candidate, metadata, cache_control) = match lookup_static_asset(
         &base,
         &base_real,
         &rel_string,
@@ -1106,7 +1106,9 @@ async fn serve_static(
     )
     .await
     {
-        StaticLookup::Found { file, metadata, cache_control } => (file, metadata, cache_control),
+        StaticLookup::Found { file, candidate, metadata, cache_control } => {
+            (file, candidate, metadata, cache_control)
+        }
         StaticLookup::Forbidden => {
             return Ok(text_response(StatusCode::FORBIDDEN, "Forbidden".to_owned()));
         }
@@ -1115,20 +1117,26 @@ async fn serve_static(
         }
     };
 
-    let bytes = tokio::fs::read(&file_real).await?;
-    let mut response = Response::new(full_body(bytes));
-    insert_static_file_headers(
-        response.headers_mut(),
-        &file_real,
-        metadata.len(),
-        metadata.modified().ok(),
-        &cache_control,
-    );
-    Ok(response)
+    static_file_response(
+        request,
+        StaticFileMeta {
+            file: file_real,
+            candidate,
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+            cache_control,
+        },
+    )
+    .await
 }
 
 enum StaticLookup {
-    Found { file: PathBuf, metadata: Box<std::fs::Metadata>, cache_control: String },
+    Found {
+        file: PathBuf,
+        candidate: PathBuf,
+        metadata: Box<std::fs::Metadata>,
+        cache_control: String,
+    },
     Forbidden,
     NotFound,
 }
@@ -1189,7 +1197,12 @@ async fn lookup_static_asset(
             } else {
                 "no-cache".to_owned()
             };
-            return StaticLookup::Found { file, metadata: Box::new(metadata), cache_control };
+            return StaticLookup::Found {
+                file,
+                candidate,
+                metadata: Box::new(metadata),
+                cache_control,
+            };
         }
     }
 
@@ -1208,54 +1221,13 @@ async fn lookup_static_asset(
             // SPA fallback is never cached (TS `serveStaticFile`).
             return StaticLookup::Found {
                 file,
+                candidate: index,
                 metadata: Box::new(metadata),
                 cache_control: "no-cache".to_owned(),
             };
         }
     }
     StaticLookup::NotFound
-}
-
-/// Headers emitted by the baseline's `buildStaticFileResponse`: the MIME type
-/// follows the requested candidate (falling back to the real path), and every
-/// file carries strong length plus a weak size/mtime validator and byte-range
-/// advertisement.
-fn insert_static_file_headers(
-    headers: &mut HeaderMap,
-    file: &Path,
-    size: u64,
-    modified: Option<std::time::SystemTime>,
-    cache_control: &str,
-) {
-    let content_type = crate::http_util::content_type_for(file);
-    if let Ok(value) = HeaderValue::from_str(content_type) {
-        headers.insert(http::header::CONTENT_TYPE, value);
-    }
-    // Bun's file-backed responses add an inline disposition for opaque
-    // (`application/octet-stream`) payloads.
-    if content_type == "application/octet-stream"
-        && let Some(name) = file.file_name().and_then(|name| name.to_str())
-        && let Ok(value) = HeaderValue::from_str(&format!("inline; filename=\"{name}\""))
-    {
-        headers.insert(http::header::CONTENT_DISPOSITION, value);
-    }
-    if let Ok(value) = HeaderValue::from_str(cache_control) {
-        headers.insert(http::header::CACHE_CONTROL, value);
-    }
-    headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from(size));
-    headers.insert(http::header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    if let Some(modified) = modified {
-        let millis = modified
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX));
-        let etag = format!("W/\"{size:x}-{millis:x}\"");
-        if let Ok(value) = HeaderValue::from_str(&etag) {
-            headers.insert(http::header::ETAG, value);
-        }
-        if let Ok(value) = HeaderValue::from_str(&httpdate::fmt_http_date(modified)) {
-            headers.insert(http::header::LAST_MODIFIED, value);
-        }
-    }
 }
 
 #[cfg(test)]

@@ -236,6 +236,23 @@ fn gateway_http_only_serves_directly_and_reloads_fragments() {
         http_request(port, "HEAD / HTTP/1.1\r\nHost: reload.test\r\nConnection: close\r\n\r\n");
     assert_eq!(head.status, 200);
     assert!(head.body.is_empty());
+    assert_eq!(head.header("content-length"), Some("12"));
+    let etag = loaded.header("etag").expect("static etag").to_owned();
+    let range = http_request(
+        port,
+        "GET / HTTP/1.1\r\nHost: reload.test\r\nRange: bytes=0-4\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(range.status, 206);
+    assert_eq!(range.header("content-range"), Some("bytes 0-4/12"));
+    assert_eq!(range.text(), "hello");
+    let not_modified = http_request(
+        port,
+        &format!(
+            "GET / HTTP/1.1\r\nHost: reload.test\r\nIf-None-Match: {etag}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert_eq!(not_modified.status, 304);
+    assert!(not_modified.body.is_empty());
     let post = http_request(
         port,
         "POST / HTTP/1.1\r\nHost: reload.test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",

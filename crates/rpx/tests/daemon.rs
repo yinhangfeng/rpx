@@ -831,7 +831,25 @@ fn daemon_dedicated_static_auth_dashboard_panel_and_https_listener() {
             ),
         )
     };
-    assert_eq!(with_auth("/").text(), "static home");
+    let home = with_auth("/");
+    assert_eq!(home.text(), "static home");
+    let etag = home.header("etag").expect("static etag").to_owned();
+    let range = http_request(
+        http_port,
+        &format!(
+            "GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_header}\r\nRange: bytes=0-5\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert_eq!(range.status, 206);
+    assert_eq!(range.header("content-range"), Some("bytes 0-5/11"));
+    assert_eq!(range.text(), "static");
+    let not_modified = http_request(
+        http_port,
+        &format!(
+            "GET / HTTP/1.1\r\nHost: localhost\r\nAuthorization: {auth_header}\r\nIf-None-Match: {etag}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert_eq!(not_modified.status, 304);
     assert_eq!(with_auth("/docs").text(), "docs page");
     let clean_redirect = with_auth("/about.html");
     assert_eq!(clean_redirect.status, 301);

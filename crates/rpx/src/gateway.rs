@@ -27,14 +27,14 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
 use crate::http_util::{
-    BoxError, DefaultUpstreamConnector, RedirectMode, UpstreamConnector, auth_challenge,
-    bounded_idle_body, check_basic_auth, clean_url_location, compress_response, connect_timeout,
-    forwarded_host_name, full_body, gateway_static_candidates, has_hidden_static_segment,
-    host_header, host_pattern_matches, insert_forwarded_headers, insert_static_headers,
+    BoxError, DefaultUpstreamConnector, RedirectMode, StaticFileMeta, UpstreamConnector,
+    auth_challenge, bounded_idle_body, check_basic_auth, clean_url_location, compress_response,
+    connect_timeout, forwarded_host_name, full_body, gateway_static_candidates,
+    has_hidden_static_segment, host_header, host_pattern_matches, insert_forwarded_headers,
     is_forwarded_address_header, is_hop_by_hop, is_websocket_upgrade, is_ws_special_header,
     is_ws_upgrade_header, max_body_size, parse_upstream_origin, redirect_parts, relay_tunnel,
     request_timeout, response_body_idle_timeout, safe_static_relative, static_base_dir,
-    text_response, tls_handshake_timeout, upstream_candidates,
+    static_file_response, text_response, tls_handshake_timeout, upstream_candidates,
 };
 use crate::load_balance::UpstreamPool;
 use crate::tls::{LocalCa, certified_key_from_files, leaf_cache_deadline};
@@ -1145,15 +1145,7 @@ async fn handle_gateway_request(
         return gateway_redirect(redirect, request.uri());
     }
     if let Some(static_cfg) = &route.r#static {
-        return gateway_static(
-            static_cfg,
-            &path,
-            &route.path,
-            route.clean_urls,
-            request.method(),
-            request.uri().query(),
-        )
-        .await;
+        return gateway_static(static_cfg, &request, &route.path, route.clean_urls).await;
     }
     if is_websocket_upgrade(&request) {
         return proxy_gateway_websocket(request, route, &state, peer, is_https).await;
@@ -1304,12 +1296,13 @@ fn gateway_static_method_guard(method: &Method) -> Option<Response<GatewayBody>>
 
 async fn gateway_static(
     cfg: &StaticConfig,
-    request_path: &str,
+    request: &Request<Incoming>,
     mount_path: &str,
     clean_urls: bool,
-    method: &Method,
-    query: Option<&str>,
 ) -> Response<GatewayBody> {
+    let method = request.method();
+    let request_path = request.uri().path();
+    let query = request.uri().query();
     if let Some(response) = gateway_static_method_guard(method) {
         return response;
     }
@@ -1368,7 +1361,7 @@ async fn gateway_static(
         spa,
         flat,
     });
-    let mut chosen: Option<(PathBuf, fs::Metadata)> = None;
+    let mut chosen: Option<(PathBuf, PathBuf, fs::Metadata)> = None;
     for candidate in candidates {
         let full = base.join(&candidate);
         let Ok(canonical) = tokio::fs::canonicalize(&full).await else {
@@ -1380,36 +1373,33 @@ async fn gateway_static(
         if let Ok(meta) = tokio::fs::metadata(&canonical).await
             && meta.is_file()
         {
-            chosen = Some((canonical, meta));
+            chosen = Some((canonical, full, meta));
             break;
         }
     }
-    let Some((file, _metadata)) = chosen else {
+    let Some((file, candidate, metadata)) = chosen else {
         return text_response(StatusCode::NOT_FOUND, "not found\n".to_owned());
-    };
-    let Ok(bytes) = tokio::fs::read(&file).await else {
-        return text_response(StatusCode::INTERNAL_SERVER_ERROR, "read error\n".to_owned());
     };
     // SPA fallback (root index.html) is always served `no-cache`, per the TS
     // baseline; regular static files honor the configured maxAge.
-    let is_spa_fallback = spa && ext.is_empty();
-    let mut response = Response::new(full_body(if method == Method::HEAD {
-        Bytes::new()
+    let is_spa_fallback = spa && candidate == base.join("index.html");
+    let cache_control = if is_spa_fallback || max_age == 0 {
+        "no-cache".to_owned()
     } else {
-        Bytes::from(bytes)
-    }));
-    if is_spa_fallback {
-        response.headers_mut().insert(
-            http::header::CONTENT_TYPE,
-            HeaderValue::from_static("text/html; charset=utf-8"),
-        );
-        response
-            .headers_mut()
-            .insert(http::header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    } else {
-        insert_static_headers(response.headers_mut(), &file, max_age);
-    }
-    response
+        format!("public, max-age={max_age}")
+    };
+    static_file_response(
+        request,
+        StaticFileMeta {
+            file,
+            candidate,
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+            cache_control,
+        },
+    )
+    .await
+    .unwrap_or_else(|_| text_response(StatusCode::INTERNAL_SERVER_ERROR, "read error\n".to_owned()))
 }
 
 /// Resolve the upstream origin and rewritten target path for a gateway route.
