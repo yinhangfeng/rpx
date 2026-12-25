@@ -4,7 +4,7 @@
 > 48 条全部通过（含新增空 registry 与 management listen-port 校验用例）；`tests/parity/divergences.json` 保留 1 条记录：Rust 版 `rpx skill` 文档文本；`imgx` 图像变换已按用户要求移除，不再作为对齐项；`ts-test-map.toml` 已将 `imgx.test.ts` 标为 not-applicable；真实 Vite 已进入 CI 门禁。
 > 基线：`/home/yinhf/work/rpx-main-baseline/packages/rpx`（`@vuact/rpx@0.13.0`）
 > Rust 仓库：`/home/yinhf/work/rpx`，分支 `rust`；当前以 `git log -1` 为准
-> 原则：先建立可重复的 TS 差分基线，再修行为；本文不修改生产代码，不 commit/push/publish
+> 原则：先建立可重复的 TS 差分基线，再修行为；实际交付以 `rust` 分支提交与门禁结果为准
 
 ---
 
