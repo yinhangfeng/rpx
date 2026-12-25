@@ -1,5 +1,101 @@
 # Changelog
 
+[Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.13.0...v0.13.1)
+
+## ✨ Features
+
+- **supervisor**: pick and switch upstream ports (#5) ([68062ec](https://github.com/yinhangfeng/rpx/commit/68062ec)) _(by yinhf)_ ([#5](https://github.com/yinhangfeng/rpx/issues/5))
+- **listen**: serve localhost on the same port as a LAN listener (#10) ([3772e4a](https://github.com/yinhangfeng/rpx/commit/3772e4a)) _(by yinhf)_ ([#10](https://github.com/yinhangfeng/rpx/issues/10))
+- **config**: runtime dependency bindings and dashboard editing ([6829263](https://github.com/yinhangfeng/rpx/commit/6829263)) _(by yinhangfeng)_
+- **config**: 按 ref 启动站点与项目配置视图 ([98e5ec5](https://github.com/yinhangfeng/rpx/commit/98e5ec5)) _(by yinhangfeng)_
+- **daemon**: 自动启动上限与 dashboard 注册信息 ([0897f4e](https://github.com/yinhangfeng/rpx/commit/0897f4e)) _(by yinhangfeng)_
+- **cli**: 生命周期 JSON 与 dashboard 迭代 ([da20843](https://github.com/yinhangfeng/rpx/commit/da20843)) _(by yinhangfeng)_
+- **daemon**: 专用监听端口保持与 dashboard 资源视图 ([1fc0ce0](https://github.com/yinhangfeng/rpx/commit/1fc0ce0)) _(by yinhangfeng)_
+- **config**: 项目站点配置与 CLI skill ([eb9284e](https://github.com/yinhangfeng/rpx/commit/eb9284e)) _(by yinhangfeng)_
+- **daemon**: 按需启动、dashboard 修复与网关降级 ([811b372](https://github.com/yinhangfeng/rpx/commit/811b372)) _(by yinhangfeng)_
+- **package**: standalone CLI、托管服务与 TLS 起步 ([d9ac1e5](https://github.com/yinhangfeng/rpx/commit/d9ac1e5)) _(by yinhangfeng)_
+- **rpx**: add per-route request body malware scanning ([bdd9290](https://github.com/yinhangfeng/rpx/commit/bdd9290)) _(by Chris)_ ([#2278](https://github.com/yinhangfeng/rpx/issues/2278))
+- **dataplane**: spool large and chunked bodies and scan uploads via @inspectFile ([3cbad17](https://github.com/yinhangfeng/rpx/commit/3cbad17)) _(by Chris)_ ([#2279](https://github.com/yinhangfeng/rpx/issues/2279))
+
+## 🐛 Bug Fixes
+
+- **ci**: keep compiled binaries for platform package staging ([b381f31](https://github.com/yinhangfeng/rpx/commit/b381f31)) _(by yinhangfeng)_
+- **ci**: externalize optional anti-virus module when compiling release binaries ([f8b915b](https://github.com/yinhangfeng/rpx/commit/f8b915b)) _(by yinhangfeng)_
+- restore upstream security hardening and repair review findings ([c1fe573](https://github.com/yinhangfeng/rpx/commit/c1fe573)) _(by yinhangfeng)_
+- reconcile upstream security hardening with fork features ([1cf229e](https://github.com/yinhangfeng/rpx/commit/1cf229e)) _(by yinhangfeng)_
+- **config**: 项目服务解析与未启动面板入口修复 ([5dc650b](https://github.com/yinhangfeng/rpx/commit/5dc650b)) _(by yinhangfeng)_
+- **proxy**: 端口探测、超时与上传上限等运行时修复 ([c139b8e](https://github.com/yinhangfeng/rpx/commit/c139b8e)) _(by yinhangfeng)_
+- **ci**: eliminate buddy-bot command injection and harden scripts ([7b7e244](https://github.com/yinhangfeng/rpx/commit/7b7e244)) _(by Chris)_
+- **bench**: harden teardown, pipe handling, and driver error checks ([5e7c750](https://github.com/yinhangfeng/rpx/commit/5e7c750)) _(by Chris)_
+- **plugins**: harden vite and bun plugin lifecycle, cleanup, and HMR ([0d26a8a](https://github.com/yinhangfeng/rpx/commit/0d26a8a)) _(by Chris)_
+- **cli**: harden flag parsing, compiled startup, logs tail, and sites ([45c0b95](https://github.com/yinhangfeng/rpx/commit/45c0b95)) _(by Chris)_
+- **start**: harden startup, port manager, process reaping, and config ([7caab7f](https://github.com/yinhangfeng/rpx/commit/7caab7f)) _(by Chris)_
+- **sites**: harden supervisor races, splash security, and resolver ([f013c75](https://github.com/yinhangfeng/rpx/commit/f013c75)) _(by Chris)_
+- **dataplane**: fix socket timeouts, pumpBoth deadlock, and proxy loop ([d1ce0f9](https://github.com/yinhangfeng/rpx/commit/d1ce0f9)) _(by Chris)_
+- **dataplane**: harden HTTP framing, body spooling, TLS and WAF hooks ([1cca695](https://github.com/yinhangfeng/rpx/commit/1cca695)) _(by Chris)_
+- **daemon**: prevent cluster TLS downgrade, harden shutdown and runner ([2f038b0](https://github.com/yinhangfeng/rpx/commit/2f038b0)) _(by Chris)_
+- **registry**: support redirect entries, safe reads, and gateway dedupe ([49b474a](https://github.com/yinhangfeng/rpx/commit/49b474a)) _(by Chris)_
+- **dns**: harden DNS packets, resolver ownership, and hosts locking ([2065797](https://github.com/yinhangfeng/rpx/commit/2065797)) _(by Chris)_
+- **sni**: harden SNI loading, wildcard discovery, and on-demand ACME ([e29cd4b](https://github.com/yinhangfeng/rpx/commit/e29cd4b)) _(by Chris)_
+- **tls**: fix macOS trust verification, Root CA locking, and cert checks ([4e9225b](https://github.com/yinhangfeng/rpx/commit/4e9225b)) _(by Chris)_
+- **utils**: prevent sudo password stdin leak and harden redaction ([8287dc1](https://github.com/yinhangfeng/rpx/commit/8287dc1)) _(by Chris)_
+- **proxy**: harden websocket, compression, failover, and stripping ([712b951](https://github.com/yinhangfeng/rpx/commit/712b951)) _(by Chris)_
+- **pool**: harden HTTP/1.1 framing, retries, aborts, and load balancing ([9939242](https://github.com/yinhangfeng/rpx/commit/9939242)) _(by Chris)_
+- **static**: deny dotfiles by default and harden range and cache paths ([446d83f](https://github.com/yinhangfeng/rpx/commit/446d83f)) _(by Chris)_
+- **routing**: harden path canonicalization, host matching, and redirects ([0235112](https://github.com/yinhangfeng/rpx/commit/0235112)) _(by Chris)_
+- **auth**: add async bcrypt verification and harden realm and guards ([5dbff4c](https://github.com/yinhangfeng/rpx/commit/5dbff4c)) _(by Chris)_
+- **scan**: harden multipart parsing, decompression, and early verdicts ([2828088](https://github.com/yinhangfeng/rpx/commit/2828088)) _(by Chris)_
+- **scripts**: harden cert trust, bash 3.2 compat, and publish order ([f109f3c](https://github.com/yinhangfeng/rpx/commit/f109f3c)) _(by Chris)_
+- **bun-plugin**: add serveWithRpx, preserve TLS, add unit tests ([971c5d6](https://github.com/yinhangfeng/rpx/commit/971c5d6)) _(by Chris)_
+- **vite-plugin**: wire real proxy lifecycle, fix utils, add real tests ([0061d99](https://github.com/yinhangfeng/rpx/commit/0061d99)) _(by Chris)_
+- **cli**: load user config from cwd and validate CLI flags ([b5abe2b](https://github.com/yinhangfeng/rpx/commit/b5abe2b)) _(by Chris)_
+- **start**: remove top-level signal hooks, fix redirects and options ([aa18e0f](https://github.com/yinhangfeng/rpx/commit/aa18e0f)) _(by Chris)_
+- **daemon**: harden cluster-sni, lock, redirects, idleTimeout, races ([9a620f5](https://github.com/yinhangfeng/rpx/commit/9a620f5)) _(by Chris)_
+- **registry**: watch auth, avoid tmp collisions, keep partial JSON ([684db07](https://github.com/yinhangfeng/rpx/commit/684db07)) _(by Chris)_
+- **port-manager**: await probe close and synchronize port reservation ([f30405e](https://github.com/yinhangfeng/rpx/commit/f30405e)) _(by Chris)_
+- **supervisor**: deduplicate cold starts, add touch, harden resolver ([c4229d4](https://github.com/yinhangfeng/rpx/commit/c4229d4)) _(by Chris)_
+- **process-manager**: reap process groups and prevent stop deadlock ([3a3f11d](https://github.com/yinhangfeng/rpx/commit/3a3f11d)) _(by Chris)_
+- **dataplane**: harden WAF framing, TLS shutdown, CLI, and sockets ([5c1c6f6](https://github.com/yinhangfeng/rpx/commit/5c1c6f6)) _(by Chris)_
+- **dataplane**: harden HTTP parser and body spooler against smuggling ([d54aad8](https://github.com/yinhangfeng/rpx/commit/d54aad8)) _(by Chris)_
+- **imgx**: guard pixel bombs, cap blur, fix bare params and headers ([2a14056](https://github.com/yinhangfeng/rpx/commit/2a14056)) _(by Chris)_
+- **proxy**: harden WebSockets, fetch fallback, cleanUrls, compression ([b29454d](https://github.com/yinhangfeng/rpx/commit/b29454d)) _(by Chris)_
+- **load-balancer**: passive recovery cooldown, zero-alloc select, probes ([353b228](https://github.com/yinhangfeng/rpx/commit/353b228)) _(by Chris)_
+- **routing**: O(labels) host lookup, canonical paths, redirect safety ([9c0d3a9](https://github.com/yinhangfeng/rpx/commit/9c0d3a9)) _(by Chris)_
+- **proxy-pool**: fix buffer OOM, slot leaks, framing, and pool races ([86d339e](https://github.com/yinhangfeng/rpx/commit/86d339e)) _(by Chris)_
+- **gateway**: normalize originGuard headers and harden fragment merge ([2833b82](https://github.com/yinhangfeng/rpx/commit/2833b82)) _(by Chris)_
+- **tls**: remove shell injections, enforce 0600 keys, validate certs ([9f07577](https://github.com/yinhangfeng/rpx/commit/9f07577)) _(by Chris)_
+- **dns**: harden wire parser, return NODATA, and block traversal ([e8580c6](https://github.com/yinhangfeng/rpx/commit/e8580c6)) _(by Chris)_
+- **hosts**: prevent hosts injection, /tmp TOCTOU, and password leaks ([540a7cd](https://github.com/yinhangfeng/rpx/commit/540a7cd)) _(by Chris)_
+- **utils**: avoid shell injection and argv leak in execSudoSync ([39b61d1](https://github.com/yinhangfeng/rpx/commit/39b61d1)) _(by Chris)_
+- **static**: block symlink escape, open redirects, and add ETag/Range ([6b2649d](https://github.com/yinhangfeng/rpx/commit/6b2649d)) _(by Chris)_
+- **scan**: harden multipart parsing, zavd socket, and stream errors ([6bd9406](https://github.com/yinhangfeng/rpx/commit/6bd9406)) _(by Chris)_
+
+## ✅ Tests
+
+- cover fork-specific functionality for upstream rebase ([c5dadee](https://github.com/yinhangfeng/rpx/commit/c5dadee)) _(by yinhangfeng)_
+- **ci**: 修复 arm64/QEMU 与 reaper 测试的稳定性问题 ([1024150](https://github.com/yinhangfeng/rpx/commit/1024150)) _(by yinhangfeng)_
+
+## 👷 Build System
+
+- **release**: 平台二进制分包与 launcher 解析 ([d9b3c72](https://github.com/yinhangfeng/rpx/commit/d9b3c72)) _(by yinhangfeng)_
+- **packages**: clean dist before build and harden binary packaging ([8432a92](https://github.com/yinhangfeng/rpx/commit/8432a92)) _(by Chris)_
+- **dataplane**: forward run args, add lmdb option, fix README lint ([a57febf](https://github.com/yinhangfeng/rpx/commit/a57febf)) _(by Chris)_
+
+## 💚 Continuous Integration
+
+- **release**: 开源发布与预发布流程加固 ([4464974](https://github.com/yinhangfeng/rpx/commit/4464974)) _(by yinhangfeng)_
+- **release**: route release and publish pipeline through pantry ([f0f3e7a](https://github.com/yinhangfeng/rpx/commit/f0f3e7a)) _(by Chris)_
+
+## 🔧 Chores
+
+- **build**: fix builds, deps, typecheck, CI, and remove stale files ([7500736](https://github.com/yinhangfeng/rpx/commit/7500736)) _(by Chris)_
+
+## Contributors
+
+- _Chris_
+- _yinhangfeng_
+- _yinhf_
+
 [Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.12.5...v0.13.0)
 
 ## ✨ Features
