@@ -950,7 +950,7 @@ pub(crate) fn kill_processes_referencing(root: &Path) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn kill_processes_referencing(_root: &Path) {}
+pub(crate) fn kill_processes_referencing(_root: &Path) {}
 
 /// Pick a free TCP port in `[low, high)`.
 pub(crate) fn free_port_in(low: u16, high: u16) -> Result<u16> {

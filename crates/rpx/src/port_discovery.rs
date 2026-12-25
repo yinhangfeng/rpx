@@ -6,9 +6,12 @@
 //! of waiting forever on the injected port.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+#[cfg(target_os = "linux")]
 use std::path::Path;
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
+use anyhow::bail;
 use anyhow::{Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -186,6 +189,7 @@ fn owned_socket_inodes(root_pid: u32, proc_root: &Path) -> HashSet<String> {
 }
 
 /// Parse `local_address` inode/port pairs from `/proc/net/tcp` or `tcp6`.
+#[cfg(target_os = "linux")]
 fn parse_proc_net_listeners(text: &str) -> HashMap<String, u16> {
     let mut listeners = HashMap::new();
     for line in text.lines().skip(1) {
@@ -392,6 +396,7 @@ server.serve_forever()
         assert!(elapsed < Duration::from_millis(900), "probe took {elapsed:?}");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn parse_proc_net_listeners_reads_listen_sockets_only() {
         let sample = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n 0: 0100007F:1421 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000        0 4242 1 0 100 0 0 10 0\n 1: 0100007F:1422 00000000:0000 01 00000000:00000000 00:00000000 00000000 1000        0 4243 1 0 100 0 0 10 0\n";

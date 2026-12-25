@@ -846,7 +846,7 @@ impl Runtime {
             }
             if let Some(state) = &previous {
                 for stale in state.resolvers.iter().filter(|name| !basenames.contains(name)) {
-                    let path = std::path::Path::new("/etc/resolver").join(stale);
+                    let path = Path::new("/etc/resolver").join(stale);
                     if let Ok(content) = std::fs::read_to_string(&path)
                         && rpx_core::resolver::content_looks_like_rpx_resolver(&content)
                     {
@@ -1931,8 +1931,11 @@ pub(crate) async fn terminate_child(child: &mut Child) {
     let pid = child.id();
     #[cfg(unix)]
     if let Some(pid) = pid {
+        // `--` is required so BSD/macOS `kill` parses the negative PID as a
+        // process group instead of an option; GNU kill accepts it too.
         let _ = std::process::Command::new("kill")
             .arg("-TERM")
+            .arg("--")
             .arg(format!("-{pid}"))
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -1954,12 +1957,16 @@ pub(crate) async fn terminate_child(child: &mut Child) {
     if let Some(pid) = pid {
         let _ = std::process::Command::new("kill")
             .arg("-KILL")
+            .arg("--")
             .arg(format!("-{pid}"))
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
     }
-    let _ = child.wait().await;
+    // Never wait unboundedly: if the group kill failed (an unusual platform
+    // `kill` implementation), shutdown would otherwise hang forever and skip
+    // ephemeral-record cleanup.
+    let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
 }
 
 /// Connection guard decrementing the active connection counter.

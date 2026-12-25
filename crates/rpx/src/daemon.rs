@@ -1,6 +1,8 @@
 //! Daemon lifecycle, control-plane requests, dedicated listeners and dashboard.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(target_os = "linux")]
+use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -2188,6 +2190,7 @@ async fn create_ephemeral_record(
 }
 
 /// Linux user-space HZ used to convert scheduler jiffies into wall time.
+#[cfg(target_os = "linux")]
 const CLK_TCK: u32 = 100;
 
 /// Read the child pids listed in `/proc/<pid>/children` on Linux.
@@ -2208,6 +2211,7 @@ fn proc_children(pid: u32) -> Vec<u32> {
 
 /// Root plus every recursive descendant, discovered through all thread groups
 /// (pnpm-style native launchers spawn from a non-leader thread).
+#[cfg(target_os = "linux")]
 fn process_tree(root: u32) -> HashSet<u32> {
     let mut seen = HashSet::from([root]);
     let mut queue = VecDeque::from([root]);
@@ -2221,6 +2225,7 @@ fn process_tree(root: u32) -> HashSet<u32> {
     seen
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy)]
 struct ProcSample {
     start_ticks: u64,
@@ -2228,6 +2233,7 @@ struct ProcSample {
     rss_pages: u64,
 }
 
+#[cfg(target_os = "linux")]
 fn proc_stat(pid: u32) -> Option<(u64, u64)> {
     let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let fields: Vec<&str> = raw.rsplit_once(')')?.1.split_whitespace().collect();
@@ -2237,11 +2243,13 @@ fn proc_stat(pid: u32) -> Option<(u64, u64)> {
     Some((start, utime + stime))
 }
 
+#[cfg(target_os = "linux")]
 fn proc_rss_pages(pid: u32) -> Option<u64> {
     let raw = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
     raw.split_whitespace().nth(1)?.parse::<u64>().ok()
 }
 
+#[cfg(target_os = "linux")]
 fn sample_tree(root: u32) -> Option<HashMap<u32, ProcSample>> {
     let pids = process_tree(root);
     let mut samples = HashMap::with_capacity(pids.len());
@@ -2317,6 +2325,7 @@ fn empty_resource_dto(pid: u32) -> Value {
     })
 }
 
+#[cfg(target_os = "linux")]
 const PAGE_SIZE_BYTES: u64 = 4096;
 
 async fn build_runtime_status(inner: &Arc<DaemonInner>) -> Value {
@@ -3361,6 +3370,7 @@ mod tests {
         assert!(page.contains("href=\"/ca.crt\""));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn process_tree_contains_the_root_and_its_children() {
         let tree = process_tree(std::process::id());
