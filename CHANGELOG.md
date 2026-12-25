@@ -6,6 +6,8 @@
 
 - 修复真实 Vite 项目经 Rust rpx 默认流程打不开：managed 服务未指定 `upstreamPort` 时不再依赖子进程读取 `PORT`/`RPX_PORT`，而是扫描子进程树实际监听的 loopback HTTP 端口（Linux `/proc/<pid>` + `/proc/net/tcp{,6}`，macOS `ps`/`lsof`），并对候选端口做 `HTTP/` 探活；仍保留注入端口作为兼容回退，多候选时优先注入端口，否则报错要求 `--upstream-port`。Vite 6 默认 5173、无 `--host` 的 5199、HMR WebSocket、stop/restart、build/preview 与 auto 双监听均已实测。
 - 按需 web 服务首次请求改为异步启动：立即返回 503 starting 占位页（`Retry-After: 2`、2s 刷新）或 200 boot 模式站点面板（`Accept: text/html`），启动完成后刷新进入真实应用；启动失败保留 502 failed 占位页与日志尾、记录 `failed` 状态并在下次请求重试；达到 `maxAutoStartServices` 返回 503 paused 占位页/boot 面板。运行状态新增 `starting`/`failed`，状态 DTO 暴露 `error`。
+- `daemon:stop` 在进程退出后同步清理 `daemon.pid`、`daemon.state.json` 与 `dashboard.json`，避免停止命令返回后仍读到陈旧状态。
+- 修复新版 Clippy 的 `ifs_as_logical_ops` 告警（二维码渲染），保持 `-D warnings` 门禁全绿。
 
 ### 对齐
 

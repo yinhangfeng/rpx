@@ -21,7 +21,7 @@ pub(crate) fn render_qr_terminal(text: &str) -> String {
         out.push('█');
         for col in 0..width {
             let top = dark(col, row);
-            let bottom = if row + 1 < width { dark(col, row + 1) } else { false };
+            let bottom = row + 1 < width && dark(col, row + 1);
             out.push(match (top, bottom) {
                 (false, false) => '█',
                 (false, true) => '▀',

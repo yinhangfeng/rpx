@@ -461,6 +461,13 @@ pub(crate) async fn stop_daemon(
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms.max(100));
     while tokio::time::Instant::now() < deadline {
         if !is_pid_alive(pid) {
+            // The daemon removes these on its way out, but the process can be
+            // reaped a moment before the file unlinks complete. Once the pid is
+            // gone the files are stale, so make `daemon:stop` return only after
+            // the observable state is clean.
+            let _ = std::fs::remove_file(rpx_dir.join("daemon.pid"));
+            let _ = std::fs::remove_file(daemon_state_path(rpx_dir));
+            let _ = std::fs::remove_file(dashboard_path(rpx_dir));
             return Ok(StopResult { stopped: true, pid: Some(pid), forced: false });
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
