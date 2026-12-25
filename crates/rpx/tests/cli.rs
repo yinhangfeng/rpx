@@ -96,6 +96,23 @@ fn config_resolve_reports_invalid_ambiguous_and_missing_configs() {
 }
 
 #[test]
+fn management_verbs_on_an_empty_registry_report_the_baseline_type_error() {
+    let env = TempEnv::new();
+    for verb in ["start", "stop", "restart"] {
+        let error = env.run_fail(&[verb, "--json"]);
+        assert!(
+            error.contains("undefined is not an object (evaluating 'service.uid')"),
+            "{verb}: {error}"
+        );
+    }
+    let error = env.run_fail(&["logs"]);
+    assert!(
+        error.contains("undefined is not an object (evaluating 'service.uid')"),
+        "logs: {error}"
+    );
+}
+
+#[test]
 fn register_managed_service_validates_inputs_and_records_fields() {
     let env = TempEnv::new();
     std::fs::create_dir(env.root().join("app")).expect("app");

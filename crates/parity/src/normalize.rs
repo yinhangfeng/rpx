@@ -127,7 +127,10 @@ fn replace_number(text: &str, number: u32, token: &str) -> String {
             let before = index.checked_sub(1).map(|at| bytes[at]);
             let after = bytes.get(index + needle.len()).copied();
             let bounded = |byte: Option<u8>| match byte {
-                Some(value) => !value.is_ascii_digit(),
+                // Do not cut a port out of a longer hex identifier (a generated
+                // uid can begin with digits that also look like an allocated
+                // port); only non-alphanumeric boundaries are safe.
+                Some(value) => !value.is_ascii_alphanumeric(),
                 None => true,
             };
             if bounded(before) && bounded(after) {
@@ -154,17 +157,21 @@ fn replace_port_range(text: &str, (low, high): (u16, u16)) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut index = 0;
     while index < chars.len() {
-        if chars[index].is_ascii_digit() && (index == 0 || !chars[index - 1].is_ascii_digit()) {
+        if chars[index].is_ascii_digit()
+            && (index == 0 || !chars[index - 1].is_ascii_alphanumeric())
+        {
             let start = index;
             while index < chars.len() && chars[index].is_ascii_digit() {
                 index += 1;
             }
             let digits: String = chars[start..index].iter().collect();
-            let in_range = digits
-                .parse::<u32>()
-                .ok()
-                .and_then(|value| u16::try_from(value).ok())
-                .is_some_and(|value| value >= low && value <= high);
+            let boundary_ok = index == chars.len() || !chars[index].is_ascii_alphanumeric();
+            let in_range = boundary_ok
+                && digits
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(|value| u16::try_from(value).ok())
+                    .is_some_and(|value| value >= low && value <= high);
             if in_range {
                 out.push_str("<ALLOC_PORT>");
             } else {
@@ -233,5 +240,13 @@ mod tests {
         assert!(out.contains("\"state\":\"running\""), "{out}");
         assert!(out.contains("<DURATION>"), "{out}");
         assert!(out.contains("<UUID>"), "{out}");
+    }
+
+    #[test]
+    fn a_short_uid_that_starts_with_an_allocated_port_is_not_corrupted() {
+        let out = normalizer().text("started 33000eaa (api) https://127.0.0.1:33001");
+        assert!(out.contains("started <UID8> (api)"), "{out}");
+        assert!(out.contains("<ALLOC_PORT>"), "{out}");
+        assert!(!out.contains("started <ALLOC_PORT>eaa"), "{out}");
     }
 }

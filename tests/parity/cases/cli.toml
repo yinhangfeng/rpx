@@ -146,6 +146,67 @@ name = "sites"
 cli = ["sites", "--json"]
 
 [[case]]
+id = "cli-manage-empty-registry"
+matrix = "CLI-01"
+title = "management verbs on an empty registry keep the baseline TypeError"
+description = "With no records the baseline dereferences the missing service in `manage`; start/stop/restart/logs must emit the same V8-style message and exit code."
+ts_evidence = ["packages/rpx/bin/cli.ts:525", "packages/rpx/bin/cli.ts:539"]
+
+[[case.steps]]
+name = "start"
+cli = { args = ["start", "--json"], allow_failure = true }
+
+[[case.steps]]
+name = "stop"
+cli = { args = ["stop", "--json"], allow_failure = true }
+
+[[case.steps]]
+name = "restart"
+cli = { args = ["restart", "--json"], allow_failure = true }
+
+[[case.steps]]
+name = "logs"
+cli = { args = ["logs"], allow_failure = true }
+
+[[case]]
+id = "cli-manage-listen-port-validation"
+matrix = "CLI-01"
+title = "management --listen-port validates before selecting"
+description = "The baseline rejects non-numeric, zero, and out-of-range management listen ports before it looks up a service; keep the exact message order."
+ts_evidence = ["packages/rpx/bin/cli.ts:169", "packages/rpx/bin/cli.ts:437"]
+
+[[case.steps]]
+name = "non-numeric"
+cli = { args = [
+  "stop",
+  "--listen-port",
+  "abc",
+  "--json",
+], allow_failure = true }
+
+[[case.steps]]
+name = "zero"
+cli = { args = ["stop", "--listen-port", "0", "--json"], allow_failure = true }
+
+[[case.steps]]
+name = "auto"
+cli = { args = [
+  "stop",
+  "--listen-port",
+  "auto",
+  "--json",
+], allow_failure = true }
+
+[[case.steps]]
+name = "out-of-range"
+cli = { args = [
+  "stop",
+  "--listen-port",
+  "65536",
+  "--json",
+], allow_failure = true }
+
+[[case]]
 id = "cli-dashboard-unavailable"
 matrix = "CLI-01"
 title = "dashboard without a publication reports the baseline error"

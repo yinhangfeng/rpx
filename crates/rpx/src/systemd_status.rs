@@ -269,6 +269,17 @@ mod tests {
         assert_eq!(status.main_pid, None);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn status_is_unknown_off_linux_without_invoking_systemctl() {
+        let status = read_user_daemon_status();
+        assert!(!status.installed);
+        assert_eq!(status.enabled, None);
+        assert_eq!(status.active_state, None);
+        assert_eq!(status.main_pid, None);
+        assert!(status.error.is_none(), "{status:?}");
+    }
+
     #[test]
     fn missing_unit_detection_matches_systemd_wording() {
         assert!(is_missing_unit("Unit rpx-daemon.service could not be found.", ""));

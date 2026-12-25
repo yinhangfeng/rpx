@@ -1,0 +1,38 @@
+{
+  "case": "cli-manage-empty-registry",
+  "matrix": "CLI-01",
+  "generated_from": "typescript-baseline",
+  "observations": [
+    {
+      "step": "start",
+      "kind": "cli",
+      "exit": 1,
+      "stdout": "{\n  \"code\": null,\n  \"localUrl\": null,\n  \"message\": \"undefined is not an object (evaluating 'service.uid')\",\n  \"ok\": false,\n  \"publicUrl\": null,\n  \"verb\": \"start\"\n}",
+      "stderr": "warning: runtime unavailable; ephemeral services omitted (daemon is offline or does not support service status)",
+      "body_is_json": false
+    },
+    {
+      "step": "stop",
+      "kind": "cli",
+      "exit": 1,
+      "stdout": "{\n  \"code\": null,\n  \"localUrl\": null,\n  \"message\": \"undefined is not an object (evaluating 'service.uid')\",\n  \"ok\": false,\n  \"publicUrl\": null,\n  \"verb\": \"stop\"\n}",
+      "stderr": "warning: runtime unavailable; ephemeral services omitted (daemon is offline or does not support service status)",
+      "body_is_json": false
+    },
+    {
+      "step": "restart",
+      "kind": "cli",
+      "exit": 1,
+      "stdout": "{\n  \"code\": null,\n  \"localUrl\": null,\n  \"message\": \"undefined is not an object (evaluating 'service.uid')\",\n  \"ok\": false,\n  \"publicUrl\": null,\n  \"verb\": \"restart\"\n}",
+      "stderr": "warning: runtime unavailable; ephemeral services omitted (daemon is offline or does not support service status)",
+      "body_is_json": false
+    },
+    {
+      "step": "logs",
+      "kind": "cli",
+      "exit": 1,
+      "stderr": "warning: runtime unavailable; ephemeral services omitted (daemon is offline or does not support service status)\nundefined is not an object (evaluating 'service.uid')",
+      "body_is_json": false
+    }
+  ]
+}

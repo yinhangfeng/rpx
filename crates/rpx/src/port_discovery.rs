@@ -51,32 +51,36 @@ pub(crate) async fn discover_child_http_ports(root_pid: u32) -> Result<Vec<u16>>
 }
 
 /// Probe `127.0.0.1:<port>` with a minimal HTTP GET; any valid HTTP response
-/// (including 4xx/5xx) means the port is an HTTP listener.
+/// (including 4xx/5xx) means the port is an HTTP listener. The whole exchange
+/// shares one 500ms budget, matching the baseline's `fetch` + `AbortSignal`
+/// timeout rather than applying 500ms separately to connect/write/read.
 async fn probe_http(port: u16) -> bool {
-    let connect = tokio::time::timeout(PROBE_TIMEOUT, TcpStream::connect(("127.0.0.1", port)));
-    let Ok(Ok(mut stream)) = connect.await else {
-        return false;
+    let exchange = async {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.ok()?;
+        // HTTP/1.1 with an explicit `close`: the baseline probes with `fetch`, so it
+        // speaks 1.1. A managed server logs the request line, and those logs are part
+        // of the panel — `HTTP/1.0` there is a visible difference.
+        let request = format!(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAccept: */*\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.ok()?;
+        let mut buffer = [0u8; 16];
+        let count = stream.read(&mut buffer).await.ok()?;
+        Some(count >= 5 && &buffer[..5] == b"HTTP/")
     };
-    // HTTP/1.1 with an explicit `close`: the baseline probes with `fetch`, so it
-    // speaks 1.1. A managed server logs the request line, and those logs are part
-    // of the panel — `HTTP/1.0` there is a visible difference.
-    let request = format!(
-        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAccept: */*\r\n\r\n"
-    );
-    let write = tokio::time::timeout(PROBE_TIMEOUT, stream.write_all(request.as_bytes()));
-    if !matches!(write.await, Ok(Ok(()))) {
-        return false;
-    }
-    let mut buffer = [0u8; 16];
-    let read = tokio::time::timeout(PROBE_TIMEOUT, stream.read(&mut buffer));
-    match read.await {
-        Ok(Ok(count)) if count >= 5 => &buffer[..5] == b"HTTP/",
-        _ => false,
-    }
+    matches!(tokio::time::timeout(PROBE_TIMEOUT, exchange).await, Ok(Some(true)))
 }
 
 /// All listening TCP ports owned by the process tree rooted at `root_pid`,
 /// parsed from a Linux `/proc` tree.
+///
+/// Unlike the TypeScript baseline, the listener set here excludes sockets that
+/// the daemon itself already holds. Bun opens its listeners close-on-exec, so
+/// the baseline never sees them in a child; `std::net::TcpListener` does not
+/// guarantee that, and a non-CLOEXEC daemon socket inherited by the service
+/// would otherwise be reported as the service's own port. This is a
+/// Rust-runtime safeguard, not an extra product rule: the resulting candidate
+/// set still contains exactly the service-owned listeners the baseline sees.
 ///
 /// `proc_root` is a seam: production passes `/proc`, tests pass a synthesized
 /// tree so the parsing rules can be exercised without depending on what the
@@ -263,7 +267,7 @@ async fn run_command(command: &str, args: &[String]) -> Result<String> {
         .await
         .with_context(|| format!("failed to run {command}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    if output.status.success() || !stdout.trim().is_empty() {
+    if output.status.success() || !stdout.is_empty() {
         return Ok(stdout);
     }
     bail!("{command} exited with status {}", output.status)
@@ -317,6 +321,76 @@ async fn lsof_listener_ports(root_pid: u32) -> Result<Vec<u16>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn discovers_a_real_child_http_listener() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let script = r#"
+import http.server
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"ok")
+    def log_message(self, *args):
+        pass
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+print(server.server_address[1], flush=True)
+server.serve_forever()
+"#;
+        let mut child = Command::new("python3")
+            .args(["-c", script])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn python http server");
+        let mut reader = BufReader::new(child.stdout.take().expect("child stdout should be piped"));
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read child port");
+        let port: u16 = line.trim().parse().expect("child should print its port");
+
+        let ports = discover_child_http_ports(child.id()).await.expect("discover child ports");
+        assert!(ports.contains(&port), "expected {port} in {ports:?}");
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn probe_accepts_an_http_error_response() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buffer = [0u8; 256];
+            let _ = socket.read(&mut buffer).await;
+            socket
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .expect("write");
+        });
+        assert!(probe_http(port).await);
+        server.await.expect("server task");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn probe_uses_one_500ms_budget_for_the_whole_exchange() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.expect("accept");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let started = std::time::Instant::now();
+        assert!(!probe_http(port).await);
+        let elapsed = started.elapsed();
+        server.abort();
+        assert!(elapsed < Duration::from_millis(900), "probe took {elapsed:?}");
+    }
 
     #[test]
     fn parse_proc_net_listeners_reads_listen_sockets_only() {

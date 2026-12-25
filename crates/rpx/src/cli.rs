@@ -1746,7 +1746,19 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
             bail!("register requires a command after -- or --config");
         }
         warn_runtime_unavailable(&rpx_dir);
-        let existing = resolve_selector(&records, args.selector.as_deref(), &args.common)?;
+        let mut common = args.common.clone();
+        if let Some(raw) = common.listen_port.as_deref() {
+            common.listen_port = Some(management_listener_port(raw)?.to_string());
+        }
+        let existing = match resolve_selector(&records, args.selector.as_deref(), &common) {
+            Ok(existing) => existing,
+            // Empty registry: the baseline dereferences the undefined service
+            // view in `manage`, so `start` reports the V8 TypeError text.
+            Err(_) if records.is_empty() => {
+                bail!("undefined is not an object (evaluating 'service.uid')")
+            }
+            Err(error) => return Err(error),
+        };
         {
             let mut extra = Vec::new();
             if let Some(dir) = &args.common.rpx_dir {
@@ -2603,6 +2615,26 @@ fn select_for_cli<'a>(
     }
 }
 
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn management_listener_port(raw: &str) -> Result<u16> {
+    // TS `managementSelector`: `listenerPort()` runs first, then the
+    // management-only numeric check rejects `auto`/`upstream`.
+    if matches!(raw, "auto" | "upstream") {
+        bail!("management --listen-port requires a numeric port");
+    }
+    let Ok(value) = raw.parse::<f64>() else {
+        bail!("invalid port: {raw}");
+    };
+    if !value.is_finite() || value.fract() != 0.0 || !(0.0..=65535.0).contains(&value) {
+        bail!("invalid port: {raw}");
+    }
+    let port = value as u16;
+    if port == 0 {
+        bail!("invalid listener port: {raw}");
+    }
+    Ok(port)
+}
+
 fn resolve_selector(
     records: &[PersistentServiceRecord],
     token: Option<&str>,
@@ -2659,12 +2691,17 @@ fn run_manage(verb: &str, args: &ManageArgs) -> Result<()> {
         paths_for(args.common.rpx_dir.as_ref(), args.common.registry_dir.as_ref());
     let records = read_registry_records(&registry_dir)?;
     warn_runtime_unavailable(&rpx_dir);
-    let record = match resolve_selector(&records, args.selector.as_deref(), &args.common) {
+    let mut common = args.common.clone();
+    if let Some(raw) = common.listen_port.as_deref() {
+        common.listen_port = Some(management_listener_port(raw)?.to_string());
+    }
+    let record = match resolve_selector(&records, args.selector.as_deref(), &common) {
         Ok(record) => record,
-        // The baseline dereferences the undefined lookup result in `manage`, so an
-        // unknown unregister selector reports V8's TypeError text rather than the
+        // The baseline dereferences the undefined lookup result in `manage`, so
+        // management commands against an empty registry (and `unregister` with
+        // any unknown selector) report V8's TypeError text rather than the
         // selector helper's message. Keep the envelope byte-identical.
-        Err(_error) if verb == "unregister" => {
+        Err(_error) if verb == "unregister" || records.is_empty() => {
             bail!("undefined is not an object (evaluating 'service.uid')")
         }
         Err(error) => return Err(error),
@@ -2802,7 +2839,17 @@ fn run_logs(args: &LogsArgs) -> Result<()> {
         paths_for(args.common.rpx_dir.as_ref(), args.common.registry_dir.as_ref());
     warn_runtime_unavailable(&rpx_dir);
     let records = read_registry_records(&registry_dir)?;
-    let record = resolve_selector(&records, args.selector.as_deref(), &args.common)?;
+    let mut common = args.common.clone();
+    if let Some(raw) = common.listen_port.as_deref() {
+        common.listen_port = Some(management_listener_port(raw)?.to_string());
+    }
+    let record = match resolve_selector(&records, args.selector.as_deref(), &common) {
+        Ok(record) => record,
+        Err(_) if records.is_empty() => {
+            bail!("undefined is not an object (evaluating 'service.uid')")
+        }
+        Err(error) => return Err(error),
+    };
     let path = rpx_dir.join("sites").join(format!("{}.log", record.uid));
     if let Some(lines) = args.lines
         && lines == 0
