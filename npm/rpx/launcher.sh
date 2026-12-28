@@ -26,39 +26,51 @@ esac
 # The prebuilt binary ships as an optional dependency of this package rather
 # than inside it, so an install only downloads the platform it runs on.
 #
-# npm, Bun and pnpm normally place that dependency in the same
-# `node_modules/@vuact` directory as this package — pnpm included, because the
-# symlink loop above already resolved this script into the store path that
-# holds the sibling. npm nests it under this package instead when the
-# top-level slot holds a different version.
-#
-# Nesting alone does not identify the right copy: a global install can leave a
-# stale nested platform package behind while a freshly built sibling sits next
-# to it, and picking the nested one then silently runs the wrong binary. Read
-# the exact pin this launcher shipped with and prefer whichever copy matches
-# it; only when neither matches (or the pin is unreadable) fall back to the
-# nesting order npm itself would use.
-nested_dir="$package_dir/node_modules/@vuact/$platform"
-sibling_dir="$package_dir/../$platform"
+# npm, Bun and pnpm can place that dependency next to this package, nested
+# under it, or hoisted to an ancestor's node_modules depending on version
+# conflicts and install strategy. Walk from this package up to the filesystem
+# root and check every candidate on the way. Prefer the exact version pinned in
+# this package's manifest; if no copy matches, use the closest executable copy.
 pinned_version=$(sed -n "s/.*\"@vuact\/$platform\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$package_dir/package.json" 2>/dev/null | head -n 1)
 
-for dir in "$nested_dir" "$sibling_dir"; do
-  if [ -n "$pinned_version" ] && [ -x "$dir/bin/rpx" ]; then
-    installed_version=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/package.json" 2>/dev/null | head -n 1)
-    if [ "$installed_version" = "$pinned_version" ]; then
-      exec "$dir/bin/rpx" "$@"
+find_platform_dir() {
+  search_mode=$1
+  search_dir=$package_dir
+  while :; do
+    for candidate_dir in "$search_dir/node_modules/@vuact/$platform" "$search_dir/../$platform"; do
+      if [ ! -x "$candidate_dir/bin/rpx" ]; then
+        continue
+      fi
+      if [ "$search_mode" = pinned ]; then
+        installed_version=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$candidate_dir/package.json" 2>/dev/null | head -n 1)
+        if [ "$installed_version" != "$pinned_version" ]; then
+          continue
+        fi
+      fi
+      printf '%s\n' "$candidate_dir"
+      return 0
+    done
+    if [ "$search_dir" = "/" ]; then
+      break
     fi
-  fi
-done
+    search_dir=$(dirname "$search_dir")
+  done
+  return 1
+}
 
-for dir in "$nested_dir" "$sibling_dir"; do
-  if [ -x "$dir/bin/rpx" ]; then
-    exec "$dir/bin/rpx" "$@"
-  fi
-done
+candidate=
+if [ -n "$pinned_version" ]; then
+  candidate=$(find_platform_dir pinned) || candidate=
+fi
+if [ -z "$candidate" ]; then
+  candidate=$(find_platform_dir any) || candidate=
+fi
+if [ -n "$candidate" ]; then
+  exec "$candidate/bin/rpx" "$@"
+fi
 
 printf 'rpx: the prebuilt binary for %s/%s is missing:\n' "$(uname -s)" "$(uname -m)" >&2
-printf 'rpx:   %s\n' "$package_dir/../$platform/bin/rpx" >&2
+printf 'rpx: looked for @vuact/%s/bin/rpx from %s and its parent node_modules directories\n' "$platform" "$package_dir" >&2
 printf 'rpx: optional dependencies were skipped during install. Reinstall without\n' >&2
 printf 'rpx: --omit=optional/--no-optional, or install @vuact/%s directly.\n' "$platform" >&2
 exit 1
