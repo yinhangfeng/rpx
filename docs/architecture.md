@@ -27,7 +27,7 @@ rpx（库 + 二进制：CLI、daemon 运行时、HTTP 代理/网关、TLS）
 - `config` / `config_resolve`：`rpx.config.yaml` 的解析、归一化、依赖与 identity 解析。
 - `machine_config`：`<rpxDir>/config.json` 的纯解析与 DTO。
 - `hosts`：`/etc/hosts` 标记解析与期望条目计算。
-- `resolver`：macOS resolver 模板渲染与标记检测（运行期安装未移植，见 compatibility.md）。
+- `resolver`：macOS `/etc/resolver` 模板渲染与标记检测、Linux 用户级 systemd unit 渲染（运行期安装见 compatibility.md）。
 - `certs`：证书路径/兼容辅助。
 
 ### `crates/rpx-storage` — 磁盘与环境适配
