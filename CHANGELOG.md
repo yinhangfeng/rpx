@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.14.0-alpha.5
+
+### 重构
+
+- 静态文件层接入 `tower-http` 的 `ServeFile`：proxy/gateway 不再把整文件读入内存，补齐单 Range 206/416、HEAD、`If-None-Match`/`If-Modified-Since` 304、405 与流式响应；外层保留 TS 基线的弱 ETag 与 `If-Range` 语义。
+- Unix 进程组终止从 shell 调用 `kill` 改为 `nix::killpg`，直接向 `process_group(0)` 发 `SIGTERM`/`SIGKILL`；Windows 继续使用 `taskkill /T`。
+- WebSocket 隧道改用 `tokio::io::copy_bidirectional`，删除两段手写单向 relay；保留 upgrade 后 8 MiB 预读上限与 1009 关闭帧行为。
+
+### 验证
+
+- `cargo nextest run`：375 passed（1 leaky）、1 skipped。
+- `cargo clippy -p rpx-cli --all-targets -- -D warnings`、`cargo fmt --check` 通过。
+- 静态文件差分 4/4、WebSocket 差分 2/2 通过；页面差分、Playwright 与真实 Vite E2E 沿用上一版结果。
+
+[Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.14.0-alpha.4...v0.14.0-alpha.5)
+
 ## v0.14.0-alpha.4
 
 ### 对齐
