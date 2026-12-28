@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.14.0-alpha.6
+
+### 修复
+
+- 恢复 `launcher.sh` 作为 npm 包的 `rpx` / `reverse-proxy` 入口，移除 `bin/rpx.js` Node shim；升级后旧 Bun/TypeScript 安装创建的 Linux 用户级 `rpx-daemon.service` 仍指向 `<pkg>/launcher.sh`，不再因 `203/EXEC` 启动失败，systemd `MainPID` 指向原生二进制。[#11](https://github.com/yinhangfeng/rpx/pull/11)
+- launcher 从包目录逐级向上遍历祖先 `node_modules`，支持 npm nested/hoisted、pnpm store 与 Bun 布局；优先匹配 `optionalDependencies` 锁定版本，找不到时回退最近的可用副本。
+- 主包增加 `os`/`cpu` 平台门禁并移除无用的 `engines.node`，Windows 不再安装不可执行的 POSIX shell 入口。
+- 新增 `tests/npm-launcher.sh` 覆盖路径解析、版本选择与包元数据，并接入 `just check` 与 CI。
+
+### 验证
+
+- `CARGO_NET_OFFLINE=true just check`：375 tests passed（1 leaky）、1 skipped；launcher 8 tests passed。
+- 本地 npm/pnpm/Bun 安装与 nested+hoisted 布局验证通过；Windows 平台门禁按 `os`/`cpu` 生效。
+
+[Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.14.0-alpha.5...v0.14.0-alpha.6)
+
 ## v0.14.0-alpha.5
 
 ### 重构
