@@ -1,0 +1,15 @@
+{
+  "case": "cli-inspect-offline",
+  "matrix": "CLI-02",
+  "generated_from": "typescript-baseline",
+  "observations": [
+    {
+      "step": "1.cli",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "{\n  \"daemon\": {\n    \"pid\": null,\n    \"running\": false\n  },\n  \"schemaVersion\": 1,\n  \"services\": [],\n  \"unavailable\": \"daemon is offline or does not support service status\"\n}",
+      "stderr": "warning: runtime unavailable; ephemeral services omitted (daemon is offline or does not support service status)",
+      "body_is_json": false
+    }
+  ]
+}

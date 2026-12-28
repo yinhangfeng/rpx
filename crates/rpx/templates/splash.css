@@ -1,0 +1,31 @@
+<!--
+  Generated from the pinned TS baseline; do not edit by hand.
+  source: packages/rpx/src/site-splash.ts · const STYLE
+  regenerate: node tests/parity/tools/extract-templates.mjs
+-->
+
+  :root { color-scheme: light dark }
+  * { box-sizing: border-box }
+  body {
+    margin: 0; min-height: 100vh; display: grid; place-items: center;
+    font: 15px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: #0b0c0f; color: #e7e9ee;
+  }
+  .card { width: min(92vw, 540px); padding: 2.25rem 2.5rem; }
+  .row { display: flex; align-items: center; gap: .75rem; }
+  h1 { font-size: 1.15rem; margin: 0; font-weight: 600; letter-spacing: -.01em }
+  p { margin: .5rem 0 0; color: #9aa1ad }
+  code { color: #cbd2dc; background: #16181d; padding: .1rem .4rem; border-radius: 5px }
+  pre {
+    margin: 1.25rem 0 0; padding: 1rem; max-height: 40vh; overflow: auto;
+    background: #16181d; border: 1px solid #23262d; border-radius: 8px;
+    font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; color: #aeb6c2;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .spinner {
+    width: 16px; height: 16px; border-radius: 50%;
+    border: 2px solid #3a3f4b; border-top-color: #8ab4f8;
+    animation: spin .8s linear infinite;
+  }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: #f87171 }
+  @keyframes spin { to { transform: rotate(360deg) } }

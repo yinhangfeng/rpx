@@ -1,0 +1,8 @@
+[files]
+extend-exclude = ["target", "docs/PRD.md", "CHANGELOG.md"]
+
+[default]
+locale = "en"
+
+[default.extend-words]
+pn = "pn"

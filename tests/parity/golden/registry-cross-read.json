@@ -1,0 +1,142 @@
+{
+  "case": "registry-cross-read",
+  "matrix": "REG-01",
+  "generated_from": "typescript-baseline",
+  "observations": [
+    {
+      "step": "ts-sites-fixtures-only",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "[\n  {\n    \"activeConnections\": null,\n    \"cwd\": null,\n    \"cwdKey\": null,\n    \"dependsOn\": null,\n    \"dependsOnSelector\": null,\n    \"envResolved\": null,\n    \"id\": \"legacy\",\n    \"idleTimeoutMs\": null,\n    \"kind\": \"static\",\n    \"listen\": null,\n    \"localUrl\": null,\n    \"persistence\": \"ephemeral\",\n    \"pid\": null,\n    \"publicUrl\": null,\n    \"state\": null,\n    \"to\": \"legacy.test\",\n    \"uid\": \"<UID>\",\n    \"upstream\": null\n  }\n]",
+      "stderr": "warning: runtime unavailable; ephemeral services omitted (daemon is offline or does not support service status)",
+      "body_is_json": false
+    },
+    {
+      "step": "rust-sites-fixtures-only",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "[\n  {\n    \"activeConnections\": null,\n    \"cwd\": null,\n    \"cwdKey\": null,\n    \"dependsOn\": null,\n    \"dependsOnSelector\": null,\n    \"envResolved\": null,\n    \"id\": \"legacy\",\n    \"idleTimeoutMs\": null,\n    \"kind\": \"static\",\n    \"listen\": null,\n    \"localUrl\": null,\n    \"persistence\": \"ephemeral\",\n    \"pid\": null,\n    \"publicUrl\": null,\n    \"state\": null,\n    \"to\": \"legacy.test\",\n    \"uid\": \"<UID>\",\n    \"upstream\": null\n  }\n]",
+      "stderr": "warning: runtime unavailable; ephemeral services omitted (daemon is offline or does not support service status)",
+      "body_is_json": false
+    },
+    {
+      "step": "register-static",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "{\n  \"action\": \"registered\",\n  \"changedFields\": [\n    \"kind\",\n    \"id\",\n    \"to\",\n    \"from\"\n  ],\n  \"code\": null,\n  \"id\": \"db\",\n  \"localUrl\": null,\n  \"ok\": true,\n  \"pid\": null,\n  \"publicUrl\": null,\n  \"skipSpawn\": true,\n  \"state\": null,\n  \"uid\": \"<UID>\",\n  \"verb\": \"register\"\n}",
+      "body_is_json": false
+    },
+    {
+      "step": "register-managed",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "{\n  \"action\": \"registered\",\n  \"changedFields\": [\n    \"kind\",\n    \"serviceType\",\n    \"id\",\n    \"cwd\",\n    \"command\",\n    \"idleTimeoutMs\",\n    \"listen\",\n    \"dependsOn\"\n  ],\n  \"code\": null,\n  \"id\": \"api\",\n  \"localUrl\": null,\n  \"ok\": true,\n  \"pid\": null,\n  \"publicUrl\": null,\n  \"skipSpawn\": true,\n  \"state\": null,\n  \"uid\": \"<UID>\",\n  \"verb\": \"register\"\n}",
+      "body_is_json": false
+    },
+    {
+      "step": "ts-reads-managed",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "{\n  \"activeConnections\": null,\n  \"cwd\": \"<PROJECT>\",\n  \"cwdKey\": null,\n  \"dependsOn\": [\n    {\n      \"alias\": \"db\",\n      \"cwd\": null,\n      \"cwdKey\": null,\n      \"state\": null,\n      \"uid\": \"<UID>\"\n    }\n  ],\n  \"dependsOnSelector\": null,\n  \"envResolved\": null,\n  \"id\": \"api\",\n  \"idleTimeoutMs\": 900000,\n  \"kind\": \"managed\",\n  \"listen\": {\n    \"address\": \"127.0.0.1\",\n    \"port\": <PORT_LISTEN>,\n    \"protocol\": \"http\"\n  },\n  \"localUrl\": null,\n  \"persistence\": \"persistent\",\n  \"pid\": null,\n  \"publicUrl\": null,\n  \"state\": null,\n  \"to\": null,\n  \"uid\": \"<UID>\",\n  \"upstream\": null\n}",
+      "stderr": "warning: runtime unavailable; ephemeral services omitted (daemon is offline or does not support service status)",
+      "body_is_json": false
+    },
+    {
+      "step": "rust-reads-managed",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "{\n  \"activeConnections\": null,\n  \"cwd\": \"<PROJECT>\",\n  \"cwdKey\": null,\n  \"dependsOn\": [\n    {\n      \"alias\": \"db\",\n      \"cwd\": null,\n      \"cwdKey\": null,\n      \"state\": null,\n      \"uid\": \"<UID>\"\n    }\n  ],\n  \"dependsOnSelector\": null,\n  \"envResolved\": null,\n  \"id\": \"api\",\n  \"idleTimeoutMs\": 900000,\n  \"kind\": \"managed\",\n  \"listen\": {\n    \"address\": \"127.0.0.1\",\n    \"port\": <PORT_LISTEN>,\n    \"protocol\": \"http\"\n  },\n  \"localUrl\": null,\n  \"persistence\": \"persistent\",\n  \"pid\": null,\n  \"publicUrl\": null,\n  \"state\": null,\n  \"to\": null,\n  \"uid\": \"<UID>\",\n  \"upstream\": null\n}",
+      "stderr": "warning: runtime unavailable; ephemeral services omitted (daemon is offline or does not support service status)",
+      "body_is_json": false
+    },
+    {
+      "step": "ts-reads-static",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "{\n  \"activeConnections\": null,\n  \"cwd\": null,\n  \"cwdKey\": null,\n  \"dependsOn\": null,\n  \"dependsOnSelector\": null,\n  \"envResolved\": null,\n  \"id\": \"db\",\n  \"idleTimeoutMs\": null,\n  \"kind\": \"static\",\n  \"listen\": null,\n  \"localUrl\": null,\n  \"persistence\": \"persistent\",\n  \"pid\": null,\n  \"publicUrl\": null,\n  \"state\": null,\n  \"to\": \"db.test\",\n  \"uid\": \"<UID>\",\n  \"upstream\": null\n}",
+      "stderr": "warning: runtime unavailable; ephemeral services omitted (daemon is offline or does not support service status)",
+      "body_is_json": false
+    },
+    {
+      "step": "rust-reads-static",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "{\n  \"activeConnections\": null,\n  \"cwd\": null,\n  \"cwdKey\": null,\n  \"dependsOn\": null,\n  \"dependsOnSelector\": null,\n  \"envResolved\": null,\n  \"id\": \"db\",\n  \"idleTimeoutMs\": null,\n  \"kind\": \"static\",\n  \"listen\": null,\n  \"localUrl\": null,\n  \"persistence\": \"persistent\",\n  \"pid\": null,\n  \"publicUrl\": null,\n  \"state\": null,\n  \"to\": \"db.test\",\n  \"uid\": \"<UID>\",\n  \"upstream\": null\n}",
+      "stderr": "warning: runtime unavailable; ephemeral services omitted (daemon is offline or does not support service status)",
+      "body_is_json": false
+    },
+    {
+      "step": "ts-reads-foreign-record",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "{\n  \"activeConnections\": null,\n  \"cwd\": null,\n  \"cwdKey\": null,\n  \"dependsOn\": null,\n  \"dependsOnSelector\": null,\n  \"envResolved\": null,\n  \"id\": \"legacy\",\n  \"idleTimeoutMs\": null,\n  \"kind\": \"static\",\n  \"listen\": null,\n  \"localUrl\": null,\n  \"persistence\": \"ephemeral\",\n  \"pid\": null,\n  \"publicUrl\": null,\n  \"state\": null,\n  \"to\": \"legacy.test\",\n  \"uid\": \"<UID>\",\n  \"upstream\": null\n}",
+      "stderr": "warning: runtime unavailable; ephemeral services omitted (daemon is offline or does not support service status)",
+      "body_is_json": false
+    },
+    {
+      "step": "ts-inspect",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "{\n  \"daemon\": {\n    \"pid\": null,\n    \"running\": false\n  },\n  \"schemaVersion\": 1,\n  \"services\": [\n    {\n      \"activeConnections\": null,\n      \"cwd\": \"<PROJECT>\",\n      \"cwdKey\": null,\n      \"id\": \"api\",\n      \"idleTimeoutMs\": 900000,\n      \"kind\": \"managed\",\n      \"localUrl\": null,\n      \"persistence\": \"persistent\",\n      \"pid\": null,\n      \"publicUrl\": null,\n      \"state\": null,\n      \"to\": null,\n      \"uid\": \"<UID>\"\n    }\n  ],\n  \"unavailable\": \"daemon is offline or does not support service status\"\n}",
+      "stderr": "warning: runtime unavailable; ephemeral services omitted (daemon is offline or does not support service status)",
+      "body_is_json": false
+    },
+    {
+      "step": "rust-inspect",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "{\n  \"daemon\": {\n    \"pid\": null,\n    \"running\": false\n  },\n  \"schemaVersion\": 1,\n  \"services\": [\n    {\n      \"activeConnections\": null,\n      \"cwd\": \"<PROJECT>\",\n      \"cwdKey\": null,\n      \"id\": \"api\",\n      \"idleTimeoutMs\": 900000,\n      \"kind\": \"managed\",\n      \"localUrl\": null,\n      \"persistence\": \"persistent\",\n      \"pid\": null,\n      \"publicUrl\": null,\n      \"state\": null,\n      \"to\": null,\n      \"uid\": \"<UID>\"\n    }\n  ],\n  \"unavailable\": \"daemon is offline or does not support service status\"\n}",
+      "stderr": "warning: runtime unavailable; ephemeral services omitted (daemon is offline or does not support service status)",
+      "body_is_json": false
+    },
+    {
+      "step": "ts-force-reregister",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "{\n  \"action\": \"registered\",\n  \"changedFields\": [\n    \"dependsOn\"\n  ],\n  \"code\": null,\n  \"id\": \"api\",\n  \"localUrl\": null,\n  \"ok\": true,\n  \"pid\": null,\n  \"publicUrl\": null,\n  \"skipSpawn\": true,\n  \"state\": null,\n  \"uid\": \"<UID>\",\n  \"verb\": \"register\"\n}",
+      "body_is_json": false
+    },
+    {
+      "step": "rust-force-reregister",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "{\n  \"action\": \"registered\",\n  \"changedFields\": [],\n  \"code\": null,\n  \"id\": \"api\",\n  \"localUrl\": null,\n  \"ok\": true,\n  \"pid\": null,\n  \"publicUrl\": null,\n  \"skipSpawn\": true,\n  \"state\": null,\n  \"uid\": \"<UID>\",\n  \"verb\": \"register\"\n}",
+      "body_is_json": false
+    },
+    {
+      "step": "ts-reads-rewritten",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "{\n  \"activeConnections\": null,\n  \"cwd\": \"<PROJECT>\",\n  \"cwdKey\": null,\n  \"dependsOn\": null,\n  \"dependsOnSelector\": null,\n  \"envResolved\": null,\n  \"id\": \"api\",\n  \"idleTimeoutMs\": 900000,\n  \"kind\": \"managed\",\n  \"listen\": {\n    \"address\": \"127.0.0.1\",\n    \"port\": <PORT_LISTEN>,\n    \"protocol\": \"http\"\n  },\n  \"localUrl\": null,\n  \"persistence\": \"persistent\",\n  \"pid\": null,\n  \"publicUrl\": null,\n  \"state\": null,\n  \"to\": null,\n  \"uid\": \"<UID>\",\n  \"upstream\": null\n}",
+      "stderr": "warning: runtime unavailable; ephemeral services omitted (daemon is offline or does not support service status)",
+      "body_is_json": false
+    },
+    {
+      "step": "rust-reads-rewritten",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "{\n  \"activeConnections\": null,\n  \"cwd\": \"<PROJECT>\",\n  \"cwdKey\": null,\n  \"dependsOn\": null,\n  \"dependsOnSelector\": null,\n  \"envResolved\": null,\n  \"id\": \"api\",\n  \"idleTimeoutMs\": 900000,\n  \"kind\": \"managed\",\n  \"listen\": {\n    \"address\": \"127.0.0.1\",\n    \"port\": <PORT_LISTEN>,\n    \"protocol\": \"http\"\n  },\n  \"localUrl\": null,\n  \"persistence\": \"persistent\",\n  \"pid\": null,\n  \"publicUrl\": null,\n  \"state\": null,\n  \"to\": null,\n  \"uid\": \"<UID>\",\n  \"upstream\": null\n}",
+      "stderr": "warning: runtime unavailable; ephemeral services omitted (daemon is offline or does not support service status)",
+      "body_is_json": false
+    },
+    {
+      "step": "registry-bytes",
+      "kind": "snapshot",
+      "body_is_json": false,
+      "files": [
+        {
+          "path": "registry.d/<UID>.json",
+          "content": "{\n  \"command\": [\n    \"python3\",\n    \"-c\",\n    \"pass\"\n  ],\n  \"createdAt\": \"<TIMESTAMP>\",\n  \"cwd\": \"<PROJECT>\",\n  \"generation\": 3,\n  \"id\": \"api\",\n  \"idleTimeoutMs\": 900000,\n  \"kind\": \"managed\",\n  \"listen\": {\n    \"address\": \"127.0.0.1\",\n    \"port\": <PORT_LISTEN>,\n    \"protocol\": \"http\"\n  },\n  \"persistence\": \"persistent\",\n  \"serviceType\": \"web\",\n  \"uid\": \"<UID>\"\n}"
+        },
+        {
+          "path": "registry.d/<UID>.json",
+          "content": "{\n  \"createdAt\": \"<TIMESTAMP>\",\n  \"from\": \"127.0.0.1:<PORT_UPSTREAM>\",\n  \"futureField\": {\n    \"flag\": true,\n    \"note\": \"written by a newer rpx\"\n  },\n  \"generation\": 3,\n  \"id\": \"legacy\",\n  \"kind\": \"static\",\n  \"persistence\": \"ephemeral\",\n  \"to\": \"legacy.test\",\n  \"uid\": \"<UID>\"\n}"
+        },
+        {
+          "path": "registry.d/<UID>.json",
+          "content": "{\n  \"createdAt\": \"<TIMESTAMP>\",\n  \"from\": \"127.0.0.1:<PORT_UPSTREAM>\",\n  \"generation\": 1,\n  \"id\": \"db\",\n  \"kind\": \"static\",\n  \"persistence\": \"persistent\",\n  \"to\": \"db.test\",\n  \"uid\": \"<UID>\"\n}"
+        }
+      ]
+    }
+  ]
+}

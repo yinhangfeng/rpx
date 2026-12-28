@@ -1,0 +1,163 @@
+# Methods and status handling on a proxy route.
+
+[[case]]
+id = "proxy-methods-and-status"
+matrix = "PROXY-08"
+title = "HEAD, OPTIONS, 204 and 304 pass through unchanged"
+description = "The proxy must not invent a body or length for bodyless methods and statuses."
+ts_evidence = [
+  "packages/rpx/src/proxy-handler.ts",
+  "packages/rpx/test/proxy-handler.test.ts",
+]
+
+[[case.ports]]
+name = "dashboard"
+[[case.ports]]
+name = "site"
+[[case.ports]]
+name = "upstream"
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{
+  "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": true, "host": "127.0.0.1", "port": ${dashboard} }, "tailLines": 20 },
+  "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 12000, "checkCwdOnIdle": false, "reapIdleDefinitions": false, "maxAutoStartServices": 3 }
+}
+"""
+
+[[case.files]]
+path = "project/methods.py"
+content = """
+import http.server, socketserver
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def reply(self, body=b""):
+        self.send_response(200)
+        self.send_header("content-type", "text/plain")
+        self.send_header("content-length", str(len(body)))
+        self.send_header("x-method", self.command)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+    def do_GET(self):
+        if self.path == "/empty":
+            self.send_response(204)
+            self.send_header("x-method", self.command)
+            self.end_headers()
+            return
+        if self.path == "/cached":
+            self.send_response(304)
+            self.send_header("etag", "\\"abc\\"")
+            self.send_header("x-method", self.command)
+            self.end_headers()
+            return
+        self.reply(f"get:{self.path}".encode())
+    def do_HEAD(self):
+        self.reply(b"head-body")
+    def do_OPTIONS(self):
+        self.reply(b"options")
+    def do_POST(self):
+        length = int(self.headers.get("content-length") or 0)
+        self.reply(b"post:" + self.rfile.read(length))
+    def log_message(self, *args):
+        pass
+socketserver.TCPServer.allow_reuse_address = True
+socketserver.ThreadingTCPServer.daemon_threads = True
+with socketserver.ThreadingTCPServer(("127.0.0.1", ${upstream}), H) as server:
+    server.serve_forever()
+"""
+
+[[case.files]]
+path = "state/registry.d/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeee1.json"
+content = """
+{
+  "uid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeee1",
+  "kind": "managed",
+  "persistence": "persistent",
+  "id": "methods",
+  "cwd": "${work}/project",
+  "command": ["python3", "methods.py"],
+  "serviceType": "web",
+  "idleTimeoutMs": 900000,
+  "upstreamPort": ${upstream},
+  "listen": {
+    "protocol": "http",
+    "address": "127.0.0.1",
+    "port": ${site},
+    "resolvedAddress": "127.0.0.1",
+    "resolvedPort": ${site}
+  },
+  "generation": 1,
+  "createdAt": "2026-01-01T00:00:00.000Z"
+}
+"""
+
+[[case.steps]]
+name = "daemon-start"
+cli = [
+  "daemon:start",
+  "--http-port",
+  "0",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+]
+
+[[case.steps]]
+name = "start"
+cli = ["start", "methods"]
+
+[[case.files]]
+path = "project/head.py"
+content = """
+import socket, sys
+CRLF = bytes([13, 10])
+port = int(sys.argv[1])
+sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+request = CRLF.join([b"HEAD /head HTTP/1.1", (f"Host: 127.0.0.1:{port}").encode(), b"Accept: */*", b"User-Agent: parity", b"Connection: close", b"", b""])
+sock.sendall(request)
+raw = b""
+while CRLF + CRLF not in raw:
+    chunk = sock.recv(4096)
+    if not chunk:
+        break
+    raw += chunk
+head = raw.split(CRLF + CRLF, 1)[0].decode("latin-1")
+lines = head.split(CRLF.decode())
+print(lines[0])
+for line in sorted(lines[1:], key=str.lower):
+    name = line.split(":", 1)[0].lower()
+    if name in ("x-method", "content-length", "transfer-encoding", "connection"):
+        print(f"{name}: {line.split(':', 1)[1].strip()}")
+sock.close()
+"""
+
+[[case.steps]]
+name = "get"
+http = { method = "GET", url = "http://127.0.0.1:${site}/hello" }
+
+[[case.steps]]
+name = "head"
+script = ["python3", "head.py", "${site}"]
+
+[[case.steps]]
+name = "options"
+http = { method = "OPTIONS", url = "http://127.0.0.1:${site}/options" }
+
+[[case.steps]]
+name = "post"
+http = { method = "POST", url = "http://127.0.0.1:${site}/post", body = "payload", headers = { "Content-Type" = "text/plain" } }
+
+[[case.steps]]
+name = "empty"
+http = { method = "GET", url = "http://127.0.0.1:${site}/empty" }
+
+[[case.steps]]
+name = "cached"
+http = { method = "GET", url = "http://127.0.0.1:${site}/cached" }
+
+[[case.steps]]
+name = "daemon-stop"
+cli = ["daemon:stop"]

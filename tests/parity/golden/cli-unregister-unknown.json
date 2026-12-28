@@ -1,0 +1,23 @@
+{
+  "case": "cli-unregister-unknown",
+  "matrix": "REG-01",
+  "generated_from": "typescript-baseline",
+  "observations": [
+    {
+      "step": "1.cli",
+      "kind": "cli",
+      "exit": 1,
+      "stdout": "{\n  \"code\": null,\n  \"localUrl\": null,\n  \"message\": \"undefined is not an object (evaluating 'service.uid')\",\n  \"ok\": false,\n  \"publicUrl\": null,\n  \"verb\": \"unregister\"\n}",
+      "stderr": "warning: runtime unavailable; ephemeral services omitted (daemon is offline or does not support service status)",
+      "body_is_json": false
+    },
+    {
+      "step": "sites",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "[]",
+      "stderr": "warning: runtime unavailable; ephemeral services omitted (daemon is offline or does not support service status)",
+      "body_is_json": false
+    }
+  ]
+}

@@ -1,0 +1,83 @@
+{
+  "case": "runtime-vite-default-port",
+  "matrix": "RUNTIME-01",
+  "generated_from": "typescript-baseline",
+  "observations": [
+    {
+      "step": "1.cli",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "rpx daemon started (pid=<PID>) — logs: <RPX_DIR>/daemon.log; stop with `rpx daemon:stop`",
+      "body_is_json": false
+    },
+    {
+      "step": "2.sleep",
+      "kind": "sleep",
+      "body_is_json": false
+    },
+    {
+      "step": "start",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "{\n  \"action\": \"started\",\n  \"changedFields\": [\n    \"kind\",\n    \"serviceType\",\n    \"id\",\n    \"cwd\",\n    \"command\",\n    \"idleTimeoutMs\",\n    \"listen\"\n  ],\n  \"code\": null,\n  \"id\": \"vite\",\n  \"localUrl\": null,\n  \"ok\": true,\n  \"pid\": null,\n  \"publicUrl\": \"http://127.0.0.1:<PORT_SITE>\",\n  \"state\": null,\n  \"uid\": \"<UID>\",\n  \"verb\": \"start\"\n}",
+      "body_is_json": false
+    },
+    {
+      "step": "site",
+      "kind": "http",
+      "status": 200,
+      "headers": [
+        [
+          "connection",
+          "close"
+        ],
+        [
+          "content-length",
+          "20"
+        ],
+        [
+          "content-type",
+          "text/plain"
+        ],
+        [
+          "server",
+          "BaseHTTP/0.6 Python/3.14.7"
+        ]
+      ],
+      "body": "vite-like-dev-server",
+      "body_is_json": false
+    },
+    {
+      "step": "console",
+      "kind": "http",
+      "status": 200,
+      "headers": [
+        [
+          "cache-control",
+          "no-store"
+        ],
+        [
+          "connection",
+          "close"
+        ],
+        [
+          "content-length",
+          "1855"
+        ],
+        [
+          "content-type",
+          "application/json; charset=utf-8"
+        ]
+      ],
+      "body": "{\"daemon\":{\"instanceId\":\"<UUID>\",\"version\":\"<VERSION>\",\"pid\":<PID>,\"hostname\":\"127.0.0.1\",<DURATION>,\"rpxDir\":\"<RPX_DIR>\"},\"services\":[{\"uid\":\"<UID>\",\"host\":\"127.0.0.1:<PORT_SITE>\",\"kind\":\"managed\",\"persistence\":\"persistent\",\"state\":\"running\",\"pid\":<PID>,\"activity\":{\"activeHttp\":0,\"activeWebSockets\":0,<DURATION>},\"capabilities\":{\"canStart\":false,\"canRestart\":true,\"canStop\":true,\"canTailLogs\":true},\"id\":\"vite\",\"publicUrl\":\"http://127.0.0.1:<PORT_SITE>\",\"dashboardUrl\":\"http://127.0.0.1:<PORT_SITE>/__rpx__/\",\"registration\":{\"id\":\"vite\",\"cwd\":\"<PROJECT>\",\"command\":[\"python3\",\"server.py\"],\"serviceType\":\"web\",\"idleTimeoutMs\":900000,\"listen\":{\"protocol\":\"http\",\"address\":\"127.0.0.1\",\"port\":<PORT_SITE>,\"resolvedAddress\":\"127.0.0.1\",\"resolvedPort\":<PORT_SITE>},\"uid\":\"<UID>\",\"kind\":\"managed\",\"persistence\":\"persistent\",\"generation\":1,\"createdAt\":\"<TIMESTAMP>\",\"pid\":<PID>,\"from\":\"127.0.0.1:<PORT_UPSTREAM>\",\"pathRewrites\":[]},<DURATION>,<DURATION>,\"idleTimeoutMs\":900000,\"upstream\":\"127.0.0.1:<PORT_UPSTREAM>\",\"ports\":{\"PORT\":<PORT_UPSTREAM>},\"command\":[\"python3\",\"server.py\"],\"cwd\":\"<PROJECT>\",\"createdAt\":\"<TIMESTAMP>\",\"generation\":1,\"listener\":{\"protocol\":\"http\",\"address\":\"127.0.0.1\",\"port\":<PORT_SITE>,\"resolvedAddress\":\"127.0.0.1\",\"resolvedPort\":<PORT_SITE>}}],\"listeners\":[{\"uid\":\"<UID>\",\"target\":{\"protocol\":\"http\",\"address\":\"127.0.0.1\",\"port\":<PORT_SITE>,\"resolvedAddress\":\"127.0.0.1\",\"resolvedPort\":<PORT_SITE>}}],\"sharedPorts\":[],\"dashboard\":{\"sitePath\":\"/__rpx__\",\"management\":{\"urls\":[\"http://localhost:<PORT_DASHBOARD>\"]},\"ca\":{\"url\":\"/ca.crt\"},\"tailLines\":40}}",
+      "body_is_json": true
+    },
+    {
+      "step": "6.cli",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "rpx daemon pid=<PID> stopped",
+      "body_is_json": false
+    }
+  ]
+}

@@ -1,0 +1,39 @@
+{
+  "case": "cli-manage-listen-port-validation",
+  "matrix": "CLI-01",
+  "generated_from": "typescript-baseline",
+  "observations": [
+    {
+      "step": "non-numeric",
+      "kind": "cli",
+      "exit": 1,
+      "stdout": "{\n  \"code\": null,\n  \"localUrl\": null,\n  \"message\": \"invalid port: abc\",\n  \"ok\": false,\n  \"publicUrl\": null,\n  \"verb\": \"stop\"\n}",
+      "stderr": "warning: runtime unavailable; ephemeral services omitted (daemon is offline or does not support service status)",
+      "body_is_json": false
+    },
+    {
+      "step": "zero",
+      "kind": "cli",
+      "exit": 1,
+      "stdout": "{\n  \"code\": null,\n  \"localUrl\": null,\n  \"message\": \"invalid listener port: 0\",\n  \"ok\": false,\n  \"publicUrl\": null,\n  \"verb\": \"stop\"\n}",
+      "stderr": "warning: runtime unavailable; ephemeral services omitted (daemon is offline or does not support service status)",
+      "body_is_json": false
+    },
+    {
+      "step": "auto",
+      "kind": "cli",
+      "exit": 1,
+      "stdout": "{\n  \"code\": null,\n  \"localUrl\": null,\n  \"message\": \"management --listen-port requires a numeric port\",\n  \"ok\": false,\n  \"publicUrl\": null,\n  \"verb\": \"stop\"\n}",
+      "stderr": "warning: runtime unavailable; ephemeral services omitted (daemon is offline or does not support service status)",
+      "body_is_json": false
+    },
+    {
+      "step": "out-of-range",
+      "kind": "cli",
+      "exit": 1,
+      "stdout": "{\n  \"code\": null,\n  \"localUrl\": null,\n  \"message\": \"invalid port: 65536\",\n  \"ok\": false,\n  \"publicUrl\": null,\n  \"verb\": \"stop\"\n}",
+      "stderr": "warning: runtime unavailable; ephemeral services omitted (daemon is offline or does not support service status)",
+      "body_is_json": false
+    }
+  ]
+}

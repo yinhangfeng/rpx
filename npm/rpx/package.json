@@ -1,0 +1,24 @@
+{
+  "name": "@vuact/rpx",
+  "version": "0.14.0-alpha.6",
+  "description": "rpx — local reverse proxy, HTTPS CA, on-demand daemon and development gateway (Rust).",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yinhangfeng/rpx.git"
+  },
+  "homepage": "https://github.com/yinhangfeng/rpx",
+  "os": ["darwin", "linux"],
+  "cpu": ["x64", "arm64"],
+  "bin": {
+    "rpx": "launcher.sh",
+    "reverse-proxy": "launcher.sh"
+  },
+  "files": ["launcher.sh", "lib"],
+  "optionalDependencies": {
+    "@vuact/rpx-darwin-arm64": "0.14.0-alpha.6",
+    "@vuact/rpx-darwin-x64": "0.14.0-alpha.6",
+    "@vuact/rpx-linux-arm64": "0.14.0-alpha.6",
+    "@vuact/rpx-linux-x64": "0.14.0-alpha.6"
+  }
+}

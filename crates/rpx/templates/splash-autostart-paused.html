@@ -1,0 +1,12 @@
+<!--
+  Generated from the pinned TS baseline; do not edit by hand.
+  source: packages/rpx/src/site-splash.ts · renderAutoStartPausedPage body
+  regenerate: node tests/parity/tools/extract-templates.mjs
+-->
+
+    <div class="row"><div class="dot"></div><h1>{{host}} is not running</h1></div>
+    <p>rpx did not boot this site automatically: {{running}} of {{limit}} allowed
+    services are already running on this machine.</p>
+    <p>Start it manually with <code>rpx start {{host}}</code>, or open the
+    dashboard and press <strong>Start</strong>. Raise the limit with
+    <code>daemon.maxAutoStartServices</code> in <code>~/.stacks/rpx/config.json</code>.</p>

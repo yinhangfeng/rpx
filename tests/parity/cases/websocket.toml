@@ -1,0 +1,361 @@
+# WebSocket upgrade through the dedicated listener.
+
+[[case]]
+id = "proxy-websocket-echo"
+matrix = "PROXY-07"
+title = "a websocket upgrade is relayed to the managed upstream"
+description = "The dedicated listener must complete the WS handshake and relay text frames unchanged."
+ts_evidence = [
+  "packages/rpx/src/proxy-handler.ts:194",
+  "packages/rpx/src/proxy-handler.ts:430",
+]
+
+[[case.ports]]
+name = "dashboard"
+[[case.ports]]
+name = "listen"
+[[case.ports]]
+name = "upstream"
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{
+  "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": true, "host": "127.0.0.1", "port": ${dashboard} }, "tailLines": 20 },
+  "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 12000, "checkCwdOnIdle": false, "reapIdleDefinitions": false, "maxAutoStartServices": 3 }
+}
+"""
+
+[[case.files]]
+path = "project/ws.py"
+content = """
+import base64, hashlib, http.server, socketserver
+
+GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args):
+        pass
+    def do_GET(self):
+        if self.headers.get("upgrade", "").lower() != "websocket":
+            body = b"ok"
+            self.send_response(200)
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        key = self.headers["sec-websocket-key"]
+        accept = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
+        self.send_response(101)
+        self.send_header("upgrade", "websocket")
+        self.send_header("connection", "Upgrade")
+        self.send_header("sec-websocket-accept", accept)
+        self.end_headers()
+        self.wfile.flush()
+        while True:
+            head = self.rfile.read(2)
+            if len(head) < 2:
+                return
+            fin = head[0] & 0x80
+            opcode = head[0] & 0x0F
+            masked = head[1] & 0x80
+            length = head[1] & 0x7F
+            if length == 126:
+                length = int.from_bytes(self.rfile.read(2), "big")
+            elif length == 127:
+                length = int.from_bytes(self.rfile.read(8), "big")
+            mask = self.rfile.read(4) if masked else b""
+            data = bytearray(self.rfile.read(length))
+            if masked:
+                for i in range(len(data)):
+                    data[i] ^= mask[i % 4]
+            if opcode == 0x8:
+                self.wfile.write(b"\\x88\\x00")
+                self.wfile.flush()
+                return
+            payload = ("echo:" + data.decode()).encode()
+            header = bytes([0x80 | (0x1 if opcode == 0x1 else 0x2)])
+            if len(payload) < 126:
+                header += bytes([len(payload)])
+            else:
+                header += bytes([126]) + len(payload).to_bytes(2, "big")
+            self.wfile.write(header + payload)
+            self.wfile.flush()
+
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.ThreadingTCPServer(("127.0.0.1", ${upstream}), H) as server:
+    server.serve_forever()
+"""
+
+[[case.files]]
+path = "project/wsclient.py"
+content = """
+import base64, os, socket, sys
+
+port = int(sys.argv[1])
+sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+key = base64.b64encode(os.urandom(16)).decode()
+request = (
+    "GET /ws HTTP/1.1\\r\\n"
+    f"Host: 127.0.0.1:{port}\\r\\n"
+    "Upgrade: websocket\\r\\n"
+    "Connection: Upgrade\\r\\n"
+    f"Sec-WebSocket-Key: {key}\\r\\n"
+    "Sec-WebSocket-Version: 13\\r\\n\\r\\n"
+)
+sock.sendall(request.encode())
+head = b""
+while b"\\r\\n\\r\\n" not in head:
+    chunk = sock.recv(4096)
+    if not chunk:
+        print("handshake-eof")
+        raise SystemExit(1)
+    head += chunk
+status = head.split(b"\\r\\n", 1)[0].decode()
+print(status)
+payload = b"hello"
+mask = b"\\x01\\x02\\x03\\x04"
+masked = bytes(byte ^ mask[i % 4] for i, byte in enumerate(payload))
+sock.sendall(bytes([0x81, 0x80 | len(payload)]) + mask + masked)
+head = sock.recv(2)
+if len(head) < 2:
+    print("frame-eof")
+    raise SystemExit(1)
+length = head[1] & 0x7F
+if length == 126:
+    length = int.from_bytes(sock.recv(2), "big")
+data = b""
+while len(data) < length:
+    data += sock.recv(length - len(data))
+print(data.decode())
+sock.sendall(b"\\x88\\x80" + b"\\x00\\x00\\x00\\x00")
+sock.close()
+"""
+
+[[case.files]]
+path = "state/registry.d/cccccccccccccccccccccccccccccccc.json"
+content = """
+{
+  "uid": "cccccccccccccccccccccccccccccccc",
+  "kind": "managed",
+  "persistence": "persistent",
+  "id": "ws",
+  "cwd": "${work}/project",
+  "command": ["python3", "ws.py"],
+  "serviceType": "web",
+  "idleTimeoutMs": 900000,
+  "routes": [{ "path": "/", "portEnv": "PORT", "defaultPort": ${upstream} }],
+  "listen": {
+    "protocol": "http",
+    "address": "127.0.0.1",
+    "port": ${listen},
+    "resolvedAddress": "127.0.0.1",
+    "resolvedPort": ${listen}
+  },
+  "generation": 1,
+  "createdAt": "2026-01-01T00:00:00.000Z"
+}
+"""
+
+[[case.steps]]
+name = "daemon-start"
+cli = [
+  "daemon:start",
+  "--http-port",
+  "0",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+]
+
+[[case.steps]]
+name = "start"
+cli = ["start", "ws"]
+
+[[case.steps]]
+name = "ws"
+script = ["python3", "wsclient.py", "${listen}"]
+
+[[case.steps]]
+name = "daemon-stop"
+cli = ["daemon:stop"]
+
+[[case]]
+id = "proxy-websocket-pending-cap"
+matrix = "PROXY-07"
+title = "early websocket frames are bounded by RPX_MAX_WS_PENDING_BYTES"
+description = "Frames sent before the upstream upgrade completes close with 1009 once the pending cap is exceeded."
+ts_evidence = ["packages/rpx/src/proxy-handler.ts:185"]
+
+[[case.ports]]
+name = "dashboard"
+[[case.ports]]
+name = "listen"
+[[case.ports]]
+name = "upstream"
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{
+  "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": true, "host": "127.0.0.1", "port": ${dashboard} }, "tailLines": 20 },
+  "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 12000, "checkCwdOnIdle": false, "reapIdleDefinitions": false, "maxAutoStartServices": 3 }
+}
+"""
+
+[[case.files]]
+path = "project/ws.py"
+content = """
+import base64, hashlib, http.server, socketserver
+
+GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args):
+        pass
+    def do_GET(self):
+        if self.headers.get("upgrade", "").lower() != "websocket":
+            body = b"ok"
+            self.send_response(200)
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        key = self.headers["sec-websocket-key"]
+        accept = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
+        self.send_response(101)
+        self.send_header("upgrade", "websocket")
+        self.send_header("connection", "Upgrade")
+        self.send_header("sec-websocket-accept", accept)
+        self.end_headers()
+        self.wfile.flush()
+        while True:
+            head = self.rfile.read(2)
+            if len(head) < 2:
+                return
+            opcode = head[0] & 0x0F
+            masked = head[1] & 0x80
+            length = head[1] & 0x7F
+            if length == 126:
+                length = int.from_bytes(self.rfile.read(2), "big")
+            elif length == 127:
+                length = int.from_bytes(self.rfile.read(8), "big")
+            mask = self.rfile.read(4) if masked else b""
+            data = bytearray(self.rfile.read(length))
+            if masked:
+                for i in range(len(data)):
+                    data[i] ^= mask[i % 4]
+            if opcode == 0x8:
+                self.wfile.write(b"\\x88\\x00")
+                self.wfile.flush()
+                return
+            header = bytes([0x80 | (0x1 if opcode == 0x1 else 0x2)])
+            if len(data) < 126:
+                header += bytes([len(data)])
+            else:
+                header += bytes([126]) + len(data).to_bytes(2, "big")
+            self.wfile.write(header + bytes(data))
+            self.wfile.flush()
+
+socketserver.TCPServer.allow_reuse_address = True
+socketserver.ThreadingTCPServer.daemon_threads = True
+with socketserver.ThreadingTCPServer(("127.0.0.1", ${upstream}), H) as server:
+    server.serve_forever()
+"""
+
+[[case.files]]
+path = "project/wspending.py"
+content = """
+import base64, os, socket, sys
+
+port = int(sys.argv[1])
+sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+sock.settimeout(5)
+key = base64.b64encode(os.urandom(16)).decode()
+sock.sendall((
+    "GET /ws HTTP/1.1\\r\\n"
+    f"Host: 127.0.0.1:{port}\\r\\n"
+    "Upgrade: websocket\\r\\n"
+    "Connection: Upgrade\\r\\n"
+    f"Sec-WebSocket-Key: {key}\\r\\n"
+    "Sec-WebSocket-Version: 13\\r\\n\\r\\n"
+).encode())
+payload = b"x" * 300000
+mask = b"\\x01\\x02\\x03\\x04"
+masked = bytes(byte ^ mask[i % 4] for i, byte in enumerate(payload))
+frame = bytes([0x81, 0xFF]) + len(payload).to_bytes(8, "big") + mask + masked
+try:
+    sock.sendall(frame)
+except OSError as error:
+    print(f"send-error: {error}")
+head = b""
+try:
+    while b"\\r\\n\\r\\n" not in head:
+        chunk = sock.recv(4096)
+        if not chunk:
+            print("eof-before-head")
+            raise SystemExit(0)
+        head += chunk
+except OSError as error:
+    print(f"head-error: {error}")
+    raise SystemExit(0)
+print(head.split(b"\\r\\n", 1)[0].decode())
+rest = head.split(b"\\r\\n\\r\\n", 1)[1]
+try:
+    first = rest or sock.recv(2)
+    print("first-frame:", first[:2].hex())
+except OSError as error:
+    print(f"frame-error: {error}")
+"""
+
+[[case.files]]
+path = "state/registry.d/cccccccccccccccccccccccccccccccd.json"
+content = """
+{
+  "uid": "cccccccccccccccccccccccccccccccd",
+  "kind": "managed",
+  "persistence": "persistent",
+  "id": "ws",
+  "cwd": "${work}/project",
+  "command": ["python3", "ws.py"],
+  "serviceType": "web",
+  "idleTimeoutMs": 900000,
+  "routes": [{ "path": "/", "portEnv": "PORT", "defaultPort": ${upstream} }],
+  "listen": {
+    "protocol": "http",
+    "address": "127.0.0.1",
+    "port": ${listen},
+    "resolvedAddress": "127.0.0.1",
+    "resolvedPort": ${listen}
+  },
+  "generation": 1,
+  "createdAt": "2026-01-01T00:00:00.000Z"
+}
+"""
+
+[[case.steps]]
+name = "daemon-start"
+cli = { args = [
+  "daemon:start",
+  "--http-port",
+  "0",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+], env = { RPX_MAX_WS_PENDING_BYTES = "65536" } }
+
+[[case.steps]]
+name = "start"
+cli = ["start", "ws"]
+
+[[case.steps]]
+name = "ws"
+script = ["python3", "wspending.py", "${listen}"]
+
+[[case.steps]]
+name = "daemon-stop"
+cli = ["daemon:stop"]

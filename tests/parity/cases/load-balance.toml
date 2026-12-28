@@ -1,0 +1,158 @@
+# Round-robin across a static route's `from` pool.
+
+[[case]]
+id = "proxy-round-robin"
+matrix = "PROXY-LB"
+title = "a route with two upstreams rotates round-robin"
+description = "Four requests through a static LB route must hit the two upstreams in the baseline's rotation order."
+ts_evidence = [
+  "packages/rpx/src/load-balancer.ts:145",
+  "packages/rpx/src/proxy-handler.ts",
+  "packages/rpx/test/load-balancer.test.ts",
+]
+
+[[case.ports]]
+name = "dashboard"
+
+[[case.ports]]
+name = "listen"
+
+[[case.ports]]
+name = "web1"
+
+[[case.ports]]
+name = "web2"
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{
+  "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": true, "host": "127.0.0.1", "port": ${dashboard} }, "tailLines": 20 },
+  "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 12000, "checkCwdOnIdle": false, "reapIdleDefinitions": false, "maxAutoStartServices": 3 }
+}
+"""
+
+[[case.files]]
+path = "project/serve.py"
+content = """
+import http.server, sys
+
+port = int(sys.argv[1])
+name = sys.argv[2]
+
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def do_GET(self):
+        body = name.encode()
+        self.send_response(200)
+        self.send_header("content-type", "text/plain")
+        self.send_header("connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+        self.close_connection = True
+    def log_message(self, *args):
+        pass
+
+http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+"""
+
+[[case.files]]
+path = "state/registry.d/11111111111111111111111111111111.json"
+content = """
+{
+  "uid": "11111111111111111111111111111111",
+  "kind": "managed",
+  "persistence": "persistent",
+  "id": "one",
+  "cwd": "${work}/project",
+  "command": ["python3", "serve.py", "${web1}", "first"],
+  "serviceType": "web",
+  "idleTimeoutMs": 900000,
+  "routes": [
+    { "path": "/", "portEnv": "PORT", "defaultPort": ${web1} }
+  ],
+  "generation": 1,
+  "createdAt": "2026-01-01T00:00:00.000Z"
+}
+"""
+
+[[case.files]]
+path = "state/registry.d/22222222222222222222222222222222.json"
+content = """
+{
+  "uid": "22222222222222222222222222222222",
+  "kind": "managed",
+  "persistence": "persistent",
+  "id": "two",
+  "cwd": "${work}/project",
+  "command": ["python3", "serve.py", "${web2}", "second"],
+  "serviceType": "web",
+  "idleTimeoutMs": 900000,
+  "routes": [
+    { "path": "/", "portEnv": "PORT", "defaultPort": ${web2} }
+  ],
+  "generation": 1,
+  "createdAt": "2026-01-01T00:00:00.000Z"
+}
+"""
+
+[[case.files]]
+path = "state/registry.d/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.json"
+content = """
+{
+  "uid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "kind": "static",
+  "persistence": "persistent",
+  "id": "lb",
+  "from": ["127.0.0.1:${web1}", "127.0.0.1:${web2}"],
+  "listen": {
+    "protocol": "http",
+    "address": "127.0.0.1",
+    "port": ${listen},
+    "resolvedAddress": "127.0.0.1",
+    "resolvedPort": ${listen}
+  },
+  "generation": 1,
+  "createdAt": "2026-01-01T00:00:00.000Z"
+}
+"""
+
+[[case.steps]]
+name = "daemon-start"
+cli = [
+  "daemon:start",
+  "--http-port",
+  "0",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+]
+
+[[case.steps]]
+name = "start-one"
+cli = ["start", "one"]
+
+[[case.steps]]
+name = "start-two"
+cli = ["start", "two"]
+
+[[case.steps]]
+name = "first"
+http = { method = "GET", url = "http://127.0.0.1:${listen}/" }
+
+[[case.steps]]
+name = "second"
+http = { method = "GET", url = "http://127.0.0.1:${listen}/" }
+
+[[case.steps]]
+name = "third"
+http = { method = "GET", url = "http://127.0.0.1:${listen}/" }
+
+[[case.steps]]
+name = "fourth"
+http = { method = "GET", url = "http://127.0.0.1:${listen}/" }
+
+[[case.steps]]
+name = "daemon-stop"
+cli = ["daemon:stop"]

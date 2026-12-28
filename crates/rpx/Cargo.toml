@@ -1,0 +1,69 @@
+[package]
+name = "rpx-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "rpx"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rpx"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+bcrypt.workspace = true
+bytes.workspace = true
+clap.workspace = true
+flate2.workspace = true
+http.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+httpdate.workspace = true
+qrcode.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+if-addrs.workspace = true
+htauth.workspace = true
+instant-acme.workspace = true
+rcgen.workspace = true
+rpx-core = { path = "../rpx-core", version = "0.14.0-alpha.6" }
+rpx-storage = { path = "../rpx-storage", version = "0.14.0-alpha.6" }
+rustls.workspace = true
+rustls-native-certs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+semver.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+sha1.workspace = true
+socket2.workspace = true
+strip-ansi-escapes.workspace = true
+subtle.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-io-timeout.workspace = true
+tokio-stream.workspace = true
+tokio-rustls.workspace = true
+url.workspace = true
+which.workspace = true
+tower-service.workspace = true
+tower-http.workspace = true
+x509-parser.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true

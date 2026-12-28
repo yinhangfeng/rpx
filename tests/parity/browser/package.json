@@ -1,0 +1,13 @@
+{
+  "name": "rpx-parity-browser",
+  "private": true,
+  "type": "module",
+  "description": "Playwright parity suite: drives the TS baseline and the Rust build side by side and compares the interaction semantics (request sequence + DOM state).",
+  "devDependencies": {
+    "@playwright/test": "1.66.1"
+  },
+  "scripts": {
+    "test": "playwright test",
+    "install-browser": "playwright install chromium"
+  }
+}

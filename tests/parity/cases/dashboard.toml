@@ -1,0 +1,96 @@
+# Console API surface served by the daemon.
+
+[[case]]
+id = "dashboard-global-status"
+matrix = "DASH-02"
+title = "global /status.json contract"
+description = "The console status document must expose the same daemon fields, listener/shared-port arrays and service DTOs."
+ts_evidence = [
+  "packages/rpx/src/dashboard-status.ts:340",
+  "packages/rpx/test/dashboard-status.test.ts",
+]
+
+[[case.ports]]
+name = "dashboard"
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{
+  "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": true, "host": "127.0.0.1", "port": ${dashboard} }, "tailLines": 20 },
+  "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 8000, "checkCwdOnIdle": false, "reapIdleDefinitions": false, "maxAutoStartServices": 3 }
+}
+"""
+
+[[case.steps]]
+cli = [
+  "daemon:start",
+  "--http-port",
+  "0",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+  "--listen-port-start",
+  "${alloc_start}",
+]
+
+[[case.steps]]
+name = "wait-console"
+wait_http = { url = "http://127.0.0.1:${dashboard}/status.json" }
+
+[[case.steps]]
+name = "status"
+http = { method = "GET", url = "http://127.0.0.1:${dashboard}/status.json" }
+
+[[case.steps]]
+cli = ["daemon:stop"]
+
+[[case]]
+id = "dashboard-trust-page"
+matrix = "DASH-06"
+title = "trust page and CA download"
+description = "/trust must explain the CA flow and /ca.crt must answer with a certificate download (body excluded: keys are random)."
+ts_evidence = [
+  "packages/rpx/src/dashboard-server.ts:263",
+  "packages/rpx/test/dashboard-server.test.ts",
+]
+
+[[case.ports]]
+name = "dashboard"
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{
+  "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": true, "host": "127.0.0.1", "port": ${dashboard} }, "tailLines": 20 },
+  "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 8000, "checkCwdOnIdle": false, "reapIdleDefinitions": false, "maxAutoStartServices": 3 }
+}
+"""
+
+[[case.steps]]
+cli = [
+  "daemon:start",
+  "--http-port",
+  "0",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+  "--listen-port-start",
+  "${alloc_start}",
+]
+
+[[case.steps]]
+wait_http = { url = "http://127.0.0.1:${dashboard}/status.json" }
+
+[[case.steps]]
+name = "trust"
+http = { method = "GET", url = "http://127.0.0.1:${dashboard}/trust" }
+
+[[case.steps]]
+name = "ca-download"
+http = { method = "GET", url = "http://127.0.0.1:${dashboard}/ca.crt", include_body = false }
+
+[[case.steps]]
+cli = ["daemon:stop"]

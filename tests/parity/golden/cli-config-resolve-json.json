@@ -1,0 +1,14 @@
+{
+  "case": "cli-config-resolve-json",
+  "matrix": "CONFIG-01",
+  "generated_from": "typescript-baseline",
+  "observations": [
+    {
+      "step": "1.cli",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "{\n  \"configPath\": \"<PROJECT>/rpx.config.ts\",\n  \"schemaVersion\": 1,\n  \"sites\": [\n    {\n      \"cwd\": \"<PROJECT>\",\n      \"cwdKey\": null,\n      \"dependsOn\": [],\n      \"id\": \"app\",\n      \"index\": 0,\n      \"persistence\": \"persistent\",\n      \"ref\": null,\n      \"registered\": false,\n      \"to\": \"app.test\",\n      \"uid\": null\n    }\n  ]\n}",
+      "body_is_json": false
+    }
+  ]
+}

@@ -1,0 +1,59 @@
+{
+  "case": "api-startup-failure-json",
+  "matrix": "DASH-04",
+  "generated_from": "typescript-baseline",
+  "observations": [
+    {
+      "step": "1.cli",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "rpx daemon started (pid=<PID>) — logs: <RPX_DIR>/daemon.log; stop with `rpx daemon:stop`",
+      "body_is_json": false
+    },
+    {
+      "step": "2.sleep",
+      "kind": "sleep",
+      "body_is_json": false
+    },
+    {
+      "step": "register",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "{\n  \"action\": \"registered\",\n  \"changedFields\": [\n    \"kind\",\n    \"serviceType\",\n    \"id\",\n    \"cwd\",\n    \"command\",\n    \"idleTimeoutMs\",\n    \"upstreamPort\",\n    \"listen\"\n  ],\n  \"code\": null,\n  \"id\": \"api\",\n  \"localUrl\": null,\n  \"ok\": true,\n  \"pid\": null,\n  \"publicUrl\": null,\n  \"skipSpawn\": true,\n  \"state\": null,\n  \"uid\": \"<UID>\",\n  \"verb\": \"register\"\n}",
+      "body_is_json": false
+    },
+    {
+      "step": "4.sleep",
+      "kind": "sleep",
+      "body_is_json": false
+    },
+    {
+      "step": "request",
+      "kind": "http",
+      "status": 502,
+      "headers": [
+        [
+          "cache-control",
+          "no-store"
+        ],
+        [
+          "connection",
+          "close"
+        ],
+        [
+          "content-type",
+          "application/json; charset=utf-8"
+        ]
+      ],
+      "body": "{\n  \"dashboardUrl\": \"http://127.0.0.1:<PORT_SITE>/__rpx__/\",\n  \"error\": \"service_startup_failed\",\n  \"message\": \"process exited with code 1 before becoming ready. Inspect service status and logs at http://127.0.0.1:<PORT_SITE>/__rpx__/\"\n}",
+      "body_is_json": true
+    },
+    {
+      "step": "6.cli",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "rpx daemon pid=<PID> stopped",
+      "body_is_json": false
+    }
+  ]
+}

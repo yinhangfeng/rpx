@@ -1,0 +1,14 @@
+{
+  "case": "cli-register-missing-input",
+  "matrix": "CLI-01",
+  "generated_from": "typescript-baseline",
+  "observations": [
+    {
+      "step": "1.cli",
+      "kind": "cli",
+      "exit": 1,
+      "stdout": "{\n  \"code\": null,\n  \"localUrl\": null,\n  \"message\": \"register requires a command after -- or --config\",\n  \"ok\": false,\n  \"publicUrl\": null,\n  \"verb\": \"register\"\n}",
+      "body_is_json": false
+    }
+  ]
+}

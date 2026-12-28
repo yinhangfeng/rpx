@@ -1,0 +1,1 @@
+../../crates/rpx/skills/rpx/SKILL.md

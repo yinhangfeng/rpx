@@ -1,0 +1,44 @@
+{
+  "case": "runtime-route-env",
+  "matrix": "RUNTIME-02",
+  "generated_from": "typescript-baseline",
+  "observations": [
+    {
+      "step": "1.cli",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "rpx daemon started (pid=<PID>) — logs: <RPX_DIR>/daemon.log; stop with `rpx daemon:stop`",
+      "body_is_json": false
+    },
+    {
+      "step": "2.sleep",
+      "kind": "sleep",
+      "body_is_json": false
+    },
+    {
+      "step": "start",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "{\n  \"action\": \"started\",\n  \"changedFields\": [\n    \"kind\",\n    \"serviceType\",\n    \"id\",\n    \"cwd\",\n    \"command\",\n    \"idleTimeoutMs\",\n    \"listen\"\n  ],\n  \"code\": null,\n  \"id\": \"env\",\n  \"localUrl\": null,\n  \"ok\": true,\n  \"pid\": null,\n  \"publicUrl\": \"http://127.0.0.1:<PORT_SITE>\",\n  \"state\": null,\n  \"uid\": \"<UID>\",\n  \"verb\": \"start\"\n}",
+      "body_is_json": false
+    },
+    {
+      "step": "env",
+      "kind": "snapshot",
+      "body_is_json": false,
+      "files": [
+        {
+          "path": "env.json",
+          "content": "{\"PORT\": null, \"RPX_PORT\": null, \"RPX_SITE_HOST\": \"env\", \"RPX_SITE_URL\": \"https://env\"}"
+        }
+      ]
+    },
+    {
+      "step": "5.cli",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "rpx daemon pid=<PID> stopped",
+      "body_is_json": false
+    }
+  ]
+}

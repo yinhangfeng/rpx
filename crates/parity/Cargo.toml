@@ -1,0 +1,24 @@
+[package]
+name = "rpx-parity"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Differential parity harness comparing the Rust rpx against the TypeScript baseline"
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "parity"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+regex = "1"
+toml = "1"

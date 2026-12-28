@@ -1,0 +1,14 @@
+{
+  "case": "cli-register-static-skip-spawn",
+  "matrix": "CLI-01",
+  "generated_from": "typescript-baseline",
+  "observations": [
+    {
+      "step": "1.cli",
+      "kind": "cli",
+      "exit": 0,
+      "stdout": "{\n  \"action\": \"registered\",\n  \"changedFields\": [\n    \"kind\",\n    \"id\",\n    \"to\",\n    \"from\"\n  ],\n  \"code\": null,\n  \"id\": \"app\",\n  \"localUrl\": null,\n  \"ok\": true,\n  \"pid\": null,\n  \"publicUrl\": null,\n  \"skipSpawn\": true,\n  \"state\": null,\n  \"uid\": \"<UID>\",\n  \"verb\": \"register\"\n}",
+      "body_is_json": false
+    }
+  ]
+}

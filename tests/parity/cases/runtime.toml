@@ -1,0 +1,606 @@
+# Managed runtime: port discovery, route env, async boot and API failures.
+
+[[case]]
+id = "runtime-vite-default-port"
+matrix = "RUNTIME-01"
+title = "managed service that ignores PORT is discovered on its real port"
+description = "A Vite-like dev server ignores the injected PORT and binds its own default port; rpx must discover it and proxy successfully."
+ts_evidence = [
+  "packages/rpx/src/site-supervisor.ts:684",
+  "packages/rpx/src/socket-discovery.ts:144",
+]
+self_check = true
+
+[[case.ports]]
+name = "dashboard"
+[[case.ports]]
+name = "site"
+[[case.ports]]
+name = "upstream"
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{
+  "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": true, "host": "127.0.0.1", "port": ${dashboard} }, "tailLines": 40 },
+  "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 12000, "checkCwdOnIdle": false, "reapIdleDefinitions": false, "maxAutoStartServices": 3 }
+}
+"""
+
+[[case.files]]
+path = "project/server.py"
+content = """
+import http.server, socketserver, time
+PORT = ${upstream}
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"vite-like-dev-server"
+        self.send_response(200)
+        self.send_header("content-type", "text/plain")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        time.sleep(0.05)
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(("127.0.0.1", PORT), H) as server:
+    server.serve_forever()
+"""
+
+[[case.steps]]
+cli = [
+  "daemon:start",
+  "--http-port",
+  "0",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+  "--listen-port-start",
+  "${alloc_start}",
+]
+
+[[case.steps]]
+sleep_ms = 1500
+
+[[case.steps]]
+name = "start"
+cli = [
+  "start",
+  "--cwd",
+  "${project}",
+  "--id",
+  "vite",
+  "--listen-port",
+  "${site}",
+  "--listen-address",
+  "127.0.0.1",
+  "--listen-protocol",
+  "http",
+  "--json",
+  "--",
+  "python3",
+  "server.py",
+]
+
+[[case.steps]]
+name = "site"
+http = { method = "GET", url = "http://127.0.0.1:${site}/", allow_connect_error = true }
+
+[[case.steps]]
+name = "console"
+http = { method = "GET", url = "http://127.0.0.1:${dashboard}/status.json" }
+
+[[case.steps]]
+cli = ["daemon:stop"]
+
+[[case]]
+id = "runtime-two-http-ports-selects-one"
+matrix = "RUNTIME-01"
+title = "two unclassified HTTP listeners settle on the lowest port"
+description = "With no HTML/JSON backend the baseline keeps both candidates and proxies the lowest port instead of rejecting the ambiguous list."
+ts_evidence = [
+  "packages/rpx/src/site-supervisor.ts:1119",
+  "packages/rpx/src/site-supervisor.ts:1159",
+]
+
+[[case.ports]]
+name = "dashboard"
+[[case.ports]]
+name = "site"
+[[case.ports]]
+name = "upstream"
+[[case.ports]]
+name = "upstream2"
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{
+  "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": true, "host": "127.0.0.1", "port": ${dashboard} }, "tailLines": 40 },
+  "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 6000, "checkCwdOnIdle": false, "reapIdleDefinitions": false, "maxAutoStartServices": 3 }
+}
+"""
+
+[[case.files]]
+path = "project/two.py"
+content = """
+import http.server, socketserver, threading
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("content-length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+    def log_message(self, *args):
+        pass
+socketserver.TCPServer.allow_reuse_address = True
+def serve(port):
+    with socketserver.TCPServer(("127.0.0.1", port), H) as server:
+        server.serve_forever()
+for port in (${upstream}, ${upstream2}):
+    threading.Thread(target=serve, args=(port,), daemon=True).start()
+threading.Event().wait()
+"""
+
+[[case.steps]]
+cli = [
+  "daemon:start",
+  "--http-port",
+  "0",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+  "--listen-port-start",
+  "${alloc_start}",
+]
+
+[[case.steps]]
+sleep_ms = 1500
+
+[[case.steps]]
+name = "start"
+cli = { args = [
+  "start",
+  "--cwd",
+  "${project}",
+  "--id",
+  "two",
+  "--listen-port",
+  "${site}",
+  "--listen-address",
+  "127.0.0.1",
+  "--listen-protocol",
+  "http",
+  "--json",
+  "--",
+  "python3",
+  "two.py",
+], timeout_ms = 60000 }
+
+[[case.steps]]
+name = "console"
+http = { method = "GET", url = "http://127.0.0.1:${dashboard}/status.json" }
+
+[[case.steps]]
+cli = ["daemon:stop"]
+
+[[case]]
+id = "runtime-route-env"
+matrix = "RUNTIME-02"
+title = "route environment injected into the managed command"
+description = "The child must see PORT plus RPX_SITE_HOST/RPX_SITE_URL and must not receive an invented RPX_PORT."
+ts_evidence = [
+  "packages/rpx/src/site-supervisor.ts:1001",
+  "packages/rpx/src/site-supervisor.ts:1175",
+]
+
+[[case.ports]]
+name = "dashboard"
+[[case.ports]]
+name = "site"
+[[case.ports]]
+name = "upstream"
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{
+  "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": true, "host": "127.0.0.1", "port": ${dashboard} }, "tailLines": 40 },
+  "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 12000, "checkCwdOnIdle": false, "reapIdleDefinitions": false, "maxAutoStartServices": 3 }
+}
+"""
+
+[[case.files]]
+path = "project/envdump.py"
+content = """
+import http.server, json, os, socketserver
+PORT = ${upstream}
+keys = ["PORT", "RPX_SITE_HOST", "RPX_SITE_URL", "RPX_PORT"]
+with open("env.json", "w") as handle:
+    json.dump({key: os.environ.get(key) for key in keys}, handle, sort_keys=True)
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("content-length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+    def log_message(self, *args):
+        pass
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(("127.0.0.1", PORT), H) as server:
+    server.serve_forever()
+"""
+
+[[case.steps]]
+cli = [
+  "daemon:start",
+  "--http-port",
+  "0",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+  "--listen-port-start",
+  "${alloc_start}",
+]
+
+[[case.steps]]
+sleep_ms = 1500
+
+[[case.steps]]
+name = "start"
+cli = [
+  "start",
+  "--cwd",
+  "${project}",
+  "--id",
+  "env",
+  "--listen-port",
+  "${site}",
+  "--listen-address",
+  "127.0.0.1",
+  "--listen-protocol",
+  "http",
+  "--json",
+  "--",
+  "python3",
+  "envdump.py",
+]
+
+[[case.steps]]
+name = "env"
+snapshot = { path = "project", exclude = [
+  "server.py",
+  "two.py",
+  "envdump.py",
+  "slow.py",
+  "fail.py",
+] }
+
+[[case.steps]]
+cli = ["daemon:stop"]
+
+[[case]]
+id = "runtime-fixed-upstream-async-boot"
+matrix = "RUNTIME-07"
+title = "explicit upstreamPort still boots asynchronously"
+description = "A definition with a fixed upstream port must answer the first request with a boot/starting response and become reachable afterwards."
+ts_evidence = [
+  "packages/rpx/src/daemon.ts:892",
+  "packages/rpx/test/start-on-demand.test.ts",
+]
+
+[[case.ports]]
+name = "dashboard"
+[[case.ports]]
+name = "site"
+[[case.ports]]
+name = "upstream"
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{
+  "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": true, "host": "127.0.0.1", "port": ${dashboard} }, "tailLines": 40 },
+  "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 12000, "checkCwdOnIdle": false, "reapIdleDefinitions": false, "maxAutoStartServices": 3 }
+}
+"""
+
+[[case.files]]
+path = "project/slow.py"
+content = """
+import http.server, socketserver, time
+time.sleep(1.5)
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("content-length", "4")
+        self.end_headers()
+        self.wfile.write(b"slow")
+    def log_message(self, *args):
+        pass
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(("127.0.0.1", ${upstream}), H) as server:
+    server.serve_forever()
+"""
+
+[[case.steps]]
+cli = [
+  "daemon:start",
+  "--http-port",
+  "0",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+  "--listen-port-start",
+  "${alloc_start}",
+]
+
+[[case.steps]]
+sleep_ms = 1500
+
+[[case.steps]]
+name = "register"
+cli = [
+  "register",
+  "--cwd",
+  "${project}",
+  "--id",
+  "fixed",
+  "--upstream-port",
+  "${upstream}",
+  "--listen-port",
+  "${site}",
+  "--listen-address",
+  "127.0.0.1",
+  "--listen-protocol",
+  "http",
+  "--skip-spawn",
+  "--json",
+  "--",
+  "python3",
+  "slow.py",
+]
+
+[[case.steps]]
+sleep_ms = 1000
+
+[[case.steps]]
+name = "first-request"
+http = { method = "GET", url = "http://127.0.0.1:${site}/", allow_connect_error = true }
+
+[[case.steps]]
+sleep_ms = 4000
+
+[[case.steps]]
+name = "after-boot"
+http = { method = "GET", url = "http://127.0.0.1:${site}/", allow_connect_error = true }
+
+[[case.steps]]
+cli = ["daemon:stop"]
+
+[[case]]
+id = "api-startup-failure-json"
+matrix = "DASH-04"
+title = "API service startup failure answers JSON, not HTML"
+description = "serviceType=api must return the machine readable apiStartupFailure body instead of the console splash."
+ts_evidence = [
+  "packages/rpx/src/daemon.ts:1558",
+  "packages/rpx/test/daemon.test.ts",
+]
+
+[[case.ports]]
+name = "dashboard"
+[[case.ports]]
+name = "site"
+[[case.ports]]
+name = "upstream"
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{
+  "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": true, "host": "127.0.0.1", "port": ${dashboard} }, "tailLines": 40 },
+  "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 4000, "checkCwdOnIdle": false, "reapIdleDefinitions": false, "maxAutoStartServices": 3 }
+}
+"""
+
+[[case.files]]
+path = "project/fail.py"
+content = """
+import sys
+sys.exit(1)
+"""
+
+[[case.steps]]
+cli = [
+  "daemon:start",
+  "--http-port",
+  "0",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+  "--listen-port-start",
+  "${alloc_start}",
+]
+
+[[case.steps]]
+sleep_ms = 1500
+
+[[case.steps]]
+name = "register"
+cli = [
+  "register",
+  "--cwd",
+  "${project}",
+  "--id",
+  "api",
+  "--service-type",
+  "api",
+  "--upstream-port",
+  "${upstream}",
+  "--listen-port",
+  "${site}",
+  "--listen-address",
+  "127.0.0.1",
+  "--listen-protocol",
+  "http",
+  "--skip-spawn",
+  "--json",
+  "--",
+  "python3",
+  "fail.py",
+]
+
+[[case.steps]]
+sleep_ms = 1000
+
+[[case.steps]]
+name = "request"
+http = { method = "GET", url = "http://127.0.0.1:${site}/v1/items", allow_connect_error = true }
+
+[[case.steps]]
+cli = ["daemon:stop"]
+
+[[case]]
+id = "runtime-pick-and-pin-upstream"
+matrix = "RUNTIME-01"
+title = "HTML backend wins discovery and a dashboard pin switches the route"
+description = "Two HTTP ports: the HTML root is selected over an auxiliary server; pinning the auxiliary port switches the proxied route without a restart, and `port=auto` returns to the HTML backend."
+ts_evidence = [
+  "packages/rpx/src/site-supervisor.ts:1119",
+  "packages/rpx/src/site-supervisor.ts:1159",
+  "packages/rpx/src/site-supervisor.ts:659",
+  "packages/rpx/src/dashboard-server.ts:371",
+]
+
+[[case.ports]]
+name = "dashboard"
+[[case.ports]]
+name = "site"
+[[case.ports]]
+name = "upstream"
+[[case.ports]]
+name = "upstream2"
+
+[[case.files]]
+path = "state/config.json"
+content = """
+{
+  "dashboard": { "sitePath": "/__rpx__", "management": { "enabled": true, "host": "127.0.0.1", "port": ${dashboard} }, "tailLines": 40 },
+  "daemon": { "httpPort": 0, "httpsPort": 0, "startupTimeoutMs": 12000, "checkCwdOnIdle": false, "reapIdleDefinitions": false, "maxAutoStartServices": 3 }
+}
+"""
+
+[[case.files]]
+path = "project/two_kinds.py"
+content = """
+import http.server, socketserver, threading
+
+class Web(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"<html><body>web</body></html>"
+        self.send_response(200)
+        self.send_header("content-type", "text/html")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+
+class Aux(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"auxiliary"
+        self.send_response(200)
+        self.send_header("content-type", "text/plain")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+
+socketserver.TCPServer.allow_reuse_address = True
+def serve(port, handler):
+    with socketserver.TCPServer(("127.0.0.1", port), handler) as server:
+        server.serve_forever()
+
+threading.Thread(target=serve, args=(${upstream}, Web), daemon=True).start()
+threading.Thread(target=serve, args=(${upstream2}, Aux), daemon=True).start()
+threading.Event().wait()
+"""
+
+[[case.steps]]
+cli = [
+  "daemon:start",
+  "--http-port",
+  "0",
+  "--https-port",
+  "0",
+  "--hostname",
+  "127.0.0.1",
+  "--listen-port-start",
+  "${alloc_start}",
+]
+
+[[case.steps]]
+sleep_ms = 1500
+
+[[case.steps]]
+name = "start"
+cli = [
+  "start",
+  "--cwd",
+  "${project}",
+  "--id",
+  "picker",
+  "--listen-port",
+  "${site}",
+  "--listen-address",
+  "127.0.0.1",
+  "--listen-protocol",
+  "http",
+  "--json",
+  "--",
+  "python3",
+  "two_kinds.py",
+]
+
+[[case.steps]]
+name = "site-html"
+http = { method = "GET", url = "http://127.0.0.1:${site}/" }
+
+[[case.steps]]
+name = "status-picked"
+http = { method = "GET", url = "http://127.0.0.1:${site}/__rpx__/status.json" }
+
+[[case.steps]]
+name = "pin"
+http = { method = "POST", url = "http://127.0.0.1:${site}/__rpx__/action/pin-upstream?port=${upstream2}", headers = { "x-rpx-action" = "1" } }
+
+[[case.steps]]
+name = "site-pinned"
+http = { method = "GET", url = "http://127.0.0.1:${site}/" }
+
+[[case.steps]]
+name = "status-pinned"
+http = { method = "GET", url = "http://127.0.0.1:${site}/__rpx__/status.json" }
+
+[[case.steps]]
+name = "fail-bad-port"
+http = { method = "POST", url = "http://127.0.0.1:${site}/__rpx__/action/pin-upstream?port=0", headers = { "x-rpx-action" = "1" } }
+
+[[case.steps]]
+name = "auto"
+http = { method = "POST", url = "http://127.0.0.1:${site}/__rpx__/action/pin-upstream?port=auto", headers = { "x-rpx-action" = "1" } }
+
+[[case.steps]]
+name = "site-auto"
+http = { method = "GET", url = "http://127.0.0.1:${site}/" }
+
+[[case.steps]]
+cli = ["daemon:stop"]

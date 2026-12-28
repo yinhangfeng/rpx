@@ -1,0 +1,13 @@
+{
+  "divergences": [
+    {
+      "id": "DIV-005",
+      "matrix": "CLI-01",
+      "case": "skill",
+      "title": "`rpx skill` documents Rust/Cargo and YAML instead of Bun/TypeScript",
+      "reason": "The embedded skill text is product documentation, not command behavior. It keeps the baseline's workflow and contracts but tells Rust users to run `cargo run -p rpx-cli --` and documents YAML config, because the Rust CLI does not execute TypeScript configs through Bun. All command semantics it documents are covered by the differential suite.",
+      "owner": "phase-2",
+      "test": "crates/rpx/src/cli.rs::SKILL_MARKDOWN"
+    }
+  ]
+}

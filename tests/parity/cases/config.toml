@@ -1,0 +1,231 @@
+# Config discovery and batch registration.
+
+[[case]]
+id = "cli-config-resolve-json"
+matrix = "CONFIG-01"
+title = "config:resolve emits the resolve envelope"
+description = "A local rpx.config.ts with one managed site must resolve to the same JSON envelope and registry match."
+ts_evidence = [
+  "packages/rpx/src/config-resolve.ts",
+  "packages/rpx/test/config-resolve.test.ts",
+]
+self_check = true
+
+[[case.files]]
+path = "project/rpx.config.ts"
+content = """
+export default {
+  sites: [
+    { id: 'app', to: 'app.test', cwd: '.', command: ['python3', '-c', 'import time; time.sleep(60)'] },
+  ],
+}
+"""
+
+[[case.steps]]
+cli = ["config:resolve", "${project}/rpx.config.ts", "--json"]
+
+[[case]]
+id = "cli-config-resolve-invalid"
+matrix = "CONFIG-01"
+title = "config:resolve rejects an invalid config"
+description = "An unknown top-level key must fail with the same error text and exit code."
+ts_evidence = [
+  "packages/rpx/src/config-resolve.ts",
+  "packages/rpx/test/config-resolve.test.ts",
+]
+
+[[case.files]]
+path = "project/rpx.config.ts"
+content = """
+export default {
+  sites: 42,
+}
+"""
+
+[[case.steps]]
+cli = { args = [
+  "config:resolve",
+  "${project}/rpx.config.ts",
+  "--json",
+], allow_failure = true }
+
+[[case]]
+id = "cli-config-batch-register"
+matrix = "CONFIG-01"
+title = "register --config writes every definition"
+description = "Batch registration from a config file must create the same records and report the same summary."
+ts_evidence = [
+  "packages/rpx/src/config-batch.ts",
+  "packages/rpx/test/config-batch.test.ts",
+]
+
+[[case.files]]
+path = "project/rpx.config.ts"
+content = """
+export default {
+  sites: [
+    { id: 'app', to: 'app.test', cwd: '.', command: ['python3', '-c', 'import time; time.sleep(60)'] },
+    { id: 'api', to: 'api.test', cwd: '.', command: ['python3', '-c', 'import time; time.sleep(60)'] },
+  ],
+}
+"""
+
+[[case.steps]]
+cli = [
+  "register",
+  "--config",
+  "${project}/rpx.config.ts",
+  "--skip-spawn",
+  "--json",
+]
+
+# Uids are random per run and `sites` lists by uid, so the aggregate order is
+# not a contract: select each service by id instead.
+[[case.steps]]
+name = "sites-app"
+cli = ["sites", "app", "--json"]
+
+[[case.steps]]
+name = "sites-api"
+cli = ["sites", "api", "--json"]
+
+[[case]]
+id = "cli-config-select-refs"
+matrix = "CONFIG-01"
+title = "config:resolve selects refs transitively and rejects unknown refs"
+description = "`--ref` keeps dependency order and pulls in transitive config refs; an unknown ref reports the baseline's available list."
+ts_evidence = [
+  "packages/rpx/src/config-select.ts",
+  "packages/rpx/src/config-batch.ts",
+  "packages/rpx/test/config-select.test.ts",
+]
+
+[[case.files]]
+path = "project/rpx.config.ts"
+content = """
+export default {
+  sites: [
+    { ref: 'db', cwd: '.', command: ['true'] },
+    { ref: 'cache', dependsOn: ['ref:db'], cwd: '.', command: ['true'] },
+    { ref: 'web', dependsOn: ['ref:cache'], cwd: '.', command: ['true'] },
+    { ref: 'other', cwd: '.', command: ['true'] },
+  ],
+}
+"""
+
+[[case.steps]]
+name = "web-closure"
+cli = ["config:resolve", "${project}/rpx.config.ts", "--ref", "web", "--json"]
+
+[[case.steps]]
+name = "unknown-ref"
+cli = { args = [
+  "config:resolve",
+  "${project}/rpx.config.ts",
+  "--ref",
+  "zzz",
+  "--json",
+], allow_failure = true }
+
+[[case]]
+id = "cli-config-import-ref"
+matrix = "CONFIG-01"
+title = "config:resolve imports a peer ref and rewrites the dependency"
+description = "A `config:<path>#<ref>` dependency loads the peer file, keeps its cwd, and rewrites the edge to the imported ref."
+ts_evidence = [
+  "packages/rpx/src/config-batch.ts",
+  "packages/rpx/test/config-imports.test.ts",
+]
+
+[[case.files]]
+path = "project/peer/rpx.config.ts"
+content = """
+export default {
+  sites: [
+    { ref: 'db', cwd: '.', command: ['true'] },
+  ],
+}
+"""
+
+[[case.files]]
+path = "project/rpx.config.ts"
+content = """
+export default {
+  sites: [
+    { ref: 'web', cwd: '.', command: ['true'], dependsOn: ['db=config:./peer/rpx.config.ts#db'] },
+  ],
+}
+"""
+
+[[case.steps]]
+name = "imported"
+cli = ["config:resolve", "${project}/rpx.config.ts", "--ref", "web", "--json"]
+
+[[case.files]]
+path = "project/cycle.config.ts"
+content = """
+export default {
+  sites: [
+    { ref: 'a', cwd: '.', command: ['true'], dependsOn: ['b=config:./cycle.config.ts#b'] },
+    { ref: 'b', cwd: '.', command: ['true'], dependsOn: ['a=config:./cycle.config.ts#a'] },
+  ],
+}
+"""
+
+[[case.steps]]
+name = "cycle"
+cli = { args = [
+  "config:resolve",
+  "${project}/cycle.config.ts",
+  "--ref",
+  "a",
+  "--json",
+], allow_failure = true }
+
+[[case]]
+id = "cli-config-invalid-refs"
+matrix = "CONFIG-01"
+title = "config planning rejects missing and duplicate refs"
+description = "A dangling `ref:` dependency and a duplicate ref must fail with the baseline's planner errors."
+ts_evidence = [
+  "packages/rpx/src/config-batch.ts",
+  "packages/rpx/test/config-batch.test.ts",
+  "packages/rpx/test/fork-config-batch-edge.test.ts",
+]
+
+[[case.files]]
+path = "project/dangling.config.ts"
+content = """
+export default {
+  sites: [
+    { ref: 'web', cwd: '.', command: ['true'], dependsOn: ['ref:zzz'] },
+  ],
+}
+"""
+
+[[case.files]]
+path = "project/duplicate.config.ts"
+content = """
+export default {
+  sites: [
+    { ref: 'web', cwd: '.', command: ['true'] },
+    { ref: 'web', cwd: '.', command: ['true'] },
+  ],
+}
+"""
+
+[[case.steps]]
+name = "dangling"
+cli = { args = [
+  "config:resolve",
+  "${project}/dangling.config.ts",
+  "--json",
+], allow_failure = true }
+
+[[case.steps]]
+name = "duplicate"
+cli = { args = [
+  "config:resolve",
+  "${project}/duplicate.config.ts",
+  "--json",
+], allow_failure = true }
