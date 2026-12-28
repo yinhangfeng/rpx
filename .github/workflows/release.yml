@@ -18,13 +18,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Both macOS targets build on the Intel runner: GitHub's arm64
+          # macOS capacity can cancel queued jobs, while the Intel image can
+          # cross-compile aarch64-apple-darwin with the same SDK.
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             platform: linux-x64
           - os: ubuntu-22.04
             target: aarch64-unknown-linux-gnu
             platform: linux-arm64
-          - os: macos-15
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             platform: darwin-arm64
           - os: macos-15-intel
