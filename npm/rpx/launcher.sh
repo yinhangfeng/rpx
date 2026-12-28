@@ -3,14 +3,14 @@ set -eu
 
 source_path=$0
 while [ -h "$source_path" ]; do
-  source_dir=$(CDPATH= cd -P -- "$(dirname -- "$source_path")" >/dev/null 2>&1 && pwd)
+  source_dir=$(CDPATH= cd -P "$(dirname "$source_path")" >/dev/null 2>&1 && pwd)
   link_target=$(readlink "$source_path")
   case "$link_target" in
     /*) source_path="$link_target" ;;
     *) source_path="$source_dir/$link_target" ;;
   esac
 done
-package_dir=$(CDPATH= cd -P -- "$(dirname -- "$source_path")" >/dev/null 2>&1 && pwd)
+package_dir=$(CDPATH= cd -P "$(dirname "$source_path")" >/dev/null 2>&1 && pwd)
 
 case "$(uname -s)/$(uname -m)" in
   Linux/x86_64 | Linux/amd64) platform=rpx-linux-x64 ;;

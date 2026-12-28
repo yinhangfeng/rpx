@@ -2,7 +2,7 @@
 # Exercise the npm launcher without installing packages from the registry.
 set -euo pipefail
 
-ROOT=$(CDPATH= cd -P -- "$(dirname -- "$0")/.." && pwd)
+ROOT=$(CDPATH= cd -P "$(dirname "$0")/.." && pwd)
 LAUNCHER="$ROOT/npm/rpx/launcher.sh"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/rpx-npm-launcher.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
