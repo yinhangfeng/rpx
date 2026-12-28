@@ -9,10 +9,10 @@
   },
   "homepage": "https://github.com/yinhangfeng/rpx",
   "bin": {
-    "rpx": "bin/rpx.js",
-    "reverse-proxy": "bin/rpx.js"
+    "rpx": "launcher.sh",
+    "reverse-proxy": "launcher.sh"
   },
-  "files": ["bin", "lib"],
+  "files": ["launcher.sh", "lib"],
   "engines": {
     "node": ">=18"
   },
