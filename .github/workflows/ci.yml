@@ -53,6 +53,8 @@ jobs:
           tool: nextest
       - run: cargo nextest run --workspace --all-features
       - run: cargo test --workspace --doc
+      - name: npm launcher path resolution
+        run: bash tests/npm-launcher.sh
 
   vite-e2e:
     name: real vite e2e
