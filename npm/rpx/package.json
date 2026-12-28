@@ -8,14 +8,13 @@
     "url": "git+https://github.com/yinhangfeng/rpx.git"
   },
   "homepage": "https://github.com/yinhangfeng/rpx",
+  "os": ["darwin", "linux"],
+  "cpu": ["x64", "arm64"],
   "bin": {
-    "rpx": "bin/rpx.js",
-    "reverse-proxy": "bin/rpx.js"
+    "rpx": "launcher.sh",
+    "reverse-proxy": "launcher.sh"
   },
-  "files": ["bin", "lib"],
-  "engines": {
-    "node": ">=18"
-  },
+  "files": ["launcher.sh", "lib"],
   "optionalDependencies": {
     "@vuact/rpx-darwin-arm64": "0.14.0-alpha.5",
     "@vuact/rpx-darwin-x64": "0.14.0-alpha.5",

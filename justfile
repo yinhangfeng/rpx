@@ -23,6 +23,10 @@ lint:
 test:
     cargo nextest run --workspace --all-features
 
+# npm 包 launcher 的路径解析（不依赖 registry）
+npm-launcher-test:
+    bash tests/npm-launcher.sh
+
 # 真实 Vite E2E：仓库内 fixture 自动 npm ci，跑 dev/HMR/stop/restart/build/preview
 vite-e2e:
     cargo test -p rpx-cli --test vite_compat vite_real_project_config_start_hmr_stop_restart_build_preview -- --ignored --nocapture
@@ -48,7 +52,7 @@ build:
     cargo build --workspace
 
 # 完整校验链（提交前 / CI 使用）
-check: fmt-check lint doc test test-doc deny typos taplo
+check: fmt-check lint doc test test-doc deny typos taplo npm-launcher-test
 
 ci: check
 
