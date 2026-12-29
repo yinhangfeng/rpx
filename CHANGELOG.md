@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.14.0
+
+### 修复
+
+- 修复 Linux 用户级 `systemd` 托管下的 daemon 升级回归：新服务 `start` 统一走 `ensure_daemon_for_services`，空闲升级旧 daemon 时不再直接 `SIGTERM` 后 detached 启动，而是重写 unit、`daemon-reload` 并通过 `systemctl --user restart` 切换，随后校验新 MainPID 的 pid、instanceId、version 与 build；daemon 忙或 systemd 状态不可读时保持复用旧进程。
+- `daemon:start` 在 unit 托管时按当前 CLI 刷新 unit 文件；`daemon:restart` 在重写 unit 后执行 restart，并支持从 unit inactive、daemon 已脱离托管的状态恢复 systemd 管理。
+- 补充升级复用/替换校验单元测试，覆盖版本、local build ID、进程身份与替换版本检查。
+
+### 文档
+
+- README 对齐 Rust 版当前状态：补充 systemd 守护、按需服务端口发现、网关与安全增强能力，更新兼容边界与正式版安装方式。
+- `docs/architecture.md` 与 `docs/config.md` 同步 systemd unit 渲染与兼容差异说明。
+
+### 验证
+
+- `just check` 全部通过。
+
+[Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.14.0-alpha.6...v0.14.0)
+
 ## v0.14.0-alpha.6
 
 ### 修复

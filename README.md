@@ -28,18 +28,16 @@
 
 ## 安装
 
-> 0.14 系列当前为 alpha 预发布：npm 的 `latest` 仍指向旧版 0.13.1，crates.io 也只有预发布版本，安装时需显式指定。
-
 通过 crates.io 安装：
 
 ```bash
-cargo install rpx-cli --version 0.14.0-alpha.6
+cargo install rpx-cli
 ```
 
 通过 npm 安装预编译二进制：
 
 ```bash
-npm install -g @vuact/rpx@alpha
+npm install -g @vuact/rpx
 ```
 
 从源码构建（需要 Rust 1.89+）：

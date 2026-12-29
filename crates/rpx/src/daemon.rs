@@ -3605,7 +3605,7 @@ mod tests {
                 listen_port_start: None,
                 created_at: "2026-12-29T00:00:00.000Z".to_owned(),
             };
-        let cli_version = "0.14.0-alpha.6";
+        let cli_version = "0.14.0";
         let current = state(10, "old", Some(cli_version), None);
         let newer = state(10, "old", Some("0.15.0"), None);
         let outdated = state(10, "old", Some("0.13.1"), None);
