@@ -27,7 +27,7 @@ jobs:
           - os: ubuntu-22.04
             target: aarch64-unknown-linux-gnu
             platform: linux-arm64
-          - os: macos-26
+          - os: macos-26-intel
             target: aarch64-apple-darwin
             platform: darwin-arm64
           - os: macos-26-intel
@@ -48,6 +48,10 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
         env:
+          # Cross-compiling the arm64 macOS binary on Intel runners is much
+          # slower with thin LTO + single codegen unit; keep release builds fast.
+          CARGO_PROFILE_RELEASE_LTO: ${{ matrix.target == 'aarch64-apple-darwin' && 'off' || 'thin' }}
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ matrix.target == 'aarch64-apple-darwin' && '16' || '1' }}
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
