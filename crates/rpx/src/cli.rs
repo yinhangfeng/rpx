@@ -1994,12 +1994,7 @@ fn run_define(verb: &str, args: &ServiceCreateArgs) -> Result<()> {
         if let Some(dir) = &args.common.registry_dir {
             extra.extend(["--registry-dir".to_owned(), dir.to_string_lossy().into_owned()]);
         }
-        let (state, _) = block_on(ensure_daemon_running(
-            &rpx_dir,
-            &registry_dir,
-            &extra,
-            Duration::from_secs(15),
-        ))?;
+        let (state, _) = ensure_daemon_for_services(&rpx_dir, &registry_dir, &extra)?;
         if record.to.is_some() {
             ensure_shared_gateway_available(&state)?;
         }
@@ -3331,13 +3326,26 @@ fn run_daemon_start(args: &DaemonStartArgs) -> Result<()> {
     if linux_user_daemon_start_eligible(args) {
         // A direct daemon left over from an older invocation is migrated to the
         // unit before enabling it, matching `startExplicitLinuxUserDaemon`.
+        let mut unit_managed = false;
         if let Some(pid) = read_daemon_pid(&rpx_dir)
             && is_pid_alive(pid)
         {
             let status = crate::systemd_status::read_user_daemon_status();
-            if !crate::systemd_status::is_managed(&status, pid) {
+            if let Some(error) = status.error {
+                bail!("{error}");
+            }
+            if crate::systemd_status::is_managed(&status, pid) {
+                unit_managed = true;
+            } else {
                 let _ = block_on(stop_daemon(&rpx_dir, 5_000, true));
             }
+        }
+        if unit_managed {
+            // `daemon:start` always rewrites the unit from this CLI (the
+            // baseline `startExplicitLinuxUserDaemon` calls ensureUnit()
+            // unconditionally), so path changes are applied before the idle
+            // upgrade restart below.
+            crate::systemd_status::ensure_user_daemon().map_err(anyhow::Error::msg)?;
         }
         let (state, _) = block_on(ensure_linux_user_daemon(&rpx_dir, Duration::from_secs(15)))?;
         println!(
@@ -3417,25 +3425,37 @@ fn run_daemon_stop(args: &DaemonStopArgs) -> Result<()> {
     Ok(())
 }
 
+fn wait_for_systemd_daemon_state(
+    rpx_dir: &Path,
+    status: &crate::systemd_status::UserDaemonServiceStatus,
+    action: &str,
+) -> Result<rpx_core::state::DaemonState> {
+    let pid = status.main_pid.context("rpx-daemon.service did not leave an active main PID")?;
+    if status.active_state.as_deref() != Some("active") {
+        bail!("{action} rpx-daemon.service did not leave the unit active");
+    }
+    block_on(crate::daemon::wait_for_daemon_state(rpx_dir, pid, Duration::from_secs(15)))
+        .context("rpx-daemon.service did not publish daemon.state")
+}
+
 fn run_daemon_restart(args: &DaemonRestartArgs) -> Result<()> {
     let (rpx_dir, registry_dir) =
         paths_for(args.common.rpx_dir.as_ref(), args.common.registry_dir.as_ref());
     if linux_user_daemon_service_eligible(&args.common) {
-        let status = crate::systemd_status::read_user_daemon_status();
-        if status.installed && status.active_state.as_deref() == Some("active") {
-            let status =
-                crate::systemd_status::restart_user_daemon().map_err(anyhow::Error::msg)?;
-            let pid =
-                status.main_pid.context("rpx-daemon.service did not leave an active main PID")?;
-            if status.active_state.as_deref() != Some("active") {
-                bail!("restarting rpx-daemon.service did not leave the unit active");
-            }
-            let state = block_on(crate::daemon::wait_for_daemon_state(
-                &rpx_dir,
-                pid,
-                Duration::from_secs(15),
-            ))
-            .context("rpx-daemon.service did not publish daemon.state")?;
+        let unit = crate::systemd_status::read_user_daemon_status();
+        if unit.error.is_none() && unit.installed {
+            let status = if unit.active_state.as_deref() == Some("active") {
+                // Rewrite the unit before restarting so a path/CLI change is
+                // applied while the daemon stays under systemd management.
+                crate::systemd_status::ensure_and_restart_user_daemon()
+                    .map_err(anyhow::Error::msg)?
+            } else {
+                // The unit exists but is inactive (e.g. after an older detached
+                // upgrade): stop any detached daemon and start the unit again.
+                let _ = block_on(stop_daemon(&rpx_dir, 5000, true))?;
+                crate::systemd_status::ensure_user_daemon().map_err(anyhow::Error::msg)?
+            };
+            let state = wait_for_systemd_daemon_state(&rpx_dir, &status, "restarting")?;
             println!("rpx daemon restarted (pid={})", state.pid);
             return Ok(());
         }

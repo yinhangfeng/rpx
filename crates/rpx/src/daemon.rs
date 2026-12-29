@@ -196,19 +196,50 @@ pub(crate) async fn wait_for_daemon_state(
 
 /// Start or reuse the Linux `systemd --user` unit. Mirrors the baseline's
 /// `startOrReuseLinuxUserDaemon`: an already-running direct daemon wins, a
-/// missing unit is installed and enabled, and readiness waits for the unit's
-/// main pid to publish daemon.state.
+/// missing unit is installed and enabled, and an idle outdated unit-managed
+/// daemon is replaced through systemd rather than killed behind its back.
 pub(crate) async fn ensure_linux_user_daemon(
     rpx_dir: &Path,
     startup_timeout: Duration,
 ) -> Result<(DaemonState, bool)> {
+    let cli_version = env!("CARGO_PKG_VERSION");
+    let cli_build_id = local_build_id(cli_version);
     if let Some(pid) = read_daemon_pid(rpx_dir)
         && is_pid_alive(pid)
     {
         let state = wait_for_daemon_state(rpx_dir, pid, startup_timeout)
             .await
             .context("rpx daemon is running but did not publish daemon.state")?;
-        return Ok((state, false));
+        if daemon_reusable(&state, cli_version, cli_build_id) {
+            return Ok((state, false));
+        }
+        // Only a unit-managed daemon can be replaced through systemd; a detached
+        // daemon keeps its own lifecycle (see ensure_daemon_running).
+        let unit = crate::systemd_status::read_user_daemon_status();
+        if let Some(error) = &unit.error {
+            crate::daemon_error!(
+                "[rpx daemon] upgrade skipped: systemd status unavailable: {error}"
+            );
+            return Ok((state, false));
+        }
+        if !crate::systemd_status::is_managed(&unit, state.pid) {
+            return Ok((state, false));
+        }
+        if !daemon_is_idle(rpx_dir, &state).await {
+            return Ok((state, false));
+        }
+        let restarted =
+            crate::systemd_status::ensure_and_restart_user_daemon().map_err(anyhow::Error::msg)?;
+        let replacement_pid =
+            restarted.main_pid.context("rpx-daemon.service did not leave an active main PID")?;
+        if restarted.active_state.as_deref() != Some("active") {
+            bail!("restarting rpx-daemon.service did not leave the unit active");
+        }
+        let replacement = wait_for_daemon_state(rpx_dir, replacement_pid, startup_timeout)
+            .await
+            .context("rpx-daemon.service did not publish daemon.state")?;
+        validate_replacement_daemon(&state, &replacement, cli_version, cli_build_id)?;
+        return Ok((replacement, true));
     }
     let status = crate::systemd_status::ensure_user_daemon().map_err(anyhow::Error::msg)?;
     let pid = status.main_pid.context("rpx-daemon.service did not leave an active main PID")?;
@@ -260,28 +291,12 @@ pub(crate) async fn ensure_daemon_running(
                 false,
             ));
         };
-        let disposition = compare_daemon_version(state.version.as_deref(), cli_version);
-        let local_build_changed = disposition == DaemonVersionDisposition::Current
-            && cli_build_id.is_some()
-            && state.build_id.as_deref() != cli_build_id;
-        if !local_build_changed
-            && matches!(
-                disposition,
-                DaemonVersionDisposition::Current | DaemonVersionDisposition::Newer
-            )
-        {
+        if daemon_reusable(&state, cli_version, cli_build_id) {
             return Ok((state, false));
         }
         // Everything below can interrupt work: only replace an idle daemon
         // whose runtime status we could actually read (TS `maybeUpgradeIdleDaemon`).
-        let busy = match request_daemon_status(rpx_dir, &state).await {
-            Ok(status) => status_has_busy_services(&status),
-            Err(error) => {
-                crate::daemon_error!("[rpx daemon] upgrade skipped: status unavailable: {error}");
-                return Ok((state, false));
-            }
-        };
-        if busy {
+        if !daemon_is_idle(rpx_dir, &state).await {
             return Ok((state, false));
         }
         stop_daemon(rpx_dir, 10_000, true).await?;
@@ -315,29 +330,7 @@ pub(crate) async fn ensure_daemon_running(
     loop {
         if let Some(state) = wait_for_daemon_state(rpx_dir, pid, Duration::from_millis(100)).await {
             if let Some(previous) = &previous {
-                if state.pid == previous.pid || state.instance_id == previous.instance_id {
-                    bail!("daemon upgrade failed: replacement daemon identity did not change");
-                }
-                let disposition = compare_daemon_version(state.version.as_deref(), cli_version);
-                if matches!(
-                    disposition,
-                    DaemonVersionDisposition::Legacy
-                        | DaemonVersionDisposition::Outdated
-                        | DaemonVersionDisposition::InvalidCli
-                ) {
-                    bail!(
-                        "daemon upgrade failed: replacement version {} is older than CLI {cli_version}",
-                        state.version.as_deref().unwrap_or("legacy")
-                    );
-                }
-                if let Some(build_id) = cli_build_id
-                    && state.build_id.as_deref() != Some(build_id)
-                {
-                    bail!(
-                        "daemon upgrade failed: replacement build ID {} does not match CLI build ID {build_id}",
-                        state.build_id.as_deref().unwrap_or("release")
-                    );
-                }
+                validate_replacement_daemon(previous, &state, cli_version, cli_build_id)?;
             }
             return Ok((state, true));
         }
@@ -351,6 +344,63 @@ pub(crate) async fn ensure_daemon_running(
         if tokio::time::Instant::now() >= deadline {
             let _ = child.kill();
             bail!("timed out waiting for rpx daemon to become ready");
+        }
+    }
+}
+
+fn daemon_reusable(state: &DaemonState, cli_version: &str, cli_build_id: Option<&str>) -> bool {
+    let disposition = compare_daemon_version(state.version.as_deref(), cli_version);
+    let local_build_changed = disposition == DaemonVersionDisposition::Current
+        && cli_build_id.is_some()
+        && state.build_id.as_deref() != cli_build_id;
+    !local_build_changed
+        && matches!(
+            disposition,
+            DaemonVersionDisposition::Current | DaemonVersionDisposition::Newer
+        )
+}
+
+fn validate_replacement_daemon(
+    previous: &DaemonState,
+    replacement: &DaemonState,
+    cli_version: &str,
+    cli_build_id: Option<&str>,
+) -> Result<()> {
+    if replacement.pid == previous.pid || replacement.instance_id == previous.instance_id {
+        bail!("daemon upgrade failed: replacement daemon identity did not change");
+    }
+    let disposition = compare_daemon_version(replacement.version.as_deref(), cli_version);
+    if matches!(
+        disposition,
+        DaemonVersionDisposition::Legacy
+            | DaemonVersionDisposition::Outdated
+            | DaemonVersionDisposition::InvalidCli
+    ) {
+        bail!(
+            "daemon upgrade failed: replacement version {} is older than CLI {cli_version}",
+            replacement.version.as_deref().unwrap_or("legacy")
+        );
+    }
+    if let Some(build_id) = cli_build_id
+        && replacement.build_id.as_deref() != Some(build_id)
+    {
+        bail!(
+            "daemon upgrade failed: replacement build ID {} does not match CLI build ID {build_id}",
+            replacement.build_id.as_deref().unwrap_or("release")
+        );
+    }
+    Ok(())
+}
+
+/// Probe runtime status before interrupting an outdated daemon. Returns `false`
+/// when the daemon is busy or status is unavailable, matching
+/// `maybeUpgradeIdleDaemon`'s skip rules.
+async fn daemon_is_idle(rpx_dir: &Path, state: &DaemonState) -> bool {
+    match request_daemon_status(rpx_dir, state).await {
+        Ok(status) => !status_has_busy_services(&status),
+        Err(error) => {
+            crate::daemon_error!("[rpx daemon] upgrade skipped: status unavailable: {error}");
+            false
         }
     }
 }
@@ -3538,5 +3588,58 @@ mod tests {
         let ephemeral =
             json!({"sites": [], "services": [{"kind": "ephemeral", "state": "running"}]});
         assert!(!status_has_busy_services(&ephemeral));
+    }
+
+    #[test]
+    fn systemd_upgrade_reuses_and_validates_replacements() {
+        let state =
+            |pid: u32, instance: &str, version: Option<&str>, build: Option<&str>| DaemonState {
+                instance_id: instance.to_owned(),
+                pid,
+                version: version.map(str::to_owned),
+                build_id: build.map(str::to_owned),
+                on_demand: true,
+                shared_ports: None,
+                shared_gateway_port: None,
+                startup_timeout_ms: None,
+                listen_port_start: None,
+                created_at: "2026-12-29T00:00:00.000Z".to_owned(),
+            };
+        let cli_version = "0.14.0-alpha.6";
+        let current = state(10, "old", Some(cli_version), None);
+        let newer = state(10, "old", Some("0.15.0"), None);
+        let outdated = state(10, "old", Some("0.13.1"), None);
+        let legacy = state(10, "old", None, None);
+        let local = state(10, "old", Some("0.14.0+local.abcdef123456"), Some("abcdef123456"));
+        let stale_local = state(10, "old", Some("0.14.0+local.abcdef123456"), Some("000000000000"));
+        assert!(daemon_reusable(&current, cli_version, None));
+        assert!(daemon_reusable(&newer, cli_version, None));
+        assert!(!daemon_reusable(&outdated, cli_version, None));
+        assert!(!daemon_reusable(&legacy, cli_version, None));
+        assert!(daemon_reusable(&local, "0.14.0+local.abcdef123456", Some("abcdef123456")));
+        assert!(!daemon_reusable(&stale_local, "0.14.0+local.abcdef123456", Some("abcdef123456")));
+
+        let replacement = state(20, "new", Some(cli_version), None);
+        assert!(validate_replacement_daemon(&outdated, &replacement, cli_version, None).is_ok());
+        let same_pid = state(10, "new", Some(cli_version), None);
+        assert!(validate_replacement_daemon(&outdated, &same_pid, cli_version, None).is_err());
+        let same_instance = state(20, "old", Some(cli_version), None);
+        assert!(validate_replacement_daemon(&outdated, &same_instance, cli_version, None).is_err());
+        let replacement_outdated = state(20, "new", Some("0.13.1"), None);
+        assert!(
+            validate_replacement_daemon(&outdated, &replacement_outdated, cli_version, None)
+                .is_err()
+        );
+        let replacement_bad_build =
+            state(20, "new", Some("0.14.0+local.abcdef123456"), Some("000000000000"));
+        assert!(
+            validate_replacement_daemon(
+                &local,
+                &replacement_bad_build,
+                "0.14.0+local.abcdef123456",
+                Some("abcdef123456")
+            )
+            .is_err()
+        );
     }
 }

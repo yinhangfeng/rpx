@@ -193,6 +193,13 @@ pub(crate) fn restart_user_daemon() -> Result<UserDaemonServiceStatus, String> {
     Ok(read_user_daemon_status())
 }
 
+/// Rewrite the unit from the current CLI, reload systemd, and restart it so an
+/// active daemon picks up the new unit file instead of escaping unit control.
+pub(crate) fn ensure_and_restart_user_daemon() -> Result<UserDaemonServiceStatus, String> {
+    ensure_user_daemon()?;
+    restart_user_daemon()
+}
+
 /// Write the unit (0600 temp → rename → 0644) and enable/start it.
 pub(crate) fn ensure_user_daemon() -> Result<UserDaemonServiceStatus, String> {
     let path = unit_path()?;
