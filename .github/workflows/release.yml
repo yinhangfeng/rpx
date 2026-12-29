@@ -27,7 +27,7 @@ jobs:
           - os: ubuntu-22.04
             target: aarch64-unknown-linux-gnu
             platform: linux-arm64
-          - os: macos-26-intel
+          - os: macos-26
             target: aarch64-apple-darwin
             platform: darwin-arm64
           - os: macos-26-intel
