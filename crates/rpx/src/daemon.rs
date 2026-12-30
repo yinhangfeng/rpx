@@ -587,6 +587,7 @@ struct DaemonInner {
     stop: watch::Sender<bool>,
     active_listeners_json: StdMutex<Vec<Value>>,
     /// macOS development DNS responder shared by the registry sync loop.
+    #[cfg(target_os = "macos")]
     dns: tokio::sync::Mutex<Option<crate::dns::DnsServer>>,
 }
 
@@ -733,8 +734,10 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
         listener_errors: StdMutex::new(HashMap::new()),
         stop: stop_tx.clone(),
         active_listeners_json: StdMutex::new(Vec::new()),
+        #[cfg(target_os = "macos")]
         dns: tokio::sync::Mutex::new(None),
     });
+    #[cfg(target_os = "macos")]
     start_dns_supervisor(Arc::clone(&inner));
 
     // Dashboard management listener(s): `auto` binds the machine's LAN
@@ -1015,6 +1018,7 @@ async fn supervise_cluster_workers(
 
 /// Keep the local development DNS responder and `/etc/resolver` state in sync
 /// with `to` domains in the registry (baseline `syncDevelopmentDnsFromRegistry`).
+#[cfg(target_os = "macos")]
 fn start_dns_supervisor(inner: Arc<DaemonInner>) {
     let stop = inner.stop.subscribe();
     tokio::spawn(async move {
@@ -1043,6 +1047,7 @@ fn start_dns_supervisor(inner: Arc<DaemonInner>) {
     });
 }
 
+#[cfg(target_os = "macos")]
 async fn sync_dns_domains(inner: &Arc<DaemonInner>, domains: &[String]) -> bool {
     let verbose = inner.runtime.verbose;
     let mut guard = inner.dns.lock().await;
