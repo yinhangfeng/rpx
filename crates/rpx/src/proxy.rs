@@ -720,7 +720,7 @@ async fn proxy_http(
         .unwrap_or_else(|_| text_response(StatusCode::BAD_GATEWAY, "Bad Gateway".to_owned()));
     // Compress eligible text responses at the proxy boundary (TS
     // `compressResponseForClient`); exemptions live in the helper.
-    let response = compress_response(&request_method, &request_headers, response).await?;
+    let response = compress_response(&request_method, &request_headers, response);
     let response = if request_method == http::Method::HEAD {
         // Bun keeps the upstream `content-length` on HEAD responses: the
         // declared representation length describes the GET body and must be
