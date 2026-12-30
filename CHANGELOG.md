@@ -1,10 +1,10 @@
 # Changelog
 
-## 未发布
+## v0.14.1
 
 ### 行为变更
 
-- root daemon 在没有 `SUDO_UID`/`SUDO_GID` 时（systemd system unit、容器内 root、root shell 直接启动）默认拒绝启动 managed 站点，需设置 `RPX_ALLOW_ROOT_SITES=1` 才允许以 root 启动，与 TS 基线对齐。
+- root daemon 在没有 `SUDO_UID`/`SUDO_GID` 时（systemd system unit、容器内 root、root shell 直接启动）默认拒绝启动 managed 站点，需设置 `RPX_ALLOW_ROOT_SITES=1` 才允许以 root 启动，与 TS 基线对齐。[#12](https://github.com/yinhangfeng/rpx/pull/12)
 
 ### 修复
 
@@ -13,6 +13,12 @@
 - root 降权启动站点子进程时，Linux 在 exec 前清空附加组（macOS 仍有已知限制，见 `docs/compatibility.md`）。
 - 同步 `docs/compatibility.md`、`docs/alignment-plan.md` 与 `tests/parity/divergences.json` 中的 DIV-006..DIV-009。
 - npm 发布暂存包补齐文档：主包 `@vuact/rpx` 携带根 `README.md` 与 `LICENSE.md`，平台子包生成简短 README 并携带 `LICENSE.md`，修复 npm 页面没有 README 的问题。
+
+### 验证
+
+- `just check` 全部通过。
+
+[Compare changes](https://github.com/yinhangfeng/rpx/compare/v0.14.0...v0.14.1)
 
 ## v0.14.0
 
