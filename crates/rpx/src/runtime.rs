@@ -81,6 +81,9 @@ pub(crate) struct TokioSupervisor;
 
 impl Supervisor for TokioSupervisor {
     fn spawn(&self, launch: &ServiceLaunch) -> Result<Child> {
+        #[cfg(unix)]
+        let drop_privileges =
+            crate::file_owner::spawn_privileges().map_err(|message| anyhow::anyhow!(message))?;
         let command = &launch.command;
         let mut process = if command.len() == 1 && command[0].contains(' ') {
             let mut cmd = Command::new("sh");
@@ -107,6 +110,9 @@ impl Supervisor for TokioSupervisor {
         {
             use std::os::unix::process::CommandExt as _;
             process.as_std_mut().process_group(0);
+            if let Some((uid, gid)) = drop_privileges {
+                process.as_std_mut().uid(uid).gid(gid);
+            }
         }
         process.spawn().with_context(|| {
             format!("failed to spawn service {} ({})", launch.uid, command.join(" "))
