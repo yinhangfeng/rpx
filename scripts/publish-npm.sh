@@ -66,6 +66,18 @@ for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
   cp "$manifest" "$pkgdir/package.json"
   cp "$src/rpx" "$pkgdir/bin/rpx"
   chmod +x "$pkgdir/bin/rpx"
+  cp "$ROOT/LICENSE.md" "$pkgdir/LICENSE.md"
+  cat > "$pkgdir/README.md" <<EOF
+# @vuact/rpx-$platform
+
+Prebuilt \`rpx\` binary for [\`@vuact/rpx\`](https://www.npmjs.com/package/@vuact/rpx) on $platform.
+
+Install the main package instead of installing this package directly:
+
+\`\`\`bash
+npm install -g @vuact/rpx
+\`\`\`
+EOF
   set_package_version "$pkgdir/package.json" "$VERSION"
   echo "== publish @vuact/rpx-$platform@$VERSION (dist-tag: $DIST_TAG) =="
   publish_dir "$pkgdir"
@@ -73,6 +85,8 @@ done
 
 pkgdir="$WORK/rpx"
 cp -R "$ROOT/npm/rpx" "$pkgdir"
+cp "$ROOT/README.md" "$pkgdir/README.md"
+cp "$ROOT/LICENSE.md" "$pkgdir/LICENSE.md"
 set_package_version "$pkgdir/package.json" "$VERSION"
 echo "== publish @vuact/rpx@$VERSION (dist-tag: $DIST_TAG) =="
 publish_dir "$pkgdir"

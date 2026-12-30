@@ -12,6 +12,7 @@
 - macOS 开发 DNS 只保留一套 registry 同步器，避免两套应答器同时绑定 `127.0.0.1:15353`；非 macOS 不启动应答器。
 - root 降权启动站点子进程时，Linux 在 exec 前清空附加组（macOS 仍有已知限制，见 `docs/compatibility.md`）。
 - 同步 `docs/compatibility.md`、`docs/alignment-plan.md` 与 `tests/parity/divergences.json` 中的 DIV-006..DIV-009。
+- npm 发布暂存包补齐文档：主包 `@vuact/rpx` 携带根 `README.md` 与 `LICENSE.md`，平台子包生成简短 README 并携带 `LICENSE.md`，修复 npm 页面没有 README 的问题。
 
 ## v0.14.0
 

@@ -159,4 +159,42 @@ case "$output" in
 esac
 ok "missing platform diagnostic"
 
+# Publish staging must ship a README (and LICENSE) for every package.
+publish_tmp="$tmp/publish"
+mkdir -p "$publish_tmp/dist"
+for platform_dir in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
+  mkdir -p "$publish_tmp/dist/$platform_dir"
+  printf '#!/bin/sh\n' > "$publish_tmp/dist/$platform_dir/rpx"
+done
+mkdir -p "$publish_tmp/bin"
+cat > "$publish_tmp/bin/npm" <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" != "publish" ]; then
+  echo "unexpected npm invocation: $*" >&2
+  exit 1
+fi
+[ -f README.md ] || { echo "missing README.md in $PWD" >&2; exit 1; }
+[ -f LICENSE.md ] || { echo "missing LICENSE.md in $PWD" >&2; exit 1; }
+if [ "$(basename "$PWD")" = "rpx" ]; then
+  cmp -s README.md "$RPX_EXPECT_README" || { echo "main README.md differs from root README.md" >&2; exit 1; }
+fi
+printf '%s\n' "$PWD" >> "$RPX_FAKE_NPM_LOG"
+EOF
+chmod +x "$publish_tmp/bin/npm"
+: > "$publish_tmp/published.log"
+PATH="$publish_tmp/bin:$PATH" \
+  RPX_EXPECT_README="$ROOT/README.md" \
+  RPX_FAKE_NPM_LOG="$publish_tmp/published.log" \
+  bash "$ROOT/scripts/publish-npm.sh" 1.2.3 "$publish_tmp/dist" > "$publish_tmp/output.log"
+published=$(wc -l < "$publish_tmp/published.log" | tr -d ' ')
+if [ "$published" -ne 5 ]; then
+  fail "publish staging: expected 5 packages, got $published"
+fi
+for package_dir in rpx rpx-darwin-arm64 rpx-darwin-x64 rpx-linux-arm64 rpx-linux-x64; do
+  if ! grep -q "/$package_dir$" "$publish_tmp/published.log"; then
+    fail "publish staging: missing $package_dir"
+  fi
+done
+ok "publish staging includes README and LICENSE"
+
 printf 'npm launcher: %d tests passed\n' "$passed"
