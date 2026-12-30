@@ -610,6 +610,7 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.send_header("content-type", "text/html; charset=utf-8")
+        self.send_header("etag", '"gz-v1"')
         self.send_header("content-length", str(len(BODY)))
         self.end_headers()
         self.wfile.write(BODY)
@@ -628,7 +629,7 @@ import gzip, sys, urllib.request
 request = urllib.request.Request(f"http://127.0.0.1:{sys.argv[1]}/page", headers={"Accept-Encoding": "gzip"})
 with urllib.request.urlopen(request, timeout=5) as response:
     body = response.read()
-    headers = sorted((k.lower(), v) for k, v in response.headers.items() if k.lower() in ("content-encoding", "vary", "content-type"))
+    headers = sorted((k.lower(), v) for k, v in response.headers.items() if k.lower() in ("content-encoding", "vary", "content-type", "etag"))
     print(response.status)
     for name, value in headers:
         print(f"{name}: {value}")

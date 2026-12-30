@@ -1654,9 +1654,7 @@ async fn proxy_gateway_upstream(
     };
     selected.mark_success();
     let built = build_gateway_response(response, true);
-    let response = compress_response(&parts.method, &request_headers, built)
-        .await
-        .unwrap_or_else(|_| text_response(StatusCode::BAD_GATEWAY, "bad response\n".to_owned()));
+    let response = compress_response(&parts.method, &request_headers, built);
     let response = if parts.method == Method::HEAD
         || response.status() == StatusCode::NO_CONTENT
         || response.status() == StatusCode::NOT_MODIFIED

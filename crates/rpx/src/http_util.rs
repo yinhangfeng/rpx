@@ -1373,10 +1373,10 @@ pub(crate) async fn framed_response_body(response: Response<RespBody>) -> Respon
         .get(http::header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok());
-    // Compression produces one buffered body; the baseline hands those bytes to
-    // `Response`, so the client sees `content-length` instead of a chunked
-    // frame. Plain upstream bodies stay streamed even when hyper knows their
-    // length.
+    // An already-encoded upstream response whose declared length matches the
+    // body exact size is passed through with `content-length` (the baseline
+    // leaves encoded responses untouched and Bun reuses the known length);
+    // responses compressed here are streamed and stay chunked.
     let buffered_transform = parts.headers.contains_key(http::header::CONTENT_ENCODING);
     if buffered_transform
         && content_length.is_some_and(|length| length <= MAX_BUFFERED)
@@ -1577,10 +1577,79 @@ fn add_vary_accept_encoding(headers: &mut HeaderMap) {
     }
 }
 
-fn gzip_bytes(input: &[u8]) -> Result<Bytes> {
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(input)?;
-    Ok(Bytes::from(encoder.finish()?))
+/// Streaming gzip body mirroring the baseline's `CompressionStream('gzip')`
+/// pipe: each upstream frame is sync-flushed and emitted as soon as it is
+/// compressed instead of buffering the whole response first.
+struct GzipBody {
+    inner: RespBody,
+    encoder: Option<GzEncoder<Vec<u8>>>,
+    failed: bool,
+}
+
+impl GzipBody {
+    fn new(inner: RespBody) -> Self {
+        Self {
+            inner,
+            encoder: Some(GzEncoder::new(Vec::new(), Compression::default())),
+            failed: false,
+        }
+    }
+}
+
+impl hyper::body::Body for GzipBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        loop {
+            if this.failed {
+                return Poll::Ready(None);
+            }
+            match Pin::new(&mut this.inner).poll_frame(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(frame))) => {
+                    let Some(data) = frame.data_ref() else {
+                        continue;
+                    };
+                    let Some(encoder) = this.encoder.as_mut() else {
+                        continue;
+                    };
+                    if let Err(error) = encoder.write_all(data).and_then(|()| encoder.flush()) {
+                        this.failed = true;
+                        this.encoder = None;
+                        return Poll::Ready(Some(Err(Box::new(error))));
+                    }
+                    let compressed = std::mem::take(encoder.get_mut());
+                    if compressed.is_empty() {
+                        continue;
+                    }
+                    return Poll::Ready(Some(Ok(Frame::data(Bytes::from(compressed)))));
+                }
+                Poll::Ready(Some(Err(error))) => {
+                    this.failed = true;
+                    this.encoder = None;
+                    return Poll::Ready(Some(Err(error)));
+                }
+                Poll::Ready(None) => {
+                    let Some(encoder) = this.encoder.take() else {
+                        return Poll::Ready(None);
+                    };
+                    return match encoder.finish() {
+                        Ok(bytes) if bytes.is_empty() => Poll::Ready(None),
+                        Ok(bytes) => Poll::Ready(Some(Ok(Frame::data(Bytes::from(bytes))))),
+                        Err(error) => {
+                            this.failed = true;
+                            Poll::Ready(Some(Err(Box::new(error))))
+                        }
+                    };
+                }
+            }
+        }
+    }
 }
 
 /// Compress an upstream response at the proxy boundary when the app did not,
@@ -1590,16 +1659,16 @@ fn gzip_bytes(input: &[u8]) -> Result<Bytes> {
 /// cache control, Range requests, non-gzip clients, event streams,
 /// non-compressible types, and bodies whose declared length is below
 /// [`MIN_COMPRESSION_BYTES`]. The original `Content-Length`/`MD5`/`Digest`/
-/// `Accept-Ranges`/`ETag` describe the untransformed representation and are
-/// dropped after compression.
+/// `Accept-Ranges` describe the untransformed representation and are dropped
+/// after compression; a strong `ETag` is weakened to `W/...` like the baseline.
 ///
-/// This is the reliable buffered implementation: the body is collected,
-/// gzipped, and returned as a single frame rather than piped chunk by chunk.
-pub(crate) async fn compress_response(
+/// The response body is compressed incrementally as upstream frames arrive
+/// (TS pipes through `CompressionStream('gzip')` instead of buffering).
+pub(crate) fn compress_response(
     request_method: &http::Method,
     request_headers: &HeaderMap,
     mut response: Response<RespBody>,
-) -> Result<Response<RespBody>> {
+) -> Response<RespBody> {
     let status = response.status();
     let headers = response.headers();
     let content_type = headers
@@ -1635,15 +1704,9 @@ pub(crate) async fn compress_response(
         && declared_length.is_none_or(|length| length >= MIN_COMPRESSION_BYTES);
 
     if !applies {
-        return Ok(response);
+        return response;
     }
 
-    let collected = response
-        .body_mut()
-        .collect()
-        .await
-        .map_err(|error| anyhow::anyhow!("collect upstream body: {error}"))?;
-    let compressed = gzip_bytes(&collected.to_bytes())?;
     let headers = response.headers_mut();
     headers.insert(http::header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
     add_vary_accept_encoding(headers);
@@ -1652,12 +1715,21 @@ pub(crate) async fn compress_response(
         HeaderName::from_static("content-md5"),
         HeaderName::from_static("content-digest"),
         http::header::ACCEPT_RANGES,
-        http::header::ETAG,
     ] {
         headers.remove(doomed);
     }
-    *response.body_mut() = full_body(compressed);
-    Ok(response)
+    if let Some(etag) = headers
+        .get(http::header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.starts_with("W/"))
+        .and_then(|value| HeaderValue::from_str(&format!("W/{value}")).ok())
+    {
+        headers.insert(http::header::ETAG, etag);
+    }
+    let inner = std::mem::replace(response.body_mut(), full_body(Bytes::new()));
+    *response.body_mut() = GzipBody::new(inner).boxed();
+    response
 }
 
 pub(crate) trait AsyncReadWrite:
@@ -2230,12 +2302,10 @@ mod tests {
         let mut request_headers = HeaderMap::new();
         request_headers.insert(http::header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
 
-        let mut compressed = compress_response(&http::Method::GET, &request_headers, response)
-            .await
-            .expect("compress");
+        let mut compressed = compress_response(&http::Method::GET, &request_headers, response);
         assert_eq!(compressed.headers()[http::header::CONTENT_ENCODING], "gzip");
         assert!(!compressed.headers().contains_key(http::header::CONTENT_LENGTH));
-        assert!(!compressed.headers().contains_key(http::header::ETAG));
+        assert_eq!(compressed.headers()[http::header::ETAG], "W/\"abc\"");
         assert!(compressed.headers().contains_key(http::header::VARY));
 
         let body = compressed.body_mut().collect().await.expect("body").to_bytes();
@@ -2268,9 +2338,7 @@ mod tests {
             &http::Method::HEAD,
             &request_headers,
             make_response("text/plain", None),
-        )
-        .await
-        .expect("head");
+        );
         assert!(!head.headers().contains_key(http::header::CONTENT_ENCODING));
 
         // Range responses are passed through byte-for-byte.
@@ -2279,9 +2347,7 @@ mod tests {
             &http::Method::GET,
             &request_headers,
             make_response("text/plain", None),
-        )
-        .await
-        .expect("range");
+        );
         assert!(!ranged.headers().contains_key(http::header::CONTENT_ENCODING));
         request_headers.remove(http::header::RANGE);
 
@@ -2290,9 +2356,7 @@ mod tests {
             &http::Method::GET,
             &request_headers,
             make_response("text/event-stream", None),
-        )
-        .await
-        .expect("sse");
+        );
         assert!(!sse.headers().contains_key(http::header::CONTENT_ENCODING));
 
         // Already encoded responses are untouched.
@@ -2300,10 +2364,43 @@ mod tests {
             &http::Method::GET,
             &request_headers,
             make_response("text/plain", Some("br")),
-        )
-        .await
-        .expect("encoded");
+        );
         assert_eq!(encoded.headers()[http::header::CONTENT_ENCODING], "br");
+    }
+
+    #[tokio::test]
+    async fn compress_response_streams_each_frame_and_preserves_weak_etags() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, BoxError>>(4);
+        let mut response = Response::new(StreamBody::new(ReceiverStream::new(rx)).boxed());
+        response.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+        response
+            .headers_mut()
+            .insert(http::header::ETAG, HeaderValue::from_static("W/\"already\""));
+        let mut request_headers = HeaderMap::new();
+        request_headers.insert(http::header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+
+        let mut compressed = compress_response(&http::Method::GET, &request_headers, response);
+        assert_eq!(compressed.headers()[http::header::ETAG], "W/\"already\"");
+
+        tx.send(Ok(Frame::data(Bytes::from_static(b"first chunk ")))).await.expect("send");
+        let frame = tokio::time::timeout(Duration::from_secs(1), compressed.body_mut().frame())
+            .await
+            .expect("compressed frame should not wait for the upstream to finish")
+            .expect("frame")
+            .expect("data");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(frame.data_ref().expect("data frame"));
+        tx.send(Ok(Frame::data(Bytes::from_static(b"second chunk")))).await.expect("send");
+        drop(tx);
+        let rest = compressed.body_mut().collect().await.expect("body").to_bytes();
+        bytes.extend_from_slice(&rest);
+
+        let decoder = flate2::read::GzDecoder::new(&bytes[..]);
+        let restored = std::io::read_to_string(decoder).expect("decode");
+        assert_eq!(restored, "first chunk second chunk");
     }
 
     #[tokio::test]
