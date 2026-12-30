@@ -1,12 +1,12 @@
 # Rust 版 rpx 与 TS 基线系统性对齐方案
 
 > 状态：Phase 0/1/2 已落地（`tests/parity/` + `just parity-*`）；当前 50 条差分用例
-> 全部通过；`tests/parity/divergences.json` 保留 1 条记录：Rust 版 `rpx skill` 文档文本；`imgx` 图像变换已按用户要求移除，不再作为对齐项；`ts-test-map.toml` 已将 `imgx.test.ts` 标为 not-applicable，`scan.test.ts` 因 v0.13.1 的 per-route 请求体扫描尚未移植而标为 todo；真实 Vite 已进入 CI 门禁。
+> 全部通过；`tests/parity/divergences.json` 保留 1 条记录：Rust 版 `rpx skill` 文档文本；`imgx` 图像变换已按用户要求移除，不再作为对齐项；`ts-test-map.toml` 已将 `imgx.test.ts` 与 `scan.test.ts` 标为 not-applicable（`scan` 为经用户确认的批准裁剪，见 `DIV-006`）；真实 Vite 已进入 CI 门禁。
 > 基线：`/home/yinhf/work/rpx-main-baseline/packages/rpx`（`@vuact/rpx@0.13.1`，commit `976f5a2`，214 个文件）
 > Rust 仓库：`/home/yinhf/work/rpx`，分支 `rust`；当前以 `git log -1` 为准
 > 原则：先建立可重复的 TS 差分基线，再修行为；实际交付以 `rust` 分支提交与门禁结果为准
 >
-> **2026-12-25 基线升级说明**：基线已从 0.13.0 升级到 v0.13.1，并迁移 `68062ec feat(supervisor): pick and switch upstream ports`。第 1、2 节中“多 HTTP 端口一律报 `multiple HTTP ports found`”以及 `RUNTIME-01` 的旧描述是 0.13.0 时期的历史复盘，已被 v0.13.1 取代：现行语义是按 `GET /` 分类、等待候选稳定、自动选 decisive 后端，并支持 dashboard `pinnedUpstreamPort` 热切换；对应差分用例为 `runtime-pick-and-pin-upstream` 与 `runtime-two-http-ports-selects-one`。矩阵计数为 126 个 TS 测试文件：116 ported、9 not-applicable、1 todo（`scan.test.ts`）。
+> **2026-12-25 基线升级说明**：基线已从 0.13.0 升级到 v0.13.1，并迁移 `68062ec feat(supervisor): pick and switch upstream ports`。第 1、2 节中“多 HTTP 端口一律报 `multiple HTTP ports found`”以及 `RUNTIME-01` 的旧描述是 0.13.0 时期的历史复盘，已被 v0.13.1 取代：现行语义是按 `GET /` 分类、等待候选稳定、自动选 decisive 后端，并支持 dashboard `pinnedUpstreamPort` 热切换；对应差分用例为 `runtime-pick-and-pin-upstream` 与 `runtime-two-http-ports-selects-one`。矩阵计数为 126 个 TS 测试文件：116 ported、10 not-applicable、0 todo。
 
 ---
 
