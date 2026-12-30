@@ -885,10 +885,9 @@ reason = "Asserts the TypeScript package default export (startProxies); the Rust
 
 [[test]]
 file = "scan.test.ts"
-status = "todo"
+status = "not-applicable"
 matrix = ["SCAN-01"]
-owner = "phase-2"
-reason = "Per-route request-body malware scanning (`src/scan.ts`) was added to the baseline before the supervisor commit. The Rust proxy keeps the `scan` registry field round-tripping but does not run a scanner yet; implementing multipart/zavd/encoding handling is a separate feature slice, not part of the upstream-port migration."
+reason = "Per-route request-body malware scanning (`src/scan.ts`) is an approved cut confirmed by the user. The Rust proxy only keeps the `scan` registry field round-tripping and never runs a scanner; see DIV-006 in divergences.json."
 
 [[test]]
 file = "service-commands-dependencies.test.ts"

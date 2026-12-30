@@ -8,6 +8,42 @@
       "reason": "The embedded skill text is product documentation, not command behavior. It keeps the baseline's workflow and contracts but tells Rust users to run `cargo run -p rpx-cli --` and documents YAML config, because the Rust CLI does not execute TypeScript configs through Bun. All command semantics it documents are covered by the differential suite.",
       "owner": "phase-2",
       "test": "crates/rpx/src/cli.rs::SKILL_MARKDOWN"
+    },
+    {
+      "id": "DIV-006",
+      "matrix": "SCAN-01",
+      "case": "scan",
+      "title": "Per-route request-body malware scanning is not ported",
+      "reason": "Approved cut confirmed by the user. The baseline's `src/scan.ts` scans configured request bodies with a zavd/clamd zINSTREAM socket or the `@zig-utils/anti-virus` engine and can answer 403/413/503 before proxying. The Rust proxy only keeps the `scan` registry field round-tripping and forwards requests unchanged.",
+      "owner": "user",
+      "test": "tests/parity/ts-test-map.toml::scan.test.ts"
+    },
+    {
+      "id": "DIV-007",
+      "matrix": "DAEMON-01",
+      "case": "daemon-no-on-demand",
+      "title": "`--no-on-demand` only disables idle sleep, not the baseline's legacy plain-proxy daemon",
+      "reason": "In the baseline `daemon:start --no-on-demand` starts the legacy plain-proxy mode with no service control channel and no site supervision (`rpx start` then reports that the daemon does not support service control). Rust keeps the control channel and supervision and only turns off on-demand sleep. Porting the legacy mode would remove working functionality, so this is kept as an approved divergence.",
+      "owner": "user",
+      "test": "crates/rpx/src/cli.rs::tests::daemon_start_uses_the_user_unit_only_with_default_knobs"
+    },
+    {
+      "id": "DIV-008",
+      "matrix": "PROXY-02",
+      "case": "host-guard",
+      "title": "Dashboard Host guard uses strict loopback parsing instead of the baseline's `127.` prefix match",
+      "reason": "The baseline accepts any Host starting with `127.` (so `127.evil.com` counts as loopback). Rust parses canonical loopback/wildcard spellings strictly to avoid treating a foreign hostname as local. This is a deliberate security hardening, not a functional gap.",
+      "owner": "user",
+      "test": "crates/rpx/src/daemon.rs::tests::dashboard_host_guard_allows_loopback_listen_host_and_configured_hosts"
+    },
+    {
+      "id": "DIV-009",
+      "matrix": "PROXY-03",
+      "case": "websocket",
+      "title": "WebSocket upgrades stay a transparent byte tunnel instead of the baseline's terminating client",
+      "reason": "The baseline terminates WebSocket with a Bun WebSocket client per connection: it buffers client frames up to RPX_MAX_WS_PENDING_BYTES before upstream open (1009 on overflow), maps upstream errors to 1011, and refreshes activity.lastAccess on every message. Rust relays the raw upgraded stream end-to-end, preserving extensions, subprotocols, ping/pong, fragmentation and close codes and keeping TCP backpressure; only bytes pre-read by hyper are checked against RPX_MAX_WS_PENDING_BYTES. Chosen for performance and client transparency.",
+      "owner": "user",
+      "test": "tests/parity/cases/websocket.toml::proxy-websocket-echo"
     }
   ]
 }
