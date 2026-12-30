@@ -47,6 +47,7 @@ fn effective_uid() -> u32 {
 /// Mirrors the baseline's default launcher: a daemon running as root drops to
 /// the invoking user (`SUDO_UID`/`SUDO_GID`); without that identity it refuses
 /// to spawn unless `RPX_ALLOW_ROOT_SITES=1` is set.
+#[cfg(unix)]
 pub(crate) fn spawn_privileges() -> Result<Option<(u32, u32)>, &'static str> {
     decide_spawn_privileges(
         std::env::consts::OS,
@@ -57,6 +58,7 @@ pub(crate) fn spawn_privileges() -> Result<Option<(u32, u32)>, &'static str> {
     )
 }
 
+#[cfg(any(unix, test))]
 fn decide_spawn_privileges(
     platform: &str,
     effective_uid: u32,
@@ -78,6 +80,77 @@ fn decide_spawn_privileges(
     )
 }
 
+/// Hidden argv marker for the internal privilege-drop launcher.
+pub(crate) const PRIVDROP_LAUNCH_ARG: &str = "--rpx-internal-drop-privileges";
+
+/// Handle the hidden privilege-drop launcher invocation before normal CLI
+/// parsing. Returns `true` when this process was the launcher (it either
+/// exec'd the target or exited after reporting an error).
+#[cfg(unix)]
+pub(crate) fn handle_privdrop_launch() -> bool {
+    use std::ffi::{OsStr, OsString};
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(OsStr::new(PRIVDROP_LAUNCH_ARG)) {
+        return false;
+    }
+    let rest: Vec<OsString> = args.collect();
+    if let Err(error) = exec_dropped(&rest) {
+        eprintln!("rpx: {error}");
+        std::process::exit(127);
+    }
+    true
+}
+
+/// Parse `uid gid -- program args...`, drop privileges, then exec the target.
+///
+/// The launcher runs as a fresh single-threaded process so clearing
+/// supplementary groups cannot race with other threads in the daemon.
+#[cfg(unix)]
+fn parse_privdrop_args(
+    args: &[std::ffi::OsString],
+) -> Result<(u32, u32, &[std::ffi::OsString]), String> {
+    let [uid_arg, gid_arg, separator, program @ ..] = args else {
+        return Err("invalid internal privilege-drop arguments".to_owned());
+    };
+    if separator != "--" || program.is_empty() {
+        return Err("invalid internal privilege-drop arguments".to_owned());
+    }
+    let uid = uid_arg
+        .to_str()
+        .and_then(|value| value.parse::<u32>().ok())
+        .ok_or_else(|| "invalid internal privilege-drop uid".to_owned())?;
+    let gid = gid_arg
+        .to_str()
+        .and_then(|value| value.parse::<u32>().ok())
+        .ok_or_else(|| "invalid internal privilege-drop gid".to_owned())?;
+    Ok((uid, gid, program))
+}
+
+#[cfg(unix)]
+fn exec_dropped(args: &[std::ffi::OsString]) -> Result<(), String> {
+    use std::os::unix::process::CommandExt as _;
+    let (uid, gid, program) = parse_privdrop_args(args)?;
+    drop_to(uid, gid)?;
+    let mut target = std::process::Command::new(&program[0]);
+    target.args(&program[1..]);
+    let error = target.exec();
+    Err(format!("failed to exec {}: {error}", program[0].to_string_lossy()))
+}
+
+#[cfg(unix)]
+fn drop_to(uid: u32, gid: u32) -> Result<(), String> {
+    #[cfg(not(target_os = "macos"))]
+    nix::unistd::setgroups(&[])
+        .map_err(|error| format!("failed to clear supplementary groups: {error}"))?;
+    // nix does not expose setgroups on macOS; supplementary groups are left
+    // as inherited there (documented in docs/compatibility.md).
+    nix::unistd::setgid(nix::unistd::Gid::from_raw(gid))
+        .map_err(|error| format!("failed to setgid({gid}): {error}"))?;
+    nix::unistd::setuid(nix::unistd::Uid::from_raw(uid))
+        .map_err(|error| format!("failed to setuid({uid}): {error}"))?;
+    Ok(())
+}
+
 /// Hand a daemon-created path back to the invoking user; best effort.
 pub(crate) fn chown_to_invoking_user(path: &std::path::Path) {
     #[cfg(unix)]
@@ -91,6 +164,28 @@ pub(crate) fn chown_to_invoking_user(path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::{decide_spawn_privileges, select_invoking_user};
+
+    #[cfg(unix)]
+    #[test]
+    fn parses_privilege_launcher_argv() {
+        use super::parse_privdrop_args;
+        use std::ffi::OsString;
+
+        let args = ["501", "20", "--", "sh", "-c", "echo hi"]
+            .into_iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        let (uid, gid, program) = parse_privdrop_args(&args).expect("parse");
+        assert_eq!((uid, gid), (501, 20));
+        assert_eq!(program, ["sh", "-c", "echo hi"].map(OsString::from));
+
+        let missing_program = ["501", "20", "--"].map(OsString::from);
+        assert!(parse_privdrop_args(&missing_program).is_err());
+        let bad_separator = ["501", "20", "-", "sh"].map(OsString::from);
+        assert!(parse_privdrop_args(&bad_separator).is_err());
+        let bad_uid = ["root", "20", "--", "sh"].map(OsString::from);
+        assert!(parse_privdrop_args(&bad_uid).is_err());
+    }
 
     #[test]
     fn selects_the_original_sudo_uid_and_gid_only_for_a_root_process() {

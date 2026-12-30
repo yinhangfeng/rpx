@@ -586,9 +586,6 @@ struct DaemonInner {
     listener_errors: StdMutex<HashMap<String, String>>,
     stop: watch::Sender<bool>,
     active_listeners_json: StdMutex<Vec<Value>>,
-    /// macOS development DNS responder shared by the registry sync loop.
-    #[cfg(target_os = "macos")]
-    dns: tokio::sync::Mutex<Option<crate::dns::DnsServer>>,
 }
 
 /// Run the daemon until SIGINT/SIGTERM.
@@ -734,11 +731,7 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
         listener_errors: StdMutex::new(HashMap::new()),
         stop: stop_tx.clone(),
         active_listeners_json: StdMutex::new(Vec::new()),
-        #[cfg(target_os = "macos")]
-        dns: tokio::sync::Mutex::new(None),
     });
-    #[cfg(target_os = "macos")]
-    start_dns_supervisor(Arc::clone(&inner));
 
     // Dashboard management listener(s): `auto` binds the machine's LAN
     // address with HTTPS and adds a plain-HTTP loopback alias on the same
@@ -858,7 +851,10 @@ pub(crate) async fn run_daemon(options: DaemonOptions) -> Result<()> {
                 inner.runtime.reap_idle_services().await;
                 inner.runtime.spawn_upstream_health_probes();
                 #[cfg(target_os = "macos")]
-                inner.runtime.sync_development_dns().await;
+                inner
+                    .runtime
+                    .sync_development_dns(inner.shared_gateway_port.is_some_and(|port| port.is_some()))
+                    .await;
             }
             () = &mut shutdown_signal => {
                 break;
@@ -1014,67 +1010,6 @@ async fn supervise_cluster_workers(
     for child in &mut children {
         let _ = child.kill().await;
     }
-}
-
-/// Keep the local development DNS responder and `/etc/resolver` state in sync
-/// with `to` domains in the registry (baseline `syncDevelopmentDnsFromRegistry`).
-#[cfg(target_os = "macos")]
-fn start_dns_supervisor(inner: Arc<DaemonInner>) {
-    let stop = inner.stop.subscribe();
-    tokio::spawn(async move {
-        let mut stop = stop;
-        let mut last: Option<Vec<String>> = None;
-        loop {
-            let domains = if matches!(inner.shared_gateway_port, Some(Some(_))) {
-                let records = inner.runtime.records().unwrap_or_default();
-                let hosts: Vec<String> =
-                    records.iter().filter_map(|record| record.to.clone()).collect();
-                crate::dns::managed_domains(&hosts)
-            } else {
-                Vec::new()
-            };
-            if last.as_ref() != Some(&domains) && sync_dns_domains(&inner, &domains).await {
-                last = Some(domains);
-            }
-            tokio::select! {
-                () = tokio::time::sleep(Duration::from_secs(2)) => {}
-                _ = stop.changed() => break,
-            }
-            if *stop.borrow() {
-                break;
-            }
-        }
-    });
-}
-
-#[cfg(target_os = "macos")]
-async fn sync_dns_domains(inner: &Arc<DaemonInner>, domains: &[String]) -> bool {
-    let verbose = inner.runtime.verbose;
-    let mut guard = inner.dns.lock().await;
-    if domains.is_empty() {
-        *guard = None;
-        crate::dns::teardown(&inner.runtime.rpx_dir, verbose);
-        return true;
-    }
-    if let Some(server) = guard.as_ref() {
-        server.set_domains(domains).await;
-    } else {
-        match crate::dns::DnsServer::start(domains.to_vec(), crate::dns::default_port(), verbose)
-            .await
-        {
-            Ok(server) => *guard = Some(server),
-            Err(error) => {
-                crate::daemon_error!("[rpx dns] cannot start responder: {error}");
-                return false;
-            }
-        }
-    }
-    let basenames = crate::dns::resolver_basenames(domains);
-    if crate::dns::install_resolvers(&basenames, verbose) {
-        let _ =
-            crate::dns::save_state(&inner.runtime.rpx_dir, domains, &basenames, std::process::id());
-    }
-    true
 }
 
 async fn run_cluster_worker(options: DaemonOptions) -> Result<()> {

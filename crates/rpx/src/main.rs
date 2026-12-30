@@ -10,6 +10,10 @@ fn json_verb(raw_args: &[String]) -> Option<&'static str> {
 }
 
 fn main() {
+    #[cfg(unix)]
+    if rpx::run_privdrop_launcher() {
+        return;
+    }
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let json = raw_args.iter().any(|arg| arg == "--json");
     if let Err(error) = rpx::cli::run() {
