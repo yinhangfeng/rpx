@@ -1,5 +1,18 @@
 # Changelog
 
+## 未发布
+
+### 行为变更
+
+- root daemon 在没有 `SUDO_UID`/`SUDO_GID` 时（systemd system unit、容器内 root、root shell 直接启动）默认拒绝启动 managed 站点，需设置 `RPX_ALLOW_ROOT_SITES=1` 才允许以 root 启动，与 TS 基线对齐。
+
+### 修复
+
+- 代理侧 gzip 响应按上游帧 sync-flush 流式压缩，保留弱化后的 `W/...` ETag，并补齐流式首帧断言。
+- macOS 开发 DNS 只保留一套 registry 同步器，避免两套应答器同时绑定 `127.0.0.1:15353`；非 macOS 不启动应答器。
+- root 降权启动站点子进程时，Linux 在 exec 前清空附加组（macOS 仍有已知限制，见 `docs/compatibility.md`）。
+- 同步 `docs/compatibility.md`、`docs/alignment-plan.md` 与 `tests/parity/divergences.json` 中的 DIV-006..DIV-009。
+
 ## v0.14.0
 
 ### 修复

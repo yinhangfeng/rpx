@@ -21,7 +21,7 @@
     {
       "id": "DIV-007",
       "matrix": "DAEMON-01",
-      "case": "daemon-no-on-demand",
+      "case": "daemon-start-status-sites-stop",
       "title": "`--no-on-demand` only disables idle sleep, not the baseline's legacy plain-proxy daemon",
       "reason": "In the baseline `daemon:start --no-on-demand` starts the legacy plain-proxy mode with no service control channel and no site supervision (`rpx start` then reports that the daemon does not support service control). Rust keeps the control channel and supervision and only turns off on-demand sleep. Porting the legacy mode would remove working functionality, so this is kept as an approved divergence.",
       "owner": "user",
@@ -29,8 +29,8 @@
     },
     {
       "id": "DIV-008",
-      "matrix": "PROXY-02",
-      "case": "host-guard",
+      "matrix": "DASH-06",
+      "case": "dashboard-host-guard",
       "title": "Dashboard Host guard uses strict loopback parsing instead of the baseline's `127.` prefix match",
       "reason": "The baseline accepts any Host starting with `127.` (so `127.evil.com` counts as loopback). Rust parses canonical loopback/wildcard spellings strictly to avoid treating a foreign hostname as local. This is a deliberate security hardening, not a functional gap.",
       "owner": "user",
@@ -39,7 +39,7 @@
     {
       "id": "DIV-009",
       "matrix": "PROXY-03",
-      "case": "websocket",
+      "case": "proxy-websocket-echo",
       "title": "WebSocket upgrades stay a transparent byte tunnel instead of the baseline's terminating client",
       "reason": "The baseline terminates WebSocket with a Bun WebSocket client per connection: it buffers client frames up to RPX_MAX_WS_PENDING_BYTES before upstream open (1009 on overflow), maps upstream errors to 1011, and refreshes activity.lastAccess on every message. Rust relays the raw upgraded stream end-to-end, preserving extensions, subprotocols, ping/pong, fragmentation and close codes and keeping TCP backpressure; only bytes pre-read by hyper are checked against RPX_MAX_WS_PENDING_BYTES. Chosen for performance and client transparency.",
       "owner": "user",
