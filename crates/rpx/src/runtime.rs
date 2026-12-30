@@ -84,14 +84,27 @@ impl Supervisor for TokioSupervisor {
         #[cfg(unix)]
         let drop_privileges =
             crate::file_owner::spawn_privileges().map_err(|message| anyhow::anyhow!(message))?;
+        #[cfg(not(unix))]
+        let drop_privileges: Option<(u32, u32)> = None;
         let command = &launch.command;
-        let mut process = if command.len() == 1 && command[0].contains(' ') {
-            let mut cmd = Command::new("sh");
-            cmd.arg("-c").arg(&command[0]);
+        let argv: Vec<std::ffi::OsString> = if command.len() == 1 && command[0].contains(' ') {
+            vec!["sh".into(), "-c".into(), command[0].clone().into()]
+        } else {
+            command.iter().map(std::ffi::OsString::from).collect()
+        };
+        let mut process = if let Some((uid, gid)) = drop_privileges {
+            let executable =
+                std::env::current_exe().context("resolve rpx executable for privilege drop")?;
+            let mut cmd = Command::new(executable);
+            cmd.arg(crate::file_owner::PRIVDROP_LAUNCH_ARG)
+                .arg(uid.to_string())
+                .arg(gid.to_string())
+                .arg("--")
+                .args(&argv);
             cmd
         } else {
-            let mut cmd = Command::new(&command[0]);
-            cmd.args(&command[1..]);
+            let mut cmd = Command::new(&argv[0]);
+            cmd.args(&argv[1..]);
             cmd
         };
         process
@@ -110,9 +123,6 @@ impl Supervisor for TokioSupervisor {
         {
             use std::os::unix::process::CommandExt as _;
             process.as_std_mut().process_group(0);
-            if let Some((uid, gid)) = drop_privileges {
-                process.as_std_mut().uid(uid).gid(gid);
-            }
         }
         process.spawn().with_context(|| {
             format!("failed to spawn service {} ({})", launch.uid, command.join(" "))
@@ -876,17 +886,20 @@ impl Runtime {
     }
 
     /// Reconcile the macOS development DNS responder and resolver files with
-    /// the current registry hosts. No-op on other platforms (the baseline only
-    /// installs resolver files on macOS).
+    /// the current registry hosts when the shared gateway is available. No-op
+    /// on other platforms (the baseline only installs resolver files on macOS).
     #[cfg(target_os = "macos")]
-    pub(crate) async fn sync_development_dns(&self) {
+    pub(crate) async fn sync_development_dns(&self, enabled: bool) {
         {
             use std::sync::PoisonError;
             let Ok(records) = self.records() else {
                 return;
             };
-            let hosts: Vec<String> =
-                records.iter().filter_map(|record| record.to.clone()).collect();
+            let hosts: Vec<String> = if enabled {
+                records.iter().filter_map(|record| record.to.clone()).collect()
+            } else {
+                Vec::new()
+            };
             let domains = crate::dns::managed_domains(&hosts);
             let state_path = rpx_core::state::dns_state_path(&self.rpx_dir);
             let previous = std::fs::read_to_string(&state_path)

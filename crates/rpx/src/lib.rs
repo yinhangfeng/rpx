@@ -35,6 +35,15 @@ pub mod tls;
 mod upstream;
 mod upstream_admission;
 
+/// Internal launcher used before CLI parsing to finish a privilege-dropped
+/// managed-service spawn. Returns `true` when the process handled that role.
+#[doc(hidden)]
+#[cfg(unix)]
+#[must_use]
+pub fn run_privdrop_launcher() -> bool {
+    file_owner::handle_privdrop_launch()
+}
+
 #[doc(hidden)]
 #[must_use]
 pub fn qrcode_print(text: &str) -> String {

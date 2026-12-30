@@ -1577,9 +1577,11 @@ fn add_vary_accept_encoding(headers: &mut HeaderMap) {
     }
 }
 
-/// Streaming gzip body mirroring the baseline's `CompressionStream('gzip')`
-/// pipe: each upstream frame is sync-flushed and emitted as soon as it is
-/// compressed instead of buffering the whole response first.
+/// Streaming gzip body aligned with the baseline's streaming
+/// `CompressionStream('gzip')` pipeline: each upstream frame is emitted as
+/// soon as it is compressed instead of buffering the whole response first.
+/// Unlike WHATWG `CompressionStream`, Rust sync-flushes every frame, so the
+/// first byte arrives earlier while the body carries a few extra bytes.
 struct GzipBody {
     inner: RespBody,
     encoder: Option<GzEncoder<Vec<u8>>>,
@@ -1615,6 +1617,9 @@ impl hyper::body::Body for GzipBody {
                     let Some(data) = frame.data_ref() else {
                         continue;
                     };
+                    if data.is_empty() {
+                        continue;
+                    }
                     let Some(encoder) = this.encoder.as_mut() else {
                         continue;
                     };
@@ -1623,7 +1628,10 @@ impl hyper::body::Body for GzipBody {
                         this.encoder = None;
                         return Poll::Ready(Some(Err(Box::new(error))));
                     }
-                    let compressed = std::mem::take(encoder.get_mut());
+                    let compressed = std::mem::replace(
+                        encoder.get_mut(),
+                        Vec::with_capacity(data.len().max(1024)),
+                    );
                     if compressed.is_empty() {
                         continue;
                     }
@@ -1663,7 +1671,9 @@ impl hyper::body::Body for GzipBody {
 /// after compression; a strong `ETag` is weakened to `W/...` like the baseline.
 ///
 /// The response body is compressed incrementally as upstream frames arrive
-/// (TS pipes through `CompressionStream('gzip')` instead of buffering).
+/// (TS pipes through `CompressionStream('gzip')` instead of buffering). Rust
+/// sync-flushes each frame, trading a few extra gzip bytes for an earlier
+/// first byte than WHATWG's block-buffered `CompressionStream`.
 pub(crate) fn compress_response(
     request_method: &http::Method,
     request_headers: &HeaderMap,
@@ -2393,6 +2403,14 @@ mod tests {
             .expect("data");
         let mut bytes = Vec::new();
         bytes.extend_from_slice(frame.data_ref().expect("data frame"));
+
+        // The first frame must already decode to the first plaintext chunk,
+        // not just contain the gzip header, while the upstream is still open.
+        let mut decoder = flate2::read::GzDecoder::new(&bytes[..]);
+        let mut first = String::new();
+        let _ = std::io::Read::read_to_string(&mut decoder, &mut first);
+        assert_eq!(first, "first chunk ");
+
         tx.send(Ok(Frame::data(Bytes::from_static(b"second chunk")))).await.expect("send");
         drop(tx);
         let rest = compressed.body_mut().collect().await.expect("body").to_bytes();
