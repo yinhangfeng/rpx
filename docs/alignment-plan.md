@@ -1,7 +1,7 @@
 # Rust 版 rpx 与 TS 基线系统性对齐方案
 
 > 状态：Phase 0/1/2 已落地（`tests/parity/` + `just parity-*`）；当前 50 条差分用例
-> 全部通过；`tests/parity/divergences.json` 保留 1 条记录：Rust 版 `rpx skill` 文档文本；`imgx` 图像变换已按用户要求移除，不再作为对齐项；`ts-test-map.toml` 已将 `imgx.test.ts` 与 `scan.test.ts` 标为 not-applicable（`scan` 为经用户确认的批准裁剪，见 `DIV-006`）；真实 Vite 已进入 CI 门禁。
+> 全部通过；`tests/parity/divergences.json` 保留 5 条记录（DIV-005..DIV-009）：Rust 版 `rpx skill` 文档文本（DIV-005）、`scan` 批准裁剪（DIV-006）、`--no-on-demand` 语义（DIV-007）、Host 严格回环匹配（DIV-008）、WebSocket 透明隧道（DIV-009）；`imgx` 图像变换已按用户要求移除，不再作为对齐项；`ts-test-map.toml` 已将 `imgx.test.ts` 与 `scan.test.ts` 标为 not-applicable（`scan` 为经用户确认的批准裁剪，见 `DIV-006`）；真实 Vite 已进入 CI 门禁。
 > 基线：`/home/yinhf/work/rpx-main-baseline/packages/rpx`（`@vuact/rpx@0.13.1`，commit `976f5a2`，214 个文件）
 > Rust 仓库：`/home/yinhf/work/rpx`，分支 `rust`；当前以 `git log -1` 为准
 > 原则：先建立可重复的 TS 差分基线，再修行为；实际交付以 `rust` 分支提交与门禁结果为准
