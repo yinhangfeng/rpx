@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
-use rcgen::{Certificate, CertificateParams, KeyPair};
+use rcgen::{CertificateParams, Issuer, KeyPair, PublicKeyData as _};
 use rpx_core::state::{canonical_ca_dir, root_ca_cert_path, root_ca_key_path};
 use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
@@ -236,8 +236,7 @@ impl std::fmt::Debug for LocalCa {
 
 struct CaInner {
     cert_pem: String,
-    ca_key: KeyPair,
-    ca_cert: Certificate,
+    ca_issuer: Issuer<'static, KeyPair>,
 }
 
 /// Generated PEM certificate/key pair.
@@ -404,10 +403,9 @@ impl LocalCa {
     /// Returns an error when the CA key or certificate cannot be parsed.
     pub(crate) fn from_pem(cert_pem: String, key_pem: &str) -> Result<Self> {
         let ca_key = KeyPair::from_pem(key_pem).context("parse CA key")?;
-        let ca_params =
-            CertificateParams::from_ca_cert_pem(&cert_pem).context("parse CA certificate")?;
-        let ca_cert = ca_params.self_signed(&ca_key).context("rebuild CA cert")?;
-        Ok(Self { inner: Arc::new(CaInner { cert_pem, ca_key, ca_cert }) })
+        let ca_issuer =
+            Issuer::from_ca_cert_pem(&cert_pem, ca_key).context("parse CA certificate")?;
+        Ok(Self { inner: Arc::new(CaInner { cert_pem, ca_issuer }) })
     }
 
     /// CA certificate PEM.
@@ -461,9 +459,8 @@ impl LocalCa {
         params.subject_alt_names = sans;
         params.not_before = time::OffsetDateTime::now_utc() - time::Duration::days(1);
         params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(validity_days);
-        let cert = params
-            .signed_by(&leaf_key, &self.inner.ca_cert, &self.inner.ca_key)
-            .context("sign leaf certificate")?;
+        let cert =
+            params.signed_by(&leaf_key, &self.inner.ca_issuer).context("sign leaf certificate")?;
         Ok(PemPair {
             cert: format!("{}{}", cert.pem(), self.inner.cert_pem),
             key: leaf_key.serialize_pem(),
@@ -499,7 +496,7 @@ pub(crate) fn leaf_renewal_reason(
     let Ok(key) = KeyPair::from_pem(key_pem) else {
         return Some("unreadable private key".to_owned());
     };
-    if key.public_key_der() != leaf.tbs_certificate.subject_pki.raw {
+    if key.subject_public_key_info().as_slice() != leaf.tbs_certificate.subject_pki.raw {
         return Some("private key does not match the certificate".to_owned());
     }
     if leaf.verify_signature(Some(ca.public_key())).is_err() {
