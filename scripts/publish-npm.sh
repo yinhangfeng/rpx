@@ -85,7 +85,10 @@ done
 
 pkgdir="$WORK/rpx"
 cp -R "$ROOT/npm/rpx" "$pkgdir"
-cp "$ROOT/README.md" "$pkgdir/README.md"
+sed \
+  -e 's#](docs/assets/architecture.svg)#](https://raw.githubusercontent.com/yinhangfeng/rpx/main/docs/assets/architecture.svg)#g' \
+  -e 's#](docs/\([^)]*\.md\))#](https://github.com/yinhangfeng/rpx/blob/main/docs/\1)#g' \
+  "$ROOT/README.md" > "$pkgdir/README.md"
 cp "$ROOT/LICENSE.md" "$pkgdir/LICENSE.md"
 set_package_version "$pkgdir/package.json" "$VERSION"
 echo "== publish @vuact/rpx@$VERSION (dist-tag: $DIST_TAG) =="

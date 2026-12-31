@@ -1,30 +1,30 @@
 # rpx
 
-`rpx` 是一个本地开发反向代理、服务守护进程与开发网关。当前仓库是完整的 Rust 重写版本，使用 Rust 2024 edition（MSRV 1.89），并与旧版 TypeScript 实现保持磁盘状态与协议双向兼容。
+面向多项目、多 worktree 和多 agent 并行开发的本地 / 远程开发服务网关。
 
-主要能力：
+一条命令把本地开发服务挂到 HTTPS 域名下：共享 80/443、自动签发本地证书、按访问启动、空闲休眠、自动 gzip，并用 Dashboard 统一管理服务和进程。
 
-- **本地 HTTPS**：首次启动生成并复用根 CA，按 SNI 动态签发域名证书；支持 `--certs-dir` 优先加载真实 PEM 证书；
-- **域名与端口路由**：共享 80/443 监听、`Host`/SNI 路由、最长路径前缀匹配，以及 loopback HTTP/HTTPS、固定端口或自动端口的专用 listener；
-- **按需服务**：登记开发服务后按需启动、空闲休眠、访问唤醒，支持依赖编排与环境变量模板；
-- **反向代理**：WebSocket 透传、流式请求/响应体、大小上限与逐帧空闲超时、重定向、静态目录、SPA fallback、路径重写与 Basic Auth；
-- **生产网关**：合并 `<sitesDir>/*.json` fragment，支持自定义域名证书、ACME challenge、Origin Guard 与热加载；
-- **安全防护**：Dashboard 默认监听 `127.0.0.1` 并校验 `Host`/`Origin`，`/etc/hosts` 原子写入加跨进程锁，Basic Auth 常量时间比较，静态路径防目录逃逸；
-- **兼容旧项目**：主配置为 `rpx.config.yaml`/`.yml`；旧版 `rpx.config.ts` 通过系统 Node.js 执行兼容；保留旧版 registry、daemon state、control v2、CA 路径与 hosts 标记。
+## 典型场景
 
-## Fork 相对上游增加的能力
+- **多项目 / 多 worktree 并行开发**：每个项目或 worktree 使用独立 hostname，共享 80/443，不需要手工分配端口或维护 hosts；也可以给单个服务分配专用 listener。
+- **AI agent 并行开发**：每个 agent 启动的 dev server 都登记为受管服务，按需启动、空闲休眠、可停止/注销，减少端口占用和资源泄漏；`sites`、`inspect`、`logs`、`ps` 方便脚本查询和回收状态。
+- **远程开发服务器**：通过 HTTPS 域名访问前端服务，本地 CA 自动签发域名证书（或加载自有 PEM 证书）解决使用非 localhost 域名时的安全上下文问题；文本响应自动 gzip，配合流式转发和 WebSocket/SSE 透传改善局域网访问体验。
 
-本仓库 fork 自 `stacksjs/rpx`。除上游已有的单/多代理、HTTPS、静态文件与生产 gateway 外，本 fork 主要增加了：
+## 核心能力
 
-- **托管服务与身份模型**：服务拥有不可变随机 `uid` 与可选 `id`，支持按 uid/前缀、id、hostname、公共端口或 cwd key 定位；区分持久与临时服务，状态为 `sleeping`、`starting`、`running`、`failed` 或 `active`，并提供 `register` / `start` / `stop` / `restart` / `unregister` 完整生命周期。
-- **daemon 控制面与专用 listener**：共享 80/443 hostname 路由之外，可为单个服务分配 loopback HTTP/HTTPS、固定端口、自动端口或 `upstream` 端口 listener；daemon 使用 control v2 协议、单实例 pid 锁与空闲休眠/访问唤醒；另支持 Linux 用户级 systemd 守护（默认参数）、macOS 运行期 DNS resolver 与集群 worker（`--workers N --no-on-demand`）。
-- **按需服务端口发现**：未固定 `upstreamPort` 时扫描子进程树监听的 loopback 端口并做 HTTP 探活分类（web/api），候选稳定后自动选择、就绪后 60 秒内热切换，Dashboard 可手动 pin（`pinnedUpstreamPort`）。
-- **项目配置与批量操作**：以 `rpx.config.yaml`/`.yml` 为主配置格式，并兼容旧版 `rpx.config.ts`；支持 `register/start --config` 批量处理、`--ref` 选择配置项及其依赖、`--force` 整份原子替换定义、`config:resolve --json` 只读解析，以及 `dependsOn` 依赖声明。
-- **管理台与可观测性**：提供 Dashboard 管理控制台（服务状态、start/stop/restart、pin upstream、依赖编辑、`/config` 项目视图、`/api/status`、`/api/services`、`/ca.crt`、`/trust`，带 Host/Origin 校验）、严格只读的 `inspect --json` 稳定信封、服务日志 `logs` 与进程树资源统计 `ps`。
-- **网关与安全增强**：生产 gateway 支持按需 ACME（http-01）、本地 CA LAN 模式、`--install-trust` 与系统信任检测/自动修复、多上游负载均衡与主动健康检查。
-- **Rust 重写与独立发行**：核心与服务迁移为三 crate Rust workspace（MSRV 1.89），CLI 以预编译二进制 + npm 平台子包分发，不再依赖 Bun 或 JS 运行时；仅 `rpx.config.ts` 兼容路径可选调用系统 Node.js。
+- **HTTPS 域名与端口路由**：首次启动生成并复用根 CA，按 SNI 动态签发域名证书；支持 `--certs-dir` 优先加载真实 PEM 证书、共享 80/443 监听、`Host`/SNI 路由、最长路径前缀匹配，以及 loopback HTTP/HTTPS、固定端口或自动端口的专用 listener。
+- **按需服务与资源回收**：服务拥有不可变随机 `uid` 与可选 `id`，支持 `register` / `start` / `stop` / `restart` / `unregister` 完整生命周期、空闲休眠、访问唤醒、依赖编排（`dependsOn`）与环境变量模板；未固定 `upstreamPort` 时扫描子进程树监听端口并做 HTTP 探活分类，候选稳定后自动选择并支持 Dashboard 手动 pin。
+- **开发代理与性能**：WebSocket 透传、SSE、流式请求/响应体、大小上限与逐帧空闲超时、重定向、静态目录、SPA fallback、路径重写与 Basic Auth；对声明支持 gzip 的客户端流式压缩文本响应。
+- **Dashboard 与可观测性**：管理控制台提供 start/stop/restart、pin upstream、依赖编辑、`/config` 项目视图、`/api/status`、`/api/services`、`/ca.crt`、`/trust`（默认监听 `127.0.0.1`，校验 Host/Origin）；另提供只读 `inspect --json`、服务日志 `logs` 与进程树资源统计 `ps`。
+- **配置与批量操作**：主配置为 `rpx.config.yaml`/`.yml`，旧版 `rpx.config.ts` 通过系统 Node.js 兼容；支持 `register/start --config` 批量处理、`--ref` 选择配置项及其依赖、`--force` 整份原子替换、`config:resolve --json` 只读解析，以及按 uid/前缀、id、hostname、公共端口或 cwd key 定位服务。
+- **生产网关与安全**：`rpx gateway --sites-dir <dir>` 合并 `<sitesDir>/*.json` fragment，支持自定义域名证书、按需 ACME（http-01）、本地 CA LAN 模式、`--install-trust` 与系统信任检测、多上游负载均衡与主动健康检查、Origin Guard 与热加载；另有 `/etc/hosts` 原子写入与跨进程锁、Basic Auth 常量时间比较、静态路径防目录逃逸等防护。
+- **运行形态**：单实例 daemon（pid 锁 + control v2 控制面）；支持 Linux 用户级 systemd 守护（默认参数）、macOS 运行期 DNS resolver 与集群 worker（`--workers N --no-on-demand`）。
 
-少量有意差异（如 `imgx` 图像变换已移除、registry 的 `scan` 字段仅保留 round-trip 不执行扫描、`rpx skill` 文本不同）及完整兼容边界见 [docs/compatibility.md](docs/compatibility.md)。
+## 架构
+
+![rpx 架构图](docs/assets/architecture.svg)
+
+请求先进入共享监听或专用 listener，由代理层按 hostname 和路径匹配找到受管服务；服务未运行时由运行时按需启动，空闲后休眠。CLI 和 Dashboard 通过控制面修改服务定义、查询状态和日志；registry、daemon 状态、配置与证书目录落在磁盘上。生产网关 `rpx gateway` 是独立入口，复用代理与 HTTP/TLS 能力，读取 `<sitesDir>/*.json`，不经过开发 daemon 的按需服务运行时。
 
 ## 安装
 
@@ -155,9 +155,21 @@ export default {
 
 完整列表见 [docs/api-reference.md](docs/api-reference.md)。
 
-## 磁盘与协议兼容
+## 生产网关
 
-Rust 版本与旧版 TS 版本共享以下磁盘状态，升级后可以降级：
+开发 daemon 解决本地服务的按需访问；需要把多个站点作为生产入口时，使用独立的生产网关：
+
+```bash
+rpx gateway --sites-dir <dir>
+```
+
+它合并 `<sitesDir>/*.json` fragment，支持自定义域名证书、按需 ACME（http-01）、本地 CA LAN 模式、Origin Guard、多上游负载均衡与主动健康检查，并支持热加载。详见 [docs/gateway.md](docs/gateway.md)。
+
+## Rust 重写与旧版兼容
+
+本仓库 fork 自 `stacksjs/rpx`，当前为完整的 Rust 重写版本（Rust 2024 edition，MSRV 1.89），不依赖 Bun 或 JS 运行时；仅 `rpx.config.ts` 兼容路径可选调用系统 Node.js。CLI 以预编译二进制 + npm 平台子包分发。
+
+Rust 版本与旧版 TypeScript 实现保持磁盘状态与协议双向兼容，升级后可以降级：
 
 - `<rpxDir>/registry.d/` 下的服务记录、`.registry.lock` 目录锁；
 - `<rpxDir>/daemon.state.json`、`daemon.pid`、`dashboard.json` 与 `control.d/` 请求/结果文件；
