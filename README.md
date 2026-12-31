@@ -22,52 +22,7 @@
 
 ## 架构
 
-```mermaid
-flowchart TB
-    subgraph Clients["访问方"]
-        Browser["浏览器 / API 客户端"]
-        Agent["AI Agent / CLI"]
-    end
-
-    subgraph Entry["入口层"]
-        Shared["共享监听 80 / 443<br/>Host / SNI 路由"]
-        Dedicated["专用 listener<br/>loopback / 固定 / 自动端口"]
-    end
-
-    subgraph Daemon["rpx daemon（单实例共享）"]
-        Proxy["代理层<br/>HTTPS · WebSocket · SSE · gzip · 静态文件"]
-        Runtime["服务运行时<br/>按需启动 · 空闲休眠 · 端口发现 · 依赖编排"]
-        Control["控制面<br/>control v2 · Dashboard · logs · ps"]
-        TLS["TLS / CA<br/>本地根 CA · SNI 动态证书"]
-    end
-
-    subgraph Projects["项目 / worktree"]
-        Web["web dev server"]
-        API["api dev server"]
-        Deps["依赖服务"]
-    end
-
-    Registry["registry.d / daemon.state.json"]
-    Config["rpx.config.yaml / .ts"]
-    Certs["CA 与证书目录"]
-
-    Browser -->|HTTPS 域名| Shared
-    Browser -->|专用端口| Dedicated
-    Browser -->|Dashboard| Control
-    Agent -->|CLI / control v2| Control
-    Shared --> Proxy
-    Dedicated --> Proxy
-    Proxy -->|按需唤醒 / 转发| Runtime
-    Proxy --> TLS
-    Control --> Runtime
-    Control --> Registry
-    Proxy --> Registry
-    Runtime --> Web
-    Runtime --> API
-    Runtime --> Deps
-    Runtime --> Config
-    TLS --> Certs
-```
+![rpx 架构图](docs/assets/architecture.svg)
 
 请求先进入共享监听或专用 listener，由代理层按 hostname 和路径匹配找到受管服务；服务未运行时由运行时按需启动，空闲后休眠。CLI 和 Dashboard 通过控制面修改服务定义、查询状态和日志；registry、daemon 状态、配置与证书目录落在磁盘上。生产网关 `rpx gateway` 是独立入口，复用代理与 HTTP/TLS 能力，读取 `<sitesDir>/*.json`，不经过开发 daemon 的按需服务运行时。
 
